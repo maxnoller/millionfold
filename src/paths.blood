@@ -1,0 +1,547 @@
+/// Shortest paths from every junction to one goal, eight goals at a time.
+///
+/// Junctions are ranked by cutting the map in halves again and again, and shortcuts are added so
+/// that some cheapest route always climbs the ranks and then descends. The shape of the shortcuts
+/// depends only on the roads; `price` fits them to the day's costs. Costs are whole numbers, so the
+/// answer is exact and does not depend on how the goals are shared out between threads.
+namespace millionfold.paths
+
+pub const NONE: u32 = 4294967295
+
+/// No way through. Two of these still add up without overflowing.
+pub const FAR: i32 = 536870912
+
+/// Goals searched together.
+pub const LANES: u64 = 8
+
+/// A one-way connection between two nodes. Which cost it has is up to each `Tariff`.
+@derive(Copy)
+pub struct Link { from: u32, to: u32 }
+
+pub struct Ladder {
+    n: u64
+    /// Rank of each node, and node of each rank.
+    rank: Vec<u32>
+    node: Vec<u32>
+    /// Arcs climbing from rank `v` are `up[v]..up[v + 1]`, with ascending heads.
+    up: Vec<u32>
+    head: Vec<u32>
+    tail: Vec<u32>
+    /// For each link, twice the arc it lies on, plus one if it descends.
+    seat: Vec<u32>
+}
+
+priv struct Span { from: u64, to: u64 }
+
+/// Splits `ids[from..to]` in place, keeping order: side 0, then 1, then 2.
+priv fn split(mut ids: Vec<u32>, mut spare: Vec<u32>, side: [u8], from: u64, to: u64) {
+    spare.clear()
+    let at = from
+    for want in 0u8..3 {
+        for i in from..to {
+            if side[ids[i]] == want { spare.push(ids[i]) }
+        }
+    }
+    for id in spare {
+        ids[at] = id
+        at += 1
+    }
+}
+
+/// The best place to cut `ids[from..to]`, as (nodes to the left, size of the seam).
+priv fn best_cut(ids: [u32], from: u64, to: u64, first: [u32], near: [u32], mut place: Vec<u32>, mut steps: Vec<i32>) -> (u64, u64) {
+    let n = to - from
+    for i in from..to { place[ids[i]] = (i - from).to_u32() }
+    steps.clear()
+    for i in 0..n + 2 { steps.push(0) }
+    for i in 0..n {
+        let id = ids[from + i].to_u64()
+        let last = i.to_u32()
+        for k in first[id]..first[id + 1] {
+            let p = place[near[k]]
+            if p != NONE && p > last { last = p }
+        }
+        // In the seam for every cut after it and up to its last neighbour.
+        if last.to_u64() > i {
+            steps[i + 1] += 1
+            steps[last.to_u64() + 1] -= 1
+        }
+    }
+    for i in from..to { place[ids[i]] = NONE }
+    let best: u64 = n / 2
+    let size: u64 = n
+    let score: u64 = 18446744073709551615
+    let open: i32 = 0
+    for c in 0..n {
+        open += steps[c]
+        if c == 0 || c * 10 < n * 3 || c * 10 > n * 7 { continue }
+        let lean = if c * 2 > n { c * 2 - n } else { n - c * 2 }
+        let s = open.to_u64() * 1000 + open.to_u64() * lean * 700 / n + lean
+        if s < score {
+            score = s
+            best = c
+            size = open.to_u64()
+        }
+    }
+    (best, size)
+}
+
+/// Ranks the nodes so that few shortcuts are needed. `xs` and `ys` say where nodes are.
+priv fn rank_nodes(n: u64, xs: [u16], ys: [u16], first: [u32], near: [u32]) -> Vec<u32> {
+    let by_x: Vec<u32> = []
+    let by_y: Vec<u32> = []
+    let keys = Vec.with_capacity<u64>(n)
+    for i in 0..n { keys.push((xs[i].to_u64() << 48) | (ys[i].to_u64() << 32) | i) }
+    keys.sort_u64()
+    for k in keys { by_x.push((k & 4294967295).to_u32()) }
+    keys.clear()
+    for i in 0..n { keys.push((ys[i].to_u64() << 48) | (xs[i].to_u64() << 32) | i) }
+    keys.sort_u64()
+    for k in keys { by_y.push((k & 4294967295).to_u32()) }
+    let side = Vec.filled<u8>(n, 0)
+    let place = Vec.filled<u32>(n, NONE)
+    let steps: Vec<i32> = []
+    let spare: Vec<u32> = []
+    let todo: Vec<Span> = [Span { from: 0, to: n }]
+    while todo.len() > 0 {
+        let s = Span { from: todo[todo.len() - 1].from, to: todo[todo.len() - 1].to }
+        todo.truncate(todo.len() - 1)
+        let len = s.to - s.from
+        if len < 3 { continue }
+        let (cx, wx) = best_cut(by_x, s.from, s.to, first, near, mut place, mut steps)
+        let (cy, wy) = best_cut(by_y, s.from, s.to, first, near, mut place, mut steps)
+        let across = wx <= wy
+        let cut = if across { cx } else { cy }
+        let ids = if across { by_x.view_of() } else { by_y.view_of() }
+        for i in s.from..s.to { side[ids[i]] = if i - s.from < cut { 0 } else { 1 } }
+        let left: u64 = 0
+        let seam: u64 = 0
+        for i in s.from..(s.from + cut) {
+            let id = ids[i].to_u64()
+            place[id] = 0
+        }
+        for i in (s.from + cut)..s.to { place[ids[i]] = 1 }
+        for i in s.from..(s.from + cut) {
+            let id = ids[i].to_u64()
+            let touches = false
+            for k in first[id]..first[id + 1] { if place[near[k]] == 1 { touches = true } }
+            if touches {
+                side[id] = 2
+                seam += 1
+            } else { left += 1 }
+        }
+        for i in s.from..s.to { place[ids[i]] = NONE }
+        split(mut by_x, mut spare, side, s.from, s.to)
+        split(mut by_y, mut spare, side, s.from, s.to)
+        todo.push(Span { from: s.from, to: s.from + left })
+        todo.push(Span { from: s.from + left, to: s.to - seam })
+    }
+    by_x
+}
+
+/// Builds the shape of all shortest paths over `links` between `n` nodes.
+pub fn Ladder.build(n: u64, xs: [u16], ys: [u16], links: [Link]) -> Ladder {
+    let first = Vec.filled<u32>(n + 1, 0)
+    for l in links {
+        first[l.from.to_u64() + 1] += 1
+        first[l.to.to_u64() + 1] += 1
+    }
+    for i in 0..n { first[i + 1] += first[i] }
+    let fill = first.clone()
+    let near = Vec.filled<u32>(links.len() * 2, 0)
+    for l in links {
+        near[fill[l.from]] = l.to
+        fill[l.from] += 1
+        near[fill[l.to]] = l.from
+        fill[l.to] += 1
+    }
+    let node = rank_nodes(n, xs, ys, first, near)
+    let rank = Vec.filled<u32>(n, 0)
+    for r in 0..n { rank[node[r]] = r.to_u32() }
+    // Taking junctions out from the lowest rank up, each hands its higher neighbours to the next.
+    let up: Vec<u32> = [0]
+    let head: Vec<u32> = []
+    let tail: Vec<u32> = []
+    let mark = Vec.filled<u32>(n, NONE)
+    let child = Vec.filled<u32>(n, NONE)
+    let sibling = Vec.filled<u32>(n, NONE)
+    let found: Vec<u32> = []
+    for v in 0..n {
+        let me = v.to_u32()
+        found.clear()
+        mark[v] = me
+        let id = node[v].to_u64()
+        for k in first[id]..first[id + 1] {
+            let u = rank[near[k]]
+            if u > me && mark[u] != me {
+                mark[u] = me
+                found.push(u)
+            }
+        }
+        let c = child[v]
+        while c != NONE {
+            for k in up[c]..up[c.to_u64() + 1] {
+                let u = head[k]
+                if mark[u] != me {
+                    mark[u] = me
+                    found.push(u)
+                }
+            }
+            c = sibling[c]
+        }
+        found.sort_unstable()
+        for u in found {
+            head.push(u)
+            tail.push(me)
+        }
+        up.push(head.len().to_u32())
+        if found.len() > 0 {
+            let p = found[0]
+            sibling[v] = child[p]
+            child[p] = me
+        }
+    }
+    let l = Ladder {
+        n, rank: move rank, node: move node, up: move up, head: move head, tail: move tail, seat: []
+    }
+    let seat = Vec.with_capacity<u32>(links.len())
+    for k in links {
+        let a = l.rank[k.from]
+        let b = l.rank[k.to]
+        // A road that leads back to where it began is never on a shortest path.
+        if a == b { seat.push(NONE) }
+        else if a < b { seat.push(l.arc(a, b) * 2) }
+        else { seat.push(l.arc(b, a) * 2 + 1) }
+    }
+    l.seat = move seat
+    l
+}
+
+/// The arc from rank `a` up to rank `b`; it must exist.
+priv fn Ladder.arc(l: Ladder, a: u32, b: u32) -> u32 {
+    let lo = l.up[a]
+    let hi = l.up[a.to_u64() + 1]
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.head[mid] < b { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// What it costs to use each arc, for one way of travelling.
+pub struct Tariff {
+    rise: Vec<i32>
+    fall: Vec<i32>
+    /// The link behind each arc, or twice-shifted lower arc it is a shortcut over (see `inner`).
+    rise_by: Vec<u32>
+    fall_by: Vec<u32>
+    /// Rank up to which shortcuts have been priced.
+    done: u64
+}
+
+/// Set in `rise_by` and `fall_by` when the rest is an arc from the middle of a shortcut to its tail.
+priv const OVER: u32 = 2147483648
+
+pub fn Tariff.empty() -> Tariff {
+    Tariff { rise: [], fall: [], rise_by: [], fall_by: [], done: 0 }
+}
+
+/// Puts the cost of each link on its arc; `FAR` closes a link. Shortcuts are priced by `price`.
+pub fn Tariff.open(mut t: Tariff, l: Ladder, costs: [i32]) {
+    let arcs = l.head.len()
+    if t.rise.len() != arcs {
+        t.rise = Vec.filled<i32>(arcs, FAR)
+        t.fall = Vec.filled<i32>(arcs, FAR)
+        t.rise_by = Vec.filled<u32>(arcs, NONE)
+        t.fall_by = Vec.filled<u32>(arcs, NONE)
+    } else {
+        std.slice.fill(mut t.rise, FAR)
+        std.slice.fill(mut t.fall, FAR)
+        std.slice.fill(mut t.rise_by, NONE)
+        std.slice.fill(mut t.fall_by, NONE)
+    }
+    for i in 0..costs.len() {
+        let s = l.seat[i]
+        let c = costs[i]
+        if s == NONE || c >= FAR { continue }
+        let a = s / 2
+        if (s & 1) == 0 {
+            if c < t.rise[a] {
+                t.rise[a] = c
+                t.rise_by[a] = i.to_u32()
+            }
+        } else if c < t.fall[a] {
+            t.fall[a] = c
+            t.fall_by[a] = i.to_u32()
+        }
+    }
+    t.done = 0
+}
+
+/// Prices shortcuts until all are done, which it answers, or the clock passes `deadline`.
+pub fn Tariff.price(mut t: Tariff, l: Ladder, deadline: u64) -> bool {
+    let v = t.done
+    while v < l.n {
+        // Some progress is made even when time is already up.
+        if v % 64 == 63 && v >= t.done + 8 && std.perf.now_ns() > deadline {
+            t.done = v
+            return false
+        }
+        let from = l.up[v].to_u64()
+        let to = l.up[v + 1].to_u64()
+        for i in from..to {
+            let down = t.fall[i]
+            let rise = t.rise[i]
+            if down >= FAR && rise >= FAR { continue }
+            let p = l.up[l.head[i]].to_u64()
+            for j in (i + 1)..to {
+                let w = l.head[j]
+                while l.head[p] < w { p += 1 }
+                let there = down + t.rise[j]
+                if there < t.rise[p] {
+                    t.rise[p] = there
+                    t.rise_by[p] = i.to_u32() | OVER
+                }
+                let back = t.fall[j] + rise
+                if back < t.fall[p] {
+                    t.fall[p] = back
+                    t.fall_by[p] = i.to_u32() | OVER
+                }
+            }
+        }
+        v += 1
+    }
+    t.done = v
+    true
+}
+
+/// Travellers per arc, summed over any number of goals.
+pub struct Loads { rise: Vec<u32>, fall: Vec<u32> }
+
+pub fn Loads.new(l: Ladder) -> Loads {
+    Loads { rise: Vec.filled<u32>(l.head.len(), 0), fall: Vec.filled<u32>(l.head.len(), 0) }
+}
+
+pub fn Loads.add(mut a: Loads, b: Loads) {
+    for i in 0..a.rise.len() { a.rise[i] += b.rise[i] }
+    for i in 0..a.fall.len() { a.fall[i] += b.fall[i] }
+}
+
+/// Hands the load of shortcuts down to the links they stand for, and answers the load of each link.
+pub fn Loads.unpack(move a: Loads, l: Ladder, t: Tariff, links: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(links, 0)
+    let k = l.head.len()
+    while k > 0 {
+        k -= 1
+        for side in 0u64..2 {
+            let load = if side == 0 { a.rise[k] } else { a.fall[k] }
+            if load == 0 { continue }
+            let by = if side == 0 { t.rise_by[k] } else { t.fall_by[k] }
+            if (by & OVER) == 0 {
+                out[by] += load
+                continue
+            }
+            let i = by & 2147483647
+            let j = i + 1
+            while l.head[j] != l.head[k] { j += 1 }
+            if side == 0 {
+                a.fall[i] += load
+                a.rise[j] += load
+            } else {
+                a.fall[j] += load
+                a.rise[i] += load
+            }
+        }
+    }
+    out
+}
+
+/// Scratch space for one thread.
+pub struct Sweep {
+    /// Cost to the goal of each lane, by rank.
+    dist: Vec<i32>
+    /// Travellers waiting at each rank to be sent to the goal of each lane.
+    load: Vec<i32>
+    /// On the ranks above a goal: the arc to descend, `NONE` to climb first, or `HERE`.
+    hop: Vec<i32>
+    above: Vec<bool>
+    chain: Vec<u32>
+    goals: Vec<u32>
+}
+
+priv const HERE: i32 = -2
+priv const CLIMB: i32 = -1
+
+pub fn Sweep.new(n: u64) -> Sweep {
+    Sweep {
+        dist: Vec.filled<i32>(n * LANES, FAR), load: Vec.filled<i32>(n * LANES, 0)
+        hop: Vec.filled<i32>(n * LANES, CLIMB), above: Vec.filled<bool>(n, false), chain: [], goals: []
+    }
+}
+
+/// Fills `dist` for up to eight goals, given as ranks. Goals of similar rank go faster together.
+pub fn Sweep.search(mut s: Sweep, l: Ladder, t: Tariff, goals: [u32]) {
+    for v in s.chain { s.above[v] = false }
+    s.chain.clear()
+    s.goals.clear()
+    std.slice.fill(mut s.dist, FAR)
+    let climb = std.simd.i32x8.splat(CLIMB)
+    for g in goals {
+        s.goals.push(g)
+        let v = g
+        while v != NONE && !s.above[v] {
+            s.above[v] = true
+            s.chain.push(v)
+            std.simd.i32x8.store_slice(climb, mut s.hop, v.to_u64() * LANES)
+            v = if l.up[v] < l.up[v.to_u64() + 1] { l.head[l.up[v]] } else { NONE }
+        }
+    }
+    s.chain.sort_unstable()
+    for i in 0..goals.len() {
+        s.dist[goals[i].to_u64() * LANES + i] = 0
+        s.hop[goals[i].to_u64() * LANES + i] = HERE
+    }
+    for v in s.chain {
+        let d = std.simd.i32x8.load_slice(s.dist, v.to_u64() * LANES)
+        for k in l.up[v]..l.up[v.to_u64() + 1] {
+            let at = l.head[k].to_u64() * LANES
+            let nd = std.simd.i32x8.wrapping_add(d, std.simd.i32x8.splat(t.fall[k]))
+            let old = std.simd.i32x8.load_slice(s.dist, at)
+            let less = nd < old
+            if std.simd.boolx8.any(less) {
+                std.simd.i32x8.store_slice(std.simd.i32x8.min(nd, old), mut s.dist, at)
+                let hop = std.simd.i32x8.load_slice(s.hop, at)
+                std.simd.i32x8.store_slice(std.simd.i32x8.select(less, std.simd.i32x8.splat(k.to_i32()), hop), mut s.hop, at)
+            }
+        }
+    }
+    let v = l.n
+    while v > 0 {
+        v -= 1
+        let start = std.simd.i32x8.load_slice(s.dist, v * LANES)
+        let d = start
+        for k in l.up[v]..l.up[v + 1] {
+            let far = std.simd.i32x8.load_slice(s.dist, l.head[k].to_u64() * LANES)
+            d = std.simd.i32x8.min(d, std.simd.i32x8.wrapping_add(far, std.simd.i32x8.splat(t.rise[k])))
+        }
+        std.simd.i32x8.store_slice(d, mut s.dist, v * LANES)
+        if s.above[v] {
+            let hop = std.simd.i32x8.load_slice(s.hop, v * LANES)
+            std.simd.i32x8.store_slice(std.simd.i32x8.select(d < start, climb, hop), mut s.hop, v * LANES)
+        }
+    }
+}
+
+/// Cost from rank `v` to the goal in `lane`, or `FAR`.
+@inline
+pub fn Sweep.cost(s: Sweep, v: u32, lane: u64) -> i32 { s.dist[v.to_u64() * LANES + lane] }
+
+/// Puts `n` travellers at rank `v`, bound for the goal in `lane`, which must be within reach.
+@inline
+pub fn Sweep.board(mut s: Sweep, v: u32, lane: u64, n: i32) { s.load[v.to_u64() * LANES + lane] += n }
+
+/// Sends everyone who boarded to their goals, and answers how many got there.
+pub fn Sweep.send(mut s: Sweep, l: Ladder, t: Tariff, mut out: Loads) -> u64 {
+    let there: u64 = 0
+    let none = std.simd.i32x8.splat(0)
+    let climb = std.simd.i32x8.splat(CLIMB)
+    for v in 0..l.n {
+        let at = v * LANES
+        let load = std.simd.i32x8.load_slice(s.load, at)
+        let left = std.simd.boolx8.bitmask(load > none)
+        if left == 0 { continue }
+        if s.above[v] {
+            let climbs = std.simd.i32x8.load_slice(s.hop, at) == climb
+            load = std.simd.i32x8.select(climbs, load, none)
+            left = std.simd.boolx8.bitmask(load > none)
+            std.simd.i32x8.store_slice(std.simd.i32x8.select(climbs, none, std.simd.i32x8.load_slice(s.load, at)), mut s.load, at)
+        } else {
+            std.simd.i32x8.store_slice(none, mut s.load, at)
+        }
+        let d = std.simd.i32x8.load_slice(s.dist, at)
+        let k = l.up[v].to_u64()
+        let end = l.up[v + 1].to_u64()
+        while left != 0 && k < end {
+            let to = l.head[k].to_u64() * LANES
+            let through = std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(s.dist, to), std.simd.i32x8.splat(t.rise[k])) == d
+            let hits = std.simd.boolx8.bitmask(through) & left
+            if hits != 0 {
+                let part = std.simd.i32x8.select(through, load, none)
+                std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(s.load, to), part), mut s.load, to)
+                out.rise[k] += std.simd.i32x8.reduce_add(part).to_u32()
+                // Whoever has left must not leave again by a second arc of the same cost.
+                load = std.simd.i32x8.select(through, none, load)
+                left = left & (hits ^ 255)
+            }
+            k += 1
+        }
+    }
+    let c = s.chain.len()
+    while c > 0 {
+        c -= 1
+        let at = s.chain[c].to_u64() * LANES
+        for lane in 0..s.goals.len() {
+            let load = s.load[at + lane]
+            if load == 0 { continue }
+            s.load[at + lane] = 0
+            let hop = s.hop[at + lane]
+            if hop == HERE { there += load.to_u64() }
+            else if hop >= 0 {
+                out.fall[hop.to_u64()] += load.to_u32()
+                s.load[l.tail[hop.to_u64()].to_u64() * LANES + lane] += load
+            }
+        }
+    }
+    there
+}
+
+/// The links of a cheapest way from `start` to `goal` (both nodes), in the order they are used.
+/// Empty when there is none, or no need to move.
+pub fn Ladder.way(l: Ladder, t: Tariff, start: u32, goal: u32) -> Vec<u32> {
+    let s = Sweep.new(l.n)
+    s.search(l, t, [l.rank[goal]])
+    let v = l.rank[start].to_u64()
+    let arcs: Vec<u32> = []
+    if s.cost(v.to_u32(), 0) >= FAR { return [] }
+    while !(s.above[v] && s.hop[v * LANES] != CLIMB) {
+        let k = l.up[v].to_u64()
+        while s.dist[l.head[k].to_u64() * LANES] + t.rise[k] != s.dist[v * LANES] { k += 1 }
+        arcs.push(k.to_u32() * 2)
+        v = l.head[k].to_u64()
+    }
+    while s.hop[v * LANES] >= 0 {
+        let k = s.hop[v * LANES].to_u32()
+        arcs.push(k * 2 + 1)
+        v = l.tail[k].to_u64()
+    }
+    // Open shortcuts from the back, so the stack yields them in travelling order.
+    let out: Vec<u32> = []
+    let i = arcs.len()
+    let stack: Vec<u32> = []
+    while i > 0 {
+        i -= 1
+        stack.push(arcs[i])
+    }
+    while stack.len() > 0 {
+        let a = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let k = a / 2
+        let by = if (a & 1) == 0 { t.rise_by[k] } else { t.fall_by[k] }
+        if (by & OVER) == 0 {
+            out.push(by)
+            continue
+        }
+        let low = by & 2147483647
+        let j = low + 1
+        while l.head[j] != l.head[k] { j += 1 }
+        // Climbing goes down to the middle by `low` and up by `j`; descending the other way round.
+        if (a & 1) == 0 {
+            stack.push(j * 2)
+            stack.push(low * 2 + 1)
+        } else {
+            stack.push(low * 2)
+            stack.push(j * 2 + 1)
+        }
+    }
+    out
+}
