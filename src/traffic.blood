@@ -1,7 +1,35 @@
-/// Roads as a graph of junctions, and every commute in the city routed over it.
+/// Roads as a graph of junctions: how they connect, how fast they run and how full they are.
 namespace millionfold.traffic
 
 pub const NONE: u32 = 4294967295
+
+/// Who goes first where roads meet. `Auto` leaves the choice to the city.
+@derive(Copy, Eq, Show)
+pub enum Control { Auto, GiveWay, Signals, Roundabout }
+
+/// How freely traffic moves, from `A` (empty road) to `F` (standing still).
+@derive(Copy, Eq, Show)
+pub enum Level { A, B, C, D, E, F }
+
+/// A bore between two road tiles in one row or column; whatever lies between is untouched.
+@derive(Copy, Eq)
+pub struct Tunnel { a: u32, b: u32, road: millionfold.world.Road }
+
+/// What the player has decided about roads, beyond where they are.
+pub struct Rules {
+    /// Per tile: the wish for the junction there.
+    control: Vec<Control>
+    /// Per tile: 0 for both ways, else one plus the only direction allowed (north, east, south, west).
+    oneway: Vec<u8>
+    tunnels: Vec<Tunnel>
+    /// Per tile: true where a bus or tram stops, which makes the tile a junction of its own.
+    halt: Vec<bool>
+}
+
+pub fn Rules.none() -> Rules {
+    let t = millionfold.world.TILES
+    Rules { control: Vec.filled<Control>(t, .Auto), oneway: Vec.filled<u8>(t, 0), tunnels: [], halt: Vec.filled<bool>(t, false) }
+}
 
 @derive(Copy)
 pub struct Edge {
@@ -10,9 +38,22 @@ pub struct Edge {
     tiles: f32
     speed: f32
     capacity: f32
+    /// Cars an hour at the busiest time of day.
     flow: f32 = 0.0
     /// Seconds to drive it, given the flow of the last assignment.
     cost: f32
+    /// The part of `cost` spent waiting at the junction at the end.
+    wait: f32 = 1.0
+    /// Flow over what the tighter of road and junction can take.
+    full: f32 = 0.0
+    /// North, east, south, west.
+    dir: u8
+    road: millionfold.world.Road
+    /// Against a one-way street: nobody may drive it, though people may walk.
+    barred: bool = false
+    under: bool = false
+    /// An accident has closed a lane.
+    crash: bool = false
 }
 
 pub struct Net {
@@ -29,10 +70,12 @@ pub struct Net {
     /// Connected piece of the network each junction is in.
     piece: Vec<u32>
     pieces: u64
+    /// What rules at each junction; `Auto` where two roads or fewer meet and nobody has to wait.
+    control: Vec<Control>
 }
 
 pub fn Net.empty() -> Net {
-    Net { nodes: [], edges: [], first: [0], twin: [], node_of: [], edge_of: [], piece: [], pieces: 0 }
+    Net { nodes: [], edges: [], first: [0], twin: [], node_of: [], edge_of: [], piece: [], pieces: 0, control: [] }
 }
 
 /// The tile next to `i` in direction `d` (north, east, south, west), or `NONE` off the map.
@@ -53,25 +96,48 @@ priv fn joined(road: [millionfold.world.Road], i: u64, d: u64) -> bool {
     j != NONE.to_u64() && road[j] != .None
 }
 
-/// A tile is a junction unless the road runs straight through it unchanged.
-priv fn is_node(road: [millionfold.world.Road], i: u64) -> bool {
+/// Whether the road runs straight through a tile, with nothing joining from the side.
+priv fn straight(road: [millionfold.world.Road], i: u64) -> bool {
     let n = joined(road, i, 0)
     let e = joined(road, i, 1)
     let s = joined(road, i, 2)
     let w = joined(road, i, 3)
-    let straight = (n && s && !e && !w) || (e && w && !n && !s)
-    if !straight { return true }
-    let a = beside(i, if n { 0 } else { 1 })
-    road[a] != road[i]
+    (n && s && !e && !w) || (e && w && !n && !s)
 }
 
-pub fn Net.build(road: [millionfold.world.Road]) -> Net {
+/// A tile is a junction unless the road runs straight through it unchanged.
+priv fn is_node(road: [millionfold.world.Road], rules: Rules, i: u64) -> bool {
+    if rules.halt[i] || !straight(road, i) { return true }
+    let a = beside(i, if joined(road, i, 0) { 0 } else { 1 })
+    // Where a crossing follows at once, the change happens there.
+    (road[a] != road[i] || rules.oneway[a] != rules.oneway[i]) && straight(road, a)
+}
+
+/// The direction from tile `a` to tile `b` in the same row or column.
+pub fn heading(a: u64, b: u64) -> u64 {
+    let n = millionfold.world.N
+    if a % n == b % n { if b < a { 0 } else { 2 } } else if b > a { 1 } else { 3 }
+}
+
+/// Tiles between `a` and `b` along the grid.
+pub fn apart(a: u64, b: u64) -> u64 {
+    let n = millionfold.world.N
+    let x = if a % n > b % n { a % n - b % n } else { b % n - a % n }
+    let y = if a / n > b / n { a / n - b / n } else { b / n - a / n }
+    x + y
+}
+
+pub fn Net.build(road: [millionfold.world.Road], rules: Rules) -> Net {
     let tiles = road.len()
     let node_of = Vec.filled<u32>(tiles, NONE)
     let edge_of = Vec.filled<u32>(tiles, NONE)
     let nodes: Vec<u32> = []
+    let bores: Vec<Tunnel> = [t for t in rules.tunnels if road[t.a] != .None && road[t.b] != .None]
     for i in 0..tiles {
-        if road[i] != .None && is_node(road, i) {
+        if road[i] == .None { continue }
+        let portal = false
+        for t in bores { if t.a.to_u64() == i || t.b.to_u64() == i { portal = true } }
+        if portal || is_node(road, rules, i) {
             node_of[i] = nodes.len().to_u32()
             nodes.push(i.to_u32())
         }
@@ -85,17 +151,30 @@ pub fn Net.build(road: [millionfold.world.Road]) -> Net {
             let id = edges.len().to_u32()
             let i = beside(start, d)
             let len: f32 = 1.0
-            while !is_node(road, i) {
+            let way = d.to_u8() + 1
+            let mid = i
+            while node_of[i] == NONE {
                 edge_of[i] = id
                 i = beside(i, d)
                 len += 1.0
             }
-            let kind = road[if len > 1.0 { beside(start, d) } else { i }]
-            let speed = kind.speed()
-            // Three seconds for the junction at the end.
+            // Between two junctions side by side, both must allow the direction.
+            let signs = if len > 1.0 { (rules.oneway[mid], rules.oneway[mid]) } else { (rules.oneway[start], rules.oneway[i]) }
+            let one = signs.0 != 0 && signs.1 != 0
+            let barred = one && signs.0 != way && signs.1 != way
+            let kind = road[if len > 1.0 { mid } else { i }]
             edges.push(Edge {
-                from: n.to_u32(), to: node_of[i], tiles: len, speed
-                capacity: kind.capacity(), cost: len / speed + 3.0
+                from: n.to_u32(), to: node_of[i], tiles: len, speed: kind.speed(), dir: d.to_u8(), road: kind, barred
+                // Without oncoming traffic there is room for more lanes.
+                capacity: kind.capacity() * (if one { 1.8 } else { 1.0 }), cost: len / kind.speed() + 1.0
+            })
+        }
+        for t in bores {
+            let far = if t.a.to_u64() == start { t.b.to_u64() } else if t.b.to_u64() == start { t.a.to_u64() } else { continue }
+            let len = apart(start, far).to_f32()
+            edges.push(Edge {
+                from: n.to_u32(), to: node_of[far], tiles: len, speed: t.road.speed(), dir: heading(start, far).to_u8()
+                road: t.road, under: true, capacity: t.road.capacity(), cost: len / t.road.speed() + 1.0
             })
         }
         first.push(edges.len().to_u32())
@@ -104,24 +183,19 @@ pub fn Net.build(road: [millionfold.world.Road]) -> Net {
     for e in 0..edges.len() {
         let to = edges[e].to.to_u64()
         for k in first[to]..first[to + 1] {
-            if edges[k].to == edges[e].from && edges[k].tiles == edges[e].tiles && twin[k] == NONE {
-                twin[k] = e.to_u32()
-                twin[e] = k
-                break
-            }
+            let same = edges[k].to == edges[e].from && edges[k].dir == (edges[e].dir + 2) % 4
+            if same && edges[k].under == edges[e].under && edges[k].tiles == edges[e].tiles { twin[e] = k }
         }
     }
     // Tiles between junctions belong to the end they are nearer to.
-    for e in 0..edges.len() {
-        let a = nodes[edges[e].from].to_u64()
-        for d in 0u64..4 {
-            let i = beside(a, d)
-            let steps: f32 = 1.0
-            while i != NONE.to_u64() && road[i] != .None && !is_node(road, i) && steps <= edges[e].tiles / 2.0 {
-                node_of[i] = edges[e].from
-                i = beside(i, d)
-                steps += 1.0
-            }
+    for e in edges {
+        if e.under { continue }
+        let i = beside(nodes[e.from].to_u64(), e.dir.to_u64())
+        let steps: f32 = 1.0
+        while steps < e.tiles && steps <= e.tiles / 2.0 {
+            if node_of[i] == NONE { node_of[i] = e.from }
+            i = beside(i, e.dir.to_u64())
+            steps += 1.0
         }
     }
     let piece = Vec.filled<u32>(nodes.len(), NONE)
@@ -142,42 +216,175 @@ pub fn Net.build(road: [millionfold.world.Road]) -> Net {
         }
         pieces += 1
     }
-    Net {
+    let control = Vec.filled<Control>(nodes.len(), .Auto)
+    for n in 0..nodes.len() {
+        if first[n + 1] - first[n] > 2 {
+            let wish = rules.control[nodes[n]]
+            control[n] = if wish == .Auto { .GiveWay } else { wish }
+        }
+    }
+    let net = Net {
         nodes: move nodes, edges: move edges, first: move first, twin: move twin
-        node_of: move node_of, edge_of: move edge_of, piece: move piece, pieces
+        node_of: move node_of, edge_of: move edge_of, piece: move piece, pieces, control: move control
+    }
+    net.price(rules)
+    net
+}
+
+/// The edge of `net` that passes from tile `i` one step in direction `d`, or `NONE`.
+pub fn Net.edge_at(net: Net, i: u64, d: u64) -> u32 {
+    if i >= net.node_of.len() || net.node_of[i] == NONE { return NONE }
+    let n = net.node_of[i]
+    if net.nodes[n].to_u64() == i {
+        for k in net.first[n]..net.first[n.to_u64() + 1] {
+            if net.edges[k].dir.to_u64() == d && !net.edges[k].under { return k }
+        }
+        return NONE
+    }
+    let e = net.edge_of[i]
+    if e == NONE { return NONE }
+    if net.edges[e].dir.to_u64() == d { return e }
+    let t = net.twin[e]
+    if t != NONE && net.edges[t].dir.to_u64() == d { t } else { NONE }
+}
+
+/// Takes over the traffic of the network this one replaces, so that a new street
+/// does not send everyone back to an empty city.
+pub fn Net.inherit(mut net: Net, old: Net, rules: Rules) {
+    if old.edges.len() == 0 { return }
+    for e in mut net.edges {
+        if e.under || e.barred { continue }
+        let k = old.edge_at(net.nodes[e.from].to_u64(), e.dir.to_u64())
+        if k != NONE { e.flow = old.edges[k].flow }
+    }
+    net.price(rules)
+}
+
+/// (seconds lost on an empty road, share of the road's capacity that gets through) for the traffic
+/// arriving by edge `e` at a junction where `total` cars an hour arrive on `ways` roads.
+pub fn junction(rule: Control, e: Edge, total: f32, along: f32, widest: f32, ways: u64) -> (f32, f32) {
+    let others = std.f32.max(total - e.flow, 0.0)
+    if ways <= 2 { return (1.0, 1.0) }
+    match rule {
+        .Signals => {
+            // Green time goes to the busier axis; wide lanes at the line make up for some of the red.
+            let green = if total > 1.0 { std.f32.clamp(along / total, 0.3, 0.7) } else { 0.5 }
+            (30.0 * (1.0 - green) * (1.0 - green) + 1.5, 1.7 * green * 0.95)
+        }
+        .Roundabout => (4.0, std.f32.max(1.15 * std.f32.exp(others / -3400.0), 0.12))
+        _ => {
+            if e.capacity >= widest * 0.99 {
+                // On the main road only turning traffic matters; between equals everyone looks around.
+                let equal = if others > 0.0 { 1.0 - along / std.f32.max(total, 1.0) } else { 0.0 }
+                (1.5 + 2.0 * equal, std.f32.max(std.f32.exp(others * equal / -1500.0), 0.12))
+            } else { (5.0, std.f32.max(std.f32.exp(others / -900.0), 0.08)) }
+        }
     }
 }
 
-/// Everyone travelling to one junction: `trips[from..to]` in a sorted list.
-@derive(Copy)
-pub struct Bound { node: u32, from: u32, to: u32 }
-
-@derive(Copy)
-pub struct Trip { goal: u32, start: u32, who: u32 }
-
-pub struct Loaded {
-    flow: Vec<f32>
-    /// Minutes for each trip of this batch, in trip order.
-    minutes: Vec<u8>
-    from: u64
-    lost: u64
-}
-
-/// Scratch space for shortest paths, reused between goals.
-struct Search {
-    dist: Vec<f32>
-    next: Vec<u32>
-    order: Vec<u32>
-    load: Vec<f32>
-    heap: Vec<(f32, u32)>
-}
-
-priv fn Search.new(n: u64) -> Search {
-    Search {
-        dist: Vec.filled<f32>(n, 1.0e30), next: Vec.filled<u32>(n, NONE), order: []
-        load: Vec.filled<f32>(n, 0.0), heap: []
+/// Works out what every edge costs under its present flow, and lets the city pick
+/// between give way and signals wherever the player has not.
+pub fn Net.price(mut net: Net, rules: Rules) {
+    for n in 0..net.nodes.len() {
+        let from = net.first[n].to_u64()
+        let to = net.first[n + 1].to_u64()
+        let axis: [f32; 2] = [0.0, 0.0]
+        let widest: f32 = 0.0
+        for k in from..to {
+            let back = net.twin[k]
+            if back == NONE { continue }
+            let e = net.edges[back]
+            axis[(e.dir & 1).to_u64()] += e.flow
+            widest = std.f32.max(widest, e.capacity)
+        }
+        let total = axis[0] + axis[1]
+        if to - from > 2 {
+            let wish = rules.control[net.nodes[n]]
+            net.control[n] = if wish != .Auto { wish }
+                // Between the two marks the junction stays as it is, or it would change every day.
+                else if total > 1300.0 { .Signals } else if total < 900.0 { .GiveWay } else { net.control[n] }
+        }
+        for k in from..to {
+            let back = net.twin[k]
+            if back == NONE { continue }
+            let e = net.edges[back]
+            let (delay, share) = junction(net.control[n], e, total, axis[(e.dir & 1).to_u64()], widest, to - from)
+            let lanes = e.capacity * (if e.crash { 0.35 } else { 1.0 })
+            let road = e.flow / lanes
+            let gate = e.flow / (lanes * share)
+            let slow = std.f32.min(1.0 + 0.6 * road * road * road, 12.0)
+            let wait = std.f32.min(delay + 14.0 * gate * gate * gate, 240.0)
+            net.edges[back].wait = wait
+            net.edges[back].cost = e.tiles / e.speed * slow + wait
+            net.edges[back].full = std.f32.max(road, gate)
+        }
     }
 }
+
+/// Takes in a day of traffic, in cars an hour per edge. Flows move halfway to their new values,
+/// so repeated days settle on spread-out routes.
+pub fn Net.settle(mut net: Net, hourly: [f32], rules: Rules) {
+    for e in 0..net.edges.len() { net.edges[e].flow = (net.edges[e].flow + hourly[e]) / 2.0 }
+    net.price(rules)
+}
+
+/// Speed over the whole edge, waiting included, in kilometres an hour.
+pub fn Edge.kmh(e: Edge) -> f32 { e.tiles * 16.0 / std.f32.max(e.cost, 0.1) * 3.6 }
+
+pub fn Edge.level(e: Edge) -> Level {
+    if e.full < 0.35 { .A } else if e.full < 0.55 { .B } else if e.full < 0.75 { .C }
+    else if e.full < 0.9 { .D } else if e.full < 1.0 { .E } else { .F }
+}
+
+/// Seconds it would take without any other cars.
+pub fn Edge.free(e: Edge) -> f32 { e.tiles / e.speed + 1.0 }
+
+/// The junction a plot's people set out from, or `NONE` when no road is in reach.
+pub fn Net.door(net: Net, x0: u64, y0: u64, s: u64) -> u32 {
+    let n = millionfold.world.N
+    for d in 1u64..4 {
+        for k in 0..s {
+            if y0 >= d {
+                let v = net.node_of[millionfold.world.at(x0 + k, y0 - d)]
+                if v != NONE { return v }
+            }
+            if y0 + s - 1 + d < n {
+                let v = net.node_of[millionfold.world.at(x0 + k, y0 + s - 1 + d)]
+                if v != NONE { return v }
+            }
+            if x0 >= d {
+                let v = net.node_of[millionfold.world.at(x0 - d, y0 + k)]
+                if v != NONE { return v }
+            }
+            if x0 + s - 1 + d < n {
+                let v = net.node_of[millionfold.world.at(x0 + s - 1 + d, y0 + k)]
+                if v != NONE { return v }
+            }
+        }
+    }
+    NONE
+}
+
+/// Junctions on the rim of the map, where roads lead out to the rest of the world.
+pub fn Net.gates(net: Net) -> Vec<u32> {
+    let last = millionfold.world.N - 1
+    let out: Vec<u32> = []
+    for n in 0..net.nodes.len() {
+        let x = net.nodes[n].to_u64() % millionfold.world.N
+        let y = net.nodes[n].to_u64() / millionfold.world.N
+        if x == 0 || y == 0 || x == last || y == last { out.push(n.to_u32()) }
+    }
+    out
+}
+
+/// Who is looking for a way: cars mind the traffic, trams need a street wide enough for rails.
+@derive(Copy, Eq)
+pub enum Passage { Car, Tram }
+
+/// Scratch space for `Net.route`.
+pub struct Seeker { dist: Vec<f32>, by: Vec<u32>, seen: Vec<u32>, heap: Vec<(f32, u32)> }
+
+pub fn Seeker.new() -> Seeker { Seeker { dist: [], by: [], seen: [], heap: [] } }
 
 priv fn heap_push(mut h: Vec<(f32, u32)>, key: f32, node: u32) {
     h.push((key, node))
@@ -209,117 +416,78 @@ priv fn heap_pop(mut h: Vec<(f32, u32)>) -> (f32, u32) {
     top
 }
 
-/// Fills `next` with the edge each junction takes towards `goal`.
-priv fn Search.run(mut s: Search, net: Net, goal: u32) {
-    for n in s.order {
-        s.dist[n] = 1.0e30
-        s.next[n] = NONE
-        s.load[n] = 0.0
+/// The edges of a quickest way between two junctions, or `None`. Meant for single, short trips
+/// such as from one stop to the next; the whole city's trips go through `millionfold.paths`.
+pub fn Net.route(net: Net, mut s: Seeker, from: u32, to: u32, by: Passage) -> Option<Vec<u32>> {
+    if s.dist.len() != net.nodes.len() {
+        s.dist = Vec.filled<f32>(net.nodes.len(), 1.0e30)
+        s.by = Vec.filled<u32>(net.nodes.len(), NONE)
+        s.seen.clear()
     }
-    s.order.clear()
+    for n in s.seen { s.dist[n] = 1.0e30 }
+    s.seen.clear()
     s.heap.clear()
-    s.dist[goal] = 0.0
-    heap_push(mut s.heap, 0.0, goal)
+    s.dist[from] = 0.0
+    s.seen.push(from)
+    heap_push(mut s.heap, 0.0, from)
     while s.heap.len() > 0 {
         let (d, n) = heap_pop(mut s.heap)
         if d > s.dist[n] { continue }
-        s.order.push(n)
+        if n == to { break }
         for k in net.first[n]..net.first[n.to_u64() + 1] {
-            // Searching backwards from the goal, so the cost is that of the edge towards it.
-            let back = net.twin[k]
-            if back == NONE { continue }
-            let m = net.edges[k].to
-            let nd = d + net.edges[back].cost
-            if nd < s.dist[m] {
-                s.dist[m] = nd
-                s.next[m] = back
-                heap_push(mut s.heap, nd, m)
+            let e = net.edges[k]
+            if e.barred || (by == .Tram && (e.under || e.road == .Lane || e.road == .Highway)) { continue }
+            let nd = d + (if by == .Tram { e.tiles } else { e.cost })
+            if nd < s.dist[e.to] {
+                if s.dist[e.to] > 1.0e29 { s.seen.push(e.to) }
+                s.dist[e.to] = nd
+                s.by[e.to] = k
+                heap_push(mut s.heap, nd, e.to)
             }
         }
     }
+    if s.dist[to] > 1.0e29 { return .None }
+    let back: Vec<u32> = []
+    let at = to
+    while at != from {
+        back.push(s.by[at])
+        at = net.edges[s.by[at]].from
+    }
+    let n = back.len()
+    .Some([back[n - 1 - i] for i in 0..n])
 }
 
-/// Routes a batch of goals and answers the load it puts on each edge.
-priv fn route(net: Net, bounds: [Bound], trips: [Trip]) -> Loaded {
-    let flow = Vec.filled<f32>(net.edges.len(), 0.0)
-    let minutes: Vec<u8> = []
-    let lost: u64 = 0
-    let s = Search.new(net.nodes.len())
-    for b in bounds {
-        s.run(net, b.node)
-        for t in b.from..b.to {
-            let start = trips[t].start
-            if s.dist[start] > 1.0e29 {
-                lost += 1
-                minutes.push(255)
-            } else {
-                s.load[start] += 1.0
-                minutes.push(std.num.min((s.dist[start] / 60.0).to_u32(), 254).to_u8())
-            }
-        }
-        // Furthest first, so each junction has gathered its load before passing it on.
-        let i = s.order.len()
-        while i > 1 {
-            i -= 1
-            let n = s.order[i]
-            let l = s.load[n]
-            if l > 0.0 {
-                let e = s.next[n]
-                flow[e] += l
-                s.load[net.edges[e].to] += l
-            }
-        }
-    }
-    Loaded {
-        flow: move flow, minutes: move minutes, lost
-        from: if bounds.len() > 0 { bounds[0].from.to_u64() } else { 0 }
-    }
+/// Why an order about roads or lines cannot be carried out.
+@derive(Copy, Eq, Show)
+pub enum Denied {
+    OffMap
+    /// The tile has no road, or none within three tiles where that is enough.
+    NoRoad
+    /// Trams need a street or an avenue; buses and people stay off highways.
+    WrongRoad
+    /// Fewer than three roads meet here, so there is nothing to control.
+    NoJunction
+    /// Both ends must lie in one row or column.
+    NotInLine
+    TooClose
+    TooFar
+    /// The two places are not connected in the direction asked for.
+    NoWay
+    /// Something stands in the way.
+    Blocked
+    Water
+    Steep
+    NoMoney
+    /// Buses and trams need room in a depot.
+    NoDepot
+    NoSuchLine
+    NoSuchStop
+    TooMany
 }
 
-pub struct Outcome { minutes: Vec<u8>, lost: u64, mean_minutes: f32 }
-
-/// Loads every trip on the network. `trips` must be sorted by goal.
-/// Costs move halfway to their new values, so repeated calls settle on spread-out routes.
-pub fn Net.assign(mut net: Net, trips: Vec<Trip>, peak: f32) -> Outcome needs { std.tasks.Tasks } {
-    let bounds: Vec<Bound> = []
-    let i: u64 = 0
-    while i < trips.len() {
-        let j = i + 1
-        while j < trips.len() && trips[j].goal == trips[i].goal { j += 1 }
-        bounds.push(Bound { node: trips[i].goal, from: i.to_u32(), to: j.to_u32() })
-        i = j
-    }
-    let width = std.num.max(std.tasks.Tasks.width(), 1)
-    let share = std.num.max((bounds.len() + width * 4 - 1) / (width * 4), 1)
-    let starts: Vec<u64> = []
-    let at: u64 = 0
-    while at < bounds.len() {
-        starts.push(at)
-        at += share
-    }
-    let parts: Vec<Loaded> = std.tasks.par_map_dynamic(starts, 1) { a =>
-        route(net, bounds.view_of()[a..std.num.min(a + share, bounds.len())], trips)
-    }
-    let minutes = Vec.filled<u8>(trips.len(), 255)
-    let lost: u64 = 0
-    let flow = Vec.filled<f32>(net.edges.len(), 0.0)
-    for p in parts {
-        for e in 0..flow.len() { flow[e] += p.flow[e] }
-        for k in 0..p.minutes.len() { minutes[p.from + k] = p.minutes[k] }
-        lost += p.lost
-    }
-    for e in 0..net.edges.len() {
-        let hourly = flow[e] * peak
-        net.edges[e].flow = (net.edges[e].flow + hourly) / 2.0
-        let full = net.edges[e].flow / net.edges[e].capacity
-        let slow = 1.0 + 0.6 * full * full * full
-        net.edges[e].cost = net.edges[e].tiles / net.edges[e].speed * std.f32.min(slow, 12.0) + 3.0
-    }
-    let sum: u64 = 0
-    for m in minutes { if m != 255 { sum += m.to_u64() } }
-    let done = minutes.len() - lost
-    Outcome {
-        minutes: move minutes, lost
-        mean_minutes: if done > 0 { sum.to_f32() / done.to_f32() } else { 0.0 }
-    }
+/// Takes `cost` from the city's purse.
+pub fn charge(mut w: millionfold.world.World, cost: i64) fails { Denied } {
+    if w.unlimited { return }
+    if w.money < cost { fail Denied.NoMoney }
+    w.money -= cost
 }
