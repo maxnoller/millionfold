@@ -23,7 +23,8 @@ pub enum Modal { None, Menu, Found, Settings, Help }
 /// A change to the city. All of them pass through `App.order`, because the city may be away living its day.
 @derive(Copy)
 pub enum Command {
-    Build { tool: Tool, from: (u64, u64), to: (u64, u64), down_first: bool }
+    Road { stroke: millionfold.roadtool.Stroke }
+    Build { tool: Tool, from: (u64, u64), to: (u64, u64) }
     Taxes { rates: millionfold.city.Taxes }
 }
 
@@ -31,6 +32,11 @@ pub enum Command {
 pub struct Plan {
     /// Tiles it covers, and whether each one is all right.
     tiles: Vec<(u16, u16, bool)>
+    /// The same for a road, which need not keep to tiles.
+    patches: Vec<millionfold.roadtool.Patch>
+    /// Where the refusal applies, when it is one place among many.
+    at: Option<millionfold.roads.Point> = .None
+    /// Tiles, or metres of road.
     count: u64 = 0
     cost: i64 = 0
     refusal: Option<millionfold.world.Refusal> = .None
@@ -48,7 +54,19 @@ pub struct Sample {
 
 /// What the last plan answered, so it is worked out again only when something changed.
 @derive(Copy, Eq)
-struct Question { from: u64 = 0, to: u64 = 0, down_first: bool = false, tool: Tool = .Inspect, state: u64 = 0, money: i64 = 0 }
+struct Question { from: u64 = 0, to: u64 = 0, fine: u64 = 0, down_first: bool = false, tool: Tool = .Inspect, state: u64 = 0, money: i64 = 0 }
+
+/// Sums the sheets show, taken once a day and after each change.
+@derive(Copy)
+pub struct Stock {
+    homes_zoned: bool = false
+    work_zoned: bool = false
+    power: bool = false
+    water: bool = false
+    roads: i64 = 0
+    /// Used room times worth in homes, shops, industry and offices.
+    yields: [f32; 4] = [0.0; 4]
+}
 
 /// A person the player is watching.
 pub struct Watch {
@@ -88,7 +106,7 @@ struct Held { left: bool = false, right: bool = false, up: bool = false, down: b
 
 /// A press on the map: where it began and which way it went first.
 @derive(Copy)
-struct Drag { from: (u64, u64), down_first: bool = false, decided: bool = false }
+struct Drag { from: (u64, u64), start: millionfold.roads.Point, down_first: bool = false, decided: bool = false }
 
 /// A camera drag with the middle or right button.
 @derive(Copy)
@@ -118,6 +136,8 @@ pub struct App {
     drag: Option<Drag> = .None
     look: Option<Look> = .None
     hover: Option<(u64, u64)> = .None
+    /// The same to a fraction of a tile.
+    hover_at: millionfold.roads.Point = millionfold.roads.Point { x: 0.0, z: 0.0 }
     plan: Plan
     plan_for: Question = Question {}
     history: Vec<Sample>
@@ -143,6 +163,10 @@ pub struct App {
     /// The city is out living a day; what stands here is a picture of it without its people.
     away: bool = false
     waiting: Vec<Command>
+    /// The picture to show during the next day, made while the last one was lived; at most one.
+    spare: Vec<millionfold.city.City>
+    /// Sums over the whole map, kept until something changes.
+    stock: Stock = Stock {}
     /// A new city was founded while the old one was away, so the old one must not come back.
     replaced: bool = false
     /// The scene must look at the city again, or forget the last city altogether.
@@ -153,6 +177,10 @@ pub struct App {
 
 pub const NO_GROUP: u64 = 99
 
+/// One side of the map in tiles, and how far away the camera may go.
+pub const SIDE: f32 = millionfold.world.N.to_f32()
+priv const FAR: f32 = SIDE * 0.75
+
 /// Seconds a day takes at each speed.
 priv const PACE: [f32; 4] = [1.0, 10.0, 4.0, 1.0]
 
@@ -161,8 +189,8 @@ pub const FUNDS: [i64; 4] = [150_000, 400_000, 2_000_000, 0]
 pub fn App.new(advance: Vec<f32>, seed: u64) -> App {
     let a = App {
         city: millionfold.city.City.new(seed), name: millionfold.names.city(seed)
-        ui: millionfold.ui.Ui.new(advance), plan: Plan { tiles: [] }
-        history: [], lacking: [], notices: [], toasts: [], crowd: [], chart: [], waiting: []
+        ui: millionfold.ui.Ui.new(advance), plan: Plan { tiles: [], patches: [] }
+        history: [], lacking: [], notices: [], toasts: [], crowd: [], chart: [], waiting: [], spare: []
         draft: Draft { name: millionfold.names.city(seed), seed: "$seed", chart: [] }
     }
     a.settle_in()
@@ -176,6 +204,7 @@ priv fn App.settle_in(mut a: App) {
     a.notices.clear()
     a.waiting.clear()
     a.crowd.clear()
+    a.spare.clear()
     a.watch = .None
     a.follow = false
     a.overlay = .None
@@ -191,16 +220,18 @@ priv fn App.settle_in(mut a: App) {
     let at = heart(a.city.w)
     a.aim = millionfold.scene.Camera { x: at.0, z: at.1, turn: 0.5, tilt: 0.85, dist: 60.0 }
     a.camera = a.aim.clone()
-    a.chart = survey(a.city.w)
+    a.look_over()
     a.record()
 }
 
 /// The middle of the largest dry, gentle ground near the centre of the map.
 priv fn heart(w: millionfold.world.World) -> (f32, f32) {
-    let best: (f32, f32) = (256.0, 256.0)
+    let half = SIDE / 2.0
+    let best: (f32, f32) = (half, half)
     let most: f32 = -1.0
-    for gy in 8u64..24 {
-        for gx in 8u64..24 {
+    let mid = millionfold.world.N / 32
+    for gy in (mid - 8)..(mid + 8) {
+        for gx in (mid - 8)..(mid + 8) {
             let x = gx * 16
             let y = gy * 16
             let good: f32 = 0.0
@@ -208,7 +239,7 @@ priv fn heart(w: millionfold.world.World) -> (f32, f32) {
                 let h = w.height[millionfold.world.at(x + (k % 9) * 4 - 16, y + (k / 9) * 4 - 16)]
                 if h > 1.0 && h < 12.0 { good += 1.0 }
             }
-            let far = std.f32.abs(x.to_f32() - 256.0) + std.f32.abs(y.to_f32() - 256.0)
+            let far = std.f32.abs(x.to_f32() - half) + std.f32.abs(y.to_f32() - half)
             if good - far * 0.1 > most {
                 most = good - far * 0.1
                 best = (x.to_f32(), y.to_f32())
@@ -260,26 +291,6 @@ priv fn span(a: u64, b: u64) -> (u64, u64) {
     (std.num.min(a, b), std.num.min(std.num.max(a, b), millionfold.world.N - 1))
 }
 
-/// The tiles of a road that bends once.
-priv fn bend(from: (u64, u64), to: (u64, u64), down_first: bool) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = [from]
-    let (x, y) = from
-    for leg in 0u64..2 {
-        if (leg == 0) == down_first {
-            while y != to.1 {
-                y = if y < to.1 { y + 1 } else { y - 1 }
-                out.push((x, y))
-            }
-        } else {
-            while x != to.0 {
-                x = if x < to.0 { x + 1 } else { x - 1 }
-                out.push((x, y))
-            }
-        }
-    }
-    out
-}
-
 /// The north-west tile of a building whose middle is under the pointer.
 pub fn plot_at(k: millionfold.world.Kind, at: (u64, u64)) -> (u64, u64) {
     let half = (k.footprint() - 1) / 2
@@ -287,22 +298,10 @@ pub fn plot_at(k: millionfold.world.Kind, at: (u64, u64)) -> (u64, u64) {
 }
 
 /// Works out what a tool would do, what it costs, and why it might be refused.
-pub fn draw_up(w: millionfold.world.World, tool: Tool, from: (u64, u64), to: (u64, u64), down_first: bool) -> Plan {
-    let p = Plan { tiles: [] }
+pub fn draw_up(w: millionfold.world.World, tool: Tool, from: (u64, u64), to: (u64, u64)) -> Plan {
+    let p = Plan { tiles: [], patches: [] }
     match tool {
-        .Inspect => {}
-        .Road(kind) => {
-            for t in bend(from, to, down_first) {
-                let i = millionfold.world.at(t.0, t.1)
-                let clear = w.plot[i] == 0
-                if !clear { p.refusal = .Some(.Occupied) }
-                p.tiles.push((t.0.to_u16(), t.1.to_u16(), clear))
-                if w.road[i] != kind {
-                    p.count += 1
-                    p.cost += if w.height[i] < millionfold.world.SEA { kind.price() * 4 } else { kind.price() }
-                }
-            }
-        }
+        .Inspect | .Road(_) => {}
         .Zone(kind) => {
             let (x0, x1) = span(from.0, to.0)
             let (y0, y1) = span(from.1, to.1)
@@ -353,6 +352,16 @@ pub fn draw_up(w: millionfold.world.World, tool: Tool, from: (u64, u64), to: (u6
     p
 }
 
+priv fn draw_road(w: millionfold.world.World, s: millionfold.roadtool.Stroke) -> Plan {
+    let k = millionfold.roadtool.preview(w, s)
+    let p = Plan { tiles: [], patches: std.mem.take(mut k.patches), count: k.metres, cost: k.cost }
+    if k.refusal is .Some(r) {
+        p.refusal = .Some(r.0)
+        if r.0 != .NoMoney { p.at = .Some(r.1) }
+    }
+    p
+}
+
 /// Clears one tile altogether: a building goes whole, with the zone it stood on, so nothing grows back.
 priv fn raze(mut w: millionfold.world.World, x: u64, y: u64) {
     let i = millionfold.world.at(x, y)
@@ -369,12 +378,12 @@ priv fn raze(mut w: millionfold.world.World, x: u64, y: u64) {
 /// Carries out a command, whole or not at all.
 pub fn carry_out(mut c: millionfold.city.City, k: Command) fails { millionfold.world.Refusal } {
     match k {
-        .Build { tool, from, to, down_first } => {
-            let p = draw_up(c.w, tool, from, to, down_first)
+        .Road(stroke) => millionfold.roadtool.commit(mut c.w, stroke)?
+        .Build { tool, from, to } => {
+            let p = draw_up(c.w, tool, from, to)
             if p.refusal is .Some(why) { fail why }
             match tool {
-                .Inspect => {}
-                .Road(kind) => for t in p.tiles { c.w.lay_road(t.0.to_u64(), t.1.to_u64(), kind)? }
+                .Inspect | .Road(_) => {}
                 .Zone(kind) => { let _ = c.w.paint_zone(from.0, from.1, to.0, to.1, kind) }
                 .Place(kind) => {
                     let (x, y) = plot_at(kind, to)
@@ -396,8 +405,9 @@ pub fn App.order(mut a: App, k: Command) -> bool {
         }
         .None => {
             if a.away { a.waiting.push(k) }
+            for s in mut a.spare { let _ = try carry_out(mut s, k) }
             a.fresh = true
-            if k is .Build { .. } { a.chart = survey(a.city.w) }
+            if !(k is .Taxes(_)) { a.look_over() }
             true
         }
     }
@@ -408,29 +418,48 @@ pub fn App.order(mut a: App, k: Command) -> bool {
 /// True when the next day should be lived.
 pub fn App.due(a: App) -> bool { !a.away && a.clock >= 1.0 }
 
-/// Hands over the real city to be lived elsewhere and keeps a picture without its people.
-pub fn App.send_off(mut a: App) -> millionfold.city.City {
-    let people = std.mem.take(mut a.city.w.residents)
-    let real = a.city.clone()
-    real.w.residents = move people
+/// A copy of the city to look at, without its people.
+priv fn picture(mut c: millionfold.city.City) -> millionfold.city.City {
+    let people = std.mem.take(mut c.w.residents)
+    let p = c.clone()
+    c.w.residents = move people
+    p
+}
+
+/// A city on its way through a day, with the picture to show during the day after.
+pub struct Errand { city: millionfold.city.City, next: Vec<millionfold.city.City> }
+
+/// Lives the day, anywhere. The new picture is made here, so the frames never wait for it.
+pub fn Errand.live(mut e: Errand) needs { std.tasks.Tasks } {
+    e.city.pass_day()
+    e.next.push(picture(mut e.city))
+}
+
+/// Hands over the real city to be lived elsewhere and keeps its picture.
+pub fn App.send_off(mut a: App) -> Errand {
+    let face = a.spare.pop() ?? picture(mut a.city)
+    a.spare.clear()
     a.away = true
     a.clock = 0.0
-    real
+    Errand { city: std.mem.replace(mut a.city, move face), next: [] }
 }
 
 /// Takes the city back a day older and does to it what the player did meanwhile.
-pub fn App.welcome(mut a: App, move c: millionfold.city.City) {
+pub fn App.welcome(mut a: App, move e: Errand) {
     a.away = false
     if a.replaced {
         a.replaced = false
         a.waiting.clear()
         return
     }
-    a.city = move c
+    let Errand { city, next } = move e
+    a.city = move city
+    a.spare = move next
     let late = std.mem.take(mut a.waiting)
     for k in late {
         // The day may have cost the money the player had already spent.
         if (try carry_out(mut a.city, k)).err() is .Some(why) { a.say(millionfold.names.refusal(why), true) }
+        for s in mut a.spare { let _ = try carry_out(mut s, k) }
     }
     a.day_done()
 }
@@ -438,6 +467,7 @@ pub fn App.welcome(mut a: App, move c: millionfold.city.City) {
 /// Lives a day on the spot, for tests and scripts.
 pub fn App.live_day(mut a: App) needs { std.tasks.Tasks } {
     a.city.pass_day()
+    a.spare.clear()
     a.day_done()
 }
 
@@ -445,7 +475,7 @@ priv fn App.day_done(mut a: App) {
     a.fresh = true
     a.record()
     a.look_for_trouble()
-    a.chart = survey(a.city.w)
+    a.look_over()
     if a.watch is .Some(w) {
         let id = w.id
         let p = a.city.w.residents[id]
@@ -458,6 +488,32 @@ priv fn App.day_done(mut a: App) {
         }
     }
     if a.panel == .Building { a.crowd_known = false }
+}
+
+/// Redraws the small map and takes stock, after a day or a change.
+priv fn App.look_over(mut a: App) {
+    let w = a.city.w
+    let s = Stock {}
+    for z in w.zone {
+        if z is .HomesLow | .HomesMid | .HomesHigh { s.homes_zoned = true }
+        if z is .ShopsLow | .ShopsHigh | .Industry | .Offices { s.work_zoned = true }
+    }
+    for r in w.road { s.roads += r.price() / 20 }
+    for b in w.buildings {
+        if !b.alive { continue }
+        let worth = b.used.to_f32() * (1.0 + 0.25 * b.level.to_f32())
+        match b.kind {
+            .WindFarm | .GasPlant | .SolarField => s.power = true
+            .Pump => s.water = true
+            .Homes => s.yields[0] += worth
+            .Shops => s.yields[1] += worth
+            .Works => s.yields[2] += worth
+            .Offices => s.yields[3] += worth
+            _ => {}
+        }
+    }
+    a.chart = survey(w)
+    a.stock = s
 }
 
 /// The day a person was born, which never changes; negative for those older than the city.
@@ -599,13 +655,17 @@ priv fn App.look_for_trouble(mut a: App) {
     for m in more { if m.0 { a.notices.push(Notice { text: m.1.clone(), bad: false, spots: [] }) } }
 }
 
-/// The land, water, roads and buildings at a quarter of the size, as stretches of colour.
+/// Cells along one side of the small map.
+pub const CELLS: u64 = 128
+
+/// The land, water, roads and buildings on the small map, as stretches of colour.
 pub fn survey(w: millionfold.world.World) -> Vec<Run> {
     let out: Vec<Run> = []
-    for y in 0u64..128 {
+    let step = millionfold.world.N / CELLS
+    for y in 0..CELLS {
         let last: u32 = 99
-        for x in 0u64..128 {
-            let (code, ink) = colour(w, x * 4, y * 4)
+        for x in 0..CELLS {
+            let (code, ink) = colour(w, x * step, y * step, step)
             if code == last && x > 0 {
                 let i = out.len() - 1
                 out[i].w += 1.0
@@ -616,10 +676,10 @@ pub fn survey(w: millionfold.world.World) -> Vec<Run> {
     out
 }
 
-priv fn colour(w: millionfold.world.World, x: u64, y: u64) -> (u32, millionfold.ui.Ink) {
+priv fn colour(w: millionfold.world.World, x: u64, y: u64, step: u64) -> (u32, millionfold.ui.Ink) {
     let i = millionfold.world.at(x + 1, y + 1)
     let road = false
-    for d in 0u64..4 {
+    for d in 0..step {
         if w.road[millionfold.world.at(x + d, y)] != .None || w.road[millionfold.world.at(x, y + d)] != .None { road = true }
         let id = w.plot[millionfold.world.at(x + d, y + d)]
         if id != 0 {
@@ -663,6 +723,30 @@ pub fn Lens.see(l: Lens, x: f32, y: f32, z: f32) -> Option<(f32, f32)> {
     .Some((l.w / 2.0 + a * k, l.h / 2.0 - b * k))
 }
 
+/// The unit-depth direction through a point of the screen.
+priv fn Lens.ray(l: Lens, x: f32, y: f32) -> [f32; 3] {
+    let p = (x / l.w * 2.0 - 1.0) * millionfold.scene.HALF_FOV * l.w / l.h
+    let q = (1.0 - y / l.h * 2.0) * millionfold.scene.HALF_FOV
+    let d: [f32; 3] = [l.f[0] + l.s[0] * p + l.u[0] * q, l.f[1] + l.u[1] * q, l.f[2] + l.s[2] * p + l.u[2] * q]
+    d
+}
+
+/// The place on the ground under a point of the screen, to a fraction of a tile.
+pub fn Lens.ground(l: Lens, w: millionfold.world.World, x: f32, y: f32) -> Option<millionfold.roads.Point> {
+    let d = l.ray(x, y)
+    let t: f32 = 0.0
+    while t < SIDE * 2.5 {
+        let px = l.e[0] + d[0] * t
+        let pz = l.e[2] + d[2] * t
+        if px >= 0.0 && pz >= 0.0 && px < SIDE && pz < SIDE {
+            let up = l.e[1] + d[1] * t - std.f32.max(w.height[millionfold.world.at(px.to_u64(), pz.to_u64())] / 16.0, 0.0)
+            if up <= 0.0 { return .Some(millionfold.roads.Point { x: px, z: pz }) }
+            t += std.f32.max(up * 0.3, 0.03)
+        } else { t += 1.0 }
+    }
+    .None
+}
+
 /// Height of the ground at a tile corner, in tiles, never below the water.
 pub fn ground(w: millionfold.world.World, x: u64, y: u64) -> f32 {
     let x1 = std.num.min(x, millionfold.world.N - 1)
@@ -692,15 +776,13 @@ priv fn tall(b: millionfold.world.Building) -> f32 {
 
 /// The building under a point of the screen, walls included.
 pub fn App.building_at(a: App, l: Lens, x: f32, y: f32) -> Option<u32> {
-    let p = (x / l.w * 2.0 - 1.0) * millionfold.scene.HALF_FOV * l.w / l.h
-    let q = (1.0 - y / l.h * 2.0) * millionfold.scene.HALF_FOV
-    let d: [f32; 3] = [l.f[0] + l.s[0] * p + l.u[0] * q, l.f[1] + l.u[1] * q, l.f[2] + l.s[2] * p + l.u[2] * q]
+    let d = l.ray(x, y)
     let t: f32 = 0.0
     while t < 900.0 {
         let px = l.e[0] + d[0] * t
         let py = l.e[1] + d[1] * t
         let pz = l.e[2] + d[2] * t
-        if px >= 0.0 && pz >= 0.0 && px < 512.0 && pz < 512.0 {
+        if px >= 0.0 && pz >= 0.0 && px < SIDE && pz < SIDE {
             let i = millionfold.world.at(px.to_u64(), pz.to_u64())
             let up = py - std.f32.max(a.city.w.height[i] / 16.0, 0.0)
             if a.city.w.plot[i] != 0 && up < tall(a.city.w.buildings[a.city.w.plot[i] - 1]) { return .Some(a.city.w.plot[i] - 1) }
@@ -743,9 +825,9 @@ priv fn App.steer(mut a: App, dt: f32) {
             a.aim.z = at.1
         }
     }
-    a.aim.x = std.f32.clamp(a.aim.x, 4.0, 508.0)
-    a.aim.z = std.f32.clamp(a.aim.z, 4.0, 508.0)
-    a.aim.dist = std.f32.clamp(a.aim.dist, 5.0, 380.0)
+    a.aim.x = std.f32.clamp(a.aim.x, 4.0, SIDE - 4.0)
+    a.aim.z = std.f32.clamp(a.aim.z, 4.0, SIDE - 4.0)
+    a.aim.dist = std.f32.clamp(a.aim.dist, 5.0, FAR)
     a.aim.tilt = std.f32.clamp(a.aim.tilt, 0.16, 1.5)
     // Glide there, and never sink into a hill.
     let k = 1.0 - std.f32.exp(- dt * 14.0)
@@ -756,8 +838,8 @@ priv fn App.steer(mut a: App, dt: f32) {
     a.camera.tilt += (a.aim.tilt - a.camera.tilt) * k
     for tries in 0u64..40 {
         let e = a.camera.eye()
-        let x = std.f32.clamp(e[0], 0.0, 511.0).to_u64()
-        let z = std.f32.clamp(e[2], 0.0, 511.0).to_u64()
+        let x = std.f32.clamp(e[0], 0.0, SIDE - 1.0).to_u64()
+        let z = std.f32.clamp(e[2], 0.0, SIDE - 1.0).to_u64()
         if e[1] > ground(a.city.w, x, z) + 0.6 || a.camera.tilt > 1.48 { break }
         a.camera.tilt += 0.04
     }
@@ -766,7 +848,7 @@ priv fn App.steer(mut a: App, dt: f32) {
 /// Turns the wheel: the place under the pointer stays where it is.
 priv fn App.zoom(mut a: App, notches: f32) {
     let before = a.aim.dist
-    a.aim.dist = std.f32.clamp(before * std.f32.pow(0.86, notches), 5.0, 380.0)
+    a.aim.dist = std.f32.clamp(before * std.f32.pow(0.86, notches), 5.0, FAR)
     if a.hover is .Some(p) {
         if !a.follow {
             let k = 1.0 - a.aim.dist / before
@@ -968,39 +1050,49 @@ pub fn App.pick_group(mut a: App, g: u64, cycle: bool) {
 priv fn App.work(mut a: App) {
     let l = Lens.new(a.camera, a.ui.width, a.ui.height)
     let inside = a.ui.x >= 0.0 && a.ui.y >= 0.0
-    a.hover = if !inside || (a.ui.over && a.drag is .None) { .None } else {
-        a.camera.pick(a.city.w, a.ui.x, a.ui.y, a.ui.width, a.ui.height)
+    a.hover = .None
+    if inside && (!a.ui.over || a.drag is .Some(_)) {
+        if l.ground(a.city.w, a.ui.x, a.ui.y) is .Some(q) {
+            a.hover_at = q
+            a.hover = .Some((q.x.to_u64(), q.z.to_u64()))
+        }
     }
     if a.ui.wheel != 0.0 && !a.ui.over { a.zoom(a.ui.wheel) }
     let free = !a.ui.over && a.modal == .None
-    if a.ui.pressed && free && a.hover is .Some(p) { a.drag = .Some(Drag { from: p }) }
+    if a.ui.pressed && free && a.hover is .Some(p) { a.drag = .Some(Drag { from: p, start: a.hover_at }) }
     let .Some(to) = a.hover else {
         if a.ui.released { a.drag = .None }
         return
     }
     let from = to
+    let start = a.hover_at
     let down_first = false
     if a.drag is .Some(d) {
         // The first step away from the start decides which leg of a bend comes first.
         from = d.from
+        start = d.start
         down_first = d.down_first
         if !d.decided && to != from {
             down_first = (to.1.to_i64() - from.1.to_i64()).abs() > (to.0.to_i64() - from.0.to_i64()).abs()
         }
-        a.drag = .Some(Drag { from, down_first, decided: to != from })
+        a.drag = .Some(Drag { from, start, down_first, decided: to != from })
     }
-    // Shift keeps a road straight.
-    if a.held.shift && a.tool is .Road(_) {
-        to = if down_first { (from.0, to.1) } else { (to.0, from.1) }
+    let end = a.hover_at
+    let stroke: Option<millionfold.roadtool.Stroke> = .None
+    if a.tool is .Road(kind) {
+        // Shift keeps a road straight.
+        if a.held.shift { end = if down_first { millionfold.roadtool.point(start.x, end.z) } else { millionfold.roadtool.point(end.x, start.z) } }
+        stroke = .Some(millionfold.roadtool.Stroke { kind, from: start, to: end, down_first })
     }
     if a.tool is .Place(_) { from = to }
     let state = a.city.w.build_rev * 1000 + a.city.w.road_rev + a.city.w.day
     let ask = Question {
-        from: from.0 * 512 + from.1, to: to.0 * 512 + to.1, down_first, tool: a.tool, state, money: a.city.w.money
+        from: millionfold.world.at(from.0, from.1), to: millionfold.world.at(to.0, to.1), down_first, tool: a.tool
+        fine: if stroke is .Some(_) { (end.x * 8.0).to_u64() * 1000003 + (end.z * 8.0).to_u64() } else { 0 }, state, money: a.city.w.money
     }
     if ask != a.plan_for || a.fresh {
         a.plan_for = ask
-        a.plan = draw_up(a.city.w, a.tool, from, to, down_first)
+        a.plan = match stroke { .Some(s) => draw_road(a.city.w, s), .None => draw_up(a.city.w, a.tool, from, to) }
     }
     if !a.ui.released || a.drag is .None { return }
     a.drag = .None
@@ -1011,7 +1103,7 @@ priv fn App.work(mut a: App) {
         }
         return
     }
-    let _ = a.order(.Build { tool: a.tool, from, to, down_first })
+    let _ = a.order(match stroke { .Some(s) => .Road(s), .None => .Build { tool: a.tool, from, to } })
 }
 
 pub fn App.open_building(mut a: App, id: u32) {
@@ -1124,7 +1216,7 @@ pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Clo
                 // while the game goes on with a picture of the city.
                 let real = std.sync.Mutex.new(a.send_off())
                 scope {
-                    let day = fork { real.with { mut c => c.pass_day() } }
+                    let day = fork { real.with { mut e => e.live() } }
                     while !day.is_finished() { t.frame(mut a) }
                     std.tasks.Task.join_ok(move day)
                 }
