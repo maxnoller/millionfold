@@ -39,7 +39,6 @@ pub struct Plan {
 }
 
 /// One day in the books.
-@derive(Copy)
 pub struct Sample {
     day: u64
     money: i64
@@ -136,6 +135,10 @@ pub struct App {
     chart: Vec<Run>
     settings: Settings = Settings {}
     minimap: bool = true
+    /// Where the open sheet ends, so the small map can step aside.
+    sheet_end: f32 = 0.0
+    /// The map the ground was last painted with.
+    painted: millionfold.scene.Overlay = .None
     draft: Draft
     /// The city is out living a day; what stands here is a picture of it without its people.
     away: bool = false
@@ -425,7 +428,10 @@ pub fn App.welcome(mut a: App, move c: millionfold.city.City) {
     }
     a.city = move c
     let late = std.mem.take(mut a.waiting)
-    for k in late { let _ = try carry_out(mut a.city, k) }
+    for k in late {
+        // The day may have cost the money the player had already spent.
+        if (try carry_out(mut a.city, k)).err() is .Some(why) { a.say(millionfold.names.refusal(why), true) }
+    }
     a.day_done()
 }
 
@@ -791,27 +797,22 @@ priv fn App.hold_key(mut a: App, sym: u64, down: bool) {
     }
 }
 
-/// Takes events up to the end of the first click, so quick clicks are answered one by one.
+/// Takes events up to the first move after a press, or to the end of a click, so quick hands are followed exactly.
 priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
     let i: u64 = 0
     while i < inbox.len() {
         let e = inbox[i]
+        // A press is answered where it happened, before the pointer moves on.
+        if a.ui.pressed && e is .Move { .. } { break }
         i += 1
         match e {
-            .Key { sym, down } => {
-                // The keyboard repeats a held key as a release and a press at once.
-                let again = false
-                if !down && i < inbox.len() {
-                    if inbox[i] is .Key { sym: next, down: pressed } { again = next == sym && pressed }
-                }
+            .Key { sym, down, again } => {
                 if again {
-                    i += 1
                     if a.ui.focus.len() > 0 { a.ui.typed.push(sym) }
                     continue
                 }
                 if down { a.ui.typed.push(sym) }
                 if !down || a.ui.focus.len() == 0 { a.hold_key(sym, down) }
-                a.ui.capital = a.held.shift || (a.ui.capital && !(sym == 0xFFE1 || sym == 0xFFE2))
                 if sym == 0xFFE1 || sym == 0xFFE2 { a.ui.capital = down }
             }
             .Move { x, y } => {
@@ -849,6 +850,11 @@ priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
                     _ => {}
                 }
             }
+            .Blur => {
+                // Another window has the keyboard, so no release will come.
+                a.held = Held {}
+                a.ui.capital = false
+            }
             .Close => a.quit = true
         }
     }
@@ -874,6 +880,21 @@ pub fn App.back_out(mut a: App) {
 pub fn App.look_through(mut a: App, o: millionfold.scene.Overlay) {
     a.overlay = o
     a.fresh = true
+}
+
+/// The map on the ground: the chosen one, or the reach of the service in hand.
+pub fn App.shown(a: App) -> millionfold.scene.Overlay {
+    if a.overlay != .None { return a.overlay }
+    // An empty land would be one warning colour.
+    if a.city.stats.people == 0 { return .None }
+    let .Place(k) = a.tool else { return .None }
+    let at = millionfold.city.reach(k).0
+    let list: [(u64, millionfold.scene.Overlay); 6] = [
+        (millionfold.city.HEALTH, .Health), (millionfold.city.FIRE, .Fire), (millionfold.city.POLICE, .Police)
+        (millionfold.city.SCHOOL, .School), (millionfold.city.LEISURE, .Leisure), (millionfold.city.TRANSIT, .Transit)
+    ]
+    for l in list { if l.0 == at { return l.1 } }
+    .None
 }
 
 pub fn App.set_speed(mut a: App, s: u64) {
@@ -1020,6 +1041,10 @@ pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width
     let front = std.mem.take(mut a.ui.out)
     a.work()
     a.marks()
+    if a.shown() != a.painted {
+        a.painted = a.shown()
+        a.fresh = true
+    }
     a.ui.out.append_move(move front)
     if a.ui.over || a.modal != .None { a.ui.show_tip() } else { a.tool_label() }
     a.ui.finish()
@@ -1029,7 +1054,7 @@ pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width
 pub fn App.view(a: App, width: i32, height: i32) -> millionfold.scene.View {
     let zoning = match a.tool { .Zone(_) => true, _ => false }
     millionfold.scene.View {
-        camera: a.camera.clone(), hour: if a.settings.cycle { a.hour } else { 13.0 }, overlay: a.overlay
+        camera: a.camera.clone(), hour: if a.settings.cycle { a.hour } else { 13.0 }, overlay: a.shown()
         zones: zoning || a.settings.zones, cursor: if a.tool == .Inspect { a.hover } else { .None }
         width, height, fresh: a.fresh
     }
@@ -1048,6 +1073,18 @@ pub fn App.paint(mut a: App, mut s: millionfold.scene.Scene, width: i32, height:
     s.draw(a.city, a.view(width, height), if a.modal == .None { dt * rate[a.speed] } else { 0.0 })
     a.fresh = false
     a.ui.show(mut s, width, height)
+}
+
+/// The glyphs, looked for where the game was started and then beside the program.
+pub fn atlas() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "assets/font/atlas.bin"
+    if std.sys.Fs.exists(name)? { return std.sys.Fs.read(name)? }
+    let dir = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    while (try dir.rfind("/")).ok() is .Some(cut) {
+        dir = dir[0..cut].clone()
+        if std.sys.Fs.exists("$dir/$name")? { return std.sys.Fs.read("$dir/$name")? }
+    }
+    std.sys.Fs.read(name)?
 }
 
 struct Stage {
@@ -1076,7 +1113,7 @@ priv fn Stage.frame(mut t: Stage, mut a: App) needs { std.sys.Clock, millionfold
 pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } {
     try {
         let window = millionfold.gl.Window.open(1600, 900)?
-        let scene = millionfold.scene.Scene.new(std.sys.Fs.read("assets/font/atlas.bin")?)?
+        let scene = millionfold.scene.Scene.new(atlas()?)?
         let a = App.new(scene.advance, 7)
         a.modal = .Found
         let t = Stage { window: move window, scene: move scene, inbox: [], news: [], last: std.sys.Clock.now() }
