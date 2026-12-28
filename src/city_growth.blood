@@ -1,0 +1,344 @@
+/// How the city builds itself: new plots, better buildings, fires, neglect and renewal.
+namespace millionfold.city
+
+pub fn capacity(zone: millionfold.world.Zone, size: u8, level: u8) -> u16 {
+    let area = size.to_u32() * size.to_u32()
+    let per: u32 = match zone {
+        .None => 0, .HomesLow => 4, .HomesMid => 22, .HomesHigh => 70
+        .ShopsLow => 6, .ShopsHigh => 28, .Industry => 14, .Offices => 60
+    }
+    (area * per * (level.to_u32() + 3) / 4).to_u16()
+}
+
+pub fn kind_of(zone: millionfold.world.Zone) -> millionfold.world.Kind {
+    match zone {
+        .HomesLow | .HomesMid | .HomesHigh => .Homes
+        .ShopsLow | .ShopsHigh => .Shops
+        .Industry => .Works
+        _ => .Offices
+    }
+}
+
+/// The widest plot a zone builds on.
+pub fn widest(zone: millionfold.world.Zone) -> u64 {
+    match zone { .HomesLow => 1, .ShopsLow => 2, .HomesMid => 3, _ => 4 }
+}
+
+pub fn City.wanted(c: City, zone: millionfold.world.Zone) -> f32 {
+    match kind_of(zone) {
+        .Homes => c.demand.homes
+        .Shops => c.demand.shops
+        .Works => c.demand.works
+        _ => c.demand.offices
+    }
+}
+
+/// How well a square fits the block: it must face a road, and scores for every side tile that is
+/// already taken, so plots line up without gaps. Negative when it faces no road.
+priv fn snug(w: millionfold.world.World, x: u64, y: u64, size: u64) -> f32 {
+    let n = millionfold.world.N
+    let faces = false
+    let score: f32 = 0.0
+    for k in 0..size {
+        for side in 0u64..4 {
+            let dx: i64 = match side { 0 => k.to_i64(), 1 => k.to_i64(), 2 => -1, _ => size.to_i64() }
+            let dy: i64 = match side { 0 => -1, 1 => size.to_i64(), 2 => k.to_i64(), _ => k.to_i64() }
+            let sx: i64 = match side { 2 => -1, 3 => 1, _ => 0 }
+            let sy: i64 = match side { 0 => -1, 1 => 1, _ => 0 }
+            let tx = x.to_i64() + dx
+            let ty = y.to_i64() + dy
+            let look: u64 = 0
+            while look < 2 {
+                if tx < 0 || ty < 0 || tx >= n.to_i64() || ty >= n.to_i64() { break }
+                let i = millionfold.world.at(tx.to_u64(), ty.to_u64())
+                if w.road[i] != .None {
+                    if look == 0 { faces = true }
+                    break
+                }
+                if w.plot[i] != 0 || w.zone[i] == .None { break }
+                tx += sx
+                ty += sy
+                look += 1
+            }
+            // Taken at once is snug; one free tile and then an obstacle is a gap nobody can use.
+            score += if look == 0 { 1.0 } else if look == 1 { -1.0 } else { 0.0 }
+        }
+    }
+    if faces { score / (size * 4).to_f32() + 1.0 } else { -1.0 }
+}
+
+/// The best plot of up to `most` tiles a side that covers (`x`, `y`): (corner x, corner y, size),
+/// with size 0 when nothing fits.
+priv fn City.best_plot(c: City, x: u64, y: u64, most: u64) -> (u64, u64, u64) {
+    let zone = c.w.zone[millionfold.world.at(x, y)]
+    let best: (u64, u64, u64) = (0, 0, 0)
+    let top: f32 = -1.0
+    let size = most
+    while size > 0 {
+        for oy in 0..size {
+            for ox in 0..size {
+                if ox > x || oy > y { continue }
+                let x0 = x - ox
+                let y0 = y - oy
+                if (try c.w.can_place(x0, y0, size)).is_err() { continue }
+                let fits = true
+                for ty in y0..(y0 + size) {
+                    for tx in x0..(x0 + size) {
+                        if c.w.zone[millionfold.world.at(tx, ty)] != zone { fits = false }
+                    }
+                }
+                if !fits { continue }
+                let s = snug(c.w, x0, y0, size)
+                if s < 0.0 { continue }
+                let score = s + 0.28 * size.to_f32()
+                if score > top {
+                    top = score
+                    best = (x0, y0, size)
+                }
+            }
+        }
+        size -= 1
+    }
+    best
+}
+
+/// Raises buildings on zoned land, in proportion to demand and to the size of the city.
+pub fn City.grow(mut c: City, tries: u64) {
+    let n = millionfold.world.N
+    // Builders can only take on so much in a day, which gives demand time to answer.
+    let most_beds = 240.0 + c.stats.people.to_f32() * 0.09
+    let beds = most_beds * c.demand.homes
+    let left: [f32; 3] = [most_beds * 0.5 * c.demand.shops, most_beds * 0.5 * c.demand.works, most_beds * 0.5 * c.demand.offices]
+    for k in 0..tries {
+        let i = c.rng.below(millionfold.world.TILES)
+        let zone = c.w.zone[i]
+        if zone == .None || c.w.plot[i] != 0 { continue }
+        let trade: u64 = match kind_of(zone) { .Shops => 0, .Works => 1, _ => 2 }
+        let homes = kind_of(zone) == .Homes
+        if (if homes { beds } else { left[trade] }) <= 0.0 || c.rng.unit_f32() > c.wanted(zone) { continue }
+        let most = widest(zone)
+        // Now and then a smaller plot, so streets do not look stamped out.
+        if most > 2 && c.rng.below(4) == 0 { most -= 1 }
+        let (x, y, size) = c.best_plot(i % n, i / n, most)
+        if size == 0 { continue }
+        let s = size.to_u8()
+        let kind = kind_of(zone)
+        if zone == .ShopsHigh && size > 1 && c.stats.tourists_want > c.stats.hotel_beds + 200 && c.rng.below(3) == 0 {
+            kind = .Hotel
+            c.stats.hotel_beds += size * size * 56
+        }
+        let cap = if kind == .Hotel { (size * size * 5).to_u16() } else { capacity(zone, s, 1) }
+        if homes { beds -= cap.to_f32() } else { left[trade] -= cap.to_f32() }
+        let _ = c.w.raise(millionfold.world.Building {
+            x: x.to_u16(), y: y.to_u16(), kind, zone, size: s, level: 1, cap, seed: c.rng.next().to_u32()
+        })
+    }
+}
+
+/// Fires, repairs, neglect and collapse: what a day takes away.
+pub fn City.wear_down(mut c: City) {
+    let cells = millionfold.services.CELLS
+    c.stats.fires = 0
+    c.stats.abandoned = 0
+    c.stats.damaged = 0
+    let lost: Vec<u32> = []
+    let lit: Vec<u32> = []
+    let burning: Vec<u32> = []
+    let tinder = 0.4 + 1.2 * c.weather.dry
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        let cell = millionfold.services.cell_of(centre(b))
+        let fire = c.grid.access[FIRE * cells + cell]
+        let ruin = (b.flags & millionfold.world.ABANDONED) != 0
+        if ruin { c.stats.abandoned += 1 }
+        if (b.flags & millionfold.world.BURNING) != 0 {
+            burning.push(i.to_u32())
+            continue
+        }
+        if (b.flags & millionfold.world.DAMAGED) != 0 {
+            c.stats.damaged += 1
+            // Fire crews help to clear up.
+            let done: u8 = if c.rng.unit_f32() < fire { 2 } else { 1 }
+            c.w.buildings[i].heat = if b.heat > done { b.heat - done } else { 0 }
+            if b.heat <= done { c.w.buildings[i].flags = b.flags & 127 }
+            continue
+        }
+        let risk = 0.00010 * tinder * (1.3 - fire) * (if ruin { 6.0 } else { 1.0 }) * (1.0 + c.grid.crime[cell])
+        if b.kind != .Park && b.kind != .Cemetery && c.rng.unit_f32() < risk {
+            lit.push(i.to_u32())
+            continue
+        }
+        if b.zone == .None { continue }
+        if ruin {
+            c.w.buildings[i].wear = b.wear + 1
+            let mended = (b.flags & 7) == 7 && c.wanted(b.zone) > 0.25 && c.grid.crime[cell] < 0.6
+            if mended && c.rng.below(12) == 0 {
+                c.w.buildings[i].flags = b.flags & 239
+                c.w.buildings[i].wear = 0
+                c.w.buildings[i].level = 1
+                c.w.buildings[i].cap = if b.kind == .Hotel { b.cap } else { capacity(b.zone, b.size, 1) }
+            } else if b.wear > 110 && c.rng.below(10) == 0 { lost.push(i.to_u32()) }
+            continue
+        }
+        // Nobody keeps a place without mains or a road, or one that stands empty.
+        let bad: u16 = 0
+        if (b.flags & millionfold.world.ROAD) == 0 { bad += 2 }
+        if (b.flags & millionfold.world.POWER) == 0 { bad += 1 }
+        if (b.flags & millionfold.world.WATER) == 0 { bad += 1 }
+        if (b.flags & millionfold.world.REFUSE) != 0 { bad += 1 }
+        if b.used.to_u32() * 8 < b.cap.to_u32() { bad += 1 }
+        if c.grid.crime[cell] > 0.6 { bad += 1 }
+        c.w.buildings[i].wear = if bad >= 2 { b.wear + bad - 1 } else if bad == 1 { b.wear + (if b.used == 0 { 1 } else { 0 }) }
+            else if b.wear > 2 { b.wear - 2 } else { 0 }
+        if b.wear > 40 {
+            c.w.buildings[i].flags = b.flags | millionfold.world.ABANDONED
+            c.w.buildings[i].wear = 0
+            c.w.buildings[i].used = 0
+            c.w.buildings[i].guests = 0
+        }
+    }
+    c.fight_fires(burning, mut lit, mut lost, tinder)
+    for i in lit {
+        let b = c.w.buildings[i]
+        if !b.alive || (b.flags & millionfold.world.BURNING) != 0 { continue }
+        c.w.buildings[i].flags = b.flags | millionfold.world.BURNING
+        c.w.buildings[i].heat = 0
+        c.stats.fires += 1
+    }
+    for i in lost {
+        let b = c.w.buildings[i]
+        if b.alive { let _ = try c.w.bulldoze(b.x.to_u64(), b.y.to_u64()) }
+    }
+}
+
+/// Sends engines to the fires and lets the rest spread.
+priv fn City.fight_fires(mut c: City, burning: Vec<u32>, mut lit: Vec<u32>, mut lost: Vec<u32>, tinder: f32) {
+    if burning.len() == 0 { return }
+    let houses: Vec<u32> = []
+    let engines: Vec<u32> = []
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if b.alive && b.kind == .FireHouse {
+            houses.push(i.to_u32())
+            engines.push((6.0 * strength(b) * c.funding[FIRE] + 0.5).to_u32())
+        }
+    }
+    let pace = c.weather.road_pace()
+    let n = millionfold.world.N
+    for i in burning {
+        c.stats.fires += 1
+        let b = c.w.buildings[i]
+        let best = houses.len()
+        let near: f32 = 110.0 * pace
+        for h in 0..houses.len() {
+            if engines[h] == 0 || c.piece_of(houses[h].to_u64()) != c.piece_of(i.to_u64()) { continue }
+            let f = c.w.buildings[houses[h]]
+            let d = ((f.x.to_i64() - b.x.to_i64()).abs() + (f.y.to_i64() - b.y.to_i64()).abs()).to_f32()
+            if d < near {
+                near = d
+                best = h
+            }
+        }
+        let quench: f32 = 0.08 + c.weather.rain * 0.3
+        if best < houses.len() {
+            engines[best] -= 1
+            quench = 0.95 - 0.6 * near / 110.0
+            c.calls.push(Call { crew: .FireEngine, from: houses[best], to: i })
+        }
+        if c.rng.unit_f32() < quench {
+            c.w.buildings[i].flags = (b.flags & 247) | millionfold.world.DAMAGED
+            c.w.buildings[i].heat = 2 + b.heat * 4
+            continue
+        }
+        c.w.buildings[i].heat = b.heat + 1
+        if b.heat >= 4 {
+            lost.push(i)
+            continue
+        }
+        // Sparks cross to whatever stands within two tiles.
+        let size = b.size.to_u64() + 4
+        for spark in 0u64..3 {
+            let x = b.x.to_u64() + c.rng.below(size)
+            let y = b.y.to_u64() + c.rng.below(size)
+            if x < 2 || y < 2 || x - 2 >= n || y - 2 >= n { continue }
+            let p = c.w.plot[millionfold.world.at(x - 2, y - 2)]
+            if p != 0 && p - 1 != i && c.rng.unit_f32() < 0.10 * tinder * (1.0 + c.weather.wind * 0.05) * (1.0 - 0.7 * quench) { lit.push(p - 1) }
+        }
+    }
+}
+
+/// Well-kept buildings on good land rise a level, and small ones make way for larger ones.
+pub fn City.renew(mut c: City) {
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || b.zone == .None || (b.flags & (DOWN | 7)) != 7 { continue }
+        if b.used.to_u32() * 10 < b.cap.to_u32() * 7 || c.rng.below(40) != 0 { continue }
+        let value = c.f.value[centre(b)]
+        if b.level < 5 && value > 0.18 + 0.09 * b.level.to_f32() {
+            c.w.buildings[i].level = b.level + 1
+            if b.kind != .Hotel { c.w.buildings[i].cap = capacity(b.zone, b.size, b.level + 1) }
+        } else if b.kind != .Hotel && b.size.to_u64() < widest(b.zone) && c.wanted(b.zone) > 0.35 && value > 0.30 { c.redevelop(i) }
+    }
+}
+
+/// Clears a few small buildings of one zone, this one among them, for one that holds at least
+/// a third more. Their people look for new homes and jobs the next day.
+priv fn City.redevelop(mut c: City, i: u64) {
+    let b = c.w.buildings[i]
+    let n = millionfold.world.N
+    let size = widest(b.zone)
+    while size > b.size.to_u64() {
+        for oy in 0..=(size - b.size.to_u64()) {
+            for ox in 0..=(size - b.size.to_u64()) {
+                if ox > b.x.to_u64() || oy > b.y.to_u64() { continue }
+                let x = b.x.to_u64() - ox
+                let y = b.y.to_u64() - oy
+                if x + size > n || y + size > n { continue }
+                let old: u32 = 0
+                let fits = true
+                let lo: f32 = 10000.0
+                let hi: f32 = -10000.0
+                let gone: Vec<u32> = []
+                for ty in y..(y + size) {
+                    if !fits { break }
+                    for tx in x..(x + size) {
+                        let t = millionfold.world.at(tx, ty)
+                        if c.w.zone[t] != b.zone || c.w.road[t] != .None || c.w.height[t] < millionfold.world.SEA {
+                            fits = false
+                            break
+                        }
+                        lo = std.f32.min(lo, c.w.height[t])
+                        hi = std.f32.max(hi, c.w.height[t])
+                        let p = c.w.plot[t]
+                        if p == 0 { continue }
+                        let o = c.w.buildings[p - 1]
+                        let inside = o.x.to_u64() >= x && o.y.to_u64() >= y
+                            && o.x.to_u64() + o.size.to_u64() <= x + size && o.y.to_u64() + o.size.to_u64() <= y + size
+                        if !inside || o.zone != b.zone || o.kind != b.kind || o.size.to_u64() == size || o.level > b.level
+                            || (o.flags & (millionfold.world.BURNING | millionfold.world.DAMAGED)) != 0 {
+                            fits = false
+                            break
+                        }
+                        if o.x.to_u64() == tx && o.y.to_u64() == ty {
+                            old += o.cap.to_u32()
+                            gone.push(p - 1)
+                        }
+                    }
+                }
+                let new = capacity(b.zone, size.to_u8(), b.level)
+                if !fits || hi - lo > 9.0 || new.to_u32() * 3 < old * 4 || snug(c.w, x, y, size) < 0.0 { continue }
+                for g in gone {
+                    let o = c.w.buildings[g]
+                    let _ = try c.w.bulldoze(o.x.to_u64(), o.y.to_u64())
+                }
+                let _ = c.w.raise(millionfold.world.Building {
+                    x: x.to_u16(), y: y.to_u16(), kind: b.kind, zone: b.zone, size: size.to_u8(), level: b.level
+                    cap: new, seed: c.rng.next().to_u32()
+                })
+                return
+            }
+        }
+        size -= 1
+    }
+}

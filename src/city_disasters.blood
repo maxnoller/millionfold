@@ -1,0 +1,134 @@
+/// Storms, floods, wildfires and earthquakes. Set `City.disasters` to false to play without them.
+namespace millionfold.city
+
+@derive(Copy, Eq, Show)
+pub enum Calamity { Storm, Flood, Wildfire, Quake }
+
+@derive(Copy)
+pub struct Disaster {
+    kind: Calamity
+    /// Where it strikes: the middle of a storm or quake, or where a fire broke out.
+    tile: u32
+    /// In tiles.
+    radius: f32
+    /// Metres of water above normal for a flood; 0..1 for the rest.
+    force: f32
+    days_left: u16
+}
+
+/// Starts a disaster now, whatever the setting. Only one happens at a time.
+pub fn City.strike(mut c: City, kind: Calamity, tile: u64) {
+    let force = 0.4 + 0.6 * c.rng.unit_f32()
+    c.disaster = .Some(match kind {
+        .Storm => Disaster { kind, tile: tile.to_u32(), radius: 60.0 + 60.0 * force, force, days_left: 2 }
+        .Flood => Disaster { kind, tile: tile.to_u32(), radius: 512.0, force: 1.0 + 3.0 * force, days_left: 6 }
+        .Wildfire => Disaster { kind, tile: tile.to_u32(), radius: 3.0, force, days_left: 12 }
+        .Quake => Disaster { kind, tile: tile.to_u32(), radius: 40.0 + 70.0 * force, force, days_left: 1 }
+    })
+    if kind == .Wildfire {
+        let n = millionfold.world.N
+        for y in std.num.max(tile / n, 3) - 3..std.num.min(tile / n + 4, n) {
+            for x in std.num.max(tile % n, 3) - 3..std.num.min(tile % n + 4, n) {
+                let i = millionfold.world.at(x, y)
+                if c.w.trees[i] > 40 { c.blaze.push(i.to_u32()) }
+            }
+        }
+    }
+}
+
+/// Damages a building; a hard enough blow brings it down.
+priv fn City.hit(mut c: City, i: u64, blow: f32) {
+    let b = c.w.buildings[i]
+    if blow > 0.85 && b.kind != .Park && c.rng.unit_f32() < blow - 0.6 {
+        let _ = try c.w.bulldoze(b.x.to_u64(), b.y.to_u64())
+    } else {
+        c.w.buildings[i].flags = b.flags | millionfold.world.DAMAGED
+        c.w.buildings[i].heat = std.num.max(b.heat, 3 + (blow * 14.0).to_u8())
+    }
+}
+
+/// Decides whether something strikes today, and carries on what is already happening.
+pub fn City.disaster_day(mut c: City) {
+    let n = millionfold.world.N
+    if c.disasters && c.disaster.is_none() && c.stats.people > 3000 && c.rng.below(260) == 0 {
+        let tile = c.w.buildings[c.rng.below(c.w.buildings.len())]
+        let at = millionfold.world.at(tile.x.to_u64(), tile.y.to_u64())
+        let roll = c.rng.below(10)
+        if c.weather.dry > 0.6 && roll < 6 {
+            // A wildfire needs a wood to start in.
+            for look in 0u64..400 {
+                let t = c.rng.below(millionfold.world.TILES)
+                if c.w.trees[t] > 90 {
+                    c.strike(.Wildfire, t)
+                    break
+                }
+            }
+        } else if roll < 4 { c.strike(.Storm, at) } else if roll < 8 { c.strike(.Flood, at) } else { c.strike(.Quake, at) }
+    }
+    let level: f32 = 0.0
+    if c.disaster is .Some(d) {
+        let left = d.days_left - 1
+        let cx = (d.tile.to_u64() % n).to_f32()
+        let cy = (d.tile.to_u64() / n).to_f32()
+        match d.kind {
+            .Storm | .Quake => {
+                for i in 0..c.w.buildings.len() {
+                    let b = c.w.buildings[i]
+                    if !b.alive { continue }
+                    let dx = b.x.to_f32() - cx
+                    let dy = b.y.to_f32() - cy
+                    let near = 1.0 - std.f32.sqrt(dx * dx + dy * dy) / d.radius
+                    if near <= 0.0 { continue }
+                    // Tall buildings catch the wind; good ones are built to stand a quake.
+                    let weak = if d.kind == .Storm { 0.10 + 0.03 * b.size.to_f32() } else { 0.55 - 0.07 * b.level.to_f32() }
+                    if c.rng.unit_f32() < near * d.force * weak {
+                        c.hit(i, if d.kind == .Storm { near * d.force * 0.6 } else { near * d.force })
+                    }
+                }
+            }
+            .Flood => {
+                // Up fast, down slowly.
+                level = d.force * std.f32.min(left.to_f32() / 4.0, 1.0)
+                for i in 0..c.w.buildings.len() {
+                    let b = c.w.buildings[i]
+                    if !b.alive { continue }
+                    let h = c.w.height[centre(b)]
+                    if h < level { c.hit(i, std.f32.min((level - h) / 5.0, 0.84)) }
+                }
+            }
+            .Wildfire => c.burn_woods()
+        }
+        c.disaster = if left == 0 || d.kind == .Wildfire && c.blaze.len() == 0 { .None } else { .Some(Disaster { days_left: left, ..d }) }
+        if c.disaster.is_none() { c.blaze.clear() }
+    }
+    c.flood = level
+}
+
+/// Fire runs through dry woods with the wind and sets fire to buildings at their edge.
+priv fn City.burn_woods(mut c: City) {
+    let cells = millionfold.services.CELLS
+    let front = std.mem.take(mut c.blaze)
+    let next: Vec<u32> = []
+    let push = 0.30 + 0.45 * c.weather.dry + c.weather.wind * 0.02 - c.weather.rain * 0.8
+    for i in front {
+        let was = c.w.trees[i]
+        c.w.trees[i] = 0
+        if was == 0 { continue }
+        for d in 0u64..4 {
+            let j = millionfold.traffic.beside(i.to_u64(), d)
+            if j == millionfold.traffic.NONE.to_u64() { continue }
+            let fire = c.grid.access[FIRE * cells + millionfold.services.cell_of(j)]
+            if c.rng.unit_f32() > push * (1.0 - 0.6 * fire) { continue }
+            if c.w.trees[j] > 40 { next.push(j.to_u32()) }
+            let p = c.w.plot[j]
+            if p != 0 && c.w.buildings[p - 1].alive && c.rng.below(3) == 0 {
+                let f = c.w.buildings[p - 1].flags
+                if (f & millionfold.world.BURNING) == 0 {
+                    c.w.buildings[p - 1].flags = f | millionfold.world.BURNING
+                    c.w.buildings[p - 1].heat = 0
+                }
+            }
+        }
+    }
+    c.blaze = move next
+}
