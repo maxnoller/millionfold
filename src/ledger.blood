@@ -1,0 +1,455 @@
+/// The city's purse: taxes, fees, service budgets, loans, and a ledger every coin passes through.
+namespace millionfold.ledger
+
+// Lines of the ledger. Services keep the order of `millionfold.city`'s layers.
+pub const HOME_TAX: u64 = 0
+pub const SHOP_TAX: u64 = 1
+pub const WORKS_TAX: u64 = 2
+pub const OFFICE_TAX: u64 = 3
+pub const POWER_FEE: u64 = 4
+pub const WATER_FEE: u64 = 5
+pub const FARES: u64 = 6
+pub const PARKING: u64 = 7
+pub const DUTY: u64 = 8
+pub const GRANTS: u64 = 9
+pub const BORROWED: u64 = 10
+/// The first of twelve service lines, in the order of the budgets.
+pub const SERVICES: u64 = 11
+pub const POLICIES: u64 = 23
+pub const INTEREST: u64 = 24
+pub const REPAID: u64 = 25
+pub const BUILDING: u64 = 26
+pub const LANDMARKS: u64 = 27
+pub const LINES: u64 = 28
+
+pub fn line_name(k: u64) -> str {
+    match k {
+        0 => "income tax", 1 => "shop tax", 2 => "works tax", 3 => "office tax"
+        4 => "power fees", 5 => "water fees", 6 => "fares", 7 => "parking", 8 => "import duty"
+        9 => "grants", 10 => "loans taken"
+        11 => "health", 12 => "fire service", 13 => "police", 14 => "schools", 15 => "colleges", 16 => "parks"
+        17 => "transit", 18 => "waste", 19 => "power", 20 => "water", 21 => "roads", 22 => "town hall"
+        23 => "policies", 24 => "interest", 25 => "loans repaid", 26 => "building", 27 => "landmarks"
+        _ => ""
+    }
+}
+
+// Budgets: the first eight are the service layers of the city.
+pub const POWER: u64 = 8
+pub const WATER: u64 = 9
+pub const ROADS: u64 = 10
+/// The town hall's own staff; its budget is fixed.
+pub const HALL: u64 = 11
+pub const BUDGETS: u64 = 12
+
+pub const FEE_POWER: u64 = 0
+pub const FEE_WATER: u64 = 1
+pub const FEE_FARE: u64 = 2
+pub const FEE_PARKING: u64 = 3
+
+/// Cents at the ordinary level: a day's power, a day's water, one ride, one day's parking.
+const TARIFF: [f32; 4] = [45.0, 30.0, 120.0, 140.0]
+
+@derive(Copy, Eq, Show)
+pub enum Standing { Sound, Tight, Overdrawn, Relief, Bankrupt }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { TooMuch, TooManyLoans, NoSuchLoan, NoMoney, OutOfRange, Relief }
+
+@derive(Copy)
+pub struct Loan {
+    borrowed: i64
+    left: i64
+    /// Interest a day, in hundred-thousandths of what is left.
+    rate: i64
+    daily: i64
+    /// Taken from the province in a rescue, not chosen.
+    relief: bool = false
+}
+
+/// One closed day. `closing - opening` is always the sum of the lines.
+@derive(Copy)
+pub struct Page { day: u64, opening: i64, closing: i64, lines: [i64; 28] }
+
+pub struct Ledger {
+    today: [i64; 28]
+    /// Cents booked but not yet worth a whole coin.
+    carry: [i64; 28]
+    opening: i64
+    /// The balance after the last entry; a different balance means someone has been building.
+    seen: i64
+    pages: Vec<Page>
+    loans: Vec<Loan>
+    /// Percent, 50 to 150.
+    budget: [u8; 12]
+    /// Percent of the ordinary tariff, 0 to 300.
+    fees: [u16; 4]
+    /// Added to the home tax for people with no school, school, college and university.
+    tilt: [f32; 4]
+    /// What money and shopping do to the mood of each of those groups.
+    cheer: [f32; 4]
+    /// Building costs of each service a day at a full budget.
+    base: [i64; 12]
+    base_rev: u64 = 0
+    road_cost: i64 = 0
+    road_rev: u64 = 0
+    red_days: u16 = 0
+    rescues: u8 = 0
+    /// Days left under the province's supervision.
+    relief: u16 = 0
+    standing: Standing = .Sound
+}
+
+pub const HISTORY: u64 = 240
+
+pub fn Ledger.new(money: i64) -> Ledger {
+    Ledger {
+        today: [0i64; 28], carry: [0i64; 28], opening: money, seen: money, pages: [], loans: []
+        budget: [100u8; 12], fees: [100u16; 4], tilt: [0.0f32; 4], cheer: [0.0f32; 4], base: [0i64; 12]
+    }
+}
+
+/// Notes cents against a line; whole coins move at the end of the day.
+pub fn Ledger.book_cents(mut l: Ledger, line: u64, cents: i64) { l.carry[line] += cents }
+
+/// Moves whole coins now.
+priv fn book(mut c: millionfold.city.City, line: u64, amount: i64) {
+    c.w.money += amount
+    c.books.seen += amount
+    c.books.today[line] += amount
+}
+
+/// Moves whole coins between the city and the world outside.
+pub fn post(mut c: millionfold.city.City, line: u64, amount: i64) {
+    notice_building(mut c)
+    book(mut c, line, amount)
+    c.eco.abroad -= amount * 100
+}
+
+/// Building is paid for on the spot; the ledger learns of it by the change in the balance.
+priv fn notice_building(mut c: millionfold.city.City) {
+    let moved = c.w.money - c.books.seen
+    c.books.seen = c.w.money
+    c.books.today[BUILDING] += moved
+    c.eco.abroad -= moved * 100
+}
+
+// ---- Budgets and fees ----------------------------------------------------------------------
+
+/// How well a service does its work for its budget: half the money buys less than half the work,
+/// and extra money buys ever less.
+pub fn quality(c: millionfold.city.City, service: u64) -> f32 {
+    let p = c.books.budget[service].to_f32() / 100.0
+    if p < 1.0 { 1.0 - (1.0 - p) * 1.15 } else { 1.0 + (p - 1.0) * 0.5 }
+}
+
+pub fn set_budget(mut c: millionfold.city.City, service: u64, percent: u64) fails { Refusal } {
+    if service >= HALL || percent < 50 || percent > 150 { fail Refusal.OutOfRange }
+    if c.books.relief > 0 && percent > RELIEF_CAP { fail Refusal.Relief }
+    c.books.budget[service] = percent.to_u8()
+    // Service coverage is drawn afresh with the new strength.
+    c.cover_rev = 0
+}
+
+const RELIEF_CAP: u64 = 80
+
+pub fn set_fee(mut c: millionfold.city.City, fee: u64, percent: u64) fails { Refusal } {
+    if fee >= 4 || percent > 300 { fail Refusal.OutOfRange }
+    c.books.fees[fee] = percent.to_u16()
+}
+
+/// Sets what a group by schooling (0 none to 3 university) pays above or below the home tax.
+pub fn set_tilt(mut c: millionfold.city.City, learned: u64, extra: f32) fails { Refusal } {
+    if learned >= 4 || !(extra >= -0.3 && extra <= 0.3) { fail Refusal.OutOfRange }
+    c.books.tilt[learned] = extra
+}
+
+/// Cents for one unit of a fee.
+pub fn Ledger.fee(l: Ledger, k: u64) -> f32 { TARIFF[k] * l.fees[k].to_f32() / 100.0 }
+
+pub fn home_rate(c: millionfold.city.City, learned: u64) -> f32 {
+    std.f32.clamp(c.taxes.homes + c.books.tilt[learned], 0.0, 0.6)
+}
+
+/// How much of the ordinary use people make of something at its present price.
+priv fn thrift(c: millionfold.city.City, fee: u64, bend: f32) -> f32 {
+    std.f32.max(1.0 + bend - bend * c.books.fees[fee].to_f32() / 100.0, 0.2)
+}
+
+/// Power a building draws for each person in it: less when it is dear, or saved by policy.
+pub fn power_draw(c: millionfold.city.City, building: u64) -> f32 {
+    thrift(c, FEE_POWER, 0.12) * millionfold.districts.effects_of(c, building).power * c.prog.perks.power
+}
+
+pub fn water_draw(c: millionfold.city.City, building: u64) -> f32 {
+    thrift(c, FEE_WATER, 0.12) * millionfold.districts.effects_of(c, building).water * c.prog.perks.water
+}
+
+/// Share of the people living near transit who take it.
+pub fn ridership(c: millionfold.city.City) -> f32 { std.f32.min(thrift(c, FEE_FARE, 0.3), 1.3) }
+
+/// Share of commuters driving in the busiest hour, where `transit` is the mean transit cover of
+/// their homes. Worn roads carry less, which comes to the same as more cars.
+pub fn peak(c: millionfold.city.City, transit: f32) -> f32 {
+    let riding = std.f32.min(0.6 * transit * ridership(c) + 0.15 * c.dist.free_share, 0.85)
+    let driving = thrift(c, FEE_PARKING, 0.08) * (1.0 - 0.25 * c.dist.car_free)
+    0.25 * (1.0 - riding) * driving / std.f32.clamp(quality(c, ROADS), 0.5, 1.2)
+}
+
+/// The budget a building is paid from.
+pub fn service_of(k: millionfold.world.Kind) -> u64 {
+    match k {
+        .Clinic | .Hospital | .Cemetery => 0
+        .FireHouse => 1
+        .Police => 2
+        .School => 3
+        .College | .University => 4
+        .Park | .Plaza => 5
+        .BusDepot | .MetroStop => 6
+        .Landfill | .Recycler => 7
+        .WindFarm | .GasPlant | .SolarField => POWER
+        .Pump | .Treatment => WATER
+        _ => HALL
+    }
+}
+
+/// Cents a day each resident costs a service that exists at all.
+const PER_HEAD: [i64; 12] = [55, 22, 45, 75, 35, 22, 22, 60, 12, 12, 0, 80]
+
+// ---- Loans ---------------------------------------------------------------------------------
+
+pub fn debt(c: millionfold.city.City) -> i64 {
+    let n: i64 = 0
+    for l in c.books.loans { n += l.left }
+    n
+}
+
+/// Mean daily result of the last ten days without building, loans and grants.
+pub fn result(c: millionfold.city.City) -> i64 {
+    let n = c.books.pages.len()
+    if n == 0 { return 0 }
+    let take = std.num.min(n, 10)
+    let sum: i64 = 0
+    for p in (n - take)..n { sum += running(c.books.pages[p].lines) }
+    sum / take.to_i64()
+}
+
+/// The lines that come back every day.
+priv fn running(lines: [i64; 28]) -> i64 {
+    let n: i64 = 0
+    for k in 0..LINES {
+        if k != GRANTS && k != BORROWED && k != REPAID && k != BUILDING && k != LANDMARKS { n += lines[k] }
+    }
+    n
+}
+
+pub fn credit_limit(c: millionfold.city.City) -> i64 {
+    let trust = 60_000 + c.stats.people.to_i64() * 25 + std.num.max(result(c), 0) * 40 + c.prog.rank.to_i64() * 20_000
+    match c.books.standing { .Sound | .Tight => trust, .Overdrawn => trust / 2, .Relief | .Bankrupt => 0 }
+}
+
+/// Hundred-thousandths a day a new loan of `amount` would cost.
+pub fn offer(c: millionfold.city.City, amount: i64) -> i64 {
+    let limit = std.num.max(credit_limit(c), 1)
+    40 + 120 * std.num.min(debt(c) + amount, limit) / limit + 60 * c.books.rescues.to_i64()
+}
+
+pub fn borrow(mut c: millionfold.city.City, amount: i64, days: u64) fails { Refusal } {
+    if amount <= 0 || days < 10 || days > 360 { fail Refusal.OutOfRange }
+    if c.books.loans.len() >= 5 { fail Refusal.TooManyLoans }
+    if debt(c) + amount > credit_limit(c) { fail Refusal.TooMuch }
+    let rate = offer(c, amount)
+    c.books.loans.push(Loan { borrowed: amount, left: amount, rate, daily: (amount + days.to_i64() - 1) / days.to_i64() })
+    post(mut c, BORROWED, amount)
+}
+
+/// Pays a loan off early, in part or in full.
+pub fn repay(mut c: millionfold.city.City, loan: u64, amount: i64) fails { Refusal } {
+    if loan >= c.books.loans.len() { fail Refusal.NoSuchLoan }
+    if amount <= 0 { fail Refusal.OutOfRange }
+    let pay = std.num.min(amount, c.books.loans[loan].left)
+    if c.w.money < pay { fail Refusal.NoMoney }
+    c.books.loans[loan].left -= pay
+    post(mut c, REPAID, -pay)
+    c.books.loans.retain { l => l.left > 0 }
+}
+
+priv fn serve_loans(mut c: millionfold.city.City) {
+    let interest: i64 = 0
+    let back: i64 = 0
+    for l in mut c.books.loans {
+        interest += (l.left * l.rate + 99_999) / 100_000
+        let pay = std.num.min(l.daily, l.left)
+        l.left -= pay
+        back += pay
+    }
+    c.books.loans.retain { l => l.left > 0 }
+    post(mut c, INTEREST, -interest)
+    post(mut c, REPAID, -back)
+}
+
+// ---- The end of the day --------------------------------------------------------------------
+
+/// What each group's working hour is worth beside that of someone without school.
+const WORTH: [f32; 4] = [1.0, 1.3, 1.7, 2.3]
+
+/// Takes cents from households for a line of the ledger.
+priv fn collect(mut c: millionfold.city.City, line: u64, cents: f32) {
+    let n = std.f32.max(cents, 0.0).to_i64()
+    c.eco.purse -= n
+    c.books.carry[line] += n
+}
+
+priv fn take_taxes(mut c: millionfold.city.City) {
+    let all = c.dist.city
+    let weight: f32 = 0.0
+    for g in 0u64..4 { weight += all.employed_by[g].to_f32() * WORTH[g] }
+    if weight > 0.0 {
+        let bill = c.eco.sum.wages.to_f32()
+        for g in 0u64..4 {
+            let part = bill * all.employed_by[g].to_f32() * WORTH[g] / weight
+            collect(mut c, HOME_TAX, part * home_rate(c, g) * c.prog.perks.collection)
+        }
+    }
+    c.books.carry[SHOP_TAX] += c.eco.sum.tax[0]
+    c.books.carry[WORKS_TAX] += c.eco.sum.tax[1]
+    c.books.carry[OFFICE_TAX] += c.eco.sum.tax[2]
+    // Firms have paid power and water together; split it as the tariffs do.
+    let power = c.books.fee(FEE_POWER)
+    let water = c.books.fee(FEE_WATER)
+    if power + water > 0.0 {
+        let p = (c.eco.sum.fees.to_f64() * (power / (power + water)).to_f64()).to_i64()
+        c.books.carry[POWER_FEE] += p
+        c.books.carry[WATER_FEE] += c.eco.sum.fees - p
+    }
+    let lit: f32 = 0.0
+    let wet: f32 = 0.0
+    let riders: f32 = 0.0
+    let drivers: f32 = 0.0
+    let ride = ridership(c)
+    for d in 0..millionfold.districts.MOST {
+        let s = c.dist.stats[d]
+        let fx = c.dist.fx[d]
+        let people = s.people.to_f32()
+        lit += people * fx.power
+        wet += people * fx.water
+        let on = std.f32.min(0.6 * s.transit * ride, 0.85)
+        if !fx.free_fares { riders += s.employed.to_f32() * on }
+        if !fx.car_free { drivers += s.employed.to_f32() * (1.0 - on) }
+    }
+    collect(mut c, POWER_FEE, lit * thrift(c, FEE_POWER, 0.12) * power)
+    collect(mut c, WATER_FEE, wet * thrift(c, FEE_WATER, 0.12) * water)
+    collect(mut c, FARES, riders * 2.0 * c.books.fee(FEE_FARE))
+    // One driver in three leaves the car where a meter stands.
+    collect(mut c, PARKING, drivers * thrift(c, FEE_PARKING, 0.08) * c.books.fee(FEE_PARKING) / 3.0)
+}
+
+priv fn pay_services(mut c: millionfold.city.City) {
+    if c.books.base_rev != c.w.build_rev {
+        c.books.base_rev = c.w.build_rev
+        for k in 0..BUDGETS { c.books.base[k] = 0 }
+        for b in c.w.buildings {
+            if b.alive && b.zone == .None { c.books.base[service_of(b.kind)] += millionfold.city.running_cost(b.kind) }
+        }
+    }
+    if c.books.road_rev != c.w.road_rev {
+        c.books.road_rev = c.w.road_rev
+        c.books.road_cost = 0
+        for r in c.w.road { c.books.road_cost += r.price() / 20 }
+    }
+    let people = c.stats.people.to_i64()
+    for k in 0..BUDGETS {
+        let base = if k == ROADS { c.books.road_cost } else { c.books.base[k] }
+        let heads = if base > 0 || k == HALL { people * PER_HEAD[k] } else { 0 }
+        let cents = (base * 100 + heads) * c.books.budget[k].to_i64() / 100
+        c.books.carry[SERVICES + k] -= cents
+        // Three fifths are wages of people who live here.
+        c.eco.purse += cents * 3 / 5
+        c.eco.abroad += cents - cents * 3 / 5
+    }
+}
+
+/// New people bring savings, and those who go take theirs along.
+priv fn move_savings(mut c: millionfold.city.City) {
+    let s = c.stats
+    let came = s.arrivals.to_i64() * 20_000
+    let people = std.num.max(s.people, 1).to_i64()
+    let went = std.num.max(c.eco.purse, 0) / people * std.num.min(s.departures.to_i64(), people)
+    c.eco.purse += came - went
+    c.eco.abroad -= came - went
+}
+
+priv fn weigh_cheer(mut c: millionfold.city.City) {
+    let dear = (c.books.fees[FEE_POWER].to_f32() + c.books.fees[FEE_WATER].to_f32() - 200.0) * 0.012
+        + (c.books.fees[FEE_FARE].to_f32() - 100.0) * 0.010 + (c.books.fees[FEE_PARKING].to_f32() - 100.0) * 0.008
+    for g in 0u64..4 {
+        // Poorer people feel a dear bill more.
+        let pinch = 1.3 - 0.2 * g.to_f32()
+        c.books.cheer[g] = c.prog.perks.cheer - (home_rate(c, g) - 0.10) * 120.0 - dear * pinch
+            - (1.0 - c.eco.larder) * 14.0 * pinch
+    }
+}
+
+/// Warns, and when the city has been overdrawn for long, calls the province in.
+priv fn judge(mut c: millionfold.city.City) {
+    if c.w.unlimited {
+        c.books.standing = .Sound
+        return
+    }
+    if c.w.money < 0 { c.books.red_days += 1 } else { c.books.red_days = 0 }
+    if c.books.relief > 0 { c.books.relief -= 1 }
+    if c.books.red_days >= 15 && c.books.standing != .Bankrupt {
+        if c.books.rescues >= 2 {
+            c.books.standing = .Bankrupt
+            return
+        }
+        // The province covers the hole with a loan, at a price, and cuts the budgets.
+        let amount = 20_000 + c.stats.people.to_i64() / 5 - c.w.money
+        c.books.rescues += 1
+        c.books.relief = 40
+        c.books.red_days = 0
+        c.books.loans.push(Loan { borrowed: amount, left: amount, rate: 150, daily: (amount + 149) / 150, relief: true })
+        post(mut c, BORROWED, amount)
+        for k in 0..HALL {
+            if c.books.budget[k].to_u64() > RELIEF_CAP { c.books.budget[k] = RELIEF_CAP.to_u8() }
+        }
+        c.cover_rev = 0
+        c.news.note(c.w.day, .Rescue, 0, 0, amount)
+    }
+    c.books.standing = if c.books.standing == .Bankrupt && c.w.money < 0 { Standing.Bankrupt }
+        else if c.books.relief > 0 { Standing.Relief }
+        else if c.w.money < 0 { Standing.Overdrawn }
+        else if c.w.money + result(c) * 12 < 0 { Standing.Tight }
+        else { Standing.Sound }
+}
+
+/// Closes the day: taxes in, wages and bills out, loans served, and a new page begun.
+pub fn close_day(mut c: millionfold.city.City) {
+    notice_building(mut c)
+    move_savings(mut c)
+    take_taxes(mut c)
+    pay_services(mut c)
+    millionfold.districts.pay_policies(mut c)
+    for k in 0..LINES {
+        let whole = c.books.carry[k] / 100
+        c.books.carry[k] -= whole * 100
+        book(mut c, k, whole)
+    }
+    serve_loans(mut c)
+    millionfold.progress.advance(mut c)
+    judge(mut c)
+    weigh_cheer(mut c)
+    let income: i64 = 0
+    let upkeep: i64 = 0
+    for k in 0..LINES {
+        let n = c.books.today[k]
+        if k == GRANTS || k == BORROWED || k == REPAID || k == BUILDING || k == LANDMARKS { continue }
+        if n > 0 { income += n } else { upkeep -= n }
+    }
+    c.stats.income = income
+    c.stats.upkeep = upkeep
+    if c.books.pages.len() >= HISTORY { let _ = c.books.pages.try_remove(0) }
+    c.books.pages.push(Page { day: c.w.day, opening: c.books.opening, closing: c.w.money, lines: c.books.today })
+    c.books.opening = c.w.money
+    c.books.today = [0i64; 28]
+}
