@@ -1,0 +1,436 @@
+/// Draws the city.
+namespace millionfold.scene
+
+pub struct Camera { x: f32 = 250.0, z: f32 = 250.0, turn: f32 = 0.7, tilt: f32 = 0.75, dist: f32 = 90.0 }
+
+@derive(Copy)
+pub struct Car { edge: u32, at: f32, seed: u32 }
+
+/// Which map is painted over the ground; `value` runs 0..1, and `good` says that high is good.
+@derive(Copy, Eq, Show)
+pub enum Overlay { None, Traffic, Smoke, Noise, Value, Health, Fire, Police, School, Leisure, Transit }
+
+pub struct Scene {
+    land: u32, water: u32, solid: u32, solid_depth: u32, screen: u32
+    empty: u32
+    houses: millionfold.gl.Batch
+    woods: millionfold.gl.Batch
+    traffic: millionfold.gl.Batch
+    ui: millionfold.gl.Batch
+    heights: u32, tiles: u32, shadow: u32, frame: u32, font: u32
+    advance: Vec<f32>
+    build_rev: u64 = 0
+    tiles_key: u64 = 0
+    cars: Vec<Car>
+    time: f32 = 0.0
+}
+
+priv fn full(light: bool, body: str) -> str {
+    let s: str = "#version 430 core\n"
+    if light { s.push(millionfold.shaders.LIGHT) }
+    s.push(body)
+    s
+}
+
+pub fn Scene.new(font: Vec<u8>) -> Scene needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    let land = millionfold.gl.program(millionfold.shaders.LAND_V, full(true, millionfold.shaders.LAND_F))?
+    let water = millionfold.gl.program(millionfold.shaders.WATER_V, full(true, millionfold.shaders.WATER_F))?
+    let solid = millionfold.gl.program(millionfold.shaders.SOLID_V, full(true, millionfold.shaders.SOLID_F))?
+    let depth = millionfold.gl.program(millionfold.shaders.SOLID_V, millionfold.shaders.DEPTH_F)?
+    let screen = millionfold.gl.program(millionfold.shaders.SCREEN_V, millionfold.shaders.SCREEN_F)?
+    let empty: u32 = 0
+    millionfold.gl.G.gen_vaos(1, mut empty)
+    millionfold.gl.G.align(0x0CF5, 1)
+    let glyphs = millionfold.gl.texture(0x8229, 640, 240, 0x2601)
+    millionfold.gl.G.tex_u8(0x0DE1, 0, 0, 0, 640, 240, 0x1903, 0x1401, font.view_of()[384..])
+    let advance: Vec<f32> = []
+    for i in 0u64..96 {
+        let bits: u32 = 0
+        for k in 0u64..4 { bits |= font[i * 4 + k].to_u32() << (k.to_u32() * 8) }
+        advance.push(std.f32.from_bits(bits))
+    }
+    let heights = millionfold.gl.texture(0x822E, 512, 512, 0x2601)
+    let tiles = millionfold.gl.texture(0x8058, 512, 512, 0x2600)
+    let shadow = millionfold.gl.texture(0x8CAC, 4096, 4096, 0x2600)
+    let frame: u32 = 0
+    millionfold.gl.G.gen_frames(1, mut frame)
+    millionfold.gl.G.bind_frame(0x8D40, frame)
+    millionfold.gl.G.frame_texture(0x8D40, 0x8D00, shadow, 0)
+    millionfold.gl.G.draw_buffer(0)
+    millionfold.gl.G.bind_frame(0x8D40, 0)
+    Scene {
+        land, water, solid, solid_depth: depth, screen, empty
+        houses: millionfold.gl.Batch.new(3, true), woods: millionfold.gl.Batch.new(3, true)
+        traffic: millionfold.gl.Batch.new(3, true), ui: millionfold.gl.Batch.new(2, false)
+        heights, tiles, shadow, frame, font: glyphs, advance: move advance, cars: []
+    }
+}
+
+priv fn multiply(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let m: [f32; 16] = [0.0; 16]
+    for c in 0u64..4 {
+        for r in 0u64..4 {
+            let s: f32 = 0.0
+            for k in 0u64..4 { s += a[k * 4 + r] * b[c * 4 + k] }
+            m[c * 4 + r] = s
+        }
+    }
+    m
+}
+
+priv fn look(e: [f32; 3], f: [f32; 3]) -> [f32; 16] {
+    // `f` is the unit view direction and the world's up is +y.
+    let l = std.f32.max(std.f32.sqrt(f[0] * f[0] + f[2] * f[2]), 0.0001)
+    let sx = - f[2] / l
+    let sz = f[0] / l
+    let ux = - sz * f[1]
+    let uy = sz * f[0] - sx * f[2]
+    let uz = sx * f[1]
+    let m: [f32; 16] = [
+        sx, ux, - f[0], 0.0, 0.0, uy, - f[1], 0.0, sz, uz, - f[2], 0.0,
+        - (sx * e[0] + sz * e[2]), - (ux * e[0] + uy * e[1] + uz * e[2]), f[0] * e[0] + f[1] * e[1] + f[2] * e[2], 1.0
+    ]
+    m
+}
+
+pub fn Camera.forward(c: Camera) -> [f32; 3] {
+    let f: [f32; 3] = [
+        std.f32.sin(c.turn) * std.f32.cos(c.tilt), - std.f32.sin(c.tilt), - std.f32.cos(c.turn) * std.f32.cos(c.tilt)
+    ]
+    f
+}
+
+pub fn Camera.eye(c: Camera) -> [f32; 3] {
+    let f = c.forward()
+    let e: [f32; 3] = [c.x - f[0] * c.dist, 0.3 - f[1] * c.dist, c.z - f[2] * c.dist]
+    e
+}
+
+const HALF_FOV: f32 = 0.4142
+
+priv fn Camera.matrix(c: Camera, aspect: f32) -> [f32; 16] {
+    let near: f32 = 0.4
+    let far: f32 = 1400.0
+    let k: f32 = 1.0 / HALF_FOV
+    let p: [f32; 16] = [
+        k / aspect, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0,
+        0.0, 0.0, (far + near) / (near - far), -1.0, 0.0, 0.0, 2.0 * far * near / (near - far), 0.0
+    ]
+    multiply(p, look(c.eye(), c.forward()))
+}
+
+/// The tile under a pixel, found by walking along the ray to the ground.
+pub fn Camera.pick(c: Camera, w: millionfold.world.World, px: f32, py: f32, width: f32, height: f32) -> Option<(u64, u64)> {
+    let f = c.forward()
+    let l = std.f32.max(std.f32.sqrt(f[0] * f[0] + f[2] * f[2]), 0.0001)
+    let s: [f32; 3] = [- f[2] / l, 0.0, f[0] / l]
+    let u: [f32; 3] = [- s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1]]
+    let a = (px / width * 2.0 - 1.0) * HALF_FOV * width / height
+    let b = (1.0 - py / height * 2.0) * HALF_FOV
+    let e = c.eye()
+    let t: f32 = 0.0
+    while t < 1200.0 {
+        let x = e[0] + (f[0] + s[0] * a + u[0] * b) * t
+        let y = e[1] + (f[1] + s[1] * a + u[1] * b) * t
+        let z = e[2] + (f[2] + s[2] * a + u[2] * b) * t
+        if x >= 0.0 && z >= 0.0 && x < 512.0 && z < 512.0 {
+            let ground = std.f32.max(w.height[millionfold.world.at(x.to_u64(), z.to_u64())] / 16.0, 0.0)
+            if y <= ground { return .Some((x.to_u64(), z.to_u64())) }
+            t += std.f32.max((y - ground) * 0.3, 0.05)
+        } else {
+            t += 1.0
+        }
+    }
+    .None
+}
+
+priv fn put(mut v: Vec<f32>, x: f32, y: f32, z: f32, seed: f32, w: f32, h: f32, d: f32, style: f32, turn: f32, taper: f32, glow: f32) {
+    let item: [f32; 12] = [x, y, z, seed, w, h, d, style, turn, taper, glow, 0.0]
+    for f in item { v.push(f) }
+}
+
+/// Turns a building into boxes: a massing for each kind, varied by its seed.
+priv fn model(mut v: Vec<f32>, b: millionfold.world.Building, ground: f32) {
+    let s = b.size.to_f32()
+    let x = b.x.to_f32() + s / 2.0
+    let z = b.y.to_f32() + s / 2.0
+    let r = (b.seed & 255).to_f32() / 255.0
+    let q = ((b.seed >> 8) & 255).to_f32() / 255.0
+    let lv = b.level.to_f32()
+    let on: f32 = if (b.flags & 1) != 0 && b.used > 0 { 1.0 } else { 0.0 }
+    let y = ground
+    match b.kind {
+        .Homes => match b.zone {
+            .HomesLow => {
+                let h = 0.24 + 0.05 * lv
+                put(mut v, x, y, z, r, 0.56 + 0.12 * q, h, 0.5, 1.0, 0.0, 0.0, on)
+                put(mut v, x, y + h, z, q, 0.66 + 0.12 * q, 0.2, 0.6, 10.0, 0.0, 0.75, 0.0)
+                put(mut v, x + 0.36, y, z + 0.36, q, 0.2, 0.3, 0.2, 11.0, 0.0, 0.7, 0.0)
+            }
+            .HomesMid => {
+                let h = 0.7 + 0.2 * lv + 0.3 * r
+                put(mut v, x, y, z - s * 0.2, r, s * 0.86, h, s * 0.36, 2.0, 0.0, 0.0, on)
+                put(mut v, x - s * 0.25, y, z + s * 0.18, r, s * 0.36, h, s * 0.42, 2.0, 0.0, 0.0, on)
+                put(mut v, x - s * 0.25, y + h, z, q, s * 0.2, 0.08, s * 0.2, 20.0, 0.0, 0.0, 0.0)
+            }
+            _ => {
+                let h = (1.2 + 0.75 * lv + 2.6 * r * r) * (0.5 + s * 0.2)
+                put(mut v, x, y, z, q, s * 0.9, 0.35, s * 0.9, 4.0, 0.0, 0.0, on)
+                put(mut v, x, y + 0.35, z, r, s * 0.56, h, s * 0.46, 3.0, 0.0, 0.0, on)
+                if q > 0.45 { put(mut v, x, y + 0.35 + h, z, r, s * 0.36, h * 0.22, s * 0.3, 3.0, 0.0, 0.0, on) }
+                put(mut v, x + s * 0.1, y + 0.35 + h, z, q, s * 0.12, 0.14, s * 0.12, 20.0, 0.0, 0.0, 0.0)
+            }
+        }
+        .Shops => {
+            let h = if b.zone == .ShopsHigh { 0.6 + 0.35 * lv + r } else { 0.3 + 0.06 * lv }
+            put(mut v, x, y, z, r, s * 0.84, h, s * 0.76, 4.0, 0.0, 0.0, on)
+            put(mut v, x, y + 0.24, z + s * 0.41, q, s * 0.8, 0.04, s * 0.08, 15.0, 0.0, 0.0, 0.0)
+        }
+        .Works => {
+            put(mut v, x - s * 0.12, y, z, r, s * 0.62, 0.42 + 0.06 * lv, s * 0.8, 5.0, 0.0, 0.0, on)
+            put(mut v, x + s * 0.32, y, z - s * 0.2, q, s * 0.2, 0.62, s * 0.2, 5.0, 0.0, 0.1, on)
+            put(mut v, x + s * 0.32, y, z + s * 0.24, q, s * 0.07, 1.2 + r * 0.6, s * 0.07, 20.0, 0.0, 0.3, 0.0)
+        }
+        .Offices => {
+            let h = (1.6 + 1.1 * lv + 4.0 * r * r) * (0.4 + s * 0.22)
+            put(mut v, x, y, z, r, s * 0.74, h * 0.62, s * 0.74, 6.0, 0.0, 0.0, on)
+            put(mut v, x, y + h * 0.62, z, r, s * 0.54, h * 0.38, s * 0.54, 6.0, 0.0, 0.06, on)
+            put(mut v, x, y + h, z, q, s * 0.04, 0.5 * q, s * 0.04, 13.0, 0.0, 0.0, 0.0)
+        }
+        .WindFarm => {
+            put(mut v, x, y, z, r, 0.09, 2.6, 0.09, 13.0, 0.0, 0.5, 0.0)
+            put(mut v, x, y + 1.7, z + 0.08, r, 0.06, 1.8, 0.02, 13.0, 0.0, 0.0, 0.0)
+            put(mut v, x, y + 2.57, z + 0.08, r, 1.8, 0.06, 0.02, 13.0, 0.0, 0.0, 0.0)
+        }
+        .GasPlant => {
+            put(mut v, x - 0.5, y, z, r, 1.6, 0.9, 2.2, 5.0, 0.0, 0.0, 1.0)
+            put(mut v, x + 0.8, y, z - 0.6, r, 0.4, 2.8, 0.4, 13.0, 0.0, 0.35, 0.0)
+            put(mut v, x + 0.8, y, z + 0.6, r, 0.4, 2.8, 0.4, 13.0, 0.0, 0.35, 0.0)
+        }
+        .SolarField => {
+            for i in 0u64..7 {
+                put(mut v, x, y + 0.08, z - 1.6 + i.to_f32() * 0.53, r, 3.6, 0.05, 0.32, 14.0, 0.0, 0.0, 0.0)
+            }
+        }
+        .Park | .Plaza | .Cemetery => {
+            put(mut v, x, y, z, r, s * 0.94, 0.03, s * 0.94, if b.kind == .Plaza { 13.0 } else { 17.0 }, 0.0, 0.0, 0.0)
+            for i in 0u64..(4 * b.size.to_u64()) {
+                let h = millionfold.world.mix(b.seed + i.to_u32())
+                let tx = x + ((h & 255).to_f32() / 255.0 - 0.5) * s * 0.8
+                let tz = z + (((h >> 8) & 255).to_f32() / 255.0 - 0.5) * s * 0.8
+                put(mut v, tx, y, tz, (h >> 16 & 255).to_f32() / 255.0, 0.24, 0.42, 0.24, 11.0, 0.0, 0.8, 0.0)
+            }
+        }
+        .Landfill => {
+            put(mut v, x - 0.4, y, z, r, 2.6, 0.5, 2.8, 20.0, 0.2, 0.5, 0.0)
+            put(mut v, x + 1.4, y, z + 1.2, r, 0.6, 0.4, 0.8, 5.0, 0.0, 0.0, 1.0)
+        }
+        .Pump | .Treatment => {
+            put(mut v, x, y, z, r, s * 0.7, 0.3, s * 0.7, 13.0, 0.0, 0.1, 1.0)
+            put(mut v, x, y + 0.3, z, r, s * 0.6, 0.05, s * 0.6, 18.0, 0.0, 0.0, 0.0)
+        }
+        _ => {
+            // Civic buildings share a pale body and carry a coloured band and wing.
+            let band: f32 = match b.kind {
+                .Clinic | .Hospital | .FireHouse => 15.0
+                .Police | .BusDepot | .MetroStop => 16.0
+                .School | .College | .University => 10.0
+                .Recycler => 17.0
+                _ => 18.0
+            }
+            let h = match b.kind { .Hospital | .University => 1.5, .TownHall => 1.1, .MetroStop => 0.25, _ => 0.6 }
+            put(mut v, x, y, z - s * 0.12, 0.05, s * 0.84, h, s * 0.5, 3.0, 0.0, 0.0, 1.0)
+            put(mut v, x - s * 0.2, y, z + s * 0.22, 0.05, s * 0.36, h * 0.6, s * 0.3, 3.0, 0.0, 0.0, 1.0)
+            put(mut v, x, y + h, z - s * 0.12, 0.05, s * 0.88, 0.07, s * 0.54, band, 0.0, 0.0, 0.0)
+            if b.kind == .TownHall { put(mut v, x, y + h, z - s * 0.12, 0.05, 0.4, 1.2, 0.4, 3.0, 0.0, 0.25, 1.0) }
+        }
+    }
+    if (b.flags & 8) != 0 { put(mut v, x, y + 0.4, z, r, s * 0.5, 0.9, s * 0.5, 19.0, 0.7, 0.9, 0.0) }
+}
+
+priv fn Scene.refresh(mut s: Scene, c: millionfold.city.City, overlay: Overlay, zones: bool) needs { millionfold.gl.G } {
+    let t = millionfold.world.TILES
+    if s.build_rev != c.w.build_rev + c.w.road_rev + c.w.day / 4 {
+        s.build_rev = c.w.build_rev + c.w.road_rev + c.w.day / 4
+        let v: Vec<f32> = []
+        for b in c.w.buildings {
+            if b.alive { model(mut v, b, std.f32.max(c.w.height[millionfold.world.at(b.x.to_u64(), b.y.to_u64())] / 16.0, 0.0)) }
+        }
+        s.houses.fill(v, 12)
+        v.clear()
+        for i in 0..t {
+            let n = c.w.trees[i].to_u32()
+            if n < 40 { continue }
+            let h = millionfold.world.mix(i.to_u32())
+            if (h & 255) > n { continue }
+            let x = (i % 512).to_f32() + ((h >> 8) & 255).to_f32() / 255.0
+            let z = (i / 512).to_f32() + ((h >> 16) & 255).to_f32() / 255.0
+            let size = 0.5 + (h >> 24).to_f32() / 400.0
+            put(mut v, x, c.w.height[i] / 16.0 - 0.05, z, (h >> 24).to_f32() / 255.0, size * 0.7, size, size * 0.7, 11.0, size * 5.0, 0.85, 0.0)
+        }
+        s.woods.fill(v, 12)
+        millionfold.gl.G.active(0x84C0)
+        millionfold.gl.G.bind_texture(0x0DE1, s.heights)
+        millionfold.gl.G.tex_f32(0x0DE1, 0, 0, 0, 512, 512, 0x1903, 0x1406, c.w.height)
+    }
+    let px = Vec.filled<u8>(t * 4, 0)
+    let layer: u64 = match overlay {
+        .Health => 0, .Fire => 1, .Police => 2, .School => 3, .Leisure => 5, .Transit => 6, _ => 0
+    }
+    for i in 0..t {
+        px[i * 4] = match c.w.road[i] { .None => 0, .Lane => 1, .Street => 2, .Avenue => 3, .Highway => 4 }
+        px[i * 4 + 1] = if c.w.plot[i] != 0 { 9 } else {
+            match c.w.zone[i] {
+                .None => 0, .HomesLow => 1, .HomesMid => 2, .HomesHigh => 3, .ShopsLow => 4, .ShopsHigh => 5
+                .Industry => 6, .Offices => 7
+            }
+        }
+        px[i * 4 + 2] = c.w.trees[i]
+        let v: f32 = match overlay {
+            .None => 0.0
+            .Traffic => {
+                let e = if i < c.net.edge_of.len() { c.net.edge_of[i] } else { millionfold.traffic.NONE }
+                if e == millionfold.traffic.NONE { 0.0 } else { c.net.edges[e].flow / c.net.edges[e].capacity / 1.5 }
+            }
+            .Smoke => c.f.smoke[i]
+            .Noise => c.f.noise[i]
+            .Value => c.f.value[i]
+            _ => c.f.cover[layer * t + i]
+        }
+        px[i * 4 + 3] = (v * 255.0).to_u8()
+    }
+    millionfold.gl.G.active(0x84C1)
+    millionfold.gl.G.bind_texture(0x0DE1, s.tiles)
+    millionfold.gl.G.tex_u8(0x0DE1, 0, 0, 0, 512, 512, 0x1908, 0x1401, px)
+}
+
+/// Keeps cars on the busiest streets and moves them on; at a junction each follows the main flow.
+priv fn Scene.drive(mut s: Scene, c: millionfold.city.City, dt: f32, day: f32) needs { millionfold.gl.G } {
+    let edges = c.net.edges.len()
+    let v: Vec<f32> = []
+    if edges > 0 {
+        let rush = 0.25 + 0.75 * day
+        let want = (std.num.min(c.stats.employed / 6, 14000).to_f32() * rush).to_u64()
+        let rng = std.rand.seeded(std.f32.to_bits(s.time).to_u64() + 1)
+        let tries: u64 = 0
+        while s.cars.len() < want && tries < 4000 {
+            tries += 1
+            let e = rng.below(edges)
+            if rng.unit_f32() * 1500.0 < c.net.edges[e].flow {
+                s.cars.push(Car { edge: e.to_u32(), at: rng.unit_f32(), seed: rng.next().to_u32() })
+            }
+        }
+        if s.cars.len() > want { s.cars.truncate(want) }
+        for car in mut s.cars {
+            if car.edge.to_u64() >= edges { car.edge = 0 }
+            let e = c.net.edges[car.edge]
+            car.at += dt * 1.6 * e.tiles / std.f32.max(e.cost, 0.1) / e.tiles
+            if car.at >= 1.0 {
+                car.at = 0.0
+                let total: f32 = 0.0
+                for k in c.net.first[e.to]..c.net.first[e.to.to_u64() + 1] {
+                    if c.net.edges[k].to != e.from { total += c.net.edges[k].flow + 1.0 }
+                }
+                let pick = rng.unit_f32() * total
+                let next = c.net.twin[car.edge]
+                for k in c.net.first[e.to]..c.net.first[e.to.to_u64() + 1] {
+                    if c.net.edges[k].to == e.from { continue }
+                    pick -= c.net.edges[k].flow + 1.0
+                    if pick <= 0.0 {
+                        next = k
+                        break
+                    }
+                }
+                car.edge = if next == millionfold.traffic.NONE { 0 } else { next }
+            }
+            let g = c.net.edges[car.edge]
+            let a = c.net.nodes[g.from].to_u64()
+            let b = c.net.nodes[g.to].to_u64()
+            let ax = (a % 512).to_f32()
+            let az = (a / 512).to_f32()
+            let dx = (b % 512).to_f32() - ax
+            let dz = (b / 512).to_f32() - az
+            let l = std.f32.max(std.f32.abs(dx) + std.f32.abs(dz), 1.0)
+            let lane: f32 = if g.capacity > 2000.0 && (car.seed & 1) == 1 { 0.32 } else { 0.13 }
+            // Right-hand traffic: the lane lies to the right of the direction of travel.
+            let x = ax + 0.5 + dx * car.at - dz / l * lane
+            let z = az + 0.5 + dz * car.at + dx / l * lane
+            let i = millionfold.world.at(std.num.min(x.to_u64(), 511), std.num.min(z.to_u64(), 511))
+            let y = std.f32.max(c.w.height[i] / 16.0, 0.0) + 0.02
+            let long: f32 = if (car.seed & 31) < 2 { 0.6 } else { 0.28 }
+            put(mut v, x, y, z, (car.seed >> 8 & 255).to_f32() / 255.0, 0.12, if long > 0.5 { 0.19 } else { 0.1 }, long, 12.0, std.f32.atan2(dx, dz), 0.12, 0.0)
+        }
+    }
+    s.traffic.fill(v, 12)
+}
+
+pub struct View { camera: Camera, hour: f32, overlay: Overlay, zones: bool, cursor: Option<(u64, u64)>, width: i32, height: i32, fresh: bool }
+
+priv fn light(p: u32, view: [f32; 16], shade: [f32; 16], sun: [f32; 4], eye: [f32; 3]) needs { millionfold.gl.G } {
+    millionfold.gl.G.use_program(p)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(p, c"view"), 1, 0, view)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(p, c"shade"), 1, 0, shade)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(p, c"sun"), sun[0], sun[1], sun[2], sun[3])
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(p, c"eye"), eye[0], eye[1], eye[2], 0.0)
+}
+
+priv fn Scene.solids(s: Scene) needs { millionfold.gl.G } {
+    for b in [s.houses, s.woods, s.traffic] {
+        millionfold.gl.G.bind_vao(b.vao)
+        millionfold.gl.G.draw_many(4, 0, 36, b.count)
+    }
+}
+
+pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) needs { millionfold.gl.G } {
+    s.time += dt
+    if v.fresh { s.refresh(c, v.overlay, v.zones) }
+    let arc = (v.hour - 6.0) / 12.0 * 3.14159
+    let day = std.f32.smoothstep(-0.08, 0.25, std.f32.sin(arc))
+    s.drive(c, dt, day)
+    let up = std.f32.max(std.f32.sin(arc), 0.12)
+    let sx = std.f32.cos(arc) * 0.8
+    let sl = std.f32.sqrt(sx * sx + up * up + 0.16)
+    let sun: [f32; 4] = [sx / sl, up / sl, 0.4 / sl, day]
+    // The sun sees a square around the point the camera looks at.
+    let r = std.f32.clamp(v.camera.dist * 1.3, 25.0, 330.0)
+    let away: [f32; 3] = [v.camera.x + sun[0] * 300.0, sun[1] * 300.0, v.camera.z + sun[2] * 300.0]
+    let down: [f32; 3] = [- sun[0], - sun[1], - sun[2]]
+    let flat: [f32; 16] = [1.0 / r, 0.0, 0.0, 0.0, 0.0, 1.0 / r, 0.0, 0.0, 0.0, 0.0, -2.0 / 700.0, 0.0, 0.0, 0.0, -1.0, 1.0]
+    let shade = multiply(flat, look(away, down))
+    millionfold.gl.G.enable(0x0B71)
+    millionfold.gl.G.bind_frame(0x8D40, s.frame)
+    millionfold.gl.G.viewport(0, 0, 4096, 4096)
+    millionfold.gl.G.clear(0x100)
+    millionfold.gl.G.use_program(s.solid_depth)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(s.solid_depth, c"view"), 1, 0, shade)
+    s.solids()
+    millionfold.gl.G.bind_frame(0x8D40, 0)
+    millionfold.gl.G.viewport(0, 0, v.width, v.height)
+    millionfold.gl.G.clear_color(std.f32.lerp(0.03, 0.66, day), std.f32.lerp(0.045, 0.78, day), std.f32.lerp(0.09, 0.86, day), 1.0)
+    millionfold.gl.G.clear(0x4100)
+    millionfold.gl.G.active(0x84C0)
+    millionfold.gl.G.bind_texture(0x0DE1, s.heights)
+    millionfold.gl.G.active(0x84C1)
+    millionfold.gl.G.bind_texture(0x0DE1, s.tiles)
+    millionfold.gl.G.active(0x84C2)
+    millionfold.gl.G.bind_texture(0x0DE1, s.shadow)
+    let view = v.camera.matrix(v.width.to_f32() / v.height.to_f32())
+    let eye = v.camera.eye()
+    light(s.land, view, shade, sun, eye)
+    let cx: f32 = match v.cursor { .Some(p) => p.0.to_f32(), .None => -1.0 }
+    let cy: f32 = match v.cursor { .Some(p) => p.1.to_f32(), .None => -1.0 }
+    let paint: f32 = match v.overlay {
+        .None => 0.0, .Traffic | .Smoke | .Noise => 1.0, _ => 2.0
+    }
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(s.land, c"mode"), if v.zones { 1.0 } else { 0.0 }, paint, cx, cy)
+    millionfold.gl.G.bind_vao(s.empty)
+    millionfold.gl.G.draw_many(4, 0, 6, 262144)
+    light(s.solid, view, shade, sun, eye)
+    s.solids()
+    millionfold.gl.G.enable(0x0BE2)
+    millionfold.gl.G.blend(0x0302, 0x0303)
+    light(s.water, view, shade, sun, eye)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(s.water, c"mode"), s.time, 0.0, 0.0, 0.0)
+    millionfold.gl.G.bind_vao(s.empty)
+    millionfold.gl.G.draw(4, 0, 6)
+}
