@@ -1,0 +1,192 @@
+/// What moves: cars that follow the flow of traffic, and people on the pavements near the camera.
+namespace millionfold.streets
+
+/// A car on an edge of the road graph. `run` counts tiles since the junction it left; past the end of
+/// the edge it rounds the corner into `next`.
+@derive(Copy)
+pub struct Car { edge: u32, next: u32, run: f32, seed: u32 }
+
+pub struct Streets {
+    cars: Vec<Car>
+    net_rev: u64 = 0
+    /// Instances for the shapes near and far, and people.
+    near: Vec<f32>, heavy: Vec<f32>, far: Vec<f32>, people: Vec<f32>
+    rng: std.rand.Rng
+}
+
+pub fn Streets.new() -> Streets {
+    Streets { cars: [], near: [], heavy: [], far: [], people: [], rng: std.rand.seeded(11) }
+}
+
+priv fn put(mut v: Vec<f32>, x: f32, y: f32, z: f32, seed: f32, w: f32, h: f32, d: f32, style: f32, turn: f32, spare: f32) {
+    let item: [f32; 12] = [x, y, z, seed, w, h, d, style, turn, 0.0, 1.0, spare]
+    for f in item { v.push(f) }
+}
+
+/// The way on from the end of an edge, drawn by how busy each way is.
+priv fn onward(net: millionfold.traffic.Net, edge: u32, mut rng: std.rand.Rng) -> u32 {
+    let e = net.edges[edge]
+    let from = net.first[e.to].to_u64()
+    let to = net.first[e.to.to_u64() + 1].to_u64()
+    let total: f32 = 0.0
+    for k in from..to { if net.edges[k].to != e.from { total += net.edges[k].flow + 1.0 } }
+    let pick = rng.unit_f32() * total
+    for k in from..to {
+        if net.edges[k].to == e.from { continue }
+        pick -= net.edges[k].flow + 1.0
+        if pick <= 0.0 { return k.to_u32() }
+    }
+    let back = net.twin[edge]
+    if back == millionfold.traffic.NONE { edge } else { back }
+}
+
+/// Unit direction of an edge and the tile it starts from.
+priv fn course(net: millionfold.traffic.Net, edge: u32) -> (f32, f32, f32, f32) {
+    let e = net.edges[edge]
+    let a = net.nodes[e.from].to_u64()
+    let b = net.nodes[e.to].to_u64()
+    let dx = (b % 512).to_f32() - (a % 512).to_f32()
+    let dz = (b / 512).to_f32() - (a / 512).to_f32()
+    let l = std.f32.max(std.f32.abs(dx) + std.f32.abs(dz), 1.0)
+    ((a % 512).to_f32() + 0.5, (a / 512).to_f32() + 0.5, dx / l, dz / l)
+}
+
+/// How far right of the middle a car keeps.
+priv fn lane(road: millionfold.world.Road, seed: u32) -> f32 {
+    match road {
+        .Highway => if seed % 3 == 0 { 0.125 } else if seed % 3 == 1 { 0.27 } else { 0.40 }
+        .Avenue => if (seed & 1) == 0 { 0.125 } else { 0.32 }
+        .Street => 0.125
+        _ => 0.09
+    }
+}
+
+/// Moves every car and lays out those the camera can see; `planes` bound the view.
+pub fn Streets.drive(mut s: Streets, c: millionfold.city.City, land: millionfold.land.Land, dt: f32, day: f32, eye: [f32; 3], planes: [[f32; 4]; 5]) {
+    s.near.clear()
+    s.heavy.clear()
+    s.far.clear()
+    let edges = c.net.edges.len()
+    if s.net_rev != c.net_rev {
+        s.net_rev = c.net_rev
+        s.cars.clear()
+    }
+    if edges == 0 {
+        s.cars.clear()
+        return
+    }
+    let want = (std.num.min(c.stats.employed / 6, 14000).to_f32() * (0.25 + 0.75 * day)).to_u64()
+    let tries: u64 = 0
+    while s.cars.len() < want && tries < 6000 {
+        tries += 1
+        let e = s.rng.below(edges).to_u32()
+        if s.rng.unit_f32() * 1500.0 < c.net.edges[e].flow * std.f32.min(c.net.edges[e].tiles / 6.0, 1.0) {
+            let next = onward(c.net, e, mut s.rng)
+            s.cars.push(Car { edge: e, next, run: s.rng.unit_f32() * c.net.edges[e].tiles, seed: s.rng.next().to_u32() })
+        }
+    }
+    if s.cars.len() > want { s.cars.truncate(want) }
+    for k in 0..s.cars.len() {
+        let car = s.cars[k]
+        let e = c.net.edges[car.edge]
+        let corner = car.run > e.tiles - 0.5
+        car.run += std.f32.min(dt * 1.6 * e.tiles / std.f32.max(e.cost, 0.1) * (if corner { 0.6 } else { 1.0 }), 0.9)
+        if car.run >= e.tiles + 0.5 {
+            car.run = 0.5
+            car.edge = car.next
+            car.next = onward(c.net, car.edge, mut s.rng)
+            e = c.net.edges[car.edge]
+        }
+        s.cars[k] = car
+        let (ox, oz, dx, dz) = course(c.net, car.edge)
+        let mx = ox + dx * car.run
+        let mz = oz + dz * car.run
+        // Most cars are out of sight; leave before the costly part.
+        let far = std.f32.abs(mx - eye[0]) + std.f32.abs(mz - eye[2])
+        if far > 420.0 { continue }
+        let seen = true
+        for p in planes { if p[0] * mx + p[2] * mz + p[3] < -1.5 - std.f32.max(p[1], 0.0) * 1.5 { seen = false } }
+        if !seen { continue }
+        let tile = millionfold.world.at(std.f32.clamp(mx, 0.0, 511.0).to_u64(), std.f32.clamp(mz, 0.0, 511.0).to_u64())
+        let side = lane(c.w.road[tile], car.seed)
+        let x = mx - dz * side
+        let z = mz + dx * side
+        let hx = dx
+        let hz = dz
+        let past = car.run - (e.tiles - 0.5)
+        if past > 0.0 {
+            // A smooth curve from this lane into the next one, bent at the point where the two cross.
+            let (nx, nz, ex, ez) = course(c.net, car.next)
+            let t2 = millionfold.world.at(std.f32.clamp(nx + ex, 0.0, 511.0).to_u64(), std.f32.clamp(nz + ez, 0.0, 511.0).to_u64())
+            let side2 = lane(c.w.road[t2], car.seed)
+            let ax = nx - dx * 0.5 - dz * side
+            let az = nz - dz * 0.5 + dx * side
+            let bx = nx + ex * 0.5 - ez * side2
+            let bz = nz + ez * 0.5 + ex * side2
+            let straight = dx * ex + dz * ez
+            let kx = if straight > 0.5 { (ax + bx) / 2.0 } else if straight < -0.5 { nx + dx * 0.3 } else { nx - dz * side - ez * side2 }
+            let kz = if straight > 0.5 { (az + bz) / 2.0 } else if straight < -0.5 { nz + dz * 0.3 } else { nz + dx * side + ex * side2 }
+            let t = std.f32.min(past, 1.0)
+            let u = 1.0 - t
+            x = u * u * ax + 2.0 * u * t * kx + t * t * bx
+            z = u * u * az + 2.0 * u * t * kz + t * t * bz
+            hx = u * (kx - ax) + t * (bx - kx)
+            hz = u * (kz - az) + t * (bz - kz)
+        }
+        let y = land.road_level(c.w, x, z, std.f32.abs(hx) > std.f32.abs(hz)) + 0.004
+        let turn = std.f32.atan2(hx, hz)
+        let hue = (car.seed >> 8 & 255).to_f32() / 255.0
+        let away = far + std.f32.abs(y - eye[1])
+        let heavy = car.seed % 23
+        if heavy < 2 && side < 0.2 { put(mut s.heavy, x, y, z, hue, 0.15, 0.2, if heavy == 0 { 0.62 } else { 0.42 }, if heavy == 0 { 12.7 } else { 12.4 }, turn, 0.0) }
+        else if away < 60.0 { put(mut s.near, x, y, z, hue, 0.112, 0.092, 0.265, 12.0, turn, 0.0) }
+        else { put(mut s.far, x, y + 0.012, z, hue, 0.11, 0.075, 0.26, 12.0, turn, 0.0) }
+    }
+}
+
+/// People walk along the pavements around (`x`, `z`). Nobody is stored: who stands where follows from
+/// the time, and everyone keeps their looks as they pass from one tile to the next.
+pub fn Streets.walk(mut s: Streets, c: millionfold.city.City, land: millionfold.land.Land, time: f32, day: f32, x: f32, z: f32, reach: i64) {
+    s.people.clear()
+    if reach <= 0 || c.stats.people < 20 { return }
+    let mx = x.to_i64()
+    let mz = z.to_i64()
+    for ty in std.num.max(mz - reach, 1)..std.num.min(mz + reach + 1, 511) {
+        for tx in std.num.max(mx - reach, 1)..std.num.min(mx + reach + 1, 511) {
+            let ux = tx.to_u64()
+            let uy = ty.to_u64()
+            let i = millionfold.world.at(ux, uy)
+            let road = c.w.road[i]
+            if road != .Street && road != .Avenue { continue }
+            let m = millionfold.land.arms(c.w.road, ux, uy)
+            for axis in 0u32..2 {
+                let both: u8 = if axis == 0 { 5 } else { 10 }
+                if (m & both) != both { continue }
+                for side in 0u32..2 {
+                    let s0: f32 = if side == 0 { 1.0 } else { -1.0 }
+                    let beyond = if axis == 0 { if side == 0 { i + 1 } else { i - 1 } } else if side == 0 { i + 512 } else { i - 512 }
+                    let busy: f32 = if c.w.plot[beyond] != 0 { 0.5 } else { 0.2 }
+                    for k in 0u32..6 {
+                        let down = (k & 1) == 0
+                        let phase = k.to_f32() / 6.0 + time * (0.10 + 0.012 * k.to_f32())
+                        let whole = std.f32.floor(phase)
+                        let part = phase - whole
+                        let tile = if axis == 0 { ty } else { tx }
+                        let who = if down { tile - whole.to_i64() } else { tile + whole.to_i64() }
+                        let line = if axis == 0 { tx * 2 + 4096 } else { ty * 2 }
+                        let r = millionfold.world.mix(who.to_u32() ^ (line + side.to_i64()).to_u32().wrapping_mul(2654435769) ^ k.wrapping_mul(668265263))
+                        if (r & 255).to_f32() / 255.0 > busy * (0.25 + 0.75 * day) { continue }
+                        let along = tile.to_f32() + if down { part } else { 1.0 - part }
+                        let walkway: f32 = if road == .Street { 0.335 + 0.09 * (r >> 8 & 255).to_f32() / 255.0 } else { 0.445 + 0.04 * (r >> 8 & 255).to_f32() / 255.0 }
+                        let across = (if axis == 0 { tx } else { ty }).to_f32() + 0.5 + s0 * walkway
+                        let px = if axis == 0 { across } else { along }
+                        let pz = if axis == 0 { along } else { across }
+                        let turn: f32 = if axis == 0 { if down { 0.0 } else { 3.14159 } } else if down { 1.5708 } else { -1.5708 }
+                        let tall = 0.1 + 0.016 * (r >> 16 & 15).to_f32() / 15.0
+                        put(mut s.people, px, land.road_level(c.w, px, pz, axis == 1), pz, (r >> 20 & 1023).to_f32() / 1023.0, tall, tall, tall, millionfold.models.PERSON, turn, 1.0)
+                    }
+                }
+            }
+        }
+    }
+}
