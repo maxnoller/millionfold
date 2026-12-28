@@ -1,0 +1,407 @@
+/// Shaping the land, and the water that follows it.
+///
+/// While the player holds the button, call `apply` about ten times a second; for a ramp call `slope`
+/// once, when the drag ends. Land under buildings and roads never moves, and the outermost tiles
+/// stay as they are because rivers enter and leave the map there.
+namespace millionfold.terraform
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Tool { Raise, Lower, Level, Smooth, Plant, Clear }
+
+@derive(Copy)
+pub struct Brush {
+    tool: Tool
+    /// Tiles from the centre to the edge, 1 to 40.
+    radius: f32 = 5.0
+    /// 0 to 1. At full strength one dab moves the ground two metres.
+    strength: f32 = 0.5
+    /// The height `Level` pulls towards; take it from the tile where the stroke began.
+    target: f32 = 0.0
+}
+
+/// What a dab did.
+@derive(Copy)
+pub struct Report {
+    tiles: u64 = 0
+    cost: i64 = 0
+    /// Tiles under the brush that did not move because something stands on them.
+    kept: u64 = 0
+    /// Tiles that are newly under water, and newly dry.
+    flooded: u64 = 0
+    dried: u64 = 0
+}
+
+/// Tiles along each edge of the map that no tool touches.
+pub const RIM: u64 = 2
+pub const LOWEST: f32 = -30.0
+pub const HIGHEST: f32 = 320.0
+/// How far the ground beside a road or building may rise or fall from it, in metres.
+const STEP: f32 = 6.0
+/// Dollars for moving one tile of ground by one metre.
+const EARTH: f32 = 2.0
+/// Dollars for a whole tile of forest.
+const PLANTING: f32 = 6.0
+const FELLING: f32 = 2.0
+/// Depth of a stream running down a slope.
+const STREAM: f32 = 0.5
+/// A stretch of open water along the edge at least this long is the sea; a shorter one is a river.
+const SEA_RUN: u64 = 40
+
+/// True when something stands on a tile or it belongs to the edge of the map.
+pub fn fixed(w: millionfold.world.World, i: u64) -> bool {
+    let n = millionfold.world.N
+    let x = i % n
+    let y = i / n
+    w.plot[i] != 0 || w.road[i] != .None || x < RIM || y < RIM || x + RIM >= n || y + RIM >= n
+}
+
+/// Full in the middle of the brush, fading to nothing at its edge.
+priv fn falloff(d: f32) -> f32 {
+    if d >= 1.0 { 0.0 } else { std.f32.smoothstep(0.0, 1.0, (1.0 - d) * 1.6) }
+}
+
+/// Calls `f(tile, weight)` for each tile under a round brush.
+priv fn under(x: u64, y: u64, radius: f32, f: (u64, f32) -> () from { f }) {
+    let n = millionfold.world.N
+    let reach = std.f32.ceil(radius).to_u64()
+    for ty in (y - std.num.min(reach, y))..=std.num.min(y + reach, n - 1) {
+        for tx in (x - std.num.min(reach, x))..=std.num.min(x + reach, n - 1) {
+            let dx = tx.to_f32() - x.to_f32()
+            let dy = ty.to_f32() - y.to_f32()
+            let k = falloff(std.f32.sqrt(dx * dx + dy * dy) / radius)
+            if k > 0.0 { f(millionfold.world.at(tx, ty), k) }
+        }
+    }
+}
+
+/// One dab of the brush centred on a tile. Either all of it happens or, on a refusal, nothing.
+pub fn apply(mut w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> Report fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    if x >= n || y >= n { fail millionfold.world.Refusal.OffMap }
+    let radius = std.f32.clamp(brush.radius, 1.0, 40.0)
+    let strength = std.f32.clamp(brush.strength, 0.0, 1.0)
+    if brush.tool == .Plant || brush.tool == .Clear {
+        return garden(mut w, x, y, radius, strength, brush.tool == .Plant)?
+    }
+    let plan: Vec<(u32, f32)> = []
+    let r = Report {}
+    under(x, y, radius) { (i: u64, k: f32) -> () =>
+        if fixed(w, i) { r.kept += 1 } else {
+            let h = w.height[i]
+            let to = match brush.tool {
+                .Raise => h + 2.0 * k * strength
+                .Lower => h - 2.0 * k * strength
+                .Level => h + (brush.target - h) * k * strength
+                _ => h + (around(w, i) - h) * k * strength
+            }
+            plan.push((i.to_u32(), to))
+        }
+    }
+    if plan.len() == 0 { fail millionfold.world.Refusal.Occupied }
+    reshape(mut w, mut plan, mut r)?
+    r
+}
+
+/// Mean height of a tile and the eight around it. Only called away from the edge.
+priv fn around(w: millionfold.world.World, i: u64) -> f32 {
+    let n = millionfold.world.N
+    let sum: f32 = 0.0
+    for r in 0u64..3 {
+        let c = i + r * n - n
+        sum += w.height[c - 1] + w.height[c] + w.height[c + 1]
+    }
+    sum / 9.0
+}
+
+/// An even ramp between two tiles, `radius` tiles to each side, joining the heights at its ends.
+pub fn slope(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, radius: f32) -> Report fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    if x0 >= n || y0 >= n || x1 >= n || y1 >= n { fail millionfold.world.Refusal.OffMap }
+    let wide = std.f32.clamp(radius, 1.0, 40.0)
+    let ax = x0.to_f32()
+    let ay = y0.to_f32()
+    let dx = x1.to_f32() - ax
+    let dy = y1.to_f32() - ay
+    let len = dx * dx + dy * dy
+    if len < 1.0 { fail millionfold.world.Refusal.NothingThere }
+    let a = w.height[millionfold.world.at(x0, y0)]
+    let b = w.height[millionfold.world.at(x1, y1)]
+    let reach = std.f32.ceil(wide).to_u64()
+    let plan: Vec<(u32, f32)> = []
+    let r = Report {}
+    let top = std.num.min(y0, y1)
+    let left = std.num.min(x0, x1)
+    for ty in (top - std.num.min(reach, top))..=std.num.min(std.num.max(y0, y1) + reach, n - 1) {
+        for tx in (left - std.num.min(reach, left))..=std.num.min(std.num.max(x0, x1) + reach, n - 1) {
+            let px = tx.to_f32() - ax
+            let py = ty.to_f32() - ay
+            let t = std.f32.clamp((px * dx + py * dy) / len, 0.0, 1.0)
+            let ox = px - dx * t
+            let oy = py - dy * t
+            let k = falloff(std.f32.sqrt(ox * ox + oy * oy) / wide)
+            if k <= 0.0 { continue }
+            let i = millionfold.world.at(tx, ty)
+            if fixed(w, i) {
+                r.kept += 1
+                continue
+            }
+            plan.push((i.to_u32(), std.f32.lerp(w.height[i], std.f32.lerp(a, b, t), k)))
+        }
+    }
+    if plan.len() == 0 { fail millionfold.world.Refusal.Occupied }
+    reshape(mut w, mut plan, mut r)?
+    r
+}
+
+/// Prices, checks and carries out new heights, then lets the water find its place.
+priv fn reshape(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Report) fails { millionfold.world.Refusal } {
+    let moved: f32 = 0.0
+    for k in 0..plan.len() {
+        let i = plan[k].0.to_u64()
+        let old = w.height[i]
+        let new = std.f32.clamp(plan[k].1, std.f32.min(old, LOWEST), std.f32.max(old, HIGHEST))
+        for d in 0u64..4 {
+            // A plan holds no tile of the rim, so all four neighbours exist.
+            let j = millionfold.traffic.beside(i, d)
+            if w.plot[j] == 0 && w.road[j] == .None { continue }
+            let p = w.height[j]
+            new = std.f32.clamp(new, std.f32.min(old, p - STEP), std.f32.max(old, p + STEP))
+        }
+        plan[k].1 = new
+        if new != old { r.tiles += 1 }
+        moved += std.f32.abs(new - old)
+    }
+    if r.tiles == 0 { fail millionfold.world.Refusal.NothingThere }
+    r.cost = std.f32.ceil(moved * EARTH).to_i64()
+    if !w.unlimited && w.money < r.cost { fail millionfold.world.Refusal.NoMoney }
+    let known = w.water.len() != 0
+    let stirred = !known
+    for k in 0..plan.len() {
+        let i = plan[k].0.to_u64()
+        if known && !stirred { stirred = stirs(w, i, plan[k].1) }
+        // Swapped, so that the plan can put things back.
+        let old = w.height[i]
+        w.height[i] = plan[k].1
+        plan[k].1 = old
+    }
+    if stirred {
+        let before = std.mem.take(mut w.water)
+        w.water = settle(w.height)
+        let drowned = false
+        for i in 0..millionfold.world.TILES {
+            let was = if known { before[i] > w.height[i] } else { false }
+            if w.wet(i) && !was && (w.plot[i] != 0 || w.road[i] != .None) {
+                // What already stood in the water, such as a bridge, may stay in it.
+                let old = if known { false } else { w.height[i] < millionfold.world.SEA }
+                if !old { drowned = true }
+            }
+        }
+        if drowned {
+            for p in plan { w.height[p.0] = p.1 }
+            w.water = move before
+            fail millionfold.world.Refusal.Water
+        }
+        // Heights from before the change tell which tiles were wet.
+        let past = w.height.clone()
+        for p in plan { past[p.0] = p.1 }
+        for i in 0..millionfold.world.TILES {
+            let was = if known { before[i] > past[i] } else { past[i] < millionfold.world.SEA }
+            if w.wet(i) == was { continue }
+            if was { r.dried += 1 } else {
+                r.flooded += 1
+                w.trees[i] = 0
+                w.zone[i] = .None
+            }
+        }
+    }
+    if !w.unlimited { w.money -= r.cost }
+    w.build_rev += 1
+}
+
+/// Whether a new height on one tile can change where the water stands. Water depends only on the
+/// tiles it covers and on the dry ones that hold it in.
+priv fn stirs(w: millionfold.world.World, i: u64, new: f32) -> bool {
+    if w.wet(i) { return true }
+    for d in 0u64..4 {
+        let j = millionfold.traffic.beside(i, d)
+        if w.wet(j) && w.water[j] > new { return true }
+    }
+    false
+}
+
+priv fn garden(mut w: millionfold.world.World, x: u64, y: u64, radius: f32, strength: f32, plant: bool) -> Report fails { millionfold.world.Refusal } {
+    let plan: Vec<(u32, u8)> = []
+    let r = Report {}
+    let work: f32 = 0.0
+    under(x, y, radius) { (i: u64, k: f32) -> () =>
+        let old = w.trees[i].to_f32()
+        if fixed(w, i) || w.wet(i) { r.kept += 1 } else {
+            // Patchy like a real wood rather than a lawn of trees.
+            let patch = 0.55 + 0.45 * (millionfold.world.mix(i.to_u32()) & 255).to_f32() / 255.0
+            let by = 200.0 * k * strength
+            let new = if plant { std.f32.max(old, std.f32.min(old + by, 255.0 * patch)) } else { std.f32.max(old - by, 0.0) }
+            // Felling must reach bare ground even where the brush is faint.
+            let to = if !plant && new < 12.0 { 0u8 } else { new.to_u8() }
+            if to != w.trees[i] {
+                work += std.f32.abs(to.to_f32() - old) / 255.0
+                plan.push((i.to_u32(), to))
+            }
+        }
+    }
+    if plan.len() == 0 { fail if r.kept > 0 { millionfold.world.Refusal.Occupied } else { millionfold.world.Refusal.NothingThere } }
+    r.tiles = plan.len()
+    r.cost = std.f32.ceil(work * (if plant { PLANTING } else { FELLING })).to_i64()
+    if !w.unlimited && w.money < r.cost { fail millionfold.world.Refusal.NoMoney }
+    if !w.unlimited { w.money -= r.cost }
+    for p in plan { w.trees[p.0] = p.1 }
+    w.build_rev += 1
+    r
+}
+
+/// Where water comes in and where it goes: tiles on the edge of the map that lie below the sea.
+struct Rim { sources: Vec<u32>, outlets: Vec<u32> }
+
+/// The `k`th tile of a walk around the edge: along the north, down the east, back along the south.
+priv fn rim_tile(k: u64) -> u64 {
+    let n = millionfold.world.N
+    let s = n - 1
+    match k / s {
+        0 => k
+        1 => millionfold.world.at(s, k - s)
+        2 => millionfold.world.at(s - (k - 2 * s), s)
+        _ => millionfold.world.at(0, s - (k - 3 * s))
+    }
+}
+
+/// Long stretches of water at the edge are the sea. Of the rivers, all flow in when there is a sea to
+/// reach; otherwise the last one on the walk around the map flows out.
+priv fn rim(height: [f32]) -> Rim {
+    let len = 4 * (millionfold.world.N - 1)
+    let low: Vec<bool> = []
+    for k in 0..len { low.push(height[rim_tile(k)] < millionfold.world.SEA) }
+    let out = Rim { sources: [], outlets: [] }
+    let start: u64 = 0
+    while start < len && low[start] { start += 1 }
+    if start == len {
+        for k in 0..len { out.outlets.push(rim_tile(k).to_u32()) }
+        return out
+    }
+    let rivers: Vec<(u64, u64)> = []
+    let from = len
+    // Starting on dry land, so that no stretch is cut in two.
+    for k in 0..=len {
+        let wet = k < len && low[(start + k) % len]
+        if wet && from == len { from = k }
+        if !wet && from != len {
+            if k - from >= SEA_RUN {
+                for j in from..k { out.outlets.push(rim_tile((start + j) % len).to_u32()) }
+            } else {
+                rivers.push((from, k))
+            }
+            from = len
+        }
+    }
+    let drains = if out.outlets.len() == 0 && rivers.len() > 0 { rivers.len() - 1 } else { rivers.len() }
+    for r in 0..rivers.len() {
+        for j in rivers[r].0..rivers[r].1 {
+            let t = rim_tile((start + j) % len).to_u32()
+            if r == drains { out.outlets.push(t) } else { out.sources.push(t) }
+        }
+    }
+    out
+}
+
+/// A tile as a heap entry: the lower its level, the greater the number, exact to the last bit.
+priv fn ticket(level: f32, tile: u64) -> u64 {
+    let b = std.f32.to_bits(level).to_u64()
+    // Reads the bits of a float as an integer that sorts the same way.
+    let up = if b >= 2147483648 { 4294967295 - b } else { b + 2147483648 }
+    ((4294967295 - up) << 32) | tile
+}
+
+/// The steady state of the water: how high its surface stands over every tile once the rivers have
+/// run for ever. A tile is wet where that is above its height.
+///
+/// The sea and the river's way out stand at `SEA`. Water from the sources fills each hollow to its
+/// lowest rim, spills over and runs on downhill until it meets water that already drains. A hollow
+/// that no water reaches stays dry, however deep. It depends only on the heights.
+pub fn settle(height: [f32]) -> Vec<f32> {
+    let tiles = millionfold.world.TILES
+    let sea = millionfold.world.SEA
+    let edge = rim(height)
+    // `fill` is the level water must reach on a tile to escape to an outlet; `down` leads there.
+    let fill = Vec.filled<f32>(tiles, 1.0e9)
+    let down = Vec.filled<u32>(tiles, millionfold.traffic.NONE)
+    let level: Vec<u32> = []
+    let heap = std.BinaryHeap.new<u64>()
+    let water: Vec<f32> = []
+    for h in height { water.push(std.f32.min(sea, h - 1.0)) }
+    for t in edge.outlets {
+        fill[t] = sea
+        level.push(t)
+    }
+    let waiting: u64 = 0
+    let source = Vec.filled<bool>(tiles, false)
+    for t in edge.sources {
+        source[t] = true
+        waiting += 1
+    }
+    // Rising from the outlets, lowest tiles first, until every source is reached.
+    while level.len() > 0 || (heap.len() > 0 && waiting > 0) {
+        let t: u64 = if level.len() > 0 {
+            let last = level[level.len() - 1]
+            level.truncate(level.len() - 1)
+            last.to_u64()
+        } else {
+            (heap.pop() ?? 0) & 4294967295
+        }
+        if source[t] { waiting -= 1 }
+        if fill[t] == sea && height[t] < sea { water[t] = sea }
+        for d in 0u64..4 {
+            let j = millionfold.traffic.beside(t, d)
+            if j == millionfold.traffic.NONE.to_u64() || fill[j] < 1.0e9 { continue }
+            fill[j] = std.f32.max(height[j], fill[t])
+            down[j] = t.to_u32()
+            if fill[j] == fill[t] { level.push(j.to_u32()) } else { heap.push(ticket(fill[j], j)) }
+        }
+    }
+    for s in edge.sources {
+        let t = s.to_u64()
+        while t != millionfold.traffic.NONE.to_u64() && water[t] <= height[t] {
+            if fill[t] > height[t] { flood(height, mut water, t, fill[t]) } else { water[t] = height[t] + STREAM }
+            t = down[t].to_u64()
+            // Across the hollow just filled, to where it spills.
+            while t != millionfold.traffic.NONE.to_u64() && water[t] > height[t] && fill[t] > sea && down[t] != millionfold.traffic.NONE {
+                t = down[t].to_u64()
+            }
+        }
+    }
+    // Dry banks take the level beside them, as far as their own height, so a surface drawn through
+    // these heights meets the ground at the water's edge.
+    for t in 0..tiles {
+        if water[t] <= height[t] { continue }
+        for d in 0u64..4 {
+            let j = millionfold.traffic.beside(t, d)
+            if j != millionfold.traffic.NONE.to_u64() && water[j] <= height[j] {
+                water[j] = std.f32.max(water[j], std.f32.min(height[j], water[t]))
+            }
+        }
+    }
+    water
+}
+
+/// Fills the hollow around a tile.
+priv fn flood(height: [f32], mut water: Vec<f32>, from: u64, to: f32) {
+    let next: Vec<u32> = [from.to_u32()]
+    water[from] = to
+    while next.len() > 0 {
+        let t = next[next.len() - 1].to_u64()
+        next.truncate(next.len() - 1)
+        for d in 0u64..4 {
+            let j = millionfold.traffic.beside(t, d)
+            if j == millionfold.traffic.NONE.to_u64() || height[j] >= to || water[j] >= to { continue }
+            water[j] = to
+            next.push(j.to_u32())
+        }
+    }
+}
