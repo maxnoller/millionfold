@@ -1,0 +1,420 @@
+/// Mod folders: what they say about themselves, the order they load in, and what a save remembers of them.
+///
+/// A mod is a folder with a `mod.toml`. Any mistake in it switches that mod off, as a whole and with a message;
+/// the game and the other mods go on.
+namespace millionfold.mods
+
+/// Raised when old mods would no longer mean the same. A mod says which level it was written for.
+pub const LEVEL: i64 = 1
+
+pub const MOST_MODS: u64 = 256
+pub const MOST_FILES: u64 = 64
+pub const MOST_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub struct Version { major: u32, minor: u32, patch: u32 }
+
+pub fn Version.parse(s: str) -> Option<Version> {
+    let w = s.split(".")
+    if w.len() == 0 || w.len() > 3 { return .None }
+    let n: [u32; 3] = [0, 0, 0]
+    for i in 0..w.len() {
+        let v = std.num.parse_u64(w[i]) ?? std.u64.MAX
+        if v > 99999 { return .None }
+        n[i] = v.to_u32()
+    }
+    .Some(Version { major: n[0], minor: n[1], patch: n[2] })
+}
+
+pub fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+pub fn Version.at_least(v: Version, w: Version) -> bool {
+    (v.major, v.minor, v.patch) >= (w.major, w.minor, w.patch)
+}
+
+/// Another mod this one cannot do without, and the oldest version that will do.
+pub struct Need { id: str, least: Version }
+
+pub struct Source { file: str, text: str }
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    On
+    /// The player switched it off.
+    Off
+    /// Something is wrong; `problems` says what.
+    Broken
+}
+
+pub struct Mod {
+    id: str
+    name: str
+    text: str
+    author: str
+    version: Version
+    folder: str
+    /// Tells two copies of a mod apart when their contents differ.
+    hash: u64
+    needs: Vec<Need>
+    after: Vec<str>
+    clashes: Vec<str>
+    scripts: Vec<Source>
+    state: State
+}
+
+/// Which mods the player switched off and which go first. Mods that are not mentioned are on and come last.
+pub struct Switches { off: Vec<str>, order: Vec<str> }
+
+pub fn Switches.new() -> Switches { Switches { off: [], order: [] } }
+
+pub fn Switches.is_on(s: Switches, id: str) -> bool { !s.off.contains(id) }
+
+pub fn Switches.set(mut s: Switches, id: str, on: bool) {
+    s.off.retain { x => x != id }
+    if !on { s.off.push(id.clone()) }
+}
+
+/// Moves a mod to a place in the load order, 0 being first. `now` is the present order.
+pub fn Switches.move_to(mut s: Switches, now: [str], id: str, place: u64) {
+    s.order = [x.clone() for x in now if x != id]
+    let _ = try s.order.insert(std.num.min(place, s.order.len()), id.clone())
+}
+
+priv fn list_text(names: [str]) -> str {
+    let quoted = [toml.format_toml_string(x) for x in names]
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+pub fn Switches.save(s: Switches) -> str { "off = ${list_text(s.off)}\norder = ${list_text(s.order)}\n" }
+
+/// Reads the player's choices. A damaged file is reported and counts as no choices.
+pub fn Switches.parse(file: str, bytes: [u8], mut problems: Vec<millionfold.mods.form.Problem>) -> Switches {
+    let s = Switches.new()
+    let root = millionfold.mods.form.parse(file, bytes, mut problems)
+    let .Some(n) = root else { return s }
+    let f = millionfold.mods.form.Form.new(file, "the list of mods", n)
+    s.off = f.texts(n, "off", 1000)
+    s.order = f.texts(n, "order", 1000)
+    let _ = f.finish(n, mut problems)
+    s
+}
+
+pub struct Loaded {
+    /// Every mod found, those in use first and in load order.
+    mods: Vec<Mod>
+    catalog: millionfold.mods.data.Catalog
+    problems: Vec<millionfold.mods.form.Problem>
+}
+
+/// A mod's manifest and its data files, read but not yet judged.
+priv struct Draft { m: Mod, files: Vec<(str, millionfold.mods.form.Node)> }
+
+priv fn trouble(file: str, line: u64, text: str) -> millionfold.mods.form.Problem {
+    millionfold.mods.form.Problem { file: file.clone(), line, text: text.clone() }
+}
+
+priv fn read_ids(mut f: millionfold.mods.form.Form, n: millionfold.mods.form.Node, key: str, own: str) -> Vec<str> {
+    let out = f.texts(n, key, 64)
+    if n.find(key) is .Some(at) {
+        for x in out {
+            if !millionfold.mods.form.is_id(x) { f.wrong(at.line, "'$key' holds '${millionfold.mods.form.clip(x)}', which is not a mod's id") }
+            if x == own { f.wrong(at.line, "'$key' names the mod itself") }
+        }
+    }
+    out
+}
+
+/// `other` or `other >= 1.2`.
+priv fn read_needs(mut f: millionfold.mods.form.Form, n: millionfold.mods.form.Node, own: str) -> Vec<Need> {
+    let out: Vec<Need> = []
+    for x in f.texts(n, "needs", 64) {
+        let w = x.split(">=")
+        let id = w[0].trim()
+        let least: Option<Version> = if w.len() == 1 { Version.parse("0") } else if w.len() == 2 { Version.parse(w[1].trim()) } else { .None }
+        let line = match n.find("needs") { .Some(at) => at.line, .None => n.line }
+        if id == own { f.wrong(line, "'needs' names the mod itself") }
+        if !millionfold.mods.form.is_id(id) || least is .None {
+            f.wrong(line, "'needs' holds '${millionfold.mods.form.clip(x)}'; write \"other_mod\" or \"other_mod >= 1.2\"")
+        } else if least is .Some(v) { out.push(Need { id: id.clone(), least: v }) }
+    }
+    out
+}
+
+priv fn read_manifest(
+    file: str, folder: str, root: millionfold.mods.form.Node, mut problems: Vec<millionfold.mods.form.Problem>
+) -> (Mod, Vec<str>) {
+    let m = Mod {
+        id: folder.clone(), name: folder.clone(), text: "", author: "", version: Version { major: 0, minor: 0, patch: 0 }
+        folder: folder.clone(), hash: 0, needs: [], after: [], clashes: [], scripts: [], state: .On
+    }
+    let .Some(n) = root.find("mod") else {
+        problems.push(trouble(file, 1, "the [mod] section is missing"))
+        m.state = .Broken
+        return (move m, [])
+    }
+    let f = millionfold.mods.form.Form.new(file, "[mod]", n)
+    for key in ["id", "name", "version", "game"] { f.require(n, key) }
+    if f.id(n, "id") is .Some(v) { m.id = v.clone() }
+    if f.text(n, "name", 60) is .Some(v) { m.name = v.clone() }
+    if f.text(n, "text", 2000) is .Some(v) { m.text = v.clone() }
+    if f.text(n, "author", 100) is .Some(v) { m.author = v.clone() }
+    if f.text(n, "version", 20) is .Some(v) {
+        if Version.parse(v) is .Some(w) { m.version = w } else if n.find("version") is .Some(at) {
+            f.wrong(at.line, "'version' must be numbers such as \"1.0\" or \"1.4.2\"")
+        }
+    }
+    if f.whole(n, "game", 1, 1_000_000) is .Some(v) {
+        if v > LEVEL { f.wrong(n.line, "this mod is made for a newer game (level $v; this game has level $LEVEL)") }
+    }
+    m.needs = read_needs(mut f, n, m.id)
+    m.after = read_ids(mut f, n, "after", m.id)
+    m.clashes = read_ids(mut f, n, "clashes", m.id)
+    let scripts = f.texts(n, "scripts", 16)
+    for s in scripts {
+        // Only plain names: a script always lies in the mod's own folder.
+        if !s.ends_with(".lua") || s.starts_with(".") || s.contains("/") || s.contains("\\") {
+            let line = match n.find("scripts") { .Some(at) => at.line, .None => n.line }
+            f.wrong(line, "'scripts' holds '${millionfold.mods.form.clip(s)}'; it must be a .lua file in the mod's own folder")
+        }
+    }
+    if !f.finish(n, mut problems) { m.state = .Broken }
+    (move m, move scripts)
+}
+
+priv fn read_file(path: str, mut problems: Vec<millionfold.mods.form.Problem>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, MOST_BYTES)?)) } catch {
+        std.sys.IoError { .. } => {
+            problems.push(trouble(path, 0, "the file is missing, too large (at most 1 MiB) or cannot be read"))
+            .None
+        }
+    }
+}
+
+priv fn read_folder(
+    dir: str, folder: str, mut problems: Vec<millionfold.mods.form.Problem>
+) -> Option<Draft> needs { std.sys.Fs } {
+    let base = "$dir/$folder"
+    let names = try { [e.name.clone() for e in std.sys.Fs.list(base)? if e.kind == .File && !e.name.starts_with(".")] } catch {
+        std.sys.IoError { .. } => {
+            problems.push(trouble(base, 0, "the folder cannot be read"))
+            return .None
+        }
+    }
+    // A folder without a manifest is not a mod, and none of our business.
+    if !names.contains("mod.toml") {
+        problems.push(millionfold.mods.form.Problem { file: move base, grave: false, text: "not a mod: there is no mod.toml in it" })
+        return .None
+    }
+    names.sort()
+    let from = problems.len()
+    let hash = std.hash.Fnv64.new()
+    let main = "$base/mod.toml"
+    let .Some(bytes) = read_file(main, mut problems) else { return .None }
+    hash.update(bytes)
+    let root = millionfold.mods.form.parse(main, bytes, mut problems) ?? millionfold.mods.form.Node {
+        key: "", line: 1, data: .Table, items: []
+    }
+    let broken = problems.len() > from
+    let (m, scripts) = if broken { read_manifest(main, folder, root, mut []) } else { read_manifest(main, folder, root, mut problems) }
+    let files: Vec<(str, millionfold.mods.form.Node)> = [(main.clone(), move root)]
+    let data = [x.clone() for x in names if x.ends_with(".toml") && x != "mod.toml"]
+    if data.len() + scripts.len() > MOST_FILES {
+        problems.push(trouble(main, 0, "the mod has more than $MOST_FILES files"))
+        m.state = .Broken
+        return .Some(Draft { m: move m, files: [] })
+    }
+    for name in data {
+        let path = "$base/$name"
+        let .Some(more) = read_file(path, mut problems) else { continue }
+        hash.update(std.bytes.of_str(name))
+        hash.update(more)
+        let .Some(node) = millionfold.mods.form.parse(path, more, mut problems) else { continue }
+        if node.find("mod") is .Some(at) { problems.push(trouble(path, at.line, "[mod] belongs in mod.toml")) }
+        files.push((move path, move node))
+    }
+    if m.state == .On {
+        for name in scripts {
+            let path = "$base/$name"
+            let .Some(more) = read_file(path, mut problems) else { continue }
+            hash.update(std.bytes.of_str(name))
+            hash.update(more)
+            if (try std.text.from_utf8(more)).ok() is .Some(text) {
+                m.scripts.push(Source { file: move path, text: text.clone() })
+            } else { problems.push(trouble(path, 0, "the script is not UTF-8 text")) }
+        }
+    }
+    m.hash = hash.finish()
+    for i in from..problems.len() { if problems[i].grave { m.state = .Broken } }
+    .Some(Draft { m: move m, files: move files })
+}
+
+priv fn rank(s: Switches, id: str) -> u64 {
+    for i in 0..s.order.len() { if s.order[i] == id { return i } }
+    std.u64.MAX
+}
+
+/// Everything in `dir`, merged in load order. A missing folder is a game without mods.
+pub fn load(dir: str, s: Switches) -> Loaded needs { std.sys.Fs } {
+    let problems: Vec<millionfold.mods.form.Problem> = []
+    let folders: Vec<str> = []
+    try {
+        if std.sys.Fs.exists(dir)? {
+            for e in std.sys.Fs.list(dir)? {
+                if e.kind == .Dir && !e.name.starts_with(".") { folders.push(e.name.clone()) }
+            }
+        }
+    } catch { std.sys.IoError { .. } => problems.push(trouble(dir, 0, "the mods folder cannot be read")) }
+    folders.sort()
+    if folders.len() > MOST_MODS {
+        problems.push(trouble(dir, 0, "there are ${folders.len()} mods; only the first $MOST_MODS are read"))
+        folders.truncate(MOST_MODS)
+    }
+    let drafts: Vec<Draft> = []
+    for folder in folders { if read_folder(dir, folder, mut problems) is .Some(d) { drafts.push(d.clone()) } }
+    merge(move drafts, s, move problems)
+}
+
+/// Puts the mods in order, leaves out those that cannot run, and adds the others to the catalog one by one.
+priv fn merge(move drafts: Vec<Draft>, s: Switches, move problems: Vec<millionfold.mods.form.Problem>) -> Loaded {
+    for i in 0..drafts.len() {
+        for j in 0..i {
+            if drafts[i].m.id == drafts[j].m.id && drafts[i].m.state != .Broken {
+                let file = "${drafts[i].files[0].0}"
+                problems.push(trouble(file, 0, "the id '${drafts[i].m.id}' is taken by the folder '${drafts[j].m.folder}'"))
+                drafts[i].m.state = .Broken
+            }
+        }
+        if drafts[i].m.state == .On && !s.is_on(drafts[i].m.id) { drafts[i].m.state = .Off }
+    }
+    drafts.sort_by { (a: Draft, b: Draft) -> Ordering =>
+        let x = rank(s, a.m.id)
+        let y = rank(s, b.m.id)
+        if x != y { x.cmp(y) } else { std.text.cmp(a.m.id, b.m.id) }
+    }
+    let catalog = millionfold.mods.data.Catalog.base()
+    let done: Vec<Mod> = []
+    let rest: Vec<Mod> = []
+    let waiting: Vec<Draft> = []
+    for d in move drafts { if d.m.state == .On { waiting.push(move d) } else { let Draft { m, .. } = move d; rest.push(move m) } }
+    while waiting.len() > 0 {
+        let next = waiting.len()
+        for i in 0..waiting.len() {
+            let ready = true
+            for w in waiting {
+                for n in waiting[i].m.needs { if n.id == w.m.id { ready = false } }
+                if waiting[i].m.after.contains(w.m.id) { ready = false }
+            }
+            if ready {
+                next = i
+                break
+            }
+        }
+        if next == waiting.len() {
+            let ring = std.text.join([w.m.id.clone() for w in waiting], ", ")
+            for d in move waiting {
+                let file = d.files[0].0.clone()
+                problems.push(trouble(file, 0, "the load order runs in a circle through 'needs' and 'after': $ring"))
+                let Draft { m, .. } = move d
+                m.state = .Broken
+                rest.push(move m)
+            }
+            break
+        }
+        let d = waiting.remove(next) ?? break
+        let file = d.files[0].0.clone()
+        let why = ""
+        for n in d.m.needs {
+            let found = false
+            for m in done {
+                if m.id != n.id { continue }
+                found = true
+                if !m.version.at_least(n.least) { why = "it needs '${n.id}' ${n.least.text()} or newer, and ${m.version.text()} is here" }
+            }
+            if !found { why = "it needs the mod '${n.id}', which is missing, switched off or broken" }
+        }
+        for m in done {
+            if d.m.clashes.contains(m.id) || m.clashes.contains(d.m.id) { why = "it does not work together with '${m.id}'" }
+        }
+        if !why.is_empty() { problems.push(trouble(file, 0, why)) } else {
+            // A mod works on a copy, so one that fails half way leaves nothing behind.
+            let trial = catalog.clone()
+            let knows = d.m.after.clone()
+            for n in d.m.needs { knows.push(n.id.clone()) }
+            if trial.read(d.m.id, knows, d.files, mut problems) { catalog = move trial } else { why = "bad" }
+        }
+        let Draft { m, .. } = move d
+        if why.is_empty() { done.push(move m) } else {
+            m.state = .Broken
+            rest.push(move m)
+        }
+    }
+    for m in move rest { done.push(move m) }
+    Loaded { mods: move done, catalog: move catalog, problems: move problems }
+}
+
+/// One mod as a save remembers it.
+pub struct Used { id: str, version: str, hash: u64 }
+
+/// The mods in use, in load order.
+pub fn Loaded.record(l: Loaded) -> Vec<Used> {
+    [Used { id: m.id.clone(), version: m.version.text(), hash: m.hash } for m in l.mods if m.state == .On]
+}
+
+pub fn record_text(used: [Used]) -> str {
+    let out = ""
+    for u in used { out.push("${u.id} ${u.version} ${u.hash}\n") }
+    out
+}
+
+/// Lines that make no sense are left out: the save is still worth opening.
+pub fn parse_record(text: str) -> Vec<Used> {
+    let out: Vec<Used> = []
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w.len() != 3 || !millionfold.mods.form.is_id(w[0]) || Version.parse(w[1]) is .None { continue }
+        if (try std.num.parse_u64(w[2])).ok() is .Some(hash) { out.push(Used { id: w[0].clone(), version: w[1].clone(), hash }) }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change {
+    /// The save used it and it is not in use now.
+    Gone
+    /// It is in use now and the save did not have it.
+    Added
+    Version
+    /// The version is the same and the contents are not.
+    Contents
+    Order
+}
+
+pub struct Difference { change: Change, text: str }
+
+/// How the mods in use differ from those a save was made with; empty when it will play on just the same.
+pub fn compare(saved: [Used], now: [Used]) -> Vec<Difference> {
+    let out: Vec<Difference> = []
+    let common_then: Vec<str> = []
+    for a in saved {
+        let found = false
+        for b in now {
+            if a.id != b.id { continue }
+            found = true
+            common_then.push(a.id.clone())
+            if a.version != b.version {
+                out.push(Difference { change: .Version, text: "'${a.id}' was ${a.version} and is ${b.version} now" })
+            } else if a.hash != b.hash {
+                out.push(Difference { change: .Contents, text: "'${a.id}' ${a.version} has been edited since" })
+            }
+        }
+        if !found { out.push(Difference { change: .Gone, text: "'${a.id}' ${a.version} is missing or switched off" }) }
+    }
+    let common_now: Vec<str> = []
+    for b in now {
+        if common_then.contains(b.id) { common_now.push(b.id.clone()) } else {
+            out.push(Difference { change: .Added, text: "'${b.id}' ${b.version} is new" })
+        }
+    }
+    if common_then != common_now { out.push(Difference { change: .Order, text: "the mods load in another order" }) }
+    out
+}
