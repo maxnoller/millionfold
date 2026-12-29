@@ -1,0 +1,733 @@
+/// The player's orders for railways, harbours, airports, power lines, pipes and contracts.
+///
+/// An order names things by where they are, never by their number, because it is given three times: to the city on
+/// the screen, to the real one when that comes home from its day, and again when it is taken back and repeated.
+/// `perform` carries it out whole or not at all, and answers the orders that undo it. `millionfold.undo` keeps both.
+namespace millionfold.works
+
+/// The most stops of a railway line.
+pub const STOPS: u64 = 8
+/// Two places this close together, in tiles, are the same.
+const SAME: f32 = 0.05
+/// The ends of wires and pipes catch on what stands this near.
+pub const CATCH: f32 = 1.5
+const NONE: u32 = 4294967295
+
+/// Where trains stop: a neighbouring town by its number, or the station at a place.
+@derive(Copy, Eq)
+pub struct Halt { town: bool, id: u32 = 0, at: millionfold.roads.Point = millionfold.roads.Point { x: 0.0, z: 0.0 } }
+
+/// A railway line by its stops. Of two that are the same, the newer is meant.
+@derive(Copy, Eq)
+pub struct Service { stops: [Halt; 8], count: u64, freight: bool }
+
+pub fn service(stops: [Halt], freight: bool) -> Service {
+    let s = Service { stops: [Halt { town: true, id: NONE }; 8], count: std.num.min(stops.len(), STOPS), freight }
+    for k in 0..s.count { s.stops[k] = stops[k] }
+    s
+}
+
+/// A piece of a network, as the player points at it.
+@derive(Copy, Eq)
+pub enum Thing {
+    Track { a: millionfold.roads.Point, b: millionfold.roads.Point, form: millionfold.roads.Form }
+    Terminal { mode: millionfold.regional.Mode, at: millionfold.roads.Point }
+    Bus { at: millionfold.roads.Point }
+    Wire { a: millionfold.roads.Point, b: millionfold.roads.Point, wire: millionfold.power.Wire }
+    Knot { sewer: bool, at: millionfold.roads.Point }
+    Pipe { sewer: bool, a: millionfold.roads.Point, b: millionfold.roads.Point, bore: millionfold.pipes.Bore }
+}
+
+@derive(Copy, Eq)
+pub enum Works {
+    Track { curve: millionfold.roads.Curve, form: millionfold.roads.Form, one_way: bool }
+    Station { at: millionfold.roads.Point, turn: f32, freight: bool, platforms: u64 }
+    Harbour { at: millionfold.roads.Point, turn: f32, freight: bool, berths: u64 }
+    Airport { at: millionfold.roads.Point, turn: f32, size: millionfold.air.Size }
+    Transformer { x: u64, y: u64, size: millionfold.power.Size }
+    /// From one place to the other, with a mast wherever the line needs one and at the ends that hang free.
+    Wire { a: millionfold.roads.Point, b: millionfold.roads.Point, wire: millionfold.power.Wire }
+    Pylon { x: u64, y: u64 }
+    Knot { sewer: bool, x: u64, y: u64, job: millionfold.pipes.Job }
+    /// The same for a pipe, with joints.
+    Pipe { sewer: bool, a: millionfold.roads.Point, b: millionfold.roads.Point, bore: millionfold.pipes.Bore }
+    Take { what: Thing }
+    /// A `headway` of zero leaves the timetable to the railway.
+    OpenLine { line: Service, trains: u32, headway: f32 }
+    CloseLine { line: Service }
+    Trains { line: Service, count: u32 }
+    Headway { line: Service, seconds: f32 }
+    OpenShipping { harbour: millionfold.roads.Point, town: u32, ships: u32 }
+    CloseShipping { harbour: millionfold.roads.Point, town: u32 }
+    Ships { harbour: millionfold.roads.Point, town: u32, count: u32 }
+    OpenFlights { airport: millionfold.roads.Point, town: u32, freight: bool, planes: u32 }
+    CloseFlights { airport: millionfold.roads.Point, town: u32, freight: bool }
+    Planes { airport: millionfold.roads.Point, town: u32, freight: bool, count: u32 }
+    Sign { town: u32, what: millionfold.regional.Utility, selling: bool, amount: u32, days: u64 }
+    Cancel { town: u32, what: millionfold.regional.Utility }
+}
+
+/// An order that was carried out, and what takes it back, in this order.
+pub struct Deed { forth: Works, back: Vec<Works> }
+
+// ---- Finding things by their place -----------------------------------------------------------------
+
+priv fn same(a: millionfold.roads.Point, b: millionfold.roads.Point) -> bool { millionfold.siting.distance(a, b) <= SAME }
+
+/// The ends of a line, whichever way round it was drawn.
+priv fn joins(a: millionfold.roads.Point, b: millionfold.roads.Point, u: millionfold.roads.Point, v: millionfold.roads.Point) -> bool {
+    same(a, u) && same(b, v) || (same(a, v) && same(b, u))
+}
+
+pub fn terminal_at(r: millionfold.regional.Region, mode: millionfold.regional.Mode, at: millionfold.roads.Point) -> u32 fails { millionfold.siting.Refusal } {
+    for i in 0..r.terminals.len() { if r.terminals[i].alive && r.terminals[i].mode == mode && same(r.terminals[i].at, at) { return i.to_u32() } }
+    fail millionfold.siting.Refusal.NothingThere
+}
+
+priv fn stop_of(r: millionfold.regional.Region, h: Halt) -> millionfold.rail.Stop fails { millionfold.siting.Refusal } {
+    if h.town { return millionfold.rail.Stop { town: true, id: h.id } }
+    millionfold.rail.Stop { town: false, id: r.terminals[terminal_at(r, .Rail, h.at)?].id }
+}
+
+priv fn stops_of(r: millionfold.regional.Region, s: Service) -> Vec<millionfold.rail.Stop> fails { millionfold.siting.Refusal } {
+    let out: Vec<millionfold.rail.Stop> = []
+    for k in 0..std.num.min(s.count, STOPS) { out.push(stop_of(r, s.stops[k])?) }
+    move out
+}
+
+/// How the player's orders name a line; nothing when it has more stops than they can.
+pub fn name_line(r: millionfold.regional.Region, line: u32) -> Option<Service> {
+    let l = r.rail.lines[line]
+    if l.stops.len() > STOPS { return .None }
+    let halts = [if s.town { Halt { town: true, id: s.id } } else { Halt { town: false, at: r.rail.stations[s.id].at } } for s in l.stops]
+    .Some(service(halts, l.freight))
+}
+
+pub fn find_line(r: millionfold.regional.Region, s: Service) -> u32 fails { millionfold.siting.Refusal } {
+    let stops = stops_of(r, s)?
+    let best = NONE
+    for i in 0..r.rail.lines.len() {
+        let l = r.rail.lines[i]
+        if !l.alive || l.freight != s.freight || l.stops.len() != stops.len() { continue }
+        let all = true
+        for k in 0..stops.len() { if l.stops[k] != stops[k] { all = false } }
+        if all { best = i.to_u32() }
+    }
+    if best == NONE { fail millionfold.siting.Refusal.NothingThere }
+    best
+}
+
+pub fn find_shipping(r: millionfold.regional.Region, harbour: millionfold.roads.Point, town: u32) -> u32 fails { millionfold.siting.Refusal } {
+    let h = r.terminals[terminal_at(r, .Sea, harbour)?].id
+    for i in 0..r.sea.routes.len() { if r.sea.routes[i].alive && r.sea.routes[i].harbour == h && r.sea.routes[i].town == town { return i.to_u32() } }
+    fail millionfold.siting.Refusal.NothingThere
+}
+
+pub fn find_flights(r: millionfold.regional.Region, airport: millionfold.roads.Point, town: u32, freight: bool) -> u32 fails { millionfold.siting.Refusal } {
+    let a = r.terminals[terminal_at(r, .Air, airport)?].id
+    for i in 0..r.air.routes.len() {
+        let q = r.air.routes[i]
+        if q.alive && q.airport == a && q.town == town && q.freight == freight { return i.to_u32() }
+    }
+    fail millionfold.siting.Refusal.NothingThere
+}
+
+pub fn find_deal(r: millionfold.regional.Region, town: u32, what: millionfold.regional.Utility) -> u32 fails { millionfold.siting.Refusal } {
+    for i in 0..r.deals.len() { if r.deals[i].alive && r.deals[i].town == town && r.deals[i].what == what { return i.to_u32() } }
+    fail millionfold.siting.Refusal.NothingThere
+}
+
+/// The station, plant, mast or border nearest to `p` within `reach` that a wire can be tied to, or `NONE`.
+pub fn bus_near(g: millionfold.power.Grid, p: millionfold.roads.Point, reach: f32) -> u32 {
+    let best = NONE
+    let near = reach
+    for i in 0..g.buses.len() {
+        let b = g.buses[i]
+        if !b.alive || b.role == .Street { continue }
+        let d = millionfold.siting.distance(b.at, p)
+        if d < near || (d == near && best == NONE) {
+            near = d
+            best = i.to_u32()
+        }
+    }
+    best
+}
+
+/// The same for pipes.
+pub fn knot_near(n: millionfold.pipes.Net, p: millionfold.roads.Point, reach: f32) -> u32 {
+    let best = NONE
+    let near = reach
+    for i in 0..n.knots.len() {
+        let k = n.knots[i]
+        if !k.alive || k.job == .Street { continue }
+        let d = millionfold.siting.distance(k.at, p)
+        if d < near || (d == near && best == NONE) {
+            near = d
+            best = i.to_u32()
+        }
+    }
+    best
+}
+
+/// What the player points at with `p`, small things before large ones; `below` looks for pipes, cables and tunnels first.
+pub fn pick(r: millionfold.regional.Region, w: millionfold.world.World, p: millionfold.roads.Point, below: bool) -> Option<Thing> {
+    let g = r.grids.power
+    let b = bus_near(g, p, 1.0)
+    if b != NONE && (g.buses[b].role == .Station || g.buses[b].role == .Pylon) { return .Some(.Bus { at: g.buses[b].at }) }
+    for sewer in [false, true] {
+        let n = if sewer { r.grids.sewer } else { r.grids.water }
+        let k = knot_near(n, p, 0.8)
+        if k != NONE && !(n.knots[k].job is .Works | .Outfall | .Border) { return .Some(.Knot { sewer, at: n.knots[k].at }) }
+    }
+    if below { if pick_below(r, p) is .Some(t) { return .Some(t) } }
+    let (t, _) = r.rail.track_near(p, 0.8)
+    if t != NONE && r.rail.tracks[t].station == NONE && r.rail.tracks[t].form != .Tunnel {
+        return .Some(.Track { a: r.rail.tracks[t].curve.a, b: r.rail.tracks[t].curve.d, form: r.rail.tracks[t].form })
+    }
+    if millionfold.siting.tile(p) is .Some(i) {
+        let kind: Option<millionfold.regional.Mode> = match w.land.claim[i] { .Station => .Some(.Rail), .Harbour => .Some(.Sea), .Airfield => .Some(.Air), _ => .None }
+        if kind is .Some(mode) {
+            for t in r.terminals {
+                if t.alive && t.mode == mode && ground_of(r, t).contains(i.to_u32()) { return .Some(.Terminal { mode, at: t.at }) }
+            }
+        }
+    }
+    let near: f32 = 0.8
+    let best: Option<Thing> = .None
+    for l in g.lines {
+        if !l.alive || l.wire == .Street || l.wire == .Buried { continue }
+        let d = aside(p, g.buses[l.a].at, g.buses[l.b].at)
+        if d < near {
+            near = d
+            best = .Some(.Wire { a: g.buses[l.a].at, b: g.buses[l.b].at, wire: l.wire })
+        }
+    }
+    best
+}
+
+priv fn pick_below(r: millionfold.regional.Region, p: millionfold.roads.Point) -> Option<Thing> {
+    let near: f32 = 0.8
+    let best: Option<Thing> = .None
+    for sewer in [false, true] {
+        let n = if sewer { r.grids.sewer } else { r.grids.water }
+        for q in n.pipes {
+            if !q.alive || q.bore == .Street { continue }
+            let d = aside(p, n.knots[q.a].at, n.knots[q.b].at)
+            if d < near {
+                near = d
+                best = .Some(.Pipe { sewer, a: n.knots[q.a].at, b: n.knots[q.b].at, bore: q.bore })
+            }
+        }
+    }
+    let g = r.grids.power
+    for l in g.lines {
+        if !l.alive || l.wire != .Buried { continue }
+        let d = aside(p, g.buses[l.a].at, g.buses[l.b].at)
+        if d < near {
+            near = d
+            best = .Some(.Wire { a: g.buses[l.a].at, b: g.buses[l.b].at, wire: l.wire })
+        }
+    }
+    let (t, _) = r.rail.track_near(p, near)
+    if t != NONE && r.rail.tracks[t].form == .Tunnel { best = .Some(.Track { a: r.rail.tracks[t].curve.a, b: r.rail.tracks[t].curve.d, form: .Tunnel }) }
+    best
+}
+
+priv fn ground_of(r: millionfold.regional.Region, t: millionfold.regional.Terminal) -> Vec<u32> {
+    match t.mode {
+        .Rail => r.rail.stations[t.id].tiles.clone(), .Sea => r.sea.harbours[t.id].tiles.clone()
+        .Air => r.air.airports[t.id].tiles.clone(), .Road => []
+    }
+}
+
+/// How far `p` lies from the straight line between two points.
+priv fn aside(p: millionfold.roads.Point, a: millionfold.roads.Point, b: millionfold.roads.Point) -> f32 {
+    let (dx, dz) = (b.x - a.x, b.z - a.z)
+    let long = std.f32.max(dx * dx + dz * dz, 0.0001)
+    let t = std.f32.clamp(((p.x - a.x) * dx + (p.z - a.z) * dz) / long, 0.0, 1.0)
+    millionfold.siting.distance(p, millionfold.siting.point(a.x + dx * t, a.z + dz * t))
+}
+
+// ---- Wires and pipes over a distance ---------------------------------------------------------------
+
+/// A line drawn from one place to another: the places it is tied to, which of them have to be built, and the price.
+pub struct Run { spots: Vec<millionfold.roads.Point>, fresh: Vec<bool>, price: i64 }
+
+/// Plans a line of pieces no longer than `span`. The ends at `from` and `to` stand already if they are given;
+/// every other place needs a free tile and costs `post`, and a tile of the way costs `rate`.
+priv fn plan_run(
+    w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point
+    from: Option<millionfold.roads.Point>, to: Option<millionfold.roads.Point>, span: f32, post: i64, rate: i64
+) -> Run fails { millionfold.siting.Refusal } {
+    let run = Run { spots: [], fresh: [], price: 0 }
+    let first = from ?? spot(w, a, 0)?
+    let last = to ?? spot(w, b, 0)?
+    let whole = millionfold.siting.distance(first, last)
+    if whole < 0.5 { fail millionfold.siting.Refusal.TooShort }
+    // Masts between may stand a little beside the line, so those pieces are planned shorter.
+    let parts = if whole <= span { 1u64 } else { std.f32.ceil(whole / (span - 8.0)).to_u64() }
+    run.spots.push(first)
+    run.fresh.push(from is .None)
+    for k in 1..parts {
+        let t = k.to_f32() / parts.to_f32()
+        run.spots.push(spot(w, millionfold.siting.point(std.f32.lerp(first.x, last.x, t), std.f32.lerp(first.z, last.z, t)), 3)?)
+        run.fresh.push(true)
+    }
+    run.spots.push(last)
+    run.fresh.push(to is .None)
+    for k in 0..run.spots.len() {
+        if run.fresh[k] { run.price += post }
+        if k == 0 { continue }
+        let d = millionfold.siting.distance(run.spots[k - 1], run.spots[k])
+        if d > span { fail millionfold.siting.Refusal.TooFar }
+        millionfold.siting.own_way(w, run.spots[k - 1], run.spots[k])?
+        run.price += (d * rate.to_f32()).to_i64() + 1
+    }
+    move run
+}
+
+/// The middle of the free tile nearest to `p`, at most `reach` tiles away. Says why its own tile won't do if none is.
+priv fn spot(w: millionfold.world.World, p: millionfold.roads.Point, reach: i64) -> millionfold.roads.Point fails { millionfold.siting.Refusal } {
+    if millionfold.siting.tile(p) is .None { fail millionfold.siting.Refusal.OffMap }
+    let (x, y) = (p.x.to_i64(), p.z.to_i64())
+    for ring in 0..=reach {
+        for dy in (0 - ring)..=ring {
+            for dx in (0 - ring)..=ring {
+                if std.num.max(std.num.max(dx, 0 - dx), std.num.max(dy, 0 - dy)) != ring || x + dx < 0 || y + dy < 0 { continue }
+                if (try millionfold.siting.square(w, (x + dx).to_u64(), (y + dy).to_u64(), 1)).is_ok() {
+                    return millionfold.siting.point((x + dx).to_f32() + 0.5, (y + dy).to_f32() + 0.5)
+                }
+            }
+        }
+    }
+    let _ = millionfold.siting.square(w, x.to_u64(), y.to_u64(), 1)?
+    fail millionfold.siting.Refusal.Occupied
+}
+
+pub fn plan_wire(
+    r: millionfold.regional.Region, w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point, wire: millionfold.power.Wire
+) -> Run fails { millionfold.siting.Refusal } {
+    if wire == .Street { fail millionfold.siting.Refusal.NothingThere }
+    let g = r.grids.power
+    let (_, span, rate) = wire.figures()
+    let (i, j) = (bus_near(g, a, CATCH), bus_near(g, b, CATCH))
+    plan_run(
+        w, a, b, if i == NONE { .None } else { .Some(g.buses[i].at) }, if j == NONE { .None } else { .Some(g.buses[j].at) }
+        span, millionfold.power.PYLON_PRICE, rate
+    )?
+}
+
+pub fn plan_pipe(
+    r: millionfold.regional.Region, w: millionfold.world.World, sewer: bool, a: millionfold.roads.Point, b: millionfold.roads.Point, bore: millionfold.pipes.Bore
+) -> Run fails { millionfold.siting.Refusal } {
+    if bore == .Street { fail millionfold.siting.Refusal.NothingThere }
+    let n = if sewer { r.grids.sewer } else { r.grids.water }
+    let (i, j) = (knot_near(n, a, CATCH), knot_near(n, b, CATCH))
+    plan_run(
+        w, a, b, if i == NONE { .None } else { .Some(n.knots[i].at) }, if j == NONE { .None } else { .Some(n.knots[j].at) }
+        millionfold.pipes.LONGEST, millionfold.pipes.Job.Joint.price(), bore.figures().1
+    )?
+}
+
+// ---- Prices ----------------------------------------------------------------------------------------
+
+/// What an order would cost, or why it would be refused; an empty purse is not looked at.
+pub fn price(c: millionfold.city.City, act: Works) -> i64 fails { millionfold.siting.Refusal } {
+    let r = c.province
+    let w = c.w
+    match act {
+        .Track { curve, form, .. } => r.rail.quote(w, curve, form)?
+        .Station { at, turn, freight, platforms } => r.rail.survey_station(w, at, turn, freight, platforms)?.price
+        .Harbour { at, turn, freight, berths } => millionfold.sea.survey_harbour(w, at, turn, freight, berths)?.price
+        .Airport { at, turn, size } => millionfold.air.survey_airport(w, at, turn, size)?.price
+        .Transformer { x, y, size } => {
+            let _ = millionfold.siting.square(w, x, y, 2)?
+            size.figures().2
+        }
+        .Pylon { x, y } => {
+            let _ = millionfold.siting.square(w, x, y, 1)?
+            millionfold.power.PYLON_PRICE
+        }
+        .Knot { x, y, job, .. } => {
+            let _ = millionfold.siting.square(w, x, y, 1)?
+            job.price()
+        }
+        .Wire { a, b, wire } => plan_wire(r, w, a, b, wire)?.price
+        .Pipe { sewer, a, b, bore } => plan_pipe(r, w, sewer, a, b, bore)?.price
+        .OpenLine { line, trains, .. } => millionfold.rail.train_price(line.freight) * trains.to_i64()
+        .Trains { line, count } => more(r.rail.lines[find_line(r, line)?].trains, count) * millionfold.rail.train_price(line.freight)
+        .OpenShipping { harbour, ships, .. } => millionfold.sea.ship_price(r.terminals[terminal_at(r, .Sea, harbour)?].freight) * ships.to_i64()
+        .Ships { harbour, town, count } => {
+            let q = r.sea.routes[find_shipping(r, harbour, town)?]
+            more(q.ships, count) * millionfold.sea.ship_price(q.freight)
+        }
+        .OpenFlights { freight, planes, .. } => millionfold.air.plane_price(freight) * planes.to_i64()
+        .Planes { airport, town, freight, count } => more(r.air.routes[find_flights(r, airport, town, freight)?].planes, count) * millionfold.air.plane_price(freight)
+        .Cancel { town, what } => r.penalty(find_deal(r, town, what)?)
+        .Take { .. } | .CloseLine { .. } | .Headway { .. } | .CloseShipping { .. } | .CloseFlights { .. } | .Sign { .. } => 0
+    }
+}
+
+priv fn more(now: u32, count: u32) -> i64 { std.num.max(count.to_i64() - now.to_i64(), 0) }
+
+// ---- Carrying orders out ---------------------------------------------------------------------------
+
+/// Carries out an order, whole or not at all. Answers the orders that take it back; none when nothing changed.
+pub fn perform(mut c: millionfold.city.City, act: Works) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    let back = carry(mut c, act)?
+    c.w.build_rev += 1
+    // Decoration gives way, and comes back with an undo.
+    let _ = millionfold.style.make_way(mut c.w)
+    move back
+}
+
+priv fn carry(mut c: millionfold.city.City, act: Works) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    match act {
+        .Track { curve, form, one_way } => {
+            let t = c.province.lay_track(mut c.w, curve, form, one_way)?
+            let laid = c.province.rail.tracks[t].curve
+            [.Take { what: .Track { a: laid.a, b: laid.d, form } }]
+        }
+        .Station { at, turn, freight, platforms } => {
+            let _ = c.province.build_station(mut c.w, at, turn, freight, platforms)?
+            [.Take { what: .Terminal { mode: .Rail, at } }]
+        }
+        .Harbour { at, turn, freight, berths } => {
+            let _ = c.province.build_harbour(mut c.w, at, turn, freight, berths)?
+            [.Take { what: .Terminal { mode: .Sea, at } }]
+        }
+        .Airport { at, turn, size } => {
+            let _ = c.province.build_airport(mut c.w, at, turn, size)?
+            [.Take { what: .Terminal { mode: .Air, at } }]
+        }
+        .Transformer { x, y, size } => {
+            let b = c.province.grids.power.build_station(mut c.w, x, y, size)?
+            [.Take { what: .Bus { at: c.province.grids.power.buses[b].at } }]
+        }
+        .Pylon { x, y } => {
+            let b = c.province.grids.power.build_pylon(mut c.w, x, y)?
+            [.Take { what: .Bus { at: c.province.grids.power.buses[b].at } }]
+        }
+        .Knot { sewer, x, y, job } => {
+            let k = if sewer { c.province.grids.sewer.build(mut c.w, x, y, job)? } else { c.province.grids.water.build(mut c.w, x, y, job)? }
+            [.Take { what: .Knot { sewer, at: (if sewer { c.province.grids.sewer.knots[k] } else { c.province.grids.water.knots[k] }).at } }]
+        }
+        .Wire { a, b, wire } => string_wire(mut c, a, b, wire)?
+        .Pipe { sewer, a, b, bore } => lay_pipe(mut c, sewer, a, b, bore)?
+        .Take { what } => take(mut c, what)?
+        .OpenLine { line, trains, headway } => open_line(mut c, line, trains, headway)?
+        .CloseLine { line } => {
+            let id = find_line(c.province, line)?
+            let l = c.province.rail.lines[id]
+            let back: Works = .OpenLine { line, trains: l.trains, headway: l.headway }
+            c.province.close_train_line(id)?
+            [back]
+        }
+        .Trains { line, count } => {
+            let id = find_line(c.province, line)?
+            let had = c.province.rail.lines[id].trains
+            millionfold.siting.afford(c.w, more(had, count) * millionfold.rail.train_price(line.freight))?
+            let money = c.w.money
+            if (try c.province.rail.set_trains(mut c.w, id, count)).err() is .Some(why) {
+                // Trains that found no room go back to the maker. Of those to be sold, the full ones stay.
+                if count > had { let _ = try c.province.rail.set_trains(mut c.w, id, had) }
+                if count > had { c.w.money = money }
+                if c.province.rail.lines[id].trains == had { fail why }
+            }
+            if c.province.rail.lines[id].trains == had { [] } else { [.Trains { line, count: had }] }
+        }
+        .Headway { line, seconds } => {
+            let id = find_line(c.province, line)?
+            let had = c.province.rail.lines[id].headway
+            c.province.rail.set_headway(id, seconds)?
+            if had == seconds { [] } else { [.Headway { line, seconds: had }] }
+        }
+        .OpenShipping { harbour, town, ships } => {
+            let h = c.province.terminals[terminal_at(c.province, .Sea, harbour)?]
+            if ships > 30 { fail millionfold.siting.Refusal.Full }
+            millionfold.siting.afford(c.w, millionfold.sea.ship_price(h.freight) * ships.to_i64())?
+            let id = c.province.open_sea_route(c.w, h.id, town)?
+            c.province.sea.set_ships(mut c.w, id, ships)?
+            [.CloseShipping { harbour, town }]
+        }
+        .CloseShipping { harbour, town } => {
+            let id = find_shipping(c.province, harbour, town)?
+            let ships = c.province.sea.routes[id].ships
+            c.province.close_sea_route(id)?
+            [.OpenShipping { harbour, town, ships }]
+        }
+        .Ships { harbour, town, count } => {
+            let id = find_shipping(c.province, harbour, town)?
+            let q = c.province.sea.routes[id]
+            let had = q.ships
+            millionfold.siting.afford(c.w, more(had, count) * millionfold.sea.ship_price(q.freight))?
+            let went = try c.province.sea.set_ships(mut c.w, id, count)
+            if c.province.sea.routes[id].ships == had { went? }
+            if c.province.sea.routes[id].ships == had { [] } else { [.Ships { harbour, town, count: had }] }
+        }
+        .OpenFlights { airport, town, freight, planes } => {
+            let a = c.province.terminals[terminal_at(c.province, .Air, airport)?].id
+            if planes > 40 { fail millionfold.siting.Refusal.Full }
+            millionfold.siting.afford(c.w, millionfold.air.plane_price(freight) * planes.to_i64())?
+            let id = c.province.open_flights(a, town, freight)?
+            c.province.air.set_planes(mut c.w, id, planes)?
+            [.CloseFlights { airport, town, freight }]
+        }
+        .CloseFlights { airport, town, freight } => {
+            let id = find_flights(c.province, airport, town, freight)?
+            let planes = c.province.air.routes[id].planes
+            c.province.close_flights(id)?
+            [.OpenFlights { airport, town, freight, planes }]
+        }
+        .Planes { airport, town, freight, count } => {
+            let id = find_flights(c.province, airport, town, freight)?
+            let had = c.province.air.routes[id].planes
+            millionfold.siting.afford(c.w, more(had, count) * millionfold.air.plane_price(freight))?
+            let went = try c.province.air.set_planes(mut c.w, id, count)
+            if c.province.air.routes[id].planes == had { went? }
+            if c.province.air.routes[id].planes == had { [] } else { [.Planes { airport, town, freight, count: had }] }
+        }
+        .Sign { town, what, selling, amount, days } => {
+            let _ = c.province.sign(town, what, selling, amount, days)?
+            [.Cancel { town, what }]
+        }
+        .Cancel { town, what } => {
+            let id = find_deal(c.province, town, what)?
+            let d = c.province.deals[id]
+            c.province.cancel(mut c.w, id)?
+            if d.until <= c.province.today { [] } else { [.Sign { town, what, selling: d.selling, amount: d.amount, days: d.until - c.province.today }] }
+        }
+    }
+}
+
+priv fn open_line(mut c: millionfold.city.City, line: Service, trains: u32, headway: f32) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    let stops = stops_of(c.province, line)?
+    millionfold.siting.afford(c.w, millionfold.rail.train_price(line.freight) * trains.to_i64())?
+    let id = c.province.rail.open_line(stops, line.freight)?
+    let money = c.w.money
+    if (try c.province.rail.set_trains(mut c.w, id, trains)).err() is .Some(why) {
+        c.province.close_train_line(id)?
+        c.w.money = money
+        fail why
+    }
+    if headway >= 60.0 { c.province.rail.set_headway(id, headway)? }
+    [.CloseLine { line }]
+}
+
+/// Everything that could refuse has been asked by the plan, but for the money.
+priv fn string_wire(
+    mut c: millionfold.city.City, a: millionfold.roads.Point, b: millionfold.roads.Point, wire: millionfold.power.Wire
+) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    let run = plan_wire(c.province, c.w, a, b, wire)?
+    millionfold.siting.afford(c.w, run.price)?
+    let back: Vec<Works> = []
+    let last = NONE
+    for k in 0..run.spots.len() {
+        let p = run.spots[k]
+        let here = if run.fresh[k] { c.province.grids.power.build_pylon(mut c.w, p.x.to_u64(), p.z.to_u64())? } else { bus_near(c.province.grids.power, p, SAME) }
+        if last != NONE {
+            let _ = c.province.grids.power.connect(mut c.w, last, here, wire)?
+            back.push(.Take { what: .Wire { a: run.spots[k - 1], b: p, wire } })
+        }
+        last = here
+    }
+    for k in 0..run.spots.len() { if run.fresh[k] { back.push(.Take { what: .Bus { at: run.spots[k] } }) } }
+    move back
+}
+
+priv fn lay_pipe(
+    mut c: millionfold.city.City, sewer: bool, a: millionfold.roads.Point, b: millionfold.roads.Point, bore: millionfold.pipes.Bore
+) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    let run = plan_pipe(c.province, c.w, sewer, a, b, bore)?
+    millionfold.siting.afford(c.w, run.price)?
+    let back: Vec<Works> = []
+    let n = if sewer { std.mem.replace(mut c.province.grids.sewer, millionfold.pipes.Net.new(true)) } else { std.mem.replace(mut c.province.grids.water, millionfold.pipes.Net.new(false)) }
+    let went = try lay_run(mut n, mut c.w, run, bore, sewer, mut back)
+    if sewer { c.province.grids.sewer = move n } else { c.province.grids.water = move n }
+    went?
+    move back
+}
+
+priv fn lay_run(
+    mut n: millionfold.pipes.Net, mut w: millionfold.world.World, run: Run, bore: millionfold.pipes.Bore, sewer: bool, mut back: Vec<Works>
+) fails { millionfold.siting.Refusal } {
+    let last = NONE
+    for k in 0..run.spots.len() {
+        let p = run.spots[k]
+        let here = if run.fresh[k] { n.build(mut w, p.x.to_u64(), p.z.to_u64(), .Joint)? } else { knot_near(n, p, SAME) }
+        if last != NONE {
+            let _ = n.connect(mut w, last, here, bore)?
+            back.push(.Take { what: .Pipe { sewer, a: run.spots[k - 1], b: p, bore } })
+        }
+        last = here
+    }
+    for k in 0..run.spots.len() { if run.fresh[k] { back.push(.Take { what: .Knot { sewer, at: run.spots[k] } }) } }
+}
+
+/// Takes something away, with everything that hangs on it, and answers how to put it all back.
+priv fn take(mut c: millionfold.city.City, what: Thing) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    match what {
+        .Track { a, b, form } => {
+            let id = NONE
+            for i in 0..c.province.rail.tracks.len() {
+                let t = c.province.rail.tracks[i]
+                if t.alive && t.station == NONE && t.form == form && joins(t.curve.a, t.curve.d, a, b) { id = i.to_u32() }
+            }
+            if id == NONE { fail millionfold.siting.Refusal.NothingThere }
+            let t = c.province.rail.tracks[id]
+            c.province.remove_track(mut c.w, id)?
+            [.Track { curve: t.curve, form, one_way: t.one_way }]
+        }
+        .Terminal { mode, at } => {
+            let id = terminal_at(c.province, mode, at)?
+            let k = c.province.terminals[id].id
+            let back: Works = match mode {
+                .Rail => {
+                    let s = c.province.rail.stations[k]
+                    .Station { at, turn: turn_of(s.along), freight: s.freight, platforms: s.tracks.len() }
+                }
+                .Sea => {
+                    let h = c.province.sea.harbours[k]
+                    .Harbour { at, turn: turn_of(h.along), freight: h.freight, berths: h.berths.len() }
+                }
+                .Air => {
+                    let f = c.province.air.airports[k]
+                    .Airport { at, turn: turn_of(f.along), size: f.size }
+                }
+                .Road => fail millionfold.siting.Refusal.NothingThere
+            }
+            c.province.remove_terminal(mut c.w, id)?
+            [back]
+        }
+        .Bus { at } => {
+            let id = bus_near(c.province.grids.power, at, SAME)
+            if id == NONE { fail millionfold.siting.Refusal.NothingThere }
+            let g = c.province.grids.power
+            let b = g.buses[id]
+            let back: Vec<Works> = match b.role {
+                .Pylon => [.Pylon { x: at.x.to_u64(), y: at.z.to_u64() }]
+                .Station => {
+                    let size: millionfold.power.Size = .Kiosk
+                    for s in [millionfold.power.Size.District, .Major] { if s.figures().0 == b.rating { size = s } }
+                    [.Transformer { x: (at.x - 0.5).to_u64(), y: (at.z - 0.5).to_u64(), size }]
+                }
+                _ => fail millionfold.siting.Refusal.InUse
+            }
+            for l in g.lines { if l.alive && l.wire != .Street && (l.a == id || l.b == id) { back.push(.Wire { a: g.buses[l.a].at, b: g.buses[l.b].at, wire: l.wire }) } }
+            c.province.grids.power.remove(mut c.w, id)?
+            move back
+        }
+        .Wire { a, b, wire } => {
+            let id = NONE
+            let g = c.province.grids.power
+            for i in 0..g.lines.len() {
+                let l = g.lines[i]
+                if l.alive && l.wire == wire && joins(g.buses[l.a].at, g.buses[l.b].at, a, b) { id = i.to_u32() }
+            }
+            if id == NONE { fail millionfold.siting.Refusal.NothingThere }
+            c.province.grids.power.cut_line(id)?
+            [.Wire { a, b, wire }]
+        }
+        .Knot { sewer, at } => {
+            let n = if sewer { c.province.grids.sewer } else { c.province.grids.water }
+            let id = knot_near(n, at, SAME)
+            if id == NONE { fail millionfold.siting.Refusal.NothingThere }
+            let k = n.knots[id]
+            if k.job is .Works | .Outfall | .Border { fail millionfold.siting.Refusal.InUse }
+            let back: Vec<Works> = [.Knot { sewer, x: at.x.to_u64(), y: at.z.to_u64(), job: k.job }]
+            for p in n.pipes { if p.alive && p.bore != .Street && (p.a == id || p.b == id) { back.push(.Pipe { sewer, a: n.knots[p.a].at, b: n.knots[p.b].at, bore: p.bore }) } }
+            if sewer { c.province.grids.sewer.remove(mut c.w, id)? } else { c.province.grids.water.remove(mut c.w, id)? }
+            move back
+        }
+        .Pipe { sewer, a, b, bore } => {
+            let n = if sewer { c.province.grids.sewer } else { c.province.grids.water }
+            let id = NONE
+            for i in 0..n.pipes.len() {
+                let p = n.pipes[i]
+                if p.alive && p.bore == bore && joins(n.knots[p.a].at, n.knots[p.b].at, a, b) { id = i.to_u32() }
+            }
+            if id == NONE { fail millionfold.siting.Refusal.NothingThere }
+            if sewer { c.province.grids.sewer.cut(id)? } else { c.province.grids.water.cut(id)? }
+            [.Pipe { sewer, a, b, bore }]
+        }
+    }
+}
+
+priv fn turn_of(along: millionfold.roads.Point) -> f32 { std.f32.atan2(along.z, along.x) }
+
+/// Carries out several orders without asking for money, all of them or none. Answers what takes them back.
+pub fn perform_free(mut c: millionfold.city.City, acts: Vec<Works>) -> Vec<Works> fails { millionfold.siting.Refusal } {
+    let was = c.w.unlimited
+    c.w.unlimited = true
+    let back: Vec<Works> = []
+    let why: Option<millionfold.siting.Refusal> = .None
+    for act in acts {
+        match try perform(mut c, act) {
+            .Ok(more) => {
+                // The last deed is taken back first.
+                more.append_copy(back)
+                back = move more
+            }
+            .Err(e) => {
+                why = .Some(e)
+                break
+            }
+        }
+    }
+    if why is .Some(_) { for act in back { let _ = try perform(mut c, act) } }
+    c.w.unlimited = was
+    if why is .Some(e) { fail e }
+    move back
+}
+
+// ---- Words -----------------------------------------------------------------------------------------
+
+/// What an order is called when it is taken back.
+pub fn Works.name(o: Works) -> str {
+    match o {
+        .Track { form, .. } => match form { .Ground => "Railway track", .Bridge => "Railway bridge", .Tunnel => "Railway tunnel" }
+        .Station { freight, .. } => if freight { "Freight yard" } else { "Railway station" }
+        .Harbour { freight, .. } => if freight { "Cargo port" } else { "Ferry harbour" }
+        .Airport { .. } => "Airport", .Transformer { .. } => "Transformer station", .Pylon { .. } => "Pylon"
+        .Wire { wire, .. } => if wire == .Buried { "Buried cable" } else { "Power line" }
+        .Knot { sewer, job, .. } => match job { .Pump => if sewer { "Sewage lift" } else { "Pressure pump" }, .Tower => "Water tower", .Hub => if sewer { "Sewer hub" } else { "Water hub" }, _ => "Pipe joint" }
+        .Pipe { sewer, .. } => if sewer { "Sewer" } else { "Water main" }
+        .Take { .. } => "Take down"
+        .OpenLine { .. } => "New railway line", .CloseLine { .. } => "Close a railway line", .Trains { .. } => "Number of trains", .Headway { .. } => "Timetable"
+        .OpenShipping { .. } => "New ship route", .CloseShipping { .. } => "Close a ship route", .Ships { .. } => "Number of ships"
+        .OpenFlights { .. } => "New flights", .CloseFlights { .. } => "Close flights", .Planes { .. } => "Number of planes"
+        .Sign { .. } => "Contract signed", .Cancel { .. } => "Contract ended"
+    }
+}
+
+/// Why an order was refused, in words that fit it.
+pub fn refusal(o: Works, why: millionfold.siting.Refusal) -> str {
+    let runs = o is .Wire { .. } | .Pipe { .. }
+    let signs = o is .Sign { .. } | .Cancel { .. }
+    match why {
+        .OffMap => "Beyond the edge of the map"
+        .Water => "This needs dry land"
+        .Dry => "There is no deep water within reach"
+        .Steep => "The ground is too steep"
+        .Occupied => if o is .OpenShipping { .. } | .OpenFlights { .. } { "This route exists already" } else { "Something is in the way" }
+        .NoMoney => "Not enough money"
+        .NothingThere => if signs { "This town does not offer that" } else { "There is nothing here for it" }
+        .TooFar => "Too far for one piece"
+        .TooNear => "Too close to the next one"
+        .TooTight => "The bend is too tight, or it does not run on straight"
+        .TooShort => if o is .OpenFlights { .. } { "The runway is too short for these planes" } else if o is .Headway { .. } { "Trains cannot follow each other that closely" } else { "Too short" }
+        .Crossing => "It cannot cross here on the level"
+        .NoWay => if signs { "No line or pipe leads to this town yet" } else if runs { "No way through" } else { "The stops are not connected" }
+        .Full => if signs { "This town cannot take part in that much" } else { "There is no room for more" }
+        .InUse => if o is .Sign { .. } { "There is a contract for this already" } else { "It is still in use" }
+        .NotOurs => "The city does not own this land"
+    }
+}
+
+/// The nearest word of the world for a refusal.
+pub fn plainly(why: millionfold.siting.Refusal) -> millionfold.world.Refusal {
+    match why {
+        .OffMap => .OffMap, .Water | .Dry => .Water, .Steep => .Steep, .NoMoney => .NoMoney, .NotOurs => .NotOurs, .NothingThere => .NothingThere
+        _ => .Occupied
+    }
+}
