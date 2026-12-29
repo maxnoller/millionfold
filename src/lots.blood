@@ -58,8 +58,28 @@ pub fn Roads.fault(r: Roads, g: Land, l: Lot) -> Option<Why> {
         hi = std.f32.max(hi, y)
     }
     if wet { return .Some(.Water) }
+    if r.held(g, l) is .Some(why) { return .Some(why) }
     let road = r.height_at(l.segment, r.index.tracks[l.segment].t_at(l.along))
     if hi - lo > 9.0 || std.f32.abs(road - g.at(l.at)) > 5.0 { .Some(.TooSteep) } else { .None }
+}
+
+/// Whether a railway, a harbour or a building without a lot already uses ground of a lot.
+fn Roads.held(r: Roads, g: Land, l: Lot) -> Option<Why> {
+    if g.plot is .None && g.claim is .None { return .None }
+    let f = l.facing()
+    let e = f.right()
+    let nx = std.f32.ceil(l.width * 2.0).to_u64()
+    let nz = std.f32.ceil(l.depth * 2.0).to_u64()
+    for i in 0..=nx {
+        // Just inside the edges, so that neighbours may touch.
+        let x = (l.width - 0.04) * (i.to_f32() / nx.to_f32() - 0.5)
+        for k in 0..=nz {
+            let p = l.at.beyond(e, x).beyond(f, -0.02 - (l.depth - 0.04) * k.to_f32() / nz.to_f32())
+            if g.taken(p) != .Free { return .Some(.Claimed) }
+            if r.squatter(g, p) != 0 { return .Some(.Blocked) }
+        }
+    }
+    .None
 }
 
 pub fn Roads.sound(r: Roads, g: Land, l: Lot) -> bool { r.fault(g, l) is .None }
@@ -136,6 +156,49 @@ priv fn liking(kind: millionfold.world.Road, h: f32) -> f32 {
     lo + (hi - lo) * h * h
 }
 
+/// Along a straight road that runs with the grid of the map, how far a point is from the next line of the grid.
+/// There land is cut along those lines, so that buildings on squares of tiles fill it without a rest.
+priv fn to_grid(c: Curve, p: Point, h: Point) -> Option<f32> {
+    let along = if std.f32.abs(h.x) > 0.99999 { p.x * h.x } else if std.f32.abs(h.z) > 0.99999 { p.z * h.z } else { return .None }
+    if !c.is_straight() { return .None }
+    let rest = std.f32.ceil(along - 0.02) - along
+    .Some(std.f32.max(rest, 0.0))
+}
+
+/// The land behind a house that does not fill its three rows, as lots of one tile that stand back.
+priv fn back_rows(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, n: Point, faded: [Lot]) {
+    let .Some(front) = r.plot(segment, side, s0, s0 + NARROW, SHALLOW - 0.02) else { return }
+    let free = false
+    let deep = front.at.dot(n)
+    let first = std.f32.ceil(deep - 0.05) - deep + 0.01
+    for row in 0u64..3 {
+        let l = Lot { at: front.at.beyond(n, first + row.to_f32()), ..front }
+        if !r.is_clear(l, NONE) {
+            free = true
+            continue
+        }
+        // What lies open to the street is for ordinary lots.
+        if !free || !r.sound(g, l) { continue }
+        l.zone = zone_of(l, faded)
+        let _ = r.put_lot(l)
+    }
+}
+
+/// The zone of the old lot that lay where a new one does; it may be cut a little deeper than the old one was.
+priv fn zone_of(l: Lot, faded: [Lot]) -> millionfold.world.Zone {
+    let m = l.middle()
+    let near: f32 = 0.8
+    let zone = l.zone
+    for f in faded {
+        let d = f.gap(m)
+        if d < near {
+            near = d
+            zone = f.zone
+        }
+    }
+    zone
+}
+
 /// Tries to put a lot at `s0`; answers where to try next.
 priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32, faded: [Lot]) -> f32 {
     // Feel the way past a corner in small steps, so that the first lot starts right at it.
@@ -146,7 +209,10 @@ priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32,
     let ahead = s.curve.heading(t)
     let n = ahead.right().times(side.to_f32())
     let p = s.curve.at(t).beyond(n, s.half() + VERGE)
+    let grid = to_grid(s.curve, s.curve.at(k.t_at(s0)), ahead)
+    if grid is .Some(d) && d > 0.02 { return s0 + d }
     let (lot, skip) = open_lot(r, p, n, DEEP + 0.05, ahead)
+    if grid is .Some(_) && lot < DEEP - 0.1 { back_rows(mut r, g, segment, side, s0, n, faded) }
     if lot < SHALLOW { return s0 + std.f32.max(if k.n == 1 { skip } else { skip * 0.7 }, 0.125) }
     let road = open_road(r, p, n, DEEP * 2.0 + 0.5, segment)
     // Land between two roads is shared, unless one half would be too shallow for anybody.
@@ -160,6 +226,14 @@ priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32,
     let rest = end - s0
     if rest < wide + NARROW { wide = if rest <= wide * 1.4 { rest } else { rest / 2.0 } }
     if wide < NARROW { wide = std.f32.min(NARROW, rest) }
+    if grid is .Some(_) {
+        wide = std.f32.clamp(std.f32.round(wide), NARROW, std.f32.max(std.f32.floor(rest + 0.03), NARROW))
+        // Of an odd number of rows between two roads one side gets the middle one.
+        let rows = std.f32.round(road)
+        let half = if n.x + n.z > 0.0 { std.f32.ceil(rows / 2.0) } else { std.f32.floor(rows / 2.0) }
+        deep = std.f32.min(DEEP, std.f32.min(lot, if road >= DEEP * 2.0 { DEEP } else if rows < 2.0 { road } else { half }) - 0.01)
+        if deep < SHALLOW * 0.97 { return on }
+    }
     let sizes = [
         (wide, deep), (wide, std.f32.max(deep * 0.7, SHALLOW)), (std.f32.max(wide * 0.7, NARROW), deep)
         (NARROW, deep), (NARROW, SHALLOW)
@@ -167,8 +241,8 @@ priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32,
     for q in sizes {
         let .Some(l) = r.plot(segment, side, s0, s0 + q.0, q.1) else { continue }
         if !r.sound(g, l) || !r.is_clear(l, NONE) { continue }
-        let m = l.middle()
-        for f in faded { if f.holds(m) { l.zone = f.zone } }
+        // The land keeps the zone it had.
+        l.zone = zone_of(l, faded)
         let _ = r.put_lot(l)
         return s0 + q.0
     }
@@ -182,6 +256,7 @@ pub fn Roads.divide(mut r: Roads, g: Land, segment: u32, faded: [Lot]) {
     if !s.alive || s.form != .Ground || !s.spec().lots { return }
     let long = r.length(segment)
     let sides: [i8; 2] = [1, -1]
+    let rows = to_grid(s.curve, s.curve.a, s.curve.heading(0.0)) is .Some(_)
     for side in sides {
         if ((if side == 1 { s.right } else { s.left }) & SIDE_BARE) != 0 { continue }
         // The stretches between the lots that are there already.
@@ -189,6 +264,8 @@ pub fn Roads.divide(mut r: Roads, g: Land, segment: u32, faded: [Lot]) {
         for id in r.index.fronts[segment] {
             let l = r.lots[id]
             if l.side != side { continue }
+            // Before a house that stands back, or behind another, there may be room for more.
+            if l.building != 0 && (rows || r.index.tracks[segment].near(l.at).1 - s.half() > SHALLOW) { continue }
             taken.push((l.along - l.width / 2.0, l.along + l.width / 2.0))
         }
         taken.sort_unstable_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
@@ -360,7 +437,11 @@ pub fn Roads.claim(mut r: Roads, g: Land, p: Point, width: f32, depth: f32, buil
 }
 
 /// Puts a building, given as its index plus one, on a free lot.
-pub fn Roads.occupy(mut r: Roads, lot: u32, building: u32) { r.lots[lot].building = building }
+pub fn Roads.occupy(mut r: Roads, lot: u32, building: u32) {
+    r.index.settle(r.lots[lot].building, NONE)
+    r.lots[lot].building = building
+    r.index.settle(building, lot)
+}
 
 /// Frees a lot whose building is gone. A zoned lot stays for the next one; ground that was taken for
 /// a building of the player's choice becomes ordinary lots again.
@@ -369,6 +450,7 @@ pub fn Roads.vacate(mut r: Roads, g: Land, lot: u32) -> Edit {
     let l = r.lots[lot]
     if !l.alive { return r.finish([], 0) }
     if l.zone != .None {
+        r.index.settle(l.building, GONE)
         r.lots[lot].building = 0
         r.index.touched_lots.push(lot)
         return r.finish([], 0)

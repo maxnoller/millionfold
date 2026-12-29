@@ -8,7 +8,8 @@ namespace millionfold.roadcity
 /// The ground of a world as the road commands want it.
 pub fn ground(w: millionfold.world.World) -> millionfold.roads.Land from { w } {
     millionfold.roads.Land {
-        side: millionfold.world.N, height: w.height, water: w.water
+        side: millionfold.world.N, height: w.height, water: w.water, plot: .Some(w.plot.view_of()), claim: .Some(w.land.claim.view_of())
+        estate: if w.estate.len() == 0 { .None } else { .Some(w.estate.view_of()) }
         purse: if w.unlimited { 1_000_000_000_000 } else { std.num.max(w.money, 0) }
     }
 }
@@ -21,32 +22,76 @@ pub fn refusal(e: millionfold.roads.Refused) -> millionfold.world.Refusal {
         .TooSteep => .Steep
         .NoMoney => .NoMoney
         .NothingThere => .NothingThere
+        .NotOurs => .NotOurs
+        .Claimed => .Claimed
         .TooShort | .TooSharp | .Blocked | .TooNarrow => .Occupied
     }
 }
 
 /// Whether a world has moved to curved roads.
 pub fn is_curved(w: millionfold.world.World) -> bool {
+    if w.roads.live { return true }
     for s in w.roads.segments { if s.alive { return true } }
     false
 }
 
+/// What was lost when a city left its tiles.
+@derive(Copy)
+pub struct Losses {
+    /// Buildings too far from any road for a lot. They keep their tiles.
+    stranded: u64 = 0
+    /// Tunnels that fit nowhere.
+    tunnels: u64 = 0
+}
+
+/// Moves a world without orders for traffic to curved roads; answers how many buildings got no lot.
+pub fn convert(mut w: millionfold.world.World) -> u64 { convert_with(mut w, millionfold.tiles.Rules.none()).stranded }
+
 /// Moves a world from road tiles to curved roads: a new map, or a city saved before there were any.
-/// Buildings without a road in reach keep their tiles but have no lot; answers how many.
-pub fn convert(mut w: millionfold.world.World) -> u64 {
-    let m = millionfold.roads.from_tiles(w, ground(w))
+/// `signs` are the orders that were given for single tiles.
+pub fn convert_with(mut w: millionfold.world.World, signs: millionfold.tiles.Rules) -> Losses {
+    if w.roads.live { return Losses {} }
+    let paved = false
+    for r in w.road { if r != .None { paved = true } }
+    if !paved {
+        // Nothing to read: an empty map, or roads that somebody wrote by hand.
+        w.roads.live = true
+        w.roads.refresh()
+        return Losses {}
+    }
+    let gone: Vec<u32> = [i.to_u32() for i in 0..w.roads.segments.len()]
+    let m = millionfold.roads.from_tiles(w, ground(w), signs)
     let rev = w.roads.rev
     w.roads = move m.roads
     w.roads.rev += rev
     w.roads.index.rev = w.roads.rev
+    w.roads.index.gone = move gone
     shade_all(mut w)
-    m.stranded.len()
+    w.road_rev += 1
+    Losses { stranded: m.stranded.len(), tunnels: m.lost }
+}
+
+/// Makes sure that a world is on curved roads. Every command begins with this.
+pub fn ensure(mut w: millionfold.world.World) {
+    if !w.roads.live { let _ = convert(mut w) }
+    w.roads.refresh()
+}
+
+/// The same for a city with its orders for traffic, which move to the roads.
+pub fn adopt(mut c: millionfold.city.City) -> Losses {
+    if c.w.roads.live { return Losses {} }
+    let signs = std.mem.replace(mut c.travel.plan.rules, millionfold.tiles.Rules.none())
+    let l = convert_with(mut c.w, signs)
+    c.w.roads.index.gone.clear()
+    millionfold.turns.forget_all(mut c)
+    l
 }
 
 /// After the lists of the roads were written by hand: loading, undoing.
 pub fn restore(mut w: millionfold.world.World) {
     w.roads.refresh()
     shade_all(mut w)
+    w.road_rev += 1
 }
 
 /// Draws the shadow of all roads and lots.
@@ -60,23 +105,28 @@ pub fn shade(mut w: millionfold.world.World, areas: [millionfold.roads.Bounds]) 
     let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
     for b in areas { r.shade(b, mut w.road, mut w.zone) }
     w.roads = move r
-    w.road_rev += 1
+}
+
+/// Whether no road reaches far into a square of tiles. Wide roads may take a little of the ground beside them.
+pub fn off_roads(w: millionfold.world.World, x: u64, y: u64, size: u64) -> bool {
+    let s = size.to_f32()
+    let l = millionfold.roads.Lot { segment: 0, side: 1, along: 0.0, at: millionfold.roads.Point { x: x.to_f32() + s / 2.0, z: y.to_f32() + s }, turn: 0.0, width: s, depth: s }
+    for id in w.roads.segments_in(l.bounds()) {
+        let q = w.roads.segments[id]
+        if q.form != .Tunnel && w.roads.index.tracks[id].lot_gap(l) < q.half() - 0.4 { return false }
+    }
+    true
 }
 
 /// Draws the lots of buildings on `World.plot`; a building always gets at least one tile.
 pub fn occupy(mut w: millionfold.world.World, lot: u32) {
     let l = w.roads.lots[lot]
-    let b = l.bounds()
     let some = false
-    let top = millionfold.world.N - 1
-    for z in std.num.min(std.f32.max(b.z0, 0.0).to_u64(), top)..=std.num.min(std.f32.max(b.z1, 0.0).to_u64(), top) {
-        for x in std.num.min(std.f32.max(b.x0, 0.0).to_u64(), top)..=std.num.min(std.f32.max(b.x1, 0.0).to_u64(), top) {
-            let i = millionfold.world.at(x, z)
-            if w.plot[i] != 0 || !l.holds(millionfold.roads.Point { x: x.to_f32() + 0.5, z: z.to_f32() + 0.5 }) { continue }
-            w.plot[i] = l.building
-            w.trees[i] = 0
-            some = true
-        }
+    for i in tiles_of(l) {
+        if w.plot[i] != 0 { continue }
+        w.plot[i] = l.building
+        w.trees[i] = 0
+        some = true
     }
     if some { return }
     let i = millionfold.roads.tile_of(l.middle(), millionfold.world.N)
@@ -109,25 +159,38 @@ pub fn raise(mut w: millionfold.world.World, lot: u32, b: millionfold.world.Buil
     id
 }
 
+/// Gives a building that stands on a square of tiles an address, if a road is near enough.
+pub fn house(mut w: millionfold.world.World, id: u32) {
+    if !w.roads.live { return }
+    let b = w.buildings[id]
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let _ = r.house(ground(w), b.x.to_f32(), b.y.to_f32(), b.size.to_f32(), b.zone, id + 1)
+    let e = r.finish([], 0)
+    w.roads = move r
+    shade(mut w, e.areas)
+}
+
+/// Takes a building off its lot, which turns back into ordinary lots or waits for the next building.
+pub fn leave_lot(mut w: millionfold.world.World, id: u32) {
+    if !w.roads.live { return }
+    w.roads.refresh()
+    let lot = w.roads.home(id + 1)
+    if lot == millionfold.roads.NONE { return }
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let e = r.vacate(ground(w), lot)
+    w.roads = move r
+    shade(mut w, e.areas)
+}
+
 /// Pulls down a building and frees its tiles; its lot stays, or turns back into ordinary lots.
 pub fn raze(mut w: millionfold.world.World, id: u32) {
-    let b = w.buildings[id]
-    if !b.alive { return }
-    let p = millionfold.roads.Point { x: b.x.to_f32() + b.size.to_f32() / 2.0, z: b.y.to_f32() + b.size.to_f32() / 2.0 }
-    w.roads.refresh()
-    let near = millionfold.roads.Bounds.around(p, b.size.to_f32() + 3.0)
-    for lot in w.roads.lots_in(near) {
-        if w.roads.lots[lot].building != id + 1 { continue }
-        let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
-        let e = r.vacate(ground(w), lot)
-        w.roads = move r
-        shade(mut w, e.areas)
-        break
-    }
+    if !w.buildings[id].alive { return }
+    leave_lot(mut w, id)
     clear(mut w, id)
 }
 
-priv fn clear(mut w: millionfold.world.World, id: u32) {
+/// Frees the tiles of a building that is gone, and leaves its lot alone.
+pub fn clear(mut w: millionfold.world.World, id: u32) {
     let b = w.buildings[id]
     let top = millionfold.world.N - 1
     let reach = b.size.to_u64() + 3
@@ -144,14 +207,34 @@ priv fn clear(mut w: millionfold.world.World, id: u32) {
 }
 
 /// What every road command ends with: the city pays, loses the buildings in the way, and redraws the shadow.
+/// Buildings that stood free get an address if one of the new roads comes by.
 priv fn settle(mut w: millionfold.world.World, e: millionfold.roads.Edit) {
     if !w.unlimited { w.money -= e.cost }
     for id in e.displaced { clear(mut w, id) }
     shade(mut w, e.areas)
+    if e.segments.len() + e.joints.len() > 0 { w.road_rev += 1 }
+    let top = (millionfold.world.N - 1).to_f32()
+    let free: Vec<u32> = e.stranded.clone()
+    for id in e.segments {
+        if !w.roads.segments[id].alive { continue }
+        let b = w.roads.index.segments.boxes[id].grown(millionfold.roads.DEEP + 1.0)
+        for z in std.f32.clamp(b.z0, 0.0, top).to_u64()..=std.f32.clamp(b.z1, 0.0, top).to_u64() {
+            for x in std.f32.clamp(b.x0, 0.0, top).to_u64()..=std.f32.clamp(b.x1, 0.0, top).to_u64() {
+                let i = millionfold.world.at(x, z)
+                if w.road[i] != .None { w.trees[i] = 0 }
+                let p = w.plot[i]
+                if p != 0 && w.roads.home(p) == millionfold.roads.NONE && w.buildings[p - 1].alive { free.push(p - 1) }
+            }
+        }
+    }
+    free.sort_unstable()
+    free.dedup()
+    for id in free { house(mut w, id) }
 }
 
 /// Lays roads.
 pub fn lay(mut w: millionfold.world.World, o: millionfold.roads.Order) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
+    ensure(mut w)
     let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
     let done = try r.build(ground(w), o)
     w.roads = move r
@@ -160,8 +243,23 @@ pub fn lay(mut w: millionfold.world.World, o: millionfold.roads.Order) -> millio
     e
 }
 
+/// Lays roads along straight lines, and turns those that run there already into the new kind.
+pub fn overlay(mut w: millionfold.world.World, move o: millionfold.roads.Order) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
+    ensure(mut w)
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let rev = r.rev
+    let done = try r.overlay(ground(w), move o)
+    // Cuts that were healed again have still given roads new numbers.
+    if r.rev != rev { w.road_rev += 1 }
+    w.roads = move r
+    let e = done?
+    settle(mut w, e)
+    e
+}
+
 /// Lays a roundabout, a turning circle or an interchange.
 pub fn stamp(mut w: millionfold.world.World, s: millionfold.roads.Stamp) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
+    ensure(mut w)
     let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
     let done = try r.stamp(ground(w), s)
     w.roads = move r
@@ -170,6 +268,7 @@ pub fn stamp(mut w: millionfold.world.World, s: millionfold.roads.Stamp) -> mill
     e
 }
 
+/// Takes roads away. The buildings beside them stay, without an address unless another road is near.
 pub fn remove(mut w: millionfold.world.World, ids: [u32]) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
     let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
     let done = try r.remove(ground(w), ids)
@@ -197,29 +296,191 @@ pub fn equip(mut w: millionfold.world.World, ids: [u32], right: u16, left: u16) 
     e
 }
 
+/// Lets traffic through segments one way only, or both ways again.
+pub fn one_way(mut w: millionfold.world.World, ids: [u32], h: Option<millionfold.roads.Point>) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
+    let e = w.roads.one_way(ids, h)?
+    settle(mut w, e)
+    e
+}
+
+/// Chooses who goes first at a joint.
+pub fn govern(mut w: millionfold.world.World, joint: u32, control: millionfold.roads.Control) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
+    let e = w.roads.govern(joint, control)?
+    settle(mut w, e)
+    e
+}
+
+/// The ground of some tiles is no longer what it was: other claims, other heights, other water. Free lots
+/// follow; `tiles` in rows or along a line keep this quick.
+pub fn renew(mut w: millionfold.world.World, tiles: [u32]) {
+    if !w.roads.live || w.roads.segments.len() == 0 { return }
+    let boxes: Vec<millionfold.roads.Bounds> = []
+    for k in 0..tiles.len() {
+        let p = middle(tiles[k].to_u64() % millionfold.world.N, tiles[k].to_u64() / millionfold.world.N)
+        let b = millionfold.roads.Bounds.around(p, 0.5)
+        let last = boxes.len()
+        if k % 32 == 0 || (last > 0 && !boxes[last - 1].grown(2.0).meets(b)) { boxes.push(b) } else { boxes[last - 1] = boxes[last - 1].joined(b) }
+    }
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let e = r.renew(ground(w), boxes)
+    w.roads = move r
+    shade(mut w, e.areas)
+}
+
+/// Divides land that lies free in some boxes; it takes the zones of the lots in `faded`.
+pub fn fill_up(mut w: millionfold.world.World, areas: [millionfold.roads.Bounds], faded: [millionfold.roads.Lot]) {
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    r.regrow(ground(w), [], areas, faded)
+    let e = r.finish([], 0)
+    w.roads = move r
+    shade(mut w, e.areas)
+}
+
+/// The ground under some tiles went down: roads there stay at their height and stand on bridges now.
+pub fn undermine(mut w: millionfold.world.World, tiles: [u32]) {
+    ensure(mut w)
+    let boxes: Vec<millionfold.roads.Bounds> = []
+    for i in tiles {
+        if w.road[i] == .None { continue }
+        boxes.push(millionfold.roads.Bounds.around(middle(i.to_u64() % millionfold.world.N, i.to_u64() / millionfold.world.N), 0.5))
+    }
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let e = r.undermine(ground(w), boxes)
+    w.roads = move r
+    settle(mut w, e)
+}
+
 priv fn middle(x: u64, y: u64) -> millionfold.roads.Point { millionfold.roads.Point { x: x.to_f32() + 0.5, z: y.to_f32() + 0.5 } }
 
 /// The old way to draw roads, for scripts and tests: along x and then along y, from tile to tile.
 pub fn lay_line(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) fails { millionfold.world.Refusal } {
-    let paths: Vec<millionfold.roads.Path> = []
-    if x0 != x1 { paths.push(millionfold.roads.ruler(middle(x0, y0), middle(x1, y0))) }
-    if y0 != y1 { paths.push(millionfold.roads.ruler(middle(x1, y0), middle(x1, y1))) }
-    let done = try lay(mut w, millionfold.roads.Order { paths: move paths, kind })
+    let n = millionfold.world.N
+    if x0 >= n || y0 >= n || x1 >= n || y1 >= n { fail millionfold.world.Refusal.OffMap }
+    ensure(mut w)
+    let done = try overlay(mut w, line(w, x0, y0, x1, y1, kind))
     if done is .Err(e) { fail refusal(e) }
 }
 
-/// The old way to zone: all free lots whose middle lies in a rectangle of tiles.
-pub fn paint_zone(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, zone: millionfold.world.Zone) -> u64 {
-    w.roads.refresh()
-    let b = millionfold.roads.Bounds {
-        x0: std.num.min(x0, x1).to_f32(), z0: std.num.min(y0, y1).to_f32(), x1: std.num.max(x0, x1).to_f32() + 1.0, z1: std.num.max(y0, y1).to_f32() + 1.0
+/// What `lay_line` would show: strips of road, metres, cost, and what stands in the way.
+pub fn preview_line(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) -> millionfold.roadtool.Sketch {
+    let o = line(w, x0, y0, x1, y1, kind)
+    let k = millionfold.roadtool.Sketch { patches: [] }
+    let bad: Option<millionfold.roads.Point> = .None
+    let half = o.spec().width / 2.0
+    let curves: Vec<millionfold.roads.Curve> = [p.curve for p in o.paths]
+    match try w.roads.quote(ground(w), move o) {
+        .Ok(p) => {
+            k.metres = (p.0 * millionfold.roads.TILE + 0.5).to_u64()
+            k.cost = p.1
+        }
+        .Err(e) => {
+            k.refusal = .Some((refusal(e), e.at))
+            if e.why != .NoMoney { bad = .Some(e.at) }
+        }
     }
-    let n = w.roads.paint_box(b, zone)
-    // Zones are no change of the network.
-    let rev = w.road_rev
-    shade(mut w, [b.grown(millionfold.roads.DEEP)])
-    w.road_rev = rev
+    for c in curves { strip(mut k.patches, c, half, bad) }
+    k
+}
+
+/// The order for a line of tiles.
+priv fn line(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) -> millionfold.roads.Order {
+    let paths: Vec<millionfold.roads.Path> = []
+    if x0 != x1 { paths.push(millionfold.roads.ruler(middle(x0, y0), middle(x1, y0))) }
+    if y0 != y1 { paths.push(millionfold.roads.ruler(middle(x1, y0), middle(x1, y1))) }
+    if paths.len() == 0 {
+        // A single tile gets a short road, in line with one that is there.
+        let m = middle(x0, y0)
+        let h = millionfold.roads.Point { x: 0.5, z: 0.0 }
+        if w.roads.nearest_segment(m, 0.5) is .Some(q) { h = w.roads.segments[q.segment].curve.heading(q.t).times(0.5) }
+        paths.push(millionfold.roads.ruler(m.minus(h), m.plus(h)))
+    }
+    millionfold.roads.Order { paths: move paths, kind }
+}
+
+/// The free lots in the city's hands that a rectangle of tiles covers: those with the middle of a tile in it, or
+/// whose own middle lies there.
+pub fn zonable(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) -> Vec<u32> {
+    let top = millionfold.world.N - 1
+    let (ax, bx) = (std.num.min(x0, x1), std.num.min(std.num.max(x0, x1), top))
+    let (ay, by) = (std.num.min(y0, y1), std.num.min(std.num.max(y0, y1), top))
+    let b = millionfold.roads.Bounds { x0: ax.to_f32(), z0: ay.to_f32(), x1: bx.to_f32() + 1.0, z1: by.to_f32() + 1.0 }
+    let out: Vec<u32> = []
+    let g = ground(w)
+    for id in w.roads.lots_in(b) {
+        let l = w.roads.lots[id]
+        let m = l.middle()
+        if l.building != 0 || !g.ours(m) { continue }
+        let hit = m.x >= b.x0 && m.x < b.x1 && m.z >= b.z0 && m.z < b.z1
+        for i in tiles_of(l) {
+            let x = i % millionfold.world.N
+            let y = i / millionfold.world.N
+            if x >= ax && x <= bx && y >= ay && y <= by { hit = true }
+        }
+        if hit { out.push(id) }
+    }
+    out
+}
+
+/// The tiles whose middles lie on a lot.
+pub fn tiles_of(l: millionfold.roads.Lot) -> Vec<u64> {
+    let b = l.bounds()
+    let top = millionfold.world.N - 1
+    let out: Vec<u64> = []
+    for z in std.num.min(std.f32.max(b.z0, 0.0).to_u64(), top)..=std.num.min(std.f32.max(b.z1, 0.0).to_u64(), top) {
+        for x in std.num.min(std.f32.max(b.x0, 0.0).to_u64(), top)..=std.num.min(std.f32.max(b.x1, 0.0).to_u64(), top) {
+            if l.holds(middle(x, z)) { out.push(millionfold.world.at(x, z)) }
+        }
+    }
+    out
+}
+
+/// The old way to zone: all free lots that a rectangle of tiles covers. Answers how many tiles took the zone.
+pub fn paint_zone(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, zone: millionfold.world.Zone) -> u64 {
+    ensure(mut w)
+    let n: u64 = 0
+    let areas: Vec<millionfold.roads.Bounds> = []
+    for id in zonable(w, x0, y0, x1, y1) {
+        n += std.num.max(tiles_of(w.roads.lots[id]).len(), 1)
+        if w.roads.zone_lot(id, zone) { areas.push(w.roads.lots[id].bounds()) }
+    }
+    shade(mut w, areas)
     n
+}
+
+/// Takes away what is on one tile: a building, about a tile of road, or the zone of a lot.
+pub fn bulldoze(mut w: millionfold.world.World, x: u64, y: u64) fails { millionfold.world.Refusal } {
+    if x >= millionfold.world.N || y >= millionfold.world.N { fail millionfold.world.Refusal.OffMap }
+    let i = millionfold.world.at(x, y)
+    if w.plot[i] != 0 {
+        raze(mut w, w.plot[i] - 1)
+        return
+    }
+    ensure(mut w)
+    if w.road[i] != .None {
+        for k in 0u64..8 {
+            let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+            let done = try r.nibble(ground(w), middle(x, y))
+            w.roads = move r
+            let .Ok(e) = done else { return }
+            settle(mut w, e)
+            if w.road[i] == .None { return }
+        }
+        return
+    }
+    if w.zone[i] == .None { fail millionfold.world.Refusal.NothingThere }
+    let _ = paint_zone(mut w, x, y, x, y, .None)
+}
+
+/// Clears one tile altogether: a building goes whole, with the zone it stood on, so nothing grows back.
+pub fn wipe(mut w: millionfold.world.World, x: u64, y: u64) {
+    ensure(mut w)
+    let i = millionfold.world.at(x, y)
+    if w.plot[i] != 0 {
+        let lot = w.roads.home(w.plot[i])
+        if lot != millionfold.roads.NONE { w.roads.lots[lot].zone = .None }
+    }
+    if w.plot[i] != 0 || w.road[i] != .None { let _ = try bulldoze(mut w, x, y) }
+    if w.zone[i] != .None { let _ = paint_zone(mut w, x, y, x, y, .None) }
 }
 
 /// The traffic graph of a world, whichever kind of roads it has. `rules` are the player's orders for road tiles.
@@ -232,6 +493,12 @@ pub fn net(mut w: millionfold.world.World, rules: millionfold.tiles.Rules) -> mi
 /// What all roads cost to keep for a day: a twentieth of their price a tile, more on bridges and in
 /// tunnels. Rounded down for each tile, as it was when roads were tiles.
 pub fn upkeep(w: millionfold.world.World) -> i64 {
+    if !is_curved(w) {
+        // A sketch that is not a city yet.
+        let all: i64 = 0
+        for r in w.road { all += r.price() / 20 }
+        return all
+    }
     let sum: f32 = 0.0
     for i in 0..w.roads.segments.len() {
         let s = w.roads.segments[i]
