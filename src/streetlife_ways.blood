@@ -7,6 +7,8 @@ pub const TILE: f32 = 16.0
 pub const NONE: u32 = 4294967295
 /// How far the pavement stands above the carriageway.
 pub const KERB: f32 = 0.15
+/// Joints that are built in one go by one thread.
+const SHARE: u64 = 3
 /// Width of a crossing for people.
 pub const ZEBRA: f32 = 3.0
 
@@ -329,8 +331,8 @@ pub fn Ways.empty() -> Ways {
     }
 }
 
-/// Segments that meet at each joint.
-pub struct Atlas { first: Vec<u32>, ends: Vec<u32>, rev: u64 }
+/// Segments that meet at each joint. On `tiles` junctions keep to the tile they are painted on.
+pub struct Atlas { first: Vec<u32>, ends: Vec<u32>, rev: u64, tiles: bool = false }
 
 pub fn Atlas.build(r: millionfold.roads.Roads) -> Atlas {
     let first = Vec.filled<u32>(r.joints.len() + 1, 0)
@@ -425,8 +427,8 @@ struct Draft {
 
 priv fn has_siren(s: millionfold.roads.Segment) -> bool { s.ahead + s.back >= 2 }
 
-/// Streets have no lane for bicycles, so they keep to the right edge of the lane there.
-priv fn has_wheels(s: millionfold.roads.Segment, a: Flank) -> bool { a.bike > 0.0 || s.kind == .Street }
+/// Where there is no lane for them, bicycles keep to the right edge of the last lane.
+priv fn has_wheels(s: millionfold.roads.Segment, a: Flank) -> bool { a.bike > 0.0 || s.kind == .Street || s.kind == .Avenue }
 
 priv fn grade(k: millionfold.world.Road) -> f32 {
     match k { .None => 0.0, .Lane => 1.0, .Street => 2.0, .Avenue => 3.0, .Highway => 4.0 }
@@ -498,6 +500,14 @@ pub fn legs_of(r: millionfold.roads.Roads, a: Atlas, joint: u32) -> Vec<Leg> {
         for l in mut legs { l.crossing = l.across.r.pave > 0.0 && l.across.l.pave > 0.0 && r.segments[l.segment].kind != .Highway }
     }
     shape(mut legs, lens)
+    if a.tiles && legs.len() >= 3 {
+        for i in 0..legs.len() {
+            let m = std.f32.min(8.0, lens[i] * 0.42)
+            legs[i].mouth = m
+            legs[i].zebra = m + 1.5
+            legs[i].stop = std.f32.min(m + (if legs[i].crossing { 3.4 } else { 0.7 }), std.f32.max(lens[i] * 0.46, m))
+        }
+    }
     legs
 }
 
@@ -665,7 +675,7 @@ priv fn draft(r: millionfold.roads.Roads, a: Atlas, joint: u32, inside: bool, fl
             }
         } else { wish = .GiveWay }
     }
-    if n == 1 && legs[0].into > 1 { d.rule = .GiveWay } else if n <= 2 { d.rule = .Open } else {
+    if n == 1 && (legs[0].into > 1 || legs[0].into > 0 && has_wheels(r.segments[legs[0].segment], legs[0].across.l)) { d.rule = .GiveWay } else if n <= 2 { d.rule = .Open } else {
         d.rule = match wish { .Signals => .Signals, .AllStop => .AllStop, _ => .GiveWay }
     }
     // The two legs with the most weight have the right of way.
@@ -797,6 +807,7 @@ struct Site {
     first: Vec<u32>
     local: Vec<u32>
     segments: Vec<u32>
+    tiles: bool
 }
 
 /// Appends a path as evenly spaced points and answers (first point, points, length).
@@ -870,7 +881,8 @@ priv fn bezier(a: Place, b: Place, c: Place, d: Place, n: u64) -> Vec<Place> {
 }
 
 /// A smooth way from `a`, heading along `ha`, to `d`, arriving along `hd`.
-priv fn bend(a: Place, ha: millionfold.roads.Point, d: Place, hd: millionfold.roads.Point) -> Vec<Place> {
+/// The curve begins and ends at most `most` metres from the point where both lines meet.
+priv fn bend(a: Place, ha: millionfold.roads.Point, d: Place, hd: millionfold.roads.Point, most: f32) -> Vec<Place> {
     let dx = d.x - a.x
     let dz = d.z - a.z
     let l = std.f32.hypot(dx, dz)
@@ -882,6 +894,19 @@ priv fn bend(a: Place, ha: millionfold.roads.Point, d: Place, hd: millionfold.ro
         let p = (dx * hd.z - dz * hd.x) / cross
         let q = (dx * ha.z - dz * ha.x) / cross
         if p > 0.5 && - q > 0.5 && p < 60.0 && - q < 60.0 {
+            if p > most + 0.5 || - q > most + 0.5 {
+                let u = std.f32.max(p - most, 0.0)
+                let v = std.f32.max(- q - most, 0.0)
+                let path: Vec<Place> = [a]
+                let k = std.f32.clamp(u / std.f32.max(p - q, 0.1), 0.0, 1.0)
+                let e = std.f32.clamp(v / std.f32.max(p - q, 0.1), 0.0, 1.0)
+                let from = Place { x: a.x + ha.x * u, y: std.f32.lerp(a.y, d.y, k), z: a.z + ha.z * u }
+                let to = Place { x: d.x - hd.x * v, y: std.f32.lerp(a.y, d.y, 1.0 - e), z: d.z - hd.z * v }
+                if u <= 0.1 { path.clear() }
+                path.append_copy(bend(if u <= 0.1 { a } else { from }, ha, if v <= 0.1 { d } else { to }, hd, 1000.0))
+                if v > 0.1 { path.push(d) }
+                return path
+            }
             ka = p * 0.56
             kd = - q * 0.56
         } else { ka = l * 0.42; kd = l * 0.42 }
@@ -908,6 +933,34 @@ priv fn tangent(pts: [Place], l: Lane, end: bool) -> millionfold.roads.Point {
     millionfold.roads.Point { x: dx / h, z: dz / h }
 }
 
+/// How far to the right of the centre line a lane runs. With a central reservation, sirens drive between
+/// the lanes of their own side.
+priv fn place_of(s: millionfold.roads.Segment, x: Section, cars: u64, index: u64, sort: Sort) -> f32 {
+    let shared = s.ahead > 0 && s.back > 0 && x.med <= 0.0
+    let last = cars.to_f32() - 0.5
+    let base = x.middle + x.med / 2.0
+    match sort {
+        .Car => base + (index.to_f32() + 0.5) * x.lane
+        .Bike => if x.r.bike > 0.0 { x.r.kerb - x.r.bike / 2.0 } else { base + last * x.lane + 1.3 }
+        .Siren => if shared { x.middle } else { base + x.lane }
+    }
+}
+
+/// Where a lane begins and which way it sets out.
+priv fn head(r: millionfold.roads.Roads, g: Site, dir: u32, index: u64) -> (Place, millionfold.roads.Point) {
+    let seg = (dir / 2).to_u64()
+    let ahead = dir % 2 == 0
+    let s = r.segments[g.segments[seg]]
+    let t = g.tracks[seg]
+    let x = if ahead { section(s) } else { section(s).turned() }
+    let cars = (if ahead { s.ahead } else { s.back }).to_u64()
+    let sort: Sort = if index < cars { .Car } else if index == cars && has_wheels(s, x.r) { .Bike } else { .Siren }
+    let sign: f32 = if ahead { 1.0 } else { -1.0 }
+    let right = place_of(s, x, cars, index, sort) * sign
+    let (p, h) = t.at(if ahead { g.stops[seg * 2] } else { t.len - g.stops[seg * 2 + 1] })
+    (Place { x: p.x - h.z * right, y: p.y, z: p.z + h.x * right }, millionfold.roads.Point { x: h.x * sign, z: h.z * sign })
+}
+
 /// Lane `index` of the traffic that runs along a segment, ahead or back: cars, then bicycle, then siren.
 priv fn street_lane(r: millionfold.roads.Roads, g: Site, mut pts: Vec<Place>, dir: u32, index: u64) -> Lane {
     let seg = (dir / 2).to_u64()
@@ -916,19 +969,11 @@ priv fn street_lane(r: millionfold.roads.Roads, g: Site, mut pts: Vec<Place>, di
     let t = g.tracks[seg]
     let x = if ahead { section(s) } else { section(s).turned() }
     let cars = (if ahead { s.ahead } else { s.back }).to_u64()
-    let two_way = s.ahead > 0 && s.back > 0
     let wheels = has_wheels(s, x.r)
-    // With a central reservation, sirens drive between the lanes of their own side.
-    let shared = two_way && x.med <= 0.0
+    let shared = s.ahead > 0 && s.back > 0 && x.med <= 0.0
     let sign: f32 = if ahead { 1.0 } else { -1.0 }
-    let last = cars.to_f32() - 0.5
     let sort: Sort = if index < cars { .Car } else if index == cars && wheels { .Bike } else { .Siren }
-    let base = x.middle + x.med / 2.0
-    let off = match sort {
-        .Car => base + (index.to_f32() + 0.5) * x.lane
-        .Bike => if x.r.bike > 0.0 { x.r.kerb - x.r.bike / 2.0 } else { base + last * x.lane + 1.3 }
-        .Siren => if shared { x.middle } else { base + x.lane }
-    }
+    let off = place_of(s, x, cars, index, sort)
     let path = beside(t, off * sign, g.stops[seg * 2], t.len - g.stops[seg * 2 + 1], 0.0, !ahead)
     let (at, count, len) = lay(mut pts, path, 3.0)
     let first = g.first[dir]
@@ -963,46 +1008,63 @@ priv fn bends(pts: [Place], l: Lane) -> bool {
     a.x * b.x + a.z * b.z < 0.985
 }
 
+/// The points of a turn, apart by axis so that many can be compared at once, and the box around them.
+struct Trace { x: Vec<f32>, z: Vec<f32>, box: [f32; 4] }
+
+priv fn trace(pts: [Place], l: Lane) -> Trace {
+    let t = Trace { x: Vec.with_capacity<f32>(l.count.to_u64()), z: Vec.with_capacity<f32>(l.count.to_u64()), box: [1.0e9, 1.0e9, -1.0e9, -1.0e9] }
+    for p in pts[l.at.to_u64()..(l.at + l.count).to_u64()] {
+        t.x.push(p.x)
+        t.z.push(p.z)
+        t.box = [std.f32.min(t.box[0], p.x), std.f32.min(t.box[1], p.z), std.f32.max(t.box[2], p.x), std.f32.max(t.box[3], p.z)]
+    }
+    t
+}
+
+/// The least squared distance from a point to a way.
+priv fn gap2(a: Trace, x: f32, z: f32) -> f32 {
+    let best: f32 = 1.0e9
+    for i in 0..a.x.len() - 1 {
+        let ex = a.x[i + 1] - a.x[i]
+        let ez = a.z[i + 1] - a.z[i]
+        let t = std.f32.clamp(((x - a.x[i]) * ex + (z - a.z[i]) * ez) / std.f32.max(ex * ex + ez * ez, 0.0001), 0.0, 1.0)
+        let dx = a.x[i] + ex * t - x
+        let dz = a.z[i] + ez * t - z
+        best = std.f32.min(best, dx * dx + dz * dz)
+    }
+    best
+}
+
 /// Where along `b` a rear has to be before nothing on `b` touches the way `a`, or zero if they never touch:
 /// for cars, and for wide vehicles, whose corners swing out by `more`.
-priv fn overlap(pts: [Place], a: Lane, b: Lane, reach: f32, more: f32) -> (f32, f32) {
-    let r2 = reach * reach
-    let w2 = (reach + more) * (reach + more)
+priv fn overlap(a: Trace, b: Trace, len: f32, reach: f32, more: f32) -> (f32, f32) {
+    let far = reach + more
+    if a.box[0] > b.box[2] + far || b.box[0] > a.box[2] + far || a.box[1] > b.box[3] + far || b.box[1] > a.box[3] + far { return (0.0, 0.0) }
     let last: f32 = -1.0
     let wide: f32 = -1.0
-    let step = b.len / (b.count - 1).to_f32()
-    let na = a.count.to_u64() - 1
-    let k = b.count.to_u64()
+    let step = len / (b.x.len() - 1).to_f32()
+    let k = b.x.len()
     while k > 0 {
         k -= 1
-        let q = pts[b.at.to_u64() + k]
-        for i in 0..na {
-            let p = pts[a.at.to_u64() + i]
-            let e = pts[a.at.to_u64() + i + 1]
-            let ex = e.x - p.x
-            let ez = e.z - p.z
-            let t = std.f32.clamp(((q.x - p.x) * ex + (q.z - p.z) * ez) / std.f32.max(ex * ex + ez * ez, 0.0001), 0.0, 1.0)
-            let dx = p.x + ex * t - q.x
-            let dz = p.z + ez * t - q.z
-            let d2 = dx * dx + dz * dz
-            if d2 < w2 && wide < 0.0 { wide = k.to_f32() * step }
-            if d2 < r2 {
-                last = k.to_f32() * step
-                break
-            }
+        let x = b.x[k]
+        let z = b.z[k]
+        if x < a.box[0] - far || x > a.box[2] + far || z < a.box[1] - far || z > a.box[3] + far { continue }
+        let near = gap2(a, x, z)
+        if near < far * far && wide < 0.0 { wide = k.to_f32() * step }
+        if near < reach * reach {
+            last = k.to_f32() * step
+            break
         }
-        if last >= 0.0 { break }
     }
     (
-        if last < 0.0 { 0.0 } else { std.f32.min(last + step * 0.5 + 0.8, b.len) },
-        if wide < 0.0 { 0.0 } else { std.f32.min(wide + step * 0.5 + 0.8, b.len) }
+        if last < 0.0 { 0.0 } else { std.f32.min(last + step * 0.5 + 0.8, len) },
+        if wide < 0.0 { 0.0 } else { std.f32.min(wide + step * 0.5 + 0.8, len) }
     )
 }
 
-priv fn build(r: millionfold.roads.Roads, g: Site, from: u64, to: u64) -> Part {
+priv fn build(r: millionfold.roads.Roads, g: Site, old: Ways, known: Vec<u32>, from: u64, to: u64) -> Part {
     let out = Part { pts: [], lanes: [], nodes: [], exits: [], clear: [], broad: [], feet: [], zebras: [] }
     let ends: Vec<Lane> = []
-    let spare: Vec<Place> = []
     for di in from..to {
         let d = g.drafts[di]
         let seat = g.seats[di]
@@ -1115,7 +1177,7 @@ priv fn build(r: millionfold.roads.Roads, g: Site, from: u64, to: u64) -> Part {
                             let ang = a0 + (a1 - a0) * k.to_f32() / 10.0
                             path.push(Place { x: cx + std.f32.cos(ang) * radius, y: heart.y, z: cz + std.f32.sin(ang) * radius })
                         }
-                    } else { path = bend(a, ha, q, hq) }
+                    } else { path = bend(a, ha, q, hq, 1000.0) }
                     let next = (i + legs - 1) % legs
                     to = starts[next] + counts[next].0 - rings + m.lane_out.to_u32()
                 } else {
@@ -1123,11 +1185,10 @@ priv fn build(r: millionfold.roads.Roads, g: Site, from: u64, to: u64) -> Part {
                     let seg = g.local[l.segment]
                     let dir = seg * 2 + (if l.start { 0 } else { 1 })
                     to = g.first[dir] + m.lane_out.to_u32()
-                    spare.clear()
-                    let target = street_lane(r, g, mut spare, dir, m.lane_out.to_u64())
+                    let (goal, hg) = head(r, g, dir, m.lane_out.to_u64())
                     // Sirens come from the middle of the road: past those who wait before they turn right.
                     let lead: f32 = if m.sort == .Siren && m.turn == .Right && m.leg_in != 255 { std.f32.min(6.0, d.legs[m.leg_in].stop * 0.5) } else { 0.0 }
-                    path = bend(Place { x: a.x + ha.x * lead, y: a.y, z: a.z + ha.z * lead }, ha, spare[0], tangent(spare, target, false))
+                    path = bend(Place { x: a.x + ha.x * lead, y: a.y, z: a.z + ha.z * lead }, ha, goal, hg, if g.tiles { 8.0 } else { 1000.0 })
                     if lead > 0.0 {
                         let rest = std.mem.replace(mut path, [a])
                         path.append_copy(rest)
@@ -1157,23 +1218,32 @@ priv fn build(r: millionfold.roads.Roads, g: Site, from: u64, to: u64) -> Part {
                 out.lanes[s].many += 1
             }
             let n = out.lanes.len() - turns
-            for x in 0..n {
-                let a = out.lanes[turns + x]
-                for y in 0..n {
-                    let b = out.lanes[turns + y]
-                    if x == y {
-                        out.clear.push(0)
-                        out.broad.push(0)
-                        continue
+            let before = if known.len() > 0 && known[d.joint] != NONE { known[d.joint].to_u64() + i } else { old.nodes.len() }
+            if before < old.nodes.len() && old.nodes[before].joint == d.joint && (old.nodes[before].end - old.nodes[before].turns).to_u64() == n {
+                let t = old.nodes[before].table.to_u64()
+                for v in old.clear.view_of()[t..t + n * n] { out.clear.push(v) }
+                for v in old.broad.view_of()[t..t + n * n] { out.broad.push(v) }
+            } else {
+                let traces = [trace(out.pts, out.lanes[turns + x]) for x in 0..n]
+                let bent = [bends(out.pts, out.lanes[turns + x]) for x in 0..n]
+                for x in 0..n {
+                    let a = out.lanes[turns + x]
+                    for y in 0..n {
+                        let b = out.lanes[turns + y]
+                        if x == y {
+                            out.clear.push(0)
+                            out.broad.push(0)
+                            continue
+                        }
+                        let light = a.sort == .Bike || b.sort == .Bike
+                        let curved = a.turn != .Ahead || b.turn != .Ahead || bent[x] || bent[y]
+                        // Bicycles ride 1.3 m from the middle of the cars beside them.
+                        let reach: f32 = if a.sort == .Bike && b.sort == .Bike { 0.9 } else if light { if curved { 1.9 } else { 1.2 } } else if curved { 3.1 } else { 2.5 }
+                        let (c, e) = overlap(traces[x], traces[y], b.len, reach, if curved { 0.6 } else { 0.2 })
+                        if light && c > 0.0 { c = std.f32.min(c + 1.5, b.len) }
+                        out.clear.push(std.f32.min(std.f32.ceil(c * 4.0), 255.0).to_u8())
+                        out.broad.push(std.f32.min(std.f32.ceil(std.f32.max(c, e) * 4.0), 255.0).to_u8())
                     }
-                    let light = a.sort == .Bike || b.sort == .Bike
-                    let curved = a.turn != .Ahead || b.turn != .Ahead || bends(out.pts, a) || bends(out.pts, b)
-                    // Bicycles ride 1.3 m from the middle of the cars beside them.
-                    let reach: f32 = if a.sort == .Bike && b.sort == .Bike { 0.9 } else if light { if curved { 1.9 } else { 1.2 } } else if curved { 3.1 } else { 2.5 }
-                    let (c, e) = overlap(out.pts, a, b, reach, if curved { 0.6 } else { 0.2 })
-                    if light && c > 0.0 { c = std.f32.min(c + 1.5, b.len) }
-                    out.clear.push(std.f32.min(std.f32.ceil(c * 4.0), 255.0).to_u8())
-                    out.broad.push(std.f32.min(std.f32.ceil(std.f32.max(c, e) * 4.0), 255.0).to_u8())
                 }
             }
             out.nodes.push(Node {
@@ -1195,7 +1265,7 @@ priv fn build(r: millionfold.roads.Roads, g: Site, from: u64, to: u64) -> Part {
             let e1 = next * 2 + (if o.start { 0 } else { 1 })
             let (p, hp) = foot_end(r, g, e0, 1.0)
             let (q, hq) = foot_end(r, g, e1, -1.0)
-            let path = bend(p, millionfold.roads.Point { x: - hp.x, z: - hp.z }, q, hq)
+            let path = bend(p, millionfold.roads.Point { x: - hp.x, z: - hp.z }, q, hq, 1000.0)
             let (at, count, len) = lay(mut out.pts, path, 1.5)
             out.feet.push(Foot {
                 at, count, len, per: (count - 1).to_f32() / len, sort: .Corner, a: e0 * 2 + 1, b: e1 * 2
@@ -1239,7 +1309,7 @@ priv fn foot_end(r: millionfold.roads.Roads, g: Site, end: u32, side: f32) -> (P
 
 /// Cuts the network within `radius` metres of `centre`. Segments that reach out of the circle are kept
 /// whole, and traffic comes and goes at their far ends.
-pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.roads.Point, radius: f32, flow: [f32]) -> Ways needs { std.tasks.Tasks } {
+pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.roads.Point, radius: f32, flow: [f32], old: Ways) -> Ways needs { std.tasks.Tasks } {
     let w = Ways.empty()
     w.centre = centre
     w.radius = radius
@@ -1276,7 +1346,7 @@ pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.road
             }
         }
     }
-    let g = Site { drafts: [], seats: [], tracks: [], stops: [], zebras: [], first: [], local: [], segments: [] }
+    let g = Site { drafts: [], seats: [], tracks: [], stops: [], zebras: [], first: [], local: [], segments: [], tiles: a.tiles }
     g.tracks = std.tasks.par_map_dynamic(w.segments, 64) { id => track(r, id) }
     g.drafts = std.tasks.par_map_dynamic(joints, 32) { j => draft(r, a, j.0, j.1, flow) }
     let segs = w.segments.len()
@@ -1358,9 +1428,18 @@ pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.road
     let at: u64 = 0
     while at < g.drafts.len() {
         starts.push(at)
-        at += 24
+        at += SHARE
     }
-    let parts: Vec<Part> = std.tasks.par_map_dynamic(starts, 1) { k => build(r, g, k, std.num.min(k + 24, g.drafts.len())) }
+    // Which turns touch each other stays as it was for joints that were in the old window too.
+    let known = Vec.filled<u32>(if old.rev == r.rev { r.joints.len() } else { 0 }, NONE)
+    if known.len() > 0 {
+        let i = old.nodes.len()
+        while i > 0 {
+            i -= 1
+            known[old.nodes[i].joint] = i.to_u32()
+        }
+    }
+    let parts: Vec<Part> = std.tasks.par_map_dynamic(starts, 1) { k => build(r, g, old, known, k, std.num.min(k + SHARE, g.drafts.len())) }
     // Pavements come first among the footways.
     for i in 0..segs {
         let x = section(r.segments[w.segments[i]])
