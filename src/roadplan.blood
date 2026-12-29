@@ -390,6 +390,32 @@ priv fn Roads.next_to(r: Roads, a: u32, b: u32) -> bool {
     false
 }
 
+/// Whether a path ends on a road so close to the joint `j` of that road that it passes it by, without touching any other
+/// road there. Drawn to the joint as well, it would run back along the road it has just reached.
+priv fn Draft.ends_beside(d: Draft, r: Roads, k: Trace, end: Stop, j: u32) -> bool {
+    if end.at.gap(r.joints[j].at) > 3.0 { return false }
+    let on = NONE
+    for id in r.index.links[j] {
+        let s = r.segments[id]
+        if id == end.segment || (end.joint != NONE && (s.from == end.joint || s.to == end.joint)) { on = id }
+    }
+    if on == NONE { return false }
+    let out = r.segments[on].leaving(j)
+    // The road itself, going on behind the joint, and the others.
+    let own: Vec<u32> = [id for id in r.index.links[j] if id == on || angle(out, r.segments[id].leaving(j)) > 2.6]
+    for id in r.index.links[j] {
+        if own.contains(id) { continue }
+        for p in k.p {
+            let (t, gap) = r.index.tracks[id].near(p)
+            if p.gap(end.at) > 5.0 || gap >= d.half + r.segments[id].half() { continue }
+            // Across the road from where the other begins, or on the road itself, where all of them meet anyway.
+            if t <= (if r.segments[id].from == j { 0.0 } else { -1.0 }) || t >= (if r.segments[id].to == j { 1.0 } else { 2.0 }) { continue }
+            if !own.any({ o => r.index.tracks[o].near(p).1 < r.segments[o].half() }) { return false }
+        }
+    }
+    true
+}
+
 /// Finds every place where a path meets the roads that exist and the paths before it.
 priv fn Draft.meet(mut d: Draft, r: Roads, mut k: Trace) {
     let n = k.s.len()
@@ -430,6 +456,7 @@ priv fn Draft.meet(mut d: Draft, r: Roads, mut k: Trace) {
                     if r.joints[j].at.gap(first.at) < WELD || r.joints[j].at.gap(last.at) < WELD { continue }
                     // The other end of a short road that this path begins or ends at lies behind it, not beside it.
                     if (s < 0.01 && r.next_to(first.joint, j)) || (s > k.s[n - 1] - 0.01 && r.next_to(last.joint, j)) { continue }
+                    if d.ends_beside(r, k, first, j) || d.ends_beside(r, k, last, j) { continue }
                     k.cuts.push(Cut { s, stop: d.at_joint(r, j, r.joints[j].at) })
                 }
             }
@@ -757,13 +784,34 @@ priv fn arms(r: Roads, stops: [Stop], pieces: [Piece], half: f32, i: u32) -> Vec
     out
 }
 
+/// Whether the road of an arm goes on into a segment within a few metres, over joints that only divide it.
+priv fn Arm.leads_to(a: Arm, r: Roads, id: u32) -> bool {
+    if a.segment == NONE || a.to >= FRESH { return false }
+    let at = a.to.to_u32()
+    let last = a.segment
+    let run: f32 = 0.0
+    while run < 4.0 {
+        let on = NONE
+        for o in r.index.links[at] {
+            if o == last || angle(r.segments[last].leaving(at), r.segments[o].leaving(at)) < 2.6 { continue }
+            if o == id { return true }
+            on = o
+        }
+        if on == NONE { return false }
+        run += r.length(on)
+        at = if r.segments[on].from == at { r.segments[on].to } else { r.segments[on].from }
+        last = on
+    }
+    false
+}
+
 /// Tiles from a stop within which piece `k` may still touch another road, given that road's own joints.
-priv fn grace(at: [Arm], dir: Point, k: u64, segment: u32, piece: u64, ends: [u64; 2], both: f32) -> f32 {
+priv fn grace(r: Roads, at: [Arm], dir: Point, k: u64, segment: u32, piece: u64, ends: [u64; 2], both: f32) -> f32 {
     let out: f32 = 0.0
     for a in at {
         if a.piece == k { continue }
         let same = if segment != NONE { a.segment == segment } else { a.piece == piece }
-        if same || a.to == ends[0] || a.to == ends[1] { out = std.f32.max(out, fork(angle(a.dir, dir), both)) }
+        if same || a.to == ends[0] || a.to == ends[1] || (segment != NONE && a.leads_to(r, segment)) { out = std.f32.max(out, fork(angle(a.dir, dir), both)) }
     }
     out
 }
@@ -786,6 +834,27 @@ priv fn Plan.weave(p: Plan, k: u64, track: Track, other: Track, on: (bool, bool)
     }
 }
 
+/// The same for piece `k` at its stop `end`. Where the path only goes on from one piece to the next there, what the
+/// pieces before it have left counts.
+priv fn Plan.grace_on(p: Plan, r: Roads, meet: [Vec<Arm>], tracks: [Track], k: u64, end: u32, segment: u32, other: u64, ends: [u64; 2], both: f32) -> f32 {
+    let piece = k
+    let at = end
+    let run: f32 = 0.0
+    while run < 4.0 {
+        let q = p.pieces[piece]
+        let dir = if q.a == at { q.curve.heading(0.0) } else { q.curve.heading(1.0).times(-1.0) }
+        let left = grace(r, meet[at], dir, piece, segment, other, ends, both)
+        if left > 0.0 { return std.f32.max(left - run, 0.0) }
+        if meet[at].len() != 2 { return 0.0 }
+        let next = if meet[at][0].piece == piece { meet[at][1].piece } else { meet[at][0].piece }
+        if next == NOTHING || next == piece { return 0.0 }
+        piece = next
+        run += tracks[piece].length()
+        at = if p.pieces[piece].a == at { p.pieces[piece].b } else { p.pieces[piece].a }
+    }
+    0.0
+}
+
 /// Refuses a piece that runs into a road it does not join.
 priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track], boxes: [Bounds]) fails { Refused } {
     let q = p.pieces[k]
@@ -793,14 +862,12 @@ priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track]
     let long = track.length()
     let half = p.width / 2.0
     let n = std.f32.ceil(long / 0.3).to_u64() + 1
-    let head = q.curve.heading(0.0)
-    let tail = q.curve.heading(1.0).times(-1.0)
     for id in r.index.segments.find(boxes[k]) {
         let s = r.segments[id]
         let both = half + s.half()
         let ends: [u64; 2] = [s.from.to_u64(), s.to.to_u64()]
-        let from = grace(meet[q.a], head, k, id, 0, ends, both)
-        let to = grace(meet[q.b], tail, k, id, 0, ends, both)
+        let from = p.grace_on(r, meet, tracks, k, q.a, id, 0, ends, both)
+        let to = p.grace_on(r, meet, tracks, k, q.b, id, 0, ends, both)
         if from > 0.0 || to > 0.0 { p.weave(k, track, r.index.tracks[id], (p.stops[q.a].lies_on(id, s), p.stops[q.b].lies_on(id, s))) { t => r.height_at(id, t) }? }
         for i in 0..=n {
             let x = long * i.to_f32() / n.to_f32()
@@ -815,8 +882,8 @@ priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track]
         if !boxes[k].meets(boxes[j]) { continue }
         let o = p.pieces[j]
         let ends: [u64; 2] = [key(p.stops, o.a), key(p.stops, o.b)]
-        let from = grace(meet[q.a], head, k, NONE, j, ends, p.width)
-        let to = grace(meet[q.b], tail, k, NONE, j, ends, p.width)
+        let from = p.grace_on(r, meet, tracks, k, q.a, NONE, j, ends, p.width)
+        let to = p.grace_on(r, meet, tracks, k, q.b, NONE, j, ends, p.width)
         if from > 0.0 || to > 0.0 { p.weave(k, track, tracks[j], (q.a == o.a || q.a == o.b, q.b == o.a || q.b == o.b)) { t => p.height_at(j, t) }? }
         for i in 0..=n {
             let x = long * i.to_f32() / n.to_f32()
