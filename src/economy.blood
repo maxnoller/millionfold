@@ -217,6 +217,68 @@ pub struct Firm {
     /// Flags of the building while the firm worked.
     seen: u8 = 0
     dividend: i64 = 0
+    /// Building plus one of the firm that brings the first good, or 0 while it comes from anywhere.
+    source: u32 = 0
+    /// Building seed and trade of the present supplier or, while `gap` runs, of the one that was lost.
+    source_site: u32 = 0
+    source_trade: u8 = 255
+    /// Days until a firm that lost its supplier has found its feet again.
+    gap: u8 = 0
+}
+
+/// Days a firm goes short after its supplier closes.
+pub const SEARCH: u8 = 8
+
+/// What a firm makes for others, as its buyers see it in the morning.
+@derive(Copy)
+priv struct Maker { good: u8 = 255, trade: u8 = 255, site: u32 = 0, x: u16 = 0, y: u16 = 0 }
+
+/// The firms that make goods which travel by lorry, by building and by good.
+priv fn makers(c: millionfold.city.City) -> (Vec<Maker>, Vec<Vec<u32>>) {
+    let all = Vec.filled<Maker>(c.eco.firms.len(), Maker {})
+    let by: Vec<Vec<u32>> = [[] for g in 0..MOST_GOODS]
+    for i in 0..c.eco.firms.len() {
+        let f = c.eco.firms[i]
+        if f.trade == NIL { continue }
+        let r = c.eco.trades[f.trade]
+        let b = c.w.buildings[i]
+        if r.store || !c.eco.goods[r.out].physical || !b.alive || b.seed != f.site || (b.flags & 4) == 0 { continue }
+        all[i] = Maker { good: r.out, trade: f.trade, site: f.site, x: b.x, y: b.y }
+        by[r.out].push(i.to_u32())
+    }
+    (move all, move by)
+}
+
+/// Keeps a firm's tie to the supplier of its first good. Without one it asks around and takes the nearest of a few;
+/// when one closes, only a quarter of a day's need arrives until the firm has found its feet.
+priv fn keep_supplier(mut f: Firm, r: Recipe, b: millionfold.world.Building, all: [Maker], by: [Vec<u32>], luck: u32) {
+    if r.a == NIL || r.store { return }
+    if f.source != 0 {
+        let k = f.source.to_u64() - 1
+        if k >= all.len() || all[k].good != r.a || all[k].site != f.source_site {
+            f.source = 0
+            f.gap = SEARCH
+        }
+    } else if f.gap > 0 { f.gap -= 1 }
+    if f.gap > 0 {
+        f.want_a = std.num.min(f.want_a, (f.able.to_i64() * r.a_n / 4).to_i32())
+        return
+    }
+    if f.source != 0 || by[r.a].len() == 0 { return }
+    let n = by[r.a].len().to_u32()
+    let near: i64 = 1_000_000_000
+    for k in 0u32..6 {
+        let i = by[r.a][millionfold.world.mix(luck ^ k.wrapping_mul(374761393)) % n]
+        let m = all[i]
+        let dx = m.x.to_i64() - b.x.to_i64()
+        let dy = m.y.to_i64() - b.y.to_i64()
+        if dx * dx + dy * dy < near {
+            near = dx * dx + dy * dy
+            f.source = i + 1
+            f.source_site = m.site
+            f.source_trade = m.trade
+        }
+    }
 }
 
 pub fn Firm.outside(f: Firm) -> i64 { f.carriage + f.builders + f.filters.to_i64() }
@@ -242,6 +304,8 @@ pub fn recipe_of(trades: [Recipe], f: Firm) -> Recipe {
 pub struct Tally {
     offer: [i64; 40]
     want: [i64; 40]
+    /// The part of `want` that tomorrow's work needs; the rest fills the stores up again.
+    need: [i64; 40]
     stock: [i64; 40]
     made: [i64; 40]
     used: [i64; 40]
@@ -262,7 +326,7 @@ pub struct Tally {
 
 pub fn Tally.zero() -> Tally {
     Tally {
-        offer: [0i64; 40], want: [0i64; 40], stock: [0i64; 40], made: [0i64; 40], used: [0i64; 40]
+        offer: [0i64; 40], want: [0i64; 40], need: [0i64; 40], stock: [0i64; 40], made: [0i64; 40], used: [0i64; 40]
         tax: [0i64; 3], staff: [0i64; 3], firms: [0i64; 3], room: [0i64; 48]
     }
 }
@@ -271,6 +335,7 @@ pub fn Tally.add(mut t: Tally, o: Tally) {
     for g in 0..MOST_GOODS {
         t.offer[g] += o.offer[g]
         t.want[g] += o.want[g]
+        t.need[g] += o.need[g]
         t.stock[g] += o.stock[g]
         t.made[g] += o.made[g]
         t.used[g] += o.used[g]
@@ -647,18 +712,31 @@ pub fn handling(c: millionfold.city.City) -> f32 {
 priv fn cross(mut c: millionfold.city.City) {
     let people = c.stats.people
     let all: i64 = 0
+    // What work and households wait for goes before what only fills up stores.
+    let urgent = [0i64; 40]
+    let first: i64 = 0
+    let away_all: i64 = 0
     for g in 0..c.eco.goods.len() {
         let good = c.eco.goods[g]
         let s = c.eco.sum.offer[g]
         let d = c.eco.sum.want[g] + c.eco.market.others_want[g]
         c.eco.border.wish_in[g] = if good.tradable && d > s { d - s } else { 0 }
         c.eco.border.wish_out[g] = if good.tradable && s > d { std.num.min(s - d, depth(good, people)) } else { 0 }
-        if good.physical { all += c.eco.border.wish_in[g] + c.eco.border.wish_out[g] }
+        if good.physical {
+            urgent[g] = std.num.clamp(c.eco.sum.need[g] + c.eco.market.others_want[g] - s, 0, c.eco.border.wish_in[g])
+            first += urgent[g]
+            away_all += c.eco.border.wish_out[g]
+            all += c.eco.border.wish_in[g] + c.eco.border.wish_out[g]
+        }
     }
     let grip = handling(c)
     // With no region and no roads there is still the post, and small boats.
     let pool = 4_000.0 + people.to_f32() / 2.0 + c.eco.border.roads.to_f32() * grip
+    // Exports keep their part of the road; of the rest, urgent imports get theirs first.
     let share = std.f32.min(pool / std.num.max(all, 1).to_f32(), 1.0).to_f64()
+    let ours = std.f32.max(pool - away_all.to_f32() * share.to_f32(), 0.0)
+    let must = std.f32.min(ours / std.num.max(first, 1).to_f32(), 1.0).to_f64()
+    let spare = std.f32.clamp((ours - first.to_f32()) / std.num.max(all - away_all - first, 1).to_f32(), 0.0, 1.0).to_f64()
     for g in 0..c.eco.goods.len() {
         let into = c.eco.border.wish_in[g]
         let away = c.eco.border.wish_out[g]
@@ -667,7 +745,7 @@ priv fn cross(mut c: millionfold.city.City) {
                 into = std.num.min(into, (c.eco.border.most_in[g].to_f64() * grip.to_f64()).to_i64())
                 away = std.num.min(away, (c.eco.border.most_out[g].to_f64() * grip.to_f64()).to_i64())
             } else {
-                into = std.num.min((into.to_f64() * share).to_i64(), into)
+                into = std.num.min((urgent[g].to_f64() * must + (into - urgent[g]).to_f64() * spare).to_i64(), into)
                 away = std.num.min((away.to_f64() * share).to_i64(), away)
             }
         }
@@ -725,9 +803,11 @@ priv fn clear(mut c: millionfold.city.City) {
         let firms_paid = if d > 0 { share_of(c.eco.sum.want[g], c.eco.market.spent[g], d) } else { 0 }
         c.eco.market.others_got[g] = c.eco.market.bought[g] - firms_got
         c.eco.market.others_paid[g] = c.eco.market.spent[g] - firms_paid
-        let missing = if d > 0 { (d - here - into).to_f32() / d.to_f32() } else { 0.0 }
+        // Orders that only fill up stores can wait: a gap of one day must not count for three.
+        let need = c.eco.sum.need[g] + c.eco.market.others_want[g]
+        let missing = if need > 0 { std.num.max(need - here - into, 0).to_f32() / need.to_f32() } else { 0.0 }
         c.eco.market.short[g] += (missing - c.eco.market.short[g]) * 0.15
-        let press = (d - s).to_f32() / (d + s + 100).to_f32()
+        let press = (need - s).to_f32() / (need + s + 100).to_f32()
         let moved = c.eco.market.price[g] * (1.0 + 0.08 * press)
         let base = good.base.to_f32()
         c.eco.market.before[g] = c.eco.market.price[g]
@@ -974,11 +1054,13 @@ priv fn Tally.enter(mut t: Tally, f: Firm, trades: [Recipe], sign: i64) {
     t.made[o] += sign * f.made.to_i64()
     if r.a != NIL {
         t.want[r.a] += sign * f.want_a.to_i64()
+        t.need[r.a] += sign * std.num.min(f.want_a.to_i64(), f.able.to_i64() * r.a_n)
         t.stock[r.a] += sign * f.a.to_i64()
         t.used[r.a] += sign * f.used_a.to_i64()
     }
     if r.b != NIL {
         t.want[r.b] += sign * f.want_b.to_i64()
+        t.need[r.b] += sign * std.num.min(f.want_b.to_i64(), f.able.to_i64() * r.b_n)
         t.stock[r.b] += sign * f.b.to_i64()
         t.used[r.b] += sign * f.used_b.to_i64()
     }
@@ -1062,6 +1144,7 @@ pub fn trade(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
     }
     let k = climate(c)
     let m = mood_of(c)
+    let (sellers, by_good) = makers(c)
     let firms = std.mem.take(mut c.eco.firms)
     std.tasks.par_for_chunks_mut(mut firms, BLOCK) { ci, mut part =>
         let s = starts[ci]
@@ -1071,6 +1154,7 @@ pub fn trade(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
             if part[j].trade != NIL {
                 let r = recipe_of(c.eco.trades, part[j])
                 work(mut part[j], r, b, k, c.dist.fx[c.dist.building[i]], mut s)
+                keep_supplier(mut part[j], r, b, sellers, by_good, luck(c, i, 23))
                 decide(mut part[j], r, b, c.eco.ground.craft[centre(b)], m, (i + c.w.day) % 16 == 0)
             } else {
                 wait_empty(mut part[j], b)
