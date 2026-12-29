@@ -166,6 +166,32 @@ pub fn smooth(p: [millionfold.roads.Point], closed: bool) -> Vec<millionfold.roa
     out
 }
 
+/// Part of a circle, from one angle to another in degrees: 0 is east, 90 south.
+pub fn arc(at: millionfold.roads.Point, radius: f32, from: f32, to: f32) -> Vec<millionfold.roads.Curve> {
+    let steps = std.num.max(std.f32.ceil(std.f32.abs(to - from) / 45.0).to_u64(), 1)
+    let turn = (to - from) / steps.to_f32() * std.f32.PI / 180.0
+    let k = 4.0 / 3.0 * std.f32.tan(turn / 4.0) * radius
+    let out: Vec<millionfold.roads.Curve> = []
+    for i in 0..steps {
+        let (s0, c0) = std.f32.sin_cos(from * std.f32.PI / 180.0 + turn * i.to_f32())
+        let (s1, c1) = std.f32.sin_cos(from * std.f32.PI / 180.0 + turn * (i + 1).to_f32())
+        let a = millionfold.roads.Point { x: at.x + c0 * radius, z: at.z + s0 * radius }
+        let d = millionfold.roads.Point { x: at.x + c1 * radius, z: at.z + s1 * radius }
+        out.push(millionfold.roads.Curve {
+            a, b: millionfold.roads.Point { x: a.x - s0 * k, z: a.z + c0 * k }
+            c: millionfold.roads.Point { x: d.x + s1 * k, z: d.z - c1 * k }, d
+        })
+    }
+    out
+}
+
+/// An end of a new road goes to the joint or road beside it, as the player's hand does.
+priv fn Work.caught(k: Work, p: millionfold.roads.Point, reach: f32) -> millionfold.roads.Point {
+    let near = k.city.w.roads.nearest_segment(p, reach)
+    let from = if near is .Some(n) { n.at } else { return p }
+    match k.city.w.roads.nearest_joint(from, 1.2) { .Some(j) => k.city.w.roads.joints[j].at, .None => from }
+}
+
 priv fn Line.sides(l: Line) -> u16 {
     let s: u16 = 0
     if l.says("trees") { s = s | millionfold.roads.SIDE_TREES }
@@ -180,7 +206,16 @@ priv fn Line.sides(l: Line) -> u16 {
 }
 
 /// Lays a road along curves, all of it or none, and zones the land beside it if the line says so.
-priv fn Work.lay(mut k: Work, l: Line, curves: [millionfold.roads.Curve]) {
+priv fn Work.lay(mut k: Work, l: Line, drawn: [millionfold.roads.Curve]) {
+    if drawn.len() == 0 { return }
+    let curves: Vec<millionfold.roads.Curve> = [c for c in drawn]
+    let last = curves.len() - 1
+    if curves[0].a.gap(curves[last].d) > 0.1 && !l.says("free") {
+        millionfold.style.follow(mut k.city.w)
+        let reach = l.amount("snap", 3.0)
+        curves[0] = curves[0].pinned(k.caught(curves[0].a, reach), curves[0].d)
+        curves[last] = curves[last].pinned(curves[last].a, k.caught(curves[last].d, reach))
+    }
     let foot = l.says("foot")
     let kind: Option<millionfold.world.Road> = if foot { .Some(.Lane) } else { road_of(l) }
     let .Some(road) = kind else { k.note("there is no such road"); return }
@@ -262,6 +297,20 @@ priv fn Work.put(mut k: Work, kind: millionfold.world.Kind, p: millionfold.roads
         return false
     }
     k.give(.Build { tool: .Place(kind), from: q, to: q }, "$kind")
+}
+
+/// The nearest place and direction to the ones named where this work can be done, within `reach` tiles and 20 degrees.
+priv fn Work.fitting(k: Work, p: millionfold.roads.Point, turn: f32, reach: u64, act: (millionfold.roads.Point, f32) -> millionfold.works.Works) -> millionfold.works.Works {
+    for r in 0..=reach {
+        for lean in [0.0f32, 0.12, -0.12, 0.24, -0.24, 0.35, -0.35] {
+            for i in 0..(if r == 0 { 1u64 } else { 12 }) {
+                let (sn, cs) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 6.0)
+                let a = act(millionfold.roads.Point { x: p.x + cs * r.to_f32(), z: p.z + sn * r.to_f32() }, turn + lean)
+                if (try millionfold.works.price(k.city, a)).is_ok() { return a }
+            }
+        }
+    }
+    act(p, turn)
 }
 
 /// The building the player placed that stands nearest to a place.
@@ -384,17 +433,27 @@ priv fn Work.streets(mut k: Work, l: Line) -> bool {
             if p.len() < 2 { return false }
             k.lay(l, smooth(p, l.words[0] == "ring"))
         }
-        // `grid Street X Z ACROSS DOWN U V`: streets around ACROSS times DOWN blocks of U times V tiles.
-        "grid" => {
-            if n.len() < 6 { return false }
-            let (nx, nz) = (n[2].to_u64(), n[3].to_u64())
-            for i in 0..=nz {
-                let z = n[1] + i.to_f32() * n[5]
-                k.lay(l, [millionfold.roads.straight(k.at(n[0], z), k.at(n[0] + n[2] * n[4], z))])
+        // `arc Street X Z RADIUS FROM TO`, in degrees: 0 is east, 90 south.
+        "arc" => {
+            if n.len() < 5 { return false }
+            let by = k.slant * 180.0 / std.f32.PI
+            k.lay(l, arc(k.at(n[0], n[1]), n[2], n[3] + by, n[4] + by))
+        }
+        // `spokes Street X Z INNER OUTER FIRST STEP COUNT`: from ring to ring.
+        "spokes" => {
+            if n.len() < 7 { return false }
+            for i in 0..n[6].to_u64() {
+                let (sn, cs) = std.f32.sin_cos((n[4] + n[5] * i.to_f32()) * std.f32.PI / 180.0)
+                k.lay(l, [millionfold.roads.straight(k.at(n[0] + cs * n[2], n[1] + sn * n[2]), k.at(n[0] + cs * n[3], n[1] + sn * n[3]))])
             }
-            for i in 0..=nx {
-                let x = n[0] + i.to_f32() * n[4]
-                k.lay(l, [millionfold.roads.straight(k.at(x, n[1]), k.at(x, n[1] + n[3] * n[5]))])
+        }
+        // `comb Street X Z LENGTH ANGLE STEP COUNT`: side by side, each STEP to the right of the one before.
+        "comb" => {
+            if n.len() < 6 { return false }
+            let (sn, cs) = std.f32.sin_cos(n[3] * std.f32.PI / 180.0)
+            for i in 0..n[5].to_u64() {
+                let (x, z) = (n[0] - sn * n[4] * i.to_f32(), n[1] + cs * n[4] * i.to_f32())
+                k.lay(l, [millionfold.roads.straight(k.at(x, z), k.at(x + cs * n[2], z + sn * n[2]))])
             }
         }
         "stamp" => {
@@ -530,11 +589,16 @@ priv fn Work.region(mut k: Work, l: Line) -> bool {
         }
         "station" => {
             if n.len() < 3 { return false }
-            let _ = k.give(.Works(.Station { at: k.at(n[0], n[1]), turn: n[2] * std.f32.PI / 180.0 + k.slant, freight: l.says("freight"), platforms: l.amount("tracks", 2.0).to_u64() }), "station")
+            let (freight, platforms) = (l.says("freight"), l.amount("tracks", 2.0).to_u64())
+            let act = k.fitting(k.at(n[0], n[1]), n[2] * std.f32.PI / 180.0 + k.slant, l.amount("within", 0.0).to_u64(), { at, turn => .Station { at, turn, freight, platforms } })
+            let _ = k.give(.Works(act), "station")
         }
         "harbour" => {
             if n.len() < 3 { return false }
-            let _ = k.give(.Works(.Harbour { at: k.at(n[0], n[1]), turn: n[2] * std.f32.PI / 180.0 + k.slant, freight: l.says("freight"), berths: l.amount("berths", 2.0).to_u64() }), "harbour")
+            let (freight, berths) = (l.says("freight"), l.amount("berths", 2.0).to_u64())
+            let act = k.fitting(k.at(n[0], n[1]), n[2] * std.f32.PI / 180.0 + k.slant, l.amount("within", 0.0).to_u64(), { at, turn => .Harbour { at, turn, freight, berths } })
+            if act is .Harbour { at, turn, .. } { k.log.push("line ${k.line}: harbour at ${spell(at)}, ${turn * 180.0 / std.f32.PI} degrees") }
+            let _ = k.give(.Works(act), "harbour")
         }
         "airport" => {
             if n.len() < 3 { return false }
