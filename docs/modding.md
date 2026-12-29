@@ -31,7 +31,7 @@ scripts = ["main.lua"]        # files in this folder, run in this order
 The tables below may stand in `mod.toml` or in any other `.toml` file directly in the folder. A folder is read up to 64
 files, a file up to 1 MiB. Links to other folders are not followed.
 
-**Order.** Mods load in the order the player chose, then by id, but always after those in `needs` and `after`. When two
+**Order.** Mods load in the order the player chose with the arrows in the window for mods, then by id, but always after those in `needs` and `after`. When two
 mods set the same value, the later one wins and a warning names both places. There is no warning if the later mod lists the
 earlier one in `needs` or `after`.
 
@@ -108,6 +108,22 @@ upkeep = -0.05            # 5 percent less
 ### Balance: `[balance]`
 
 The same names as `effects`, always in force, and `start_money`.
+
+### German: `[german]`
+
+The game speaks English and German. Write your texts in English and give the German ones in one table, in any of your
+files. At the left stands the English text exactly as it is written elsewhere: a name, a description, or something a
+script says. What is missing stays English, and nothing here changes a word of the game itself or of its interface. When
+two mods translate the same text, the first in the load order has the word.
+
+```toml
+[german]
+"Tide mill" = "Gezeitenmühle"
+"{} That was {}." = "{} Das macht {}."     # {} stands for whatever a script puts there
+```
+
+Both sides need the same number of gaps. What fills a gap is looked up in the table as well. A line that does not fit is
+pointed out and left aside; the mod runs all the same.
 
 ### Maps: `[[map]]`
 
