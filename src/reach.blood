@@ -5,28 +5,43 @@ namespace millionfold.reach
 pub const NOWHERE: u32 = 4294967295
 
 /// Kept in step with `Roads` by `refresh`; numbers of joints and segments are the same as there.
+///
+/// Taking in a changed network of 50,000 segments is too much for one phase, so `part` does it in `PARTS`. Until
+/// the last of them nothing else may look at the graph.
 pub struct Graph {
+    /// `Roads.rev` of the network that was taken in, 0 while that goes on.
     rev: u64 = 0
+    /// The network being taken in.
+    coming: u64 = 0
     /// The roads that leave joint `j` are `roads[first[j]..first[j + 1]]`.
     first: Vec<u32>
     roads: Vec<Road>
-    /// Length of each segment in tiles.
-    tiles: Vec<f32>
-    middle: Vec<millionfold.roads.Point>
+    segments: Vec<Stretch>
     /// Every joint; those that no road leads to stay in it.
     joints: Index
 }
 
 /// A segment seen from one of its ends: the joint at the other, and the seconds a yard's lorry takes.
 @derive(Copy)
-pub struct Road { to: u32, drive: u32 }
+pub struct Road { to: u32, drive: u32, segment: u32 }
 
-pub fn Graph.new() -> Graph {
-    Graph { first: [0], roads: [], tiles: [], middle: [], joints: Index.new() }
+/// A segment as it was when it was taken in. One that had been pulled up leads from `NOWHERE`.
+@derive(Copy)
+pub struct Stretch {
+    from: u32 = 4294967295
+    to: u32 = 4294967295
+    drive: u32 = 0
+    /// Its length, and the point half way along it.
+    tiles: f32 = 0.0
+    middle: millionfold.roads.Point = millionfold.roads.Point { x: 0.0, z: 0.0 }
 }
 
-@derive(Copy)
-priv struct Shape { tiles: f32, middle: millionfold.roads.Point }
+pub fn Stretch.stands(s: Stretch) -> bool { s.from != NOWHERE }
+
+/// The other end of a segment.
+pub fn Stretch.beyond(s: Stretch, joint: u32) -> u32 { if s.from == joint { s.to } else { s.from } }
+
+pub fn Graph.new() -> Graph { Graph { first: [0], roads: [], segments: [], joints: Index.new() } }
 
 /// Length of a curve by Gauss's rule with five points: as good as many short chords, and much quicker.
 pub fn length(c: millionfold.roads.Curve) -> f32 {
@@ -52,45 +67,69 @@ priv fn seconds(kind: millionfold.world.Road, tiles: f32) -> u32 {
 /// Takes the roads in again if they changed, and answers whether they had.
 pub fn Graph.refresh(mut g: Graph, r: millionfold.roads.Roads) -> bool needs { std.tasks.Tasks } {
     if g.rev == r.rev { return false }
-    g.rev = r.rev
-    let joints = r.joints.len()
-    let none = Shape { tiles: 0.0, middle: millionfold.roads.Point { x: 0.0, z: 0.0 } }
-    let shapes = Vec.filled<Shape>(r.segments.len(), none)
-    std.tasks.par_for_chunks_mut(mut shapes, 1024) { ci, mut out =>
-        for k in 0..out.len() {
-            let s = r.segments[ci * 1024 + k]
-            if s.alive { out[k] = Shape { tiles: length(s.curve), middle: s.curve.at(0.5) } }
+    for k in 0..PARTS { g.part(r, k) }
+    true
+}
+
+/// Makes up for what a new or a loaded city lacks. A graph from a file has only its segments and joints.
+pub fn Graph.catch_up(mut g: Graph, r: millionfold.roads.Roads) needs { std.tasks.Tasks } {
+    if g.rev == 0 {
+        for k in 0..PARTS { g.part(r, k) }
+    } else if g.first.len() != g.joints.at.len() + 1 {
+        g.link(g.joints.at.len())
+        g.joints = Index.build(g.joints.at.clone(), 8.0)
+    }
+}
+
+pub const PARTS: u64 = 3
+
+/// Part `k` of `refresh`. If the roads change between two parts, it starts again and catches up.
+pub fn Graph.part(mut g: Graph, r: millionfold.roads.Roads, k: u64) needs { std.tasks.Tasks } {
+    if g.rev == r.rev { return }
+    if k > 0 && g.coming != r.rev { for before in 0..k { g.part(r, before) } }
+    match k {
+        0 => {
+            g.rev = 0
+            g.coming = r.rev
+            g.segments = Vec.filled<Stretch>(r.segments.len(), Stretch {})
+            std.tasks.par_for_chunks_mut(mut g.segments, 1024) { ci, mut out =>
+                for i in 0..out.len() {
+                    let s = r.segments[ci * 1024 + i]
+                    if !s.alive { continue }
+                    let tiles = length(s.curve)
+                    out[i] = Stretch { from: s.from, to: s.to, drive: seconds(s.kind, tiles), tiles, middle: s.curve.at(0.5) }
+                }
+            }
+        }
+        1 => g.link(r.joints.len())
+        _ => {
+            g.joints = Index.build([j.at for j in r.joints], 8.0)
+            g.rev = r.rev
         }
     }
-    g.tiles.clear()
-    g.middle.clear()
-    for s in shapes {
-        g.tiles.push(s.tiles)
-        g.middle.push(s.middle)
-    }
+}
+
+/// Lists the roads of every joint.
+pub fn Graph.link(mut g: Graph, joints: u64) {
     g.first = Vec.filled<u32>(joints + 1, 0)
     let ends: u64 = 0
-    for s in r.segments {
-        if !s.alive { continue }
+    for s in g.segments {
+        if !s.stands() { continue }
         g.first[s.from.to_u64() + 1] += 1
         g.first[s.to.to_u64() + 1] += 1
         ends += 2
     }
     for j in 0..joints { g.first[j + 1] += g.first[j] }
     let fill = g.first.clone()
-    g.roads = Vec.filled<Road>(ends, Road { to: 0, drive: 0 })
-    for i in 0..r.segments.len() {
-        let s = r.segments[i]
-        if !s.alive { continue }
-        let drive = seconds(s.kind, g.tiles[i])
-        g.roads[fill[s.from]] = Road { to: s.to, drive }
+    g.roads = Vec.filled<Road>(ends, Road { to: 0, drive: 0, segment: 0 })
+    for i in 0..g.segments.len() {
+        let s = g.segments[i]
+        if !s.stands() { continue }
+        g.roads[fill[s.from]] = Road { to: s.to, drive: s.drive, segment: i.to_u32() }
         fill[s.from] += 1
-        g.roads[fill[s.to]] = Road { to: s.from, drive }
+        g.roads[fill[s.to]] = Road { to: s.from, drive: s.drive, segment: i.to_u32() }
         fill[s.to] += 1
     }
-    let at: Vec<millionfold.roads.Point> = [j.at for j in r.joints]
-    g.joints = Index.build(move at, 8.0)
-    true
 }
 
 /// Tiles between two points as the crow flies.
@@ -212,7 +251,15 @@ pub const FAR: u32 = 1800
 
 /// The nearest sources of every joint by road, the closest first. Each entry has the seconds in its upper half
 /// and the source in its lower half, so that entries sort by time and then by number; `NOWHERE` is empty.
-pub struct Reach { near: Vec<Known> }
+pub struct Reach {
+    near: Vec<Known>
+    /// While `Graph.spread` is at work: a list of steps for each second, in a ring, and where it has got to.
+    priv wheel: Vec<u32> = []
+    priv steps: Vec<Step> = []
+    priv waiting: u64 = 0
+    priv now: u32 = 0
+    priv next: u32 = 4294967295
+}
 
 @derive(Copy)
 pub struct Known { a: u32 = 4294967295, b: u32 = 4294967295, c: u32 = 4294967295 }
@@ -252,41 +299,164 @@ priv fn Known.enter(mut k: Known, e: u32) -> bool {
 @derive(Copy)
 priv struct Step { joint: u32, entry: u32, next: u32 }
 
+/// The seconds from a joint to one certain source, if that is among its nearest.
+pub fn Reach.to(r: Reach, joint: u32, who: u32) -> Option<u32> {
+    let k = r.near[joint]
+    for e in [k.a, k.b, k.c] { if e != NOWHERE && (e & 65535) == who { return .Some(e >> 16) } }
+    .None
+}
+
 /// Spreads out from all sources at once, in order of time. `sources[i]` is the joint of source `i`; there may be
 /// 65,000 of them.
 pub fn Graph.flood(g: Graph, sources: [u32], mut out: Reach) {
+    g.start(sources, mut out)
+    let _ = g.spread(mut out, std.u64.MAX)
+}
+
+/// The same bit by bit: `start`, and then `spread` until it says that it is done.
+pub fn Graph.start(g: Graph, sources: [u32], mut out: Reach) {
     out.near = Vec.filled<Known>(g.first.len() - 1, Known {})
-    // A wheel of one list per second; no road takes longer than the wheel is round.
-    let wheel = Vec.filled<u32>(1024, NOWHERE)
-    let steps = Vec.with_capacity<Step>(out.near.len() * 5)
-    let waiting: u64 = 0
+    // No road takes longer than the ring is round.
+    out.wheel = Vec.filled<u32>(1024, NOWHERE)
+    out.steps = Vec.with_capacity<Step>(out.near.len() * 5)
+    out.waiting = 0
+    out.now = 0
+    out.next = NOWHERE
     for i in 0..std.num.min(sources.len(), 65000) {
         if !out.near[sources[i]].enter(i.to_u32()) { continue }
-        steps.push(Step { joint: sources[i], entry: i.to_u32(), next: wheel[0] })
-        wheel[0] = (steps.len() - 1).to_u32()
-        waiting += 1
+        out.steps.push(Step { joint: sources[i], entry: i.to_u32(), next: out.wheel[0] })
+        out.wheel[0] = (out.steps.len() - 1).to_u32()
+        out.waiting += 1
     }
-    let now: u32 = 0
-    while waiting > 0 {
-        let k = wheel[now & 1023]
-        wheel[now & 1023] = NOWHERE
-        while k != NOWHERE {
+}
+
+/// Takes about `most` steps and answers whether that was the last of it.
+pub fn Graph.spread(g: Graph, mut out: Reach, most: u64) -> bool {
+    let left = most
+    let near = std.mem.take(mut out.near)
+    let wheel = std.mem.take(mut out.wheel)
+    let steps = std.mem.take(mut out.steps)
+    let (waiting, now, k) = (out.waiting, out.now, out.next)
+    while waiting > 0 && left > 0 {
+        if k == NOWHERE {
+            // The next second with something to do. Every road takes some time, so its list is complete.
+            while wheel[now & 1023] == NOWHERE { now += 1 }
+            k = wheel[now & 1023]
+            wheel[now & 1023] = NOWHERE
+        }
+        while k != NOWHERE && left > 0 {
             let s = steps[k]
             k = s.next
             waiting -= 1
+            left -= 1
             // Pushed out by nearer sources, or reached sooner another way.
-            let here = out.near[s.joint]
+            let here = near[s.joint]
             if s.entry != here.a && s.entry != here.b && s.entry != here.c { continue }
             for e in g.first[s.joint]..g.first[s.joint.to_u64() + 1] {
                 let r = g.roads[e]
                 let then = now + r.drive
                 let entry = (then << 16) | (s.entry & 65535)
-                if then > FAR || !out.near[r.to].enter(entry) { continue }
+                if then > FAR || !near[r.to].enter(entry) { continue }
                 steps.push(Step { joint: r.to, entry, next: wheel[then & 1023] })
                 wheel[then & 1023] = (steps.len() - 1).to_u32()
                 waiting += 1
             }
         }
-        now += 1
     }
+    out.near = move near
+    out.waiting = waiting
+    out.now = now
+    out.next = k
+    if waiting > 0 {
+        out.wheel = move wheel
+        out.steps = move steps
+    }
+    waiting == 0
+}
+
+/// Looks for the nearest of several segments by road. One of these serves any number of searches in turn.
+pub struct Seeker {
+    /// Seconds to each joint in the lower half, and the search that found them in the upper.
+    priv far: Vec<u64>
+    /// The number a segment is wanted under, plus one.
+    priv wanted: Vec<u32>
+    /// Joints to go on from, by time: a heap with the nearest on top.
+    priv heap: Vec<u64>
+    priv search: u64 = 0
+}
+
+pub fn Seeker.new(g: Graph) -> Seeker {
+    Seeker { far: Vec.filled<u64>(g.first.len() - 1, 0), wanted: Vec.filled<u32>(g.segments.len(), 0), heap: [] }
+}
+
+/// Puts a segment on the list of what `Seeker.nearest` looks for, under a number, or takes it off again.
+pub fn Seeker.want(mut s: Seeker, segment: u32, number: u32) { s.wanted[segment] = number + 1 }
+pub fn Seeker.forget(mut s: Seeker, segment: u32) { s.wanted[segment] = 0 }
+
+/// Begins at a joint that is `secs` away.
+pub fn Seeker.from(mut s: Seeker, joint: u32, secs: u32) { s.reach(joint, secs) }
+
+/// Forgets where the last search began.
+pub fn Seeker.again(mut s: Seeker) {
+    s.search += 1
+    s.heap.clear()
+}
+
+priv fn Seeker.reach(mut s: Seeker, joint: u32, secs: u32) {
+    let key = (s.search << 32) | secs.to_u64()
+    if (s.far[joint] >> 32) == s.search && s.far[joint] <= key { return }
+    s.far[joint] = key
+    // Up the heap to its place.
+    let x = (secs.to_u64() << 32) | joint.to_u64()
+    let i = s.heap.len()
+    s.heap.push(x)
+    while i > 0 && s.heap[(i - 1) / 2] > x {
+        s.heap[i] = s.heap[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    s.heap[i] = x
+}
+
+priv fn Seeker.pop(mut s: Seeker) -> Option<u64> {
+    let .Ok(last) = try s.heap.pop() else { return .None }
+    let n = s.heap.len()
+    if n == 0 { return .Some(last) }
+    let top = s.heap[0]
+    let i: u64 = 0
+    while 2 * i + 1 < n {
+        let c = 2 * i + 1
+        if c + 1 < n && s.heap[c + 1] < s.heap[c] { c += 1 }
+        if s.heap[c] >= last { break }
+        s.heap[i] = s.heap[c]
+        i = c
+    }
+    s.heap[i] = last
+    .Some(top)
+}
+
+/// Where a search ended: the number of the segment, the seconds to it, and the joint it is entered at.
+@derive(Copy, Eq)
+pub struct Found { number: u32, secs: u32, joint: u32 }
+
+/// The nearest wanted segment from where `from` began, within `FAR`. With `half` the way goes on to the middle of
+/// it, else it ends where the segment begins. The lower number wins a tie.
+pub fn Seeker.nearest(mut s: Seeker, g: Graph, half: bool) -> Option<Found> {
+    let best = Found { number: NOWHERE, secs: FAR + 1, joint: NOWHERE }
+    loop {
+        let .Some(x) = s.pop() else { break }
+        let secs = (x >> 32).to_u32()
+        let joint = (x & 4294967295).to_u32()
+        if secs > best.secs { break }
+        if (s.far[joint] & 4294967295) != secs.to_u64() { continue }
+        for e in g.first[joint]..g.first[joint.to_u64() + 1] {
+            let r = g.roads[e]
+            let number = s.wanted[r.segment]
+            if number > 0 {
+                let all = secs + (if half { r.drive / 2 } else { 0 })
+                if all < best.secs || (all == best.secs && number - 1 < best.number) { best = Found { number: number - 1, secs: all, joint } }
+            }
+            if secs + r.drive < best.secs { s.reach(r.to, secs + r.drive) }
+        }
+    }
+    if best.number == NOWHERE { .None } else { .Some(best) }
 }

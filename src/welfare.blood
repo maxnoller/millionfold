@@ -105,25 +105,43 @@ pub fn Welfare.set_generosity(mut a: Welfare, coins: i32) fails { Refusal } {
     a.generosity = coins
 }
 
-/// Lists the open shelters and offices. Beds need no staff to be slept in, but no shelter opens without any.
+/// Lists the open shelters and offices, each with a whole day's beds or time.
 pub fn Welfare.muster(mut a: Welfare, w: millionfold.world.World, fs: millionfold.facilities.Facilities) {
     a.shelters.clear()
     a.offices.clear()
     a.tally = Tally {}
     for id in fs.list {
-        let f = fs.items[id]
-        if f.sort != .NightShelter && f.sort != .WelfareOffice { continue }
-        let b = w.buildings[id]
-        let does = f.working()
-        if does.share <= 0.0 || b.used == 0 || (b.flags & 152) != 0 { continue }
-        let places = f.sort.model().places.to_f32() * does.room
-        let staffed = b.used.to_f32() / std.num.max(b.cap, 1).to_f32()
-        let room = (if f.sort == .NightShelter { places * std.f32.min(staffed * 2.0, 1.0) } else { places * staffed * does.share }).to_u32()
-        let h = House { building: id, at: millionfold.depots.middle(b), left: room, room, skill: does.skill, facility: f }
-        if f.sort == .NightShelter {
+        let .Some(h) = house(w, fs, id) else { continue }
+        if h.facility.sort == .NightShelter {
             a.shelters.push(h)
-            a.tally.beds += room
+            a.tally.beds += h.room
         } else { a.offices.push(h) }
+    }
+}
+
+/// A shelter or an office that is open. Beds need no staff to be slept in, but no shelter opens without any.
+priv fn house(w: millionfold.world.World, fs: millionfold.facilities.Facilities, id: u32) -> Option<House> {
+    let f = fs.items[id]
+    if f.sort != .NightShelter && f.sort != .WelfareOffice { return .None }
+    let b = w.buildings[id]
+    let does = f.working()
+    if !b.alive || does.share <= 0.0 || b.used == 0 || (b.flags & 152) != 0 { return .None }
+    let places = f.sort.model().places.to_f32() * does.room
+    let staffed = b.used.to_f32() / std.num.max(b.cap, 1).to_f32()
+    let room = (if f.sort == .NightShelter { places * std.f32.min(staffed * 2.0, 1.0) } else { places * staffed * does.share }).to_u32()
+    .Some(House { building: id, at: millionfold.depots.middle(b), left: room, room, skill: does.skill, facility: f })
+}
+
+/// An office of which only the building and the time left are known, because the city was just loaded.
+pub fn blank_office(building: u32, left: u32) -> House {
+    House { building, left, room: 0, at: millionfold.roads.Point { x: 0.0, z: 0.0 }, skill: 1.0, facility: millionfold.facilities.Facility {} }
+}
+
+/// Finds the rest about offices from a loaded city.
+pub fn Welfare.catch_up(mut a: Welfare, w: millionfold.world.World, fs: millionfold.facilities.Facilities) {
+    for h in mut a.offices {
+        if h.room > 0 { continue }
+        h = match house(w, fs, h.building) { .Some(now) => House { left: h.left, ..now }, .None => blank_office(h.building, 0) }
     }
 }
 
@@ -184,14 +202,32 @@ priv struct Search { case: u32, most: i32, best: u32 = 4294967295 }
 /// The offices find homes for people without one, the longest wait first: a near one that is large enough and
 /// that the household can pay, with support if need be. The city pays the deposit, and stops when it cannot.
 /// `rooms` loses the space that is taken. The results are in `placings`.
-pub fn Welfare.place(mut a: Welfare, cases: [Case], mut rooms: Vec<Room>, day: u64, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
+///
+/// A day has `sittings`, each short enough for a phase. In one of them the offices see the cases whose turn it is,
+/// which never changes for a case, and use an even share of the time they have left. The city moves the households
+/// in `placings` into their homes before the next, and lists `cases` and `rooms` anew.
+pub fn Welfare.place(mut a: Welfare, cases: [Case], mut rooms: Vec<Room>, sitting: u64, sittings: u64, day: u64, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
     a.placings.clear()
     if a.offices.len() == 0 || cases.len() == 0 || rooms.len() == 0 { return }
+    let later = std.num.max(sittings - sitting, 1).to_u32()
+    // Time kept for the sittings to come.
+    let kept: Vec<u32> = [h.left - (h.left + later - 1) / later for h in a.offices]
+    for k in 0..kept.len() { a.offices[k].left -= kept[k] }
+    a.sit(cases, mut rooms, sitting, sittings, day, mut purse)
+    for k in 0..kept.len() { a.offices[k].left += kept[k] }
+}
+
+/// Sittings of a day that keep each of them well under two milliseconds with 6,000 cases.
+pub const SITTINGS: u64 = 8
+
+priv fn Welfare.sit(mut a: Welfare, cases: [Case], mut rooms: Vec<Room>, sitting: u64, sittings: u64, day: u64, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
     let index = millionfold.reach.Index.build([h.at for h in a.offices], 32.0)
+    for k in 0..a.offices.len() { if a.offices[k].left == 0 { index.drop(k.to_u32()) } }
     let homes = millionfold.reach.Index.build([r.at for r in rooms], 16.0)
     let work: Vec<Search> = []
     for key in by_wait(cases) {
         let c = cases[key & 4294967295]
+        if millionfold.world.mix(c.who).to_u64() % sittings != sitting { continue }
         let .Some(h) = nearest(a.offices, index, c, 1) else { continue }
         a.offices[h].left -= 1
         if a.offices[h].left == 0 { index.drop(h.to_u32()) }
