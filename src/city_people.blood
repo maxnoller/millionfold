@@ -1,12 +1,14 @@
 /// Residents and their households: daily life, moving house, schooling and work.
 ///
 /// `Building.used` always equals the number of living residents whose home (or job) it is, and
-/// `guests` of a school the number who study there. Everything that moves people keeps this true
+/// `guests` of a school the number who study there. `shop_used` counts the staff of a mixed building's shops. Everything that moves people keeps this true
 /// through `enter`, `leave_home` and `quit`, so nothing has to be recounted.
 namespace millionfold.city
 
 /// `live` is split over this many phases.
-pub const LIVE_SLICES: u64 = 2
+pub const LIVE_SLICES: u64 = 4
+/// `count_part` is split over this many phases.
+pub const COUNT_SLICES: u64 = 2
 const CHUNK: u64 = 8192
 
 const NOWHERE: u32 = 4294967295
@@ -20,8 +22,8 @@ pub fn City.live(mut c: City, slice: u64) needs { std.tasks.Tasks } {
     let from = std.num.min(chunks * slice / LIVE_SLICES * CHUNK, c.w.residents.len())
     let to = std.num.min(chunks * (slice + 1) / LIVE_SLICES * CHUNK, c.w.residents.len())
     let residents = std.mem.take(mut c.w.residents)
-    let refuge = c.stats.homeless.to_f32() < refuge_room(c)
-    let street = Place { want: if refuge { 24.0 } else { 0.0 }, goal: if refuge { 62.0 } else { 40.0 } }
+    let street = c.street()
+    let benefit = c.benefit.to_i32()
     if from < to {
         std.tasks.par_for_chunks_mut(mut residents.slice_mut(from, to), CHUNK) { ci, mut part =>
             for k in 0..part.len() {
@@ -42,52 +44,42 @@ pub fn City.live(mut c: City, slice: u64) needs { std.tasks.Tasks } {
                 }
                 let h = if p.home != 0 { c.places[p.home - 1] } else { street }
                 p.age_days += 1
-                let want = h.want
-                let cash = p.cash.to_i32()
                 if p.age_days < millionfold.world.ADULT {
                     if p.age_days >= millionfold.world.SCHOOL_AGE {
                         if p.studies {
-                            want += 6.0
                             if p.learned == 0 && (luck & 1023) < 22 { p.learned = 1 }
-                        } else {
-                            want -= 7.0
-                            p.idle = if p.idle < 250 { p.idle + 1 } else { 1 }
-                        }
-                    } else { want += 3.0 }
+                        } else { p.idle = if p.idle < 250 { p.idle + 1 } else { 249 } }
+                    }
                 } else {
-                    if p.age_days >= millionfold.world.PENSION {
-                        cash += 15
-                        want += 4.0
-                    } else if p.studies {
+                    let cash = p.cash.to_i32() - 6 - h.rent.to_i32()
+                    if p.age_days >= millionfold.world.PENSION { cash += 15 } else if p.studies {
                         cash += 12
-                        want += 7.0
                         if p.idle != 255 && (luck & 1023) < 34 {
                             p.learned = std.num.min(p.learned + 1, 3)
                             p.idle = 255
                         }
-                    } else if p.work != 0 {
-                        cash += wage
-                        want += 9.0 - std.f32.min(p.commute.to_f32() / pace, 90.0) * 0.25
-                    } else {
-                        cash += 5
-                        want -= 8.0 + std.num.min(p.idle, 40).to_f32() * 0.5
-                        p.idle = if p.idle < 250 { p.idle + 1 } else { 1 }
+                    } else if p.work != 0 { cash += wage } else {
+                        cash += benefit
+                        p.idle = if p.idle < 250 { p.idle + 1 } else { 249 }
                     }
-                    cash -= 6 + h.rent.to_i32()
-                    if cash < 0 { want -= 8.0 }
                     if (luck >> 12 & 1023) < h.crime.to_u32() {
                         cash -= 45
                         p.mood = if p.mood > 8 { p.mood - 8 } else { 0 }
                     }
                     p.cash = std.num.clamp(cash, -400, 30000).to_i16()
                 }
-                if p.ill { want -= 14.0 }
+                let want = millionfold.causes.Sum { total: h.want }
+                own_mood(p, pace, mut want)
                 let mood = p.mood.to_f32()
-                p.mood = std.f32.clamp(mood + (want - mood) * 0.15 + 0.5, 0.0, 100.0).to_u8()
-                let old = std.num.max(p.age_days.to_i32() - 780, 0).to_f32() / 320.0
-                let goal = h.goal - 40.0 * old - (if p.ill { 26.0 } else { 0.0 })
+                p.mood = std.f32.clamp(mood + (want.total - mood) * 0.15 + 0.5, 0.0, 100.0).to_u8()
+                let goal = millionfold.causes.Sum { total: h.goal }
+                own_health(p, mut goal)
                 let health = p.health.to_f32()
-                p.health = std.f32.clamp(health + (goal - health) * 0.08 + 0.5, 0.0, 100.0).to_u8()
+                p.health = std.f32.clamp(health + (goal.total - health) * 0.08 + 0.5, 0.0, 100.0).to_u8()
+                if h.hurt > 0 && (luck >> 3 & 255) < h.hurt.to_u32() {
+                    p.ill = true
+                    p.health = if p.health > 40 { p.health - 38 } else { 2 }
+                }
                 let fate = luck >> 22
                 if p.ill { if (fate & 15) < 2 + h.care.to_u32() { p.ill = false } }
                 else if (luck >> 6) % 6000 < 112 + winter - p.health.to_u32() { p.ill = true }
@@ -100,6 +92,19 @@ pub fn City.live(mut c: City, slice: u64) needs { std.tasks.Tasks } {
         // Nobody refers to these slots any longer.
         c.w.free_buildings.append_move(move std.mem.take(mut c.sweeping))
     }
+}
+
+/// What life is like without a home: a shelter bed helps, if there are enough.
+pub fn City.street(c: City) -> Place {
+    if c.stats.homeless.to_f32() < refuge_room(c) { Place { want: 24.0, goal: 62.0 } } else { Place { want: 4.0, goal: 44.0 } }
+}
+
+/// The tile where someone without a home spends the night, with the rest of their household.
+pub fn City.camp_of(c: City, who: u32) -> u64 {
+    let least = who
+    for i in c.kin_of(who) { least = std.num.min(least, i) }
+    if c.camps.len() > 0 { return millionfold.ground.centre(c.w.buildings[c.camps[millionfold.world.mix(least).to_u64() % c.camps.len()]]) }
+    if c.w.buildings.len() > 0 { millionfold.ground.centre(c.w.buildings[0]) } else { 0 }
 }
 
 /// People the shelters can take in for the night.
@@ -119,6 +124,8 @@ struct Household {
     kids: u32 = 0
     seniors: u32 = 0
     students: u32 = 0
+    /// Adults who have looked for work in vain for more than three years.
+    stuck: u32 = 0
     income: i32 = 0
     cash: i32 = 0
     mood: u32 = 0
@@ -150,8 +157,8 @@ priv fn City.household(c: City, i: u32, head_only: bool) -> Household {
                 h.income += 15
             } else {
                 h.adults += 1
-                if p.studies { h.students += 1 }
-                h.income += if p.studies { 12 } else if p.work != 0 { c.places[p.work - 1].wage.to_i32() } else { 5 }
+                if p.studies { h.students += 1 } else if p.work == 0 && p.idle > 40 && p.idle < 255 { h.stuck += 1 }
+                h.income += if p.studies { 12 } else if p.work != 0 { c.places[p.work - 1].wage.to_i32() } else { c.benefit.to_i32() }
                 h.eldest = std.num.max(h.eldest, p.age_days)
                 if p.age_days < h.youngest {
                     h.youngest = p.age_days
@@ -178,7 +185,7 @@ pub fn City.kin_of(c: City, i: u32) -> Vec<u32> {
 }
 
 /// What one chunk of residents adds to the census.
-struct Tally {
+pub struct Tally {
     people: u64 = 0
     kids: u64 = 0
     seniors: u64 = 0
@@ -190,7 +197,7 @@ struct Tally {
     mood: u64 = 0
     health: u64 = 0
     idle: [u64; 4] = [0, 0, 0, 0]
-    kinds: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    kinds: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
     sick: Vec<u32>
     dead: Vec<u32>
     done: Vec<u32>
@@ -200,8 +207,8 @@ struct Tally {
     todo: Todo
 }
 
-priv fn Todo.new() -> Todo {
-    Todo { homeless: [], movers: [], grown: [], pairs: [], seekers: [], climbers: [], pupils: [] }
+pub fn Todo.new() -> Todo {
+    Todo { homeless: [], movers: [], nursery: [], evicted: [], grown: [], pairs: [], seekers: [], climbers: [], pupils: [] }
 }
 
 /// Reads one chunk of residents and writes nothing, so chunks can be counted side by side.
@@ -252,7 +259,7 @@ priv fn City.count(c: City, from: u64) -> Tally {
         if p.home == 0 {
             let h = c.household(who, true)
             if h.head {
-                if h.mood < 14 * h.size && (luck >> 16 & 3) == 0 { t.leavers.push(who) } else { t.todo.homeless.push(who) }
+                if h.mood < 14 * h.size && (luck >> 16 & 15) == 0 { t.leavers.push(who) } else { t.todo.homeless.push(who) }
             }
         }
     }
@@ -276,7 +283,7 @@ priv fn City.ponder(c: City, who: u32, mut t: Tally) {
     let mood = h.mood / h.size
     let roll = luck & 63
     let leaves = grown == 0 || (mood < 30 && roll < 38) || (mood < 40 && roll < 24) || (mood < 46 && roll < 9)
-        || (h.cash < -300 && roll < 24)
+        || (h.cash < -300 && roll < 6) || (h.stuck > 0 && h.stuck == h.adults && roll < 14)
     if leaves {
         t.leavers.push(who)
         return
@@ -284,6 +291,12 @@ priv fn City.ponder(c: City, who: u32, mut t: Tally) {
     if h.poorest < 0 && h.cash > 0 { t.pools.push(who) }
     let home = c.places[c.w.residents[who].home - 1]
     let dear = home.rent.to_i32() * grown.to_i32() * 2 > h.income
+    if dear { t.kinds[6] += 1 }
+    // Whoever cannot pay for long loses the home.
+    if dear && h.cash < -220 * grown.to_i32() && (luck >> 20 & 3) == 0 {
+        t.todo.evicted.push(who)
+        return
+    }
     if (luck >> 6 & 1) == 0 && (dear || mood < 46 || h.cash > 4000 * grown.to_i32() || (luck >> 7 & 63) == 0) {
         t.todo.movers.push(who)
     }
@@ -311,12 +324,26 @@ priv fn City.quit(mut c: City, i: u32) {
     if p.work == 0 { return }
     let b = c.w.buildings[p.work - 1]
     if b.alive && (b.flags & millionfold.world.ABANDONED) == 0 {
-        if p.studies { c.w.buildings[p.work - 1].guests = b.guests - 1 } else { c.w.buildings[p.work - 1].used = b.used - 1 }
+        if p.studies { c.w.buildings[p.work - 1].guests = b.guests - 1 }
+        else if b.kind == .Homes { c.w.buildings[p.work - 1].shop_used = b.shop_used - 1 }
+        else { c.w.buildings[p.work - 1].used = b.used - 1 }
     }
     c.w.residents[i].work = 0
     c.w.residents[i].studies = false
     c.w.residents[i].idle = 0
     c.w.residents[i].commute = 0
+}
+
+/// Jobs in a building, and how many of them are filled. In a mixed building these are the shops below.
+pub fn staffing(b: millionfold.world.Building) -> (u16, u16) {
+    if b.kind == .Homes { (b.shop_cap, b.shop_used) } else { (b.cap, b.used) }
+}
+
+/// Gives resident `i`, who has no job, one of the free jobs in building `to`.
+priv fn City.hire(mut c: City, i: u32, to: u32) {
+    c.w.residents[i].work = to + 1
+    c.w.residents[i].idle = 0
+    if c.w.buildings[to].kind == .Homes { c.w.buildings[to].shop_used += 1 } else { c.w.buildings[to].used += 1 }
 }
 
 /// Takes one person out of their household's ring.
@@ -369,15 +396,18 @@ priv fn City.move_house(mut c: City, who: u32, to: u32) {
     }
 }
 
-/// Counts everyone, buries the dead, sees off those who leave and welcomes the newborn.
-pub fn City.census(mut c: City) needs { std.tasks.Tasks } {
+/// Counts one part of the residents, side by side over all cores.
+pub fn City.count_part(mut c: City, slice: u64) needs { std.tasks.Tasks } {
+    let chunks = (c.w.residents.len() + CHUNK - 1) / CHUNK
     let starts: Vec<u64> = []
-    let at: u64 = 0
-    while at < c.w.residents.len() {
-        starts.push(at)
-        at += CHUNK
-    }
+    for k in (chunks * slice / COUNT_SLICES)..(chunks * (slice + 1) / COUNT_SLICES) { starts.push(k * CHUNK) }
     let parts: Vec<Tally> = std.tasks.par_map_dynamic(starts, 1) { a => c.count(a) }
+    if slice == 0 { c.tallies = move parts } else { c.tallies.append_move(move parts) }
+}
+
+/// Adds the counts up, buries the dead, sees off those who leave and welcomes the newborn.
+pub fn City.census(mut c: City) {
+    let parts = std.mem.take(mut c.tallies)
     let s = c.stats
     s.people = 0
     s.kids = 0
@@ -395,8 +425,8 @@ pub fn City.census(mut c: City) needs { std.tasks.Tasks } {
     s.departures = 0
     let mood: u64 = 0
     let health: u64 = 0
-    let slot = c.w.day % 8 * 6
-    for k in 0u64..6 { c.folk[slot + k] = 0 }
+    let slot = c.w.day % 8 * 7
+    for k in 0u64..7 { c.folk[slot + k] = 0 }
     std.slice.fill(mut c.grid.sick, 0.0)
     c.calls.clear()
     let todo = Todo.new()
@@ -413,7 +443,7 @@ pub fn City.census(mut c: City) needs { std.tasks.Tasks } {
         mood += p.mood
         health += p.health
         for k in 0u64..4 { s.idle_by[k] += p.idle[k] }
-        for k in 0u64..6 { c.folk[slot + k] += p.kinds[k] }
+        for k in 0u64..7 { c.folk[slot + k] += p.kinds[k] }
         for home in p.sick {
             c.grid.sick[millionfold.services.cell_of(millionfold.ground.centre(c.w.buildings[home]))] += 1.0
         }
@@ -426,6 +456,7 @@ pub fn City.census(mut c: City) needs { std.tasks.Tasks } {
         }
         todo.homeless.append_copy(p.todo.homeless)
         todo.movers.append_copy(p.todo.movers)
+        todo.evicted.append_copy(p.todo.evicted)
         todo.grown.append_copy(p.todo.grown)
         todo.pairs.append_copy(p.todo.pairs)
         todo.seekers.append_copy(p.todo.seekers)
@@ -454,7 +485,12 @@ pub fn City.census(mut c: City) needs { std.tasks.Tasks } {
             let r = c.w.residents[i]
             if !r.alive || r.home == 0 { continue }
             let b = c.w.buildings[r.home - 1]
-            if !b.alive || b.used >= b.cap { continue }
+            if !b.alive { continue }
+            // No bed, no birth yet: they look for a larger home first.
+            if b.used >= b.cap {
+                todo.nursery.push(i)
+                continue
+            }
             let baby = c.settle(r.home - 1, 0, 0)
             c.w.residents[baby].cash = 0
             c.unite(i, baby)
@@ -468,8 +504,24 @@ pub fn City.census(mut c: City) needs { std.tasks.Tasks } {
         s.mood = mood.to_f32() / all
         s.health = health.to_f32() / all
     }
-    let sum: [u64; 6] = [0, 0, 0, 0, 0, 0]
-    for k in 0u64..48 { sum[k % 6] += c.folk[k] }
+    s.evictions = 0
+    for i in todo.evicted {
+        if !c.w.residents[i].alive { continue }
+        for j in c.kin_of(i) { c.leave_home(j) }
+        s.evictions += 1
+    }
+    c.camps.clear()
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if b.alive && (b.kind == .Park || b.kind == .Plaza || b.kind == .Shelter) { c.camps.push(i.to_u32()) }
+    }
+    std.slice.fill(mut c.grid.rough, 0.0)
+    for i in todo.homeless {
+        if c.w.residents[i].alive { c.grid.rough[millionfold.services.cell_of(c.camp_of(i))] += c.kin_of(i).len().to_f32() }
+    }
+    let sum: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    for k in 0u64..56 { sum[k % 7] += c.folk[k] }
+    s.strained = sum[6]
     s.singles = sum[0]
     s.couples = sum[1]
     s.families = sum[2]
@@ -493,7 +545,8 @@ priv fn City.rooms(c: City) -> Vec<u32> {
 }
 
 /// Looks at a few homes with `n` free beds and answers the one that suits best, or `NOWHERE`.
-priv fn City.find_room(mut c: City, mut rooms: Vec<u32>, n: u64, purse: i32, looks: u64) -> u32 {
+/// Those who have nothing (`strict`) are turned away where the rent is above their `purse`.
+priv fn City.find_room(mut c: City, mut rooms: Vec<u32>, n: u64, purse: i32, strict: bool, looks: u64) -> u32 {
     let best = NOWHERE
     let top: f32 = -1000.0
     for look in 0..looks {
@@ -507,6 +560,7 @@ priv fn City.find_room(mut c: City, mut rooms: Vec<u32>, n: u64, purse: i32, loo
         }
         if (b.cap - b.used).to_u64() < n { continue }
         let h = c.places[j]
+        if strict && h.rent.to_i32() > purse { continue }
         let score = h.want - std.num.max(h.rent.to_i32() - purse, 0).to_f32() * 4.0
         if score > top {
             top = score
@@ -525,7 +579,7 @@ pub fn City.rehouse(mut c: City) {
         let p = c.w.residents[who]
         if !p.alive || p.home != 0 { continue }
         let h = c.household(who, false)
-        let to = c.find_room(mut rooms, h.size.to_u64(), h.income / std.num.max(h.adults + h.seniors, 1).to_i32() / 2, 6)
+        let to = c.find_room(mut rooms, h.size.to_u64(), h.income / std.num.max(h.adults + h.seniors, 1).to_i32() / 2, h.cash < 100, 6)
         if to != NOWHERE {
             c.move_house(who, to)
             c.stats.homeless -= std.num.min(h.size.to_u64(), c.stats.homeless)
@@ -537,18 +591,33 @@ pub fn City.rehouse(mut c: City) {
         if !p.alive || p.home == 0 || !c.w.buildings[p.home - 1].alive { continue }
         let h = c.household(who, false)
         let purse = h.income / std.num.max(h.adults + h.seniors, 1).to_i32() / 2
-        let to = c.find_room(mut rooms, h.size.to_u64(), purse, 5)
+        let to = c.find_room(mut rooms, h.size.to_u64(), purse, h.cash < 0, 5)
         if to == NOWHERE || to == p.home - 1 { continue }
         let now = c.places[p.home - 1]
         let next = c.places[to]
         let gain = next.want - now.want + (std.num.max(now.rent.to_i32() - purse, 0) - std.num.max(next.rent.to_i32() - purse, 0)).to_f32() * 4.0
         if gain > 5.0 { c.move_house(who, to) }
     }
+    for who in todo.nursery {
+        if rooms.len() == 0 { break }
+        let p = c.w.residents[who]
+        if !p.alive || p.home == 0 { continue }
+        let h = c.household(who, false)
+        let to = c.find_room(mut rooms, h.size.to_u64() + 1, h.income / std.num.max(h.adults, 1).to_i32() / 2, true, 5)
+        if to == NOWHERE || to == p.home - 1 { continue }
+        c.move_house(who, to)
+        let baby = c.settle(to, 0, 0)
+        c.w.residents[baby].cash = 0
+        c.unite(who, baby)
+        c.stats.births += 1
+        c.stats.people += 1
+        c.stats.kids += 1
+    }
     for who in todo.grown {
         if rooms.len() == 0 { break }
         let p = c.w.residents[who]
         if !p.alive || p.home == 0 { continue }
-        let to = c.find_room(mut rooms, 1, 9, 4)
+        let to = c.find_room(mut rooms, 1, 9, p.cash < 0, 4)
         if to != NOWHERE {
             c.part(who)
             c.move_house(who, to)
@@ -592,7 +661,7 @@ pub fn City.arrive(mut c: City) {
         tries += 1
         let luck = c.rng.below(100)
         let size: u64 = if luck < 34 { 1 } else if luck < 60 { 2 } else if luck < 90 { 3 + c.rng.below(3) } else { 1 + c.rng.below(2) }
-        let to = c.find_room(mut rooms, size, 9, 3)
+        let to = c.find_room(mut rooms, size, 9, false, 3)
         if to == NOWHERE { continue }
         let first = NOWHERE
         for k in 0..size {
@@ -657,7 +726,7 @@ pub fn City.teach(mut c: City) {
     for i in 0..std.num.min(c.w.buildings.len(), c.places.len()) {
         let b = c.w.buildings[i]
         if !b.alive || (b.flags & millionfold.world.ROAD) == 0 { continue }
-        let rooms = c.classrooms(b)
+        let rooms = (c.classrooms(b).to_f32() * std.f32.min(c.boost(i), 8.0)).to_u16()
         if rooms <= b.guests { continue }
         let free = rooms - b.guests
         if b.kind == .School {
@@ -698,47 +767,51 @@ pub fn City.teach(mut c: City) {
     c.stats.college_room = seat_sum
 }
 
-/// Fills jobs. Each goes to the nearest of a few that match what someone has learned.
-pub fn City.employ(mut c: City) {
+/// Fills jobs, half of the seekers in each slice. Each job goes to the nearest of a few that match
+/// what someone has learned.
+pub fn City.employ(mut c: City, slice: u64) {
     let posts: [Vec<u32>; 4] = [[], [], [], []]
     let open: [u64; 4] = [0, 0, 0, 0]
     c.stats.jobs = 0
     for i in 0..std.num.min(c.w.buildings.len(), c.places.len()) {
         let b = c.w.buildings[i]
-        if !b.alive || b.kind == .Homes || (b.flags & (millionfold.world.ABANDONED | millionfold.world.ROAD)) != millionfold.world.ROAD { continue }
-        c.stats.jobs += b.cap.to_u64()
-        if b.used < b.cap {
+        let (cap, used) = staffing(b)
+        if !b.alive || cap == 0 || (b.flags & (millionfold.world.ABANDONED | millionfold.world.ROAD)) != millionfold.world.ROAD { continue }
+        c.stats.jobs += cap.to_u64()
+        if used < cap {
             let tier = c.places[i].schooling
             posts[tier].push(i.to_u32())
-            open[tier] += (b.cap - b.used).to_u64()
+            open[tier] += (cap - used).to_u64()
         }
     }
     let todo = std.mem.replace(mut c.todo, Todo.new())
-    for who in todo.climbers {
-        let p = c.w.residents[who]
-        if !p.alive || p.home == 0 || p.work == 0 || p.studies { continue }
-        let now = c.w.buildings[p.work - 1]
-        let from = if p.commute > 70 { 0 } else { c.places[p.work - 1].schooling + 1 }
-        let to = c.vacancy(mut posts, who, from)
-        if to == NOWHERE || p.commute > 70 && millionfold.ground.apart(c.w.buildings[to], c.w.buildings[p.home - 1]) >= millionfold.ground.apart(now, c.w.buildings[p.home - 1]) { continue }
-        c.quit(who)
-        c.w.residents[who].work = to + 1
-        c.w.buildings[to].used += 1
+    if slice == 0 {
+        for who in todo.climbers {
+            let p = c.w.residents[who]
+            if !p.alive || p.home == 0 || p.work == 0 || p.studies { continue }
+            let now = c.w.buildings[p.work - 1]
+            let from = if p.commute > 70 { 0 } else { c.places[p.work - 1].schooling + 1 }
+            let to = c.vacancy(mut posts, who, from)
+            if to == NOWHERE || p.commute > 70 && millionfold.ground.apart(c.w.buildings[to], c.w.buildings[p.home - 1]) >= millionfold.ground.apart(now, c.w.buildings[p.home - 1]) { continue }
+            c.quit(who)
+            c.hire(who, to)
+        }
     }
-    for who in todo.seekers {
+    let half = todo.seekers.len() / 2
+    for k in (if slice == 0 { 0 } else { half })..(if slice == 0 { half } else { todo.seekers.len() }) {
+        let who = todo.seekers[k]
         let p = c.w.residents[who]
         if !p.alive || p.home == 0 || p.work != 0 { continue }
         let to = c.vacancy(mut posts, who, 0)
         if to == NOWHERE { continue }
-        c.w.residents[who].work = to + 1
-        c.w.residents[who].idle = 0
-        c.w.buildings[to].used += 1
+        c.hire(who, to)
         c.stats.employed += 1
         c.stats.idle_by[p.learned] -= std.num.min(c.stats.idle_by[p.learned], 1)
         let tier = c.places[to].schooling
         open[tier] -= std.num.min(open[tier], 1)
     }
     c.stats.open_by = open
+    if slice == 0 { c.todo = move todo }
 }
 
 /// The nearest of a few open jobs, trying those that ask the most of this person first.
@@ -755,7 +828,8 @@ priv fn City.vacancy(mut c: City, mut posts: [Vec<u32>; 4], who: u32, least: u8)
             let k = c.rng.below(posts[t].len())
             let j = posts[t][k]
             let b = c.w.buildings[j]
-            if !b.alive || b.used >= b.cap {
+            let (cap, used) = staffing(b)
+            if !b.alive || used >= cap {
                 // Filled since the list was made.
                 let _ = try posts[t].swap_remove(k)
                 continue

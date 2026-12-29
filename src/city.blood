@@ -71,6 +71,13 @@ pub struct Stats {
     shared: u64 = 0
     pensioners: u64 = 0
     student_homes: u64 = 0
+    /// Households whose rent takes more than half of what they earn.
+    strained: u64 = 0
+    evictions: u64 = 0
+    /// Hurt by fire or disaster today.
+    hurt: u64 = 0
+    /// Groundwater left where wells draw from it, 0..1.
+    well_water: f32 = 1.0
     /// People without work, and unfilled jobs, by schooling: none, school, college, university.
     idle_by: [u64; 4] = [0, 0, 0, 0]
     open_by: [u64; 4] = [0, 0, 0, 0]
@@ -114,6 +121,8 @@ pub struct Place {
     care: u8 = 0
     /// Learning asked of new staff.
     schooling: u8 = 0
+    /// Chance of being hurt today by what struck the building, in 256ths.
+    hurt: u8 = 0
     /// False sends everyone away: the building is gone or abandoned.
     open: bool = false
 }
@@ -122,6 +131,9 @@ pub struct Place {
 pub struct Todo {
     homeless: Vec<u32>
     movers: Vec<u32>
+    /// Couples who expect a child in a building without a free bed.
+    nursery: Vec<u32>
+    evicted: Vec<u32>
     grown: Vec<u32>
     pairs: Vec<u32>
     seekers: Vec<u32>
@@ -158,7 +170,19 @@ pub struct City {
     /// Slots whose people are being moved out by the sweep in progress.
     sweeping: Vec<u32>
     todo: Todo
-    /// Households by make-up, six kinds for each of eight days.
+    /// The census so far; see `City.count_part`.
+    tallies: Vec<Tally>
+    /// Buildings the homeless gather around: parks, squares and shelters. See `City.camp_of`.
+    camps: Vec<u32>
+    /// Buildings struck since yesterday, and how hard, 0..1.
+    struck: Vec<(u32, f32)>
+    /// A factor on what each building does, for add-ons and switched-off buildings; empty means 1 for all.
+    boosts: Vec<f32>
+    /// Scales every rent, where 1 is what the land is worth. Rent rules hook in here.
+    rent_level: f32 = 1.0
+    /// Paid each day to people without work or a pension. Welfare offices hook in here.
+    benefit: i16 = 5
+    /// Households by make-up, six kinds and the count of strained ones, for each of eight days.
     folk: Vec<u64>
     /// Spending on each service layer, where 1 is normal; it scales both capacity and upkeep.
     funding: [f32; 12] = [1.0; 12]
@@ -166,8 +190,12 @@ pub struct City {
     /// Set to false to play without disasters.
     disasters: bool = true
     disaster: Option<Disaster> = .None
+    /// True when the disaster in progress was announced.
+    warned: bool = false
     /// How far the water stands above its usual level, in metres.
     flood: f32 = 0.0
+    /// Set once sewage has reached open water.
+    fouled: bool = false
     /// Forest tiles on fire.
     blaze: Vec<u32>
     notices: Vec<millionfold.notices.Notice>
@@ -191,8 +219,12 @@ pub fn City.new(seed: u64) -> City {
         places: []
         doors: []
         sweeping: []
-        todo: Todo { homeless: [], movers: [], grown: [], pairs: [], seekers: [], climbers: [], pupils: [] }
-        folk: Vec.filled<u64>(48, 0)
+        todo: Todo.new()
+        tallies: []
+        camps: []
+        struck: []
+        boosts: []
+        folk: Vec.filled<u64>(56, 0)
         calls: []
         blaze: []
         notices: []
@@ -351,7 +383,7 @@ priv fn City.budget(mut c: City) {
         match b.kind {
             .Homes => {
                 let rent = if i < c.places.len() { c.places[i].rent.to_f32() } else { 0.0 }
-                income += used * rent * c.taxes.homes
+                income += used * rent * c.taxes.homes * 1.35 + b.shop_used.to_f32() * worth * c.taxes.shops * 11.0 * open
             }
             .Shops => income += used * worth * c.taxes.shops * 11.0 * open
             .Works => income += used * worth * c.taxes.works * 10.0 * open
@@ -390,27 +422,21 @@ pub fn City.appeal(c: City) -> f32 {
     mood * work * health * c.supply()
 }
 
-priv fn City.weigh_demand(mut c: City) {
-    let s = c.stats
-    let people = std.num.max(s.people, 400).to_f32()
-    let room = (s.beds.to_f32() - s.people.to_f32()) / people
-    let workers = std.f32.max(s.workers.to_f32(), 200.0)
-    let open = (s.jobs.to_f32() - s.employed.to_f32()) / workers
-    let idle = (s.workers - std.num.min(s.employed, s.workers)).to_f32() / workers
-    let supply = c.supply()
-    let homes = (0.8 - room * 5.0) * (0.15 + 0.85 * c.appeal()) + open * 0.6
-    c.demand.homes = std.f32.clamp(homes, 0.0, 1.0) * supply
-    // Employers follow idle hands, and offices follow idle graduates.
-    let work = 0.22 + idle * 4.0 - open * 4.0
-    let bright = (s.idle_by[2] + s.idle_by[3]).to_f32() / workers
-    let asked = (s.open_by[1] + s.open_by[2] + s.open_by[3]).to_f32() / workers
-    c.demand.shops = std.f32.clamp(work - (c.taxes.shops - 0.10) * 5.0, 0.0, 1.0) * supply
-    c.demand.works = std.f32.clamp(work - (c.taxes.works - 0.10) * 5.0, 0.0, 1.0) * supply
-    c.demand.offices = std.f32.clamp(work + bright * 3.0 - asked * 3.0 - (c.taxes.offices - 0.10) * 5.0 - 0.05, 0.0, 1.0) * supply
+/// Demand as of the latest counts. The formula itself is `City.demand_parts`.
+pub fn City.weigh_demand(mut c: City) {
+    c.demand = Demand {
+        homes: c.demand_for(.Homes), shops: c.demand_for(.Shops), works: c.demand_for(.Works), offices: c.demand_for(.Offices)
+    }
+}
+
+priv fn City.demand_for(c: City, kind: millionfold.world.Kind) -> f32 {
+    let sum = millionfold.causes.Sum {}
+    c.demand_parts(kind, mut sum)
+    std.f32.clamp(sum.total, 0.0, 1.0)
 }
 
 /// A whole day. The game spreads the phases over several frames; tests run them at once.
-pub const PHASES: u64 = 17
+pub const PHASES: u64 = 23
 
 pub fn City.phase(mut c: City, k: u64) needs { std.tasks.Tasks } {
     match k {
@@ -428,20 +454,26 @@ pub fn City.phase(mut c: City, k: u64) needs { std.tasks.Tasks } {
         3 => c.appraise()
         4 => c.live(0)
         5 => c.live(1)
-        6 => c.census()
-        7 => c.rehouse()
-        8 => c.arrive()
-        9 => c.teach()
-        10 => c.employ()
-        11 => c.commute()
-        12 => c.environment()
-        13 => c.paint_cover()
-        14 => {
+        6 => c.live(2)
+        7 => c.live(3)
+        8 => c.count_part(0)
+        9 => c.count_part(1)
+        10 => c.census()
+        11 => c.rehouse()
+        12 => c.arrive()
+        13 => c.teach()
+        14 => c.employ(0)
+        15 => c.employ(1)
+        16 => c.commute()
+        17 => c.pollute()
+        18 => c.disperse()
+        19 => c.paint_cover()
+        20 => {
             c.budget()
             c.weigh_demand()
             c.watch()
         }
-        15 => c.wear_down()
+        21 => c.wear_down()
         _ => {
             c.renew()
             c.grow(4000 + c.stats.people / 20)
