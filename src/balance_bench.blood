@@ -1,0 +1,122 @@
+/// How long money stays a question: the scripted builder starts from an empty map at each difficulty and buys its land.
+/// `balance_bench [LEVEL] [DAYS] [SEED] [UPKEEP] [TAXES]`: level 0 to 2 or 9 for all; the last two, in percent, try other rules.
+namespace millionfold.balance_bench
+
+const N: u64 = millionfold.world.N
+
+/// Makes sure the block next in line is the city's. False when the land costs more than there is.
+priv fn secure(mut c: millionfold.city.City, mut blocks: Vec<(u64, u64)>, spare: i64) -> bool {
+    while blocks.len() > 0 {
+        let (x, y) = blocks[0]
+        let missing: Option<u64> = .None
+        for k in 0u64..4 {
+            let p = millionfold.estate.piece_at(x + k % 2 * 8, y + k / 2 * 8)
+            if !millionfold.estate.owns(c, p) { missing = .Some(p) }
+        }
+        let .Some(p) = missing else { return true }
+        let s = millionfold.estate.survey(c, p)
+        if !s.adjoins {
+            // Out of reach for now: a later block's turn.
+            let _ = try blocks.remove(0)
+            continue
+        }
+        if c.w.money - s.price < spare { return false }
+        if (try millionfold.estate.buy(mut c, p)).is_err() { return false }
+    }
+    false
+}
+
+/// Minds the purse the way most people would: taxes up a point when the town loses money, down again when it is rich,
+/// and a loan when it runs dry.
+priv fn treasurer(mut c: millionfold.city.City, day: u64, keep: i64) {
+    if day < 10 || day % 5 != 0 { return }
+    let gain = millionfold.ledger.result(c)
+    let step: f32 = if gain < 0 && c.w.money < keep * 6 && c.taxes.homes < 0.135 { 0.01 } else if gain > 0 && c.w.money > keep * 12 && c.taxes.homes > 0.105 { -0.01 } else { 0.0 }
+    c.taxes.homes += step
+    c.taxes.shops += step
+    c.taxes.works += step
+    c.taxes.offices += step
+    if c.w.money < keep && c.books.loans.len() < 3 { let _ = try millionfold.ledger.borrow(mut c, std.num.min(60_000, millionfold.ledger.credit_limit(c) - millionfold.ledger.debt(c)), 180) }
+}
+
+priv fn play(level: millionfold.difficulty.Level, days: u64, seed: u64, upkeep: f32, taxes: f32) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let t = std.perf.now_ns()
+    let c = millionfold.city.City.new(seed)
+    let rules = millionfold.difficulty.Rules.of(level)
+    if upkeep > 0.0 { rules.upkeep = upkeep }
+    if taxes > 0.0 { rules.taxes = taxes }
+    millionfold.difficulty.begin(mut c, rules)
+    let b = millionfold.autoplay.Builder.new(c.w, 1000.0)
+    // The first town stands on the city's own land.
+    let own: (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for p in 0..millionfold.estate.ROW * millionfold.estate.ROW {
+        let (x, y) = (p % millionfold.estate.ROW, p / millionfold.estate.ROW)
+        if x == 0 || y == 0 || x + 1 >= millionfold.estate.ROW || y + 1 >= millionfold.estate.ROW { continue }
+        let all = true
+        for k in 0u64..9 { if !millionfold.estate.owns(c, (y + k / 3 - 1) * millionfold.estate.ROW + x + k % 3 - 1) { all = false } }
+        if all { own = (x.to_f32() * 64.0 + 32.0, y.to_f32() * 64.0 + 32.0, 1.0) }
+    }
+    b.plan(c.w, own.0, own.1, 1.0e9)
+    b.work = [.Industry, .ShopsLow]
+    b.ahead = 150
+    let held: u64 = 0
+    let lowest: i64 = c.w.money
+    let marks: [u64; 5] = [1_000, 10_000, 30_000, 100_000, 200_000]
+    let reached: Vec<u64> = Vec.filled<u64>(5, 0)
+    let stuck: u64 = 0
+    let peak: u64 = 0
+    for d in 0..days {
+        let f = millionfold.facts.Facts.look(c)
+        let people = f.stats.people
+        // Denser as the town grows, as a player would.
+        if people > 4_000 { b.homes = .HomesHigh; b.work = [.Offices, .Industry, .ShopsHigh]; b.road = .Avenue }
+        b.reserve = 4_000 + people.to_i64()
+        let keep = b.reserve
+        let homes = secure(mut c, mut b.left, keep)
+        let work = secure(mut c, mut b.right, keep)
+        // Held back by money: it wants another block and cannot pay for the street or the land.
+        let wants = c.demand.homes > 0.25 && f.home_free.to_i64() < b.ahead + people.to_i64() / 30
+        if wants && (!homes || c.w.money - keep < b.road.price() * 24) { held += 1 }
+        let left: Vec<(u64, u64)> = []
+        let right: Vec<(u64, u64)> = []
+        if !homes { std.mem.swap(mut b.left, mut left) }
+        if !work { std.mem.swap(mut b.right, mut right) }
+        treasurer(mut c, d, keep)
+        b.act(mut c, f)
+        if !homes { std.mem.swap(mut b.left, mut left) }
+        if !work { std.mem.swap(mut b.right, mut right) }
+        let was = c.stats.people
+        c.pass_day()
+        // Days on which one in fifty leaves are no matter of money; say what else was wrong.
+        if was > 2_000 && c.stats.people * 50 < was * 49 {
+            let s = c.stats
+            std.sys.Stdio.eprintln("$level day ${d + 1}: from $was to ${s.people}, ${s.departures} left, beds ${s.beds}, power ${s.power_made}/${s.power_need}, water ${s.water_made}/${s.water_need}, drains ${s.sewer_room}, lit ${s.lit} watered ${s.watered} drained ${s.drained}, buildings ${[b for b in c.w.buildings if b.alive].len()}, fires ${s.fires}, money ${c.w.money}")
+        }
+        lowest = std.num.min(lowest, c.w.money)
+        for k in 0..marks.len { if reached[k] == 0 && c.stats.people >= marks[k] { reached[k] = d + 1 } }
+        if c.stats.people > peak { peak = c.stats.people; stuck = 0 } else { stuck += 1 }
+        if d % 40 == 39 || d + 1 == days {
+            let line = "$level day ${d + 1} people ${c.stats.people} mood ${(c.stats.mood * 100.0).to_i64()} jobs ${c.stats.employed}/${c.stats.workers} money ${c.w.money} a day ${millionfold.ledger.result(c)} held back $held of 40 land ${[p for p in c.w.estate if p].len()} lit ${(c.stats.lit * 100.0).to_i64()} watered ${(c.stats.watered * 100.0).to_i64()} drained ${(c.stats.drained * 100.0).to_i64()} demand ${c.demand.homes} ${c.demand.shops} ${c.demand.works} ${c.demand.offices} free ${f.home_free} ${f.work_free} blocks ${b.left.len()} ${b.right.len()} beds ${c.stats.beds} pay ${c.eco.pay} wage ${c.eco.sum.wages / std.num.max(c.stats.employed.to_i64(), 1)} tax ${c.taxes.homes} debt ${millionfold.ledger.debt(c)} |"
+            let page = c.books.pages[c.books.pages.len() - 1]
+            for k in 0..millionfold.ledger.LINES { if page.lines[k] != 0 { line.push(" ${millionfold.ledger.line_name(k)} ${page.lines[k]},") } }
+            std.sys.Stdio.eprintln(line)
+            held = 0
+        }
+    }
+    std.sys.Stdio.eprintln("$level seed $seed: 1,000/10,000/30,000/100,000/200,000 people on day $reached, least money $lowest, no growth for the last $stuck days, ${(std.perf.now_ns() - t) / 1000000} ms")
+}
+
+priv fn number(args: Vec<str>, k: u64, other: u64) -> u64 { std.num.parse_u64(args.get(k) ?? "") ?? other }
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let args = std.os.args()
+        let level = number(args, 0, 9)
+        for l in 0u64..3 {
+            if level != 9 && level != l { continue }
+            let which: millionfold.difficulty.Level = match l { 0 => .Gentle, 1 => .Fair, _ => .Harsh }
+            play(which, number(args, 1, 400), number(args, 2, 7), number(args, 3, 0).to_f32() / 100.0, number(args, 4, 0).to_f32() / 100.0)
+        }
+    }
+    0
+}
