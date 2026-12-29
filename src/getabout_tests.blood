@@ -244,6 +244,61 @@ test "a garage eases the search for a space, and its price counts" {
     }
 }
 
+/// A town whose people all work in one building with few spaces, and a garage twelve tiles from it or, `far`, in the
+/// west, where nobody works.
+priv fn crammed(far: bool, cents: u16) -> (millionfold.city.City, u32) {
+    let c = town(20000)
+    let job = c.w.residents[1].work - 1
+    for p in mut c.w.residents { if p.work != 0 { p.work = job + 1 } }
+    c.w.buildings[job].cap = 20
+    let b = c.w.buildings[job]
+    let id = put(mut c, if far { 44 } else { b.x.to_u64() + 12 }, b.y.to_u64(), .Landfill, 10, 0)
+    c.bureau.facilities.sync(c.w)
+    c.bureau.facilities.enrol(c.w, id, .DeepGarage)
+    c.bureau.facilities.items[id].warm = 100
+    c.bureau.facilities.items[id].fee = cents
+    (move c, id)
+}
+
+test "the city's garages serve whoever works within a walk of them" {
+    provide { std.tasks.PoolTasks } {
+        let seen: Vec<(u64, u64, f32)> = []
+        for (far, cents, on) in [(false, 0u16, true), (false, 1500, true), (false, 0, false), (true, 0, true)] {
+            let (c, id) = crammed(far, cents)
+            c.bureau.facilities.items[id].on = on
+            let cars: u64 = 0
+            for _ in 0u64..6 {
+                c.commute()
+                cars += c.travel.stats.modes[0]
+                let used: u64 = 0
+                for g in c.travel.garages {
+                    assert g.building == id && g.used <= g.spaces
+                    used += g.used.to_u64()
+                }
+                assert used == c.travel.stats.garaged && c.travel.stats.garage_cents == used * cents.to_u64()
+            }
+            assert c.travel.garages.len() == (if on { 1u64 } else { 0 })
+            seen.push((cars, c.travel.stats.garaged, c.travel.stats.parking))
+        }
+        // Free, dear, closed, far away.
+        assert seen[0].1 > 50 && seen[1].1 > 0 && seen[1].1 < seen[0].1
+        assert seen[2].1 == 0 && seen[3].1 == 0
+        assert seen[0].0 > seen[2].0 && seen[0].0 > seen[1].0 && seen[2].0 == seen[3].0
+    }
+}
+
+test "what garages take in goes to the city, once" {
+    provide { std.tasks.PoolTasks } {
+        let (c, id) = crammed(false, 300)
+        for _ in 0u64..3 { c.commute() }
+        assert c.travel.stats.garage_cents > 0
+        millionfold.ledger.close_day(mut c)
+        let got = c.books.pages[0].lines[millionfold.ledger.PARKING]
+        assert (got - ((c.travel.stats.metered * 140 + c.travel.stats.garage_cents) / 100).to_i64()).abs() <= 1
+        assert c.travel.garages[0].building == id
+    }
+}
+
 test "whoever runs parking hears of every car, and what they answer changes who drives" {
     provide { std.tasks.PoolTasks } {
         let c = town(5000)
@@ -267,35 +322,40 @@ priv fn sum(some: [millionfold.trace.Ending]) -> f32 {
 
 test "the trips behind a road add up to its traffic" {
     provide { std.tasks.PoolTasks } {
-        let c = town(12000)
-        assert !millionfold.trace.road(mut c, 0)
-        c.w.lay_line(0, 60, 39, 60, .Avenue)?
-        c.w.lay_line(100, 0, 100, 39, .Avenue)?
-        let _ = bus_line(mut c, 6)?
-        let into = between(mut c, 110, 60, 120, 60)
-        let out = between(mut c, 120, 60, 120, 70)
-        millionfold.turns.ban(mut c, into, out)?
-        let _ = put(mut c, 92, 72, .BusDepot, 10, 0)
-        millionfold.transit.set_taxis(mut c, 30)?
-        for day in 0u64..2 {
-            c.commute()
-            c.w.day += 1
+        for whole in [2_000_000u64, 0] {
+            let c = town(12000)
+            c.travel.whole = whole
+            assert !millionfold.trace.road(mut c, 0)
+            c.w.lay_line(0, 60, 39, 60, .Avenue)?
+            c.w.lay_line(100, 0, 100, 39, .Avenue)?
+            let _ = bus_line(mut c, 6)?
+            let into = between(mut c, 110, 60, 120, 60)
+            let out = between(mut c, 120, 60, 120, 70)
+            millionfold.turns.ban(mut c, into, out)?
+            let _ = put(mut c, 92, 72, .BusDepot, 10, 0)
+            millionfold.transit.set_taxis(mut c, 30)?
+            for day in 0u64..2 {
+                c.commute()
+                c.w.day += 1
+            }
+            let busy: u64 = 0
+            for e in 0u32..c.net.edges.len().to_u32() {
+                assert millionfold.trace.road(mut c, e)
+                // In slices of nothing, and with the next day going on meanwhile.
+                while !millionfold.trace.step(mut c, 0) { if e == 7 { let _ = step(mut c, 0) } }
+                let t: view millionfold.trace.Trace = c.travel.trace
+                // In so small a town the half that was sent off today may have no part in a road.
+                if whole == 0 && t.starts.len() == 0 { continue }
+                assert std.f32.abs(sum(t.starts) + t.buses - t.total) < 0.01 * (1.0 + t.total)
+                assert std.f32.abs(sum(t.goals) + t.buses - t.total) < 0.01 * (1.0 + t.total)
+                let whys: f32 = t.buses
+                for n in t.purposes { whys += n }
+                assert std.f32.abs(whys - t.total) < 0.01 * (1.0 + t.total)
+                if t.total > 50.0 { busy += 1 }
+                if e != 7 && c.travel.job.stage == .Idle { assert t.total == c.net.edges[e].today }
+            }
+            assert busy > 10
         }
-        let busy: u64 = 0
-        for e in 0u32..c.net.edges.len().to_u32() {
-            assert millionfold.trace.road(mut c, e)
-            // In slices of nothing, and with the next day going on meanwhile.
-            while !millionfold.trace.step(mut c, 0) { if e == 7 { let _ = step(mut c, 0) } }
-            let t: view millionfold.trace.Trace = c.travel.trace
-            assert std.f32.abs(sum(t.starts) + t.buses - t.total) < 0.01 * (1.0 + t.total)
-            assert std.f32.abs(sum(t.goals) + t.buses - t.total) < 0.01 * (1.0 + t.total)
-            let whys: f32 = t.buses
-            for n in t.purposes { whys += n }
-            assert std.f32.abs(whys - t.total) < 0.01 * (1.0 + t.total)
-            if t.total > 50.0 { busy += 1 }
-            if e != 7 && c.travel.job.stage == .Idle { assert t.total == c.net.edges[e].today }
-        }
-        assert busy > 10
     }
 }
 
@@ -323,5 +383,56 @@ test "a building knows who came, even after the roads have changed" {
         // Everyone in the house has work or school, and some went out as well.
         assert t.total >= house.to_f32() && t.starts.len() == 1 && sum(t.goals) == t.total
         assert millionfold.traffic.apart(t.starts[0].at, c.net.spots[c.door(c.w.buildings[home])].at) < 0.3
+    }
+}
+
+/// A station beside the road at (`x`, `y`) with what it handed over yesterday.
+priv fn station(mut c: millionfold.city.City, x: u64, y: u64, people: u32, goods: u32) {
+    let here = at(x, y)
+    let some = millionfold.regional.Handover { at: here, people_in: people, people_out: people / 2, goods_in: goods, goods_out: goods }
+    c.province.terminals.push(millionfold.regional.Terminal { mode: .Rail, id: 0, at: here, freight: goods > 0, alive: true, queue: [], today: millionfold.regional.Handover { at: here }, last: some })
+}
+
+test "without a road off the map, goods and travellers come and go by the station" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(5000)
+        let _ = put(mut c, 82, 42, .Works, 200, 160)
+        c.commute()
+        assert c.travel.stats.imported == 0 && c.travel.stats.exported == 0 && c.travel.stats.hauled == 0 && c.travel.stats.travellers == 0
+        let before = c.travel.stats
+        // The nearest road is a few tiles away.
+        station(mut c, 100, 86, 300, 5000)
+        c.commute()
+        let s = c.travel.stats
+        assert balanced(c) && s.imported > 0 && s.exported > 0 && s.short <= before.short
+        assert s.hauled == s.imported + s.exported
+        assert s.travellers == 450 && s.made[4] == before.made[4] + 450
+        // One that is closed, or has no road, serves nobody.
+        c.province.terminals[0].alive = false
+        station(mut c, 300, 300, 300, 5000)
+        c.commute()
+        assert c.travel.stats.hauled == 0 && c.travel.stats.travellers == 0 && c.travel.stats.imported == 0
+    }
+}
+
+test "a station takes its share of the goods from the roads" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(5000)
+        let _ = c.w.lay_line(0, 60, 39, 60, .Avenue)?
+        let _ = put(mut c, 82, 42, .Works, 200, 160)
+        let g: u64 = 0
+        while !c.eco.goods[g].physical { g += 1 }
+        let seen: Vec<u64> = []
+        for by_rail in [0u32, 2500, 10000] {
+            c.eco.border.moved_in[g] = 10000
+            c.eco.border.moved_out[g] = 10000
+            c.province.terminals.clear()
+            station(mut c, 100, 86, 0, by_rail)
+            c.commute()
+            assert balanced(c)
+            let s = c.travel.stats
+            seen.push(s.hauled * 100 / (s.imported + s.exported))
+        }
+        assert seen[0] == 0 && seen[1] > 12 && seen[1] < 40 && seen[2] == 100
     }
 }
