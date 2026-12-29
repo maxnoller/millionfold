@@ -1,0 +1,138 @@
+/// Pieces for fields over a large map: parallel blur, service stamps, coarse grids and dirty chunks.
+/// Everything takes the side of its grid, so nothing here depends on the size of the map,
+/// and every parallel piece gives the same bits whatever the number of threads.
+namespace millionfold.region
+
+/// Rows given to one task at a time.
+pub const BAND: u64 = 32
+
+priv fn weigh(here: f32, l: f32, r: f32, u: f32, d: f32, keep: f32) -> f32 {
+    (here * 0.4 + (l + r + u + d) * 0.15) * keep
+}
+
+/// Blurs the rows of `field` that `out` covers, the first of them being `y0`. The rim repeats itself outwards.
+pub fn blur_rows(field: [f32], mut out: [f32], side: u64, y0: u64, keep: f32) {
+    std.slice.chunks_mut_each(mut out, side) { j, mut line =>
+        let y = y0 + j
+        let here = field[(y * side)..((y + 1) * side)]
+        let above = if y > 0 { field[((y - 1) * side)..(y * side)] } else { here }
+        let below = if y + 1 < side { field[((y + 1) * side)..((y + 2) * side)] } else { here }
+        let last = side - 1
+        line[0] = weigh(here[0], here[0], here[std.num.min(1, last)], above[0], below[0], keep)
+        for x in 1..last { line[x] = weigh(here[x], here[x - 1], here[x + 1], above[x], below[x], keep) }
+        if last > 0 { line[last] = weigh(here[last], here[last - 1], here[last], above[last], below[last], keep) }
+    }
+}
+
+/// One pass of blur and decay over a square field. `spare` is scratch of the same length.
+pub fn blur(mut field: Vec<f32>, mut spare: Vec<f32>, side: u64, keep: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut spare, side * BAND) { ci, mut out =>
+        blur_rows(field, mut out, side, ci * BAND, keep)
+    }
+    std.mem.swap(mut field, mut spare)
+}
+
+/// A disc of influence, such as the reach of a clinic: full strength up to half the radius, then fading.
+@derive(Copy)
+pub struct Stamp { x: i64, y: i64, radius: i64, strength: f32 }
+
+priv fn stamp_rows(mut out: [f32], side: i64, y0: i64, s: Stamp) {
+    let rows = out.len().to_i64() / side
+    let r = s.radius.to_f32()
+    for y in std.num.max(s.y - s.radius, y0)..std.num.min(s.y + s.radius + 1, y0 + rows) {
+        let dy = (y - s.y).to_f32()
+        for x in std.num.max(s.x - s.radius, 0)..std.num.min(s.x + s.radius + 1, side) {
+            let dx = (x - s.x).to_f32()
+            let d = std.f32.sqrt(dx * dx + dy * dy) / r
+            if d < 1.0 {
+                let i = ((y - y0) * side + x).to_u64()
+                out[i] = std.f32.min(out[i] + s.strength * std.f32.min(1.0, (1.0 - d) * 2.0), 1.0)
+            }
+        }
+    }
+}
+
+/// Clears a layer and presses every stamp into it, in order and never above 1.
+pub fn press(mut layer: [f32], side: u64, stamps: [Stamp]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut layer, side * BAND) { ci, mut out =>
+        std.slice.fill(mut out, 0.0)
+        for s in stamps { stamp_rows(mut out, side.to_i64(), (ci * BAND).to_i64(), s) }
+    }
+}
+
+/// A field kept at one value for every `step` by `step` tiles and read smoothly in between.
+/// With a step of 4 it needs a sixteenth of the memory and time of a full field.
+pub struct Coarse { side: u64, step: u64, data: Vec<f32>, spare: Vec<f32> }
+
+pub fn Coarse.new(tiles: u64, step: u64, value: f32) -> Coarse {
+    let side = (tiles + step - 1) / step
+    Coarse { side, step, data: Vec.filled<f32>(side * side, value), spare: Vec.filled<f32>(side * side, 0.0) }
+}
+
+/// Adds what one tile gives off, spread evenly over its cell.
+pub fn Coarse.add(mut c: Coarse, x: u64, y: u64, amount: f32) {
+    let i = y / c.step * c.side + x / c.step
+    c.data[i] += amount / (c.step * c.step).to_f32()
+}
+
+pub fn Coarse.blur(mut c: Coarse, keep: f32) needs { std.tasks.Tasks } {
+    blur(mut c.data, mut c.spare, c.side, keep)
+}
+
+/// Where a tile's centre falls between two cells: the lower cell and the way to the next.
+priv fn between(tile: u64, step: u64, side: u64) -> (u64, u64, f32) {
+    let p = std.f32.max((tile.to_f32() + 0.5) / step.to_f32() - 0.5, 0.0)
+    let a = std.num.min(p.to_u64(), side - 1)
+    (a, std.num.min(a + 1, side - 1), p - a.to_f32())
+}
+
+/// The value at the centre of a tile, blended from the four nearest cells.
+pub fn Coarse.at(c: Coarse, x: u64, y: u64) -> f32 {
+    let (x0, x1, tx) = between(x, c.step, c.side)
+    let (y0, y1, ty) = between(y, c.step, c.side)
+    let top = std.f32.lerp(c.data[y0 * c.side + x0], c.data[y0 * c.side + x1], tx)
+    let low = std.f32.lerp(c.data[y1 * c.side + x0], c.data[y1 * c.side + x1], tx)
+    std.f32.lerp(top, low, ty)
+}
+
+/// Writes the smooth field out at one value a tile, for an overlay or for older code.
+pub fn Coarse.fill(c: Coarse, mut out: Vec<f32>, tiles: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, tiles * BAND) { ci, mut part =>
+        for k in 0..part.len() { part[k] = c.at(k % tiles, ci * BAND + k / tiles) }
+    }
+}
+
+/// Remembers when each chunk of the map last changed, so each reader redoes only what is new to it.
+/// A reader keeps the `now` of its last look and asks for `since` that.
+pub struct Chunks { side: u64, size: u64, now: u64 = 1, seen: Vec<u64> }
+
+pub fn Chunks.new(tiles: u64, size: u64) -> Chunks {
+    let side = (tiles + size - 1) / size
+    // Everything counts as changed for a reader that has never looked.
+    Chunks { side, size, seen: Vec.filled<u64>(side * side, 1) }
+}
+
+/// Marks the chunks a rectangle of tiles touches; both corners belong to it and may lie off the map.
+pub fn Chunks.mark(mut c: Chunks, x0: u64, y0: u64, x1: u64, y1: u64) {
+    c.now += 1
+    for y in (y0 / c.size)..=std.num.min(y1 / c.size, c.side - 1) {
+        for x in (x0 / c.size)..=std.num.min(x1 / c.size, c.side - 1) { c.seen[y * c.side + x] = c.now }
+    }
+}
+
+/// The chunks that changed after `then`, in order.
+pub fn Chunks.since(c: Chunks, then: u64) -> Vec<u32> {
+    [i.to_u32() for i in 0..c.seen.len() if c.seen[i] > then]
+}
+
+/// Work cut into pieces, for phases that must fit into a frame.
+/// Each `next` hands out the items to do now; `.None` says the sweep is over.
+@derive(Copy)
+pub struct Sweep { at: u64 = 0, end: u64, step: u64 }
+
+pub fn Sweep.next(mut s: Sweep) -> Option<(u64, u64)> {
+    if s.at >= s.end { return .None }
+    let from = s.at
+    s.at = std.num.min(from + s.step, s.end)
+    .Some((from, s.at))
+}
