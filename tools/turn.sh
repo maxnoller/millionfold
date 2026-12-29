@@ -1,12 +1,12 @@
 #!/bin/sh
 # usage: tools/turn.sh COMMAND ...
-# Runs a build, check or test when it is its turn: at most four at a time on this computer, whoever asks, and only while
+# Runs a build, check or test when it is its turn: at most six at a time on this computer, whoever asks, and only while
 # 5 GB of memory are free. A compiler takes up to 2.5 GB, and too many at once end in "out of memory", which has already
 # stopped an agent. The turn lasts as long as the command; its exit code is passed on.
 [ $# -gt 0 ] || { sed -n 2,5p "$0"; exit 2; }
 said=""
 while :; do
-  for k in 1 2 3 4; do
+  for k in 1 2 3 4 5 6; do
     exec 9> "/tmp/millionfold-turn.$k"
     if flock -n 9; then
       if [ "$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)" -gt 5000 ]; then
