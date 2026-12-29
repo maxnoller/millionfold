@@ -30,22 +30,27 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
   lanes, one-way streets and tunnels, and says in `Losses` what found no place.
 - On a live world `lay_line` lays the whole line or nothing, upgrades what already lies along it, fills only the gaps and joins pieces
   laid bit by bit. `roadcity.preview_line` answers the same price and the same refusal without changing anything.
+- **Growth goes by lots.** `City.grow` draws one of the open lots (`ground.vacancies`), and `Roads.parcel` makes land for a building of it: with
+  the free neighbours along the street up to the width the zone allows, or with a part of it when it is far too wide. `ground.wider_plot` does the
+  same around a house that makes way for a larger one. `roadcity.raise_on` merges the lots and puts up the building.
+- A building stands at the front of its lot, about as deep as it is wide (`Lot.footprint`); behind it lies its garden. Only the footprint counts in
+  `World.plot`. Gardens give way: to the player's buildings, to new and wider roads (`Roads.shorten`). The house stays.
+- The player's buildings stand on squares of tiles where roads run with the grid of the map. Beside a bend or a slanting road,
+  `roadcity.beside` finds the place at the edge of the road, and `can_place`, `raise` and the preview all use it.
 - `World.raise` puts up a building and gives it a lot (`roadcity.house`); `World.place` does so for the player's. A building whose road
   goes stays and stands free (`Edit.stranded`, `Roads.stand_free`), and gets an address again when a road comes near. Roads keep off
   buildings that stand free unless the order says `clear`.
-- Along straight roads parallel to the grid, lots are cut on whole tiles (`to_grid` in `lots.blood`), three deep, with land behind
-  houses kept as back lots of one tile. A wide road takes a strip of `BITE` from the tiles beside it; their lots, and houses set
-  on them (`Lot.trimmed`), are that much smaller. That is for growth by squares; when growth goes by lots, it can go.
+- Along straight roads parallel to the grid, lots are cut on whole tiles (`to_grid` in `lots.blood`), three deep, so that squares of tiles fill
+  them. A wide road takes a strip of `BITE` from the tiles beside it; their lots, and houses set on them (`Lot.trimmed`), are that much
+  smaller. Behind houses without a garden, as old cities have them, the land is kept as back lots of one tile.
 - Zoning takes whole lots, so a strip one tile deep zones land three deep. `paint_zone` answers how many tiles that was.
 - Undo holds segments and lots, not tiles, and redraws the shadow. Roads that hang together come back together or not at all
   (`Roads.fits`). `index.gone` tells the traffic which numbers of segments went, so that turn rules and crossings are forgotten.
 - Loading an old save converts it. A city of a million: 0.35 s, and 2 of 60,882 buildings end up without a lot; they stay and work.
 - Upkeep comes from `roadcity.upkeep`.
 
-## What remains, in order
-1. **Growth and siting** by lots, after city life: `City.grow` draws a random lot instead of a random tile, skips it unless alive, free
-   and zoned, then `roadcity.raise(mut w, lot, building)`; the player's buildings by `Roads.claim`.
-2. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
+## What remains
+Delete what still speaks of tiles, one reader after another (see the table below; all of them work on the shadow). `tiles.build` stays for old saves.
 
 ## How it is drawn
 - `World.height` stays the natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. `Land.graded.height` is the ground with
@@ -76,7 +81,7 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
 |---|---|
 | Economy `covered` | Yes |
 | Economy: capacity by tile (`economy.blood`, `w.road[i].capacity()`) | Yes, a little less because bridges are missing |
-| `World.near_road`, `can_place`, `siting`, `steward`, `ground` | Yes |
+| `World.near_road`, `can_place`, `siting`, `steward` | Yes |
 | `terraform` mask | Yes, and it already looks at `w.roads` itself |
 | `rail` over roads | Yes: level crossings only where the road lies on the ground. `level_crossings` takes `Segment.curve` |
 | `regional`: road at the map's edge | Yes for a road on the ground; exact: `Node.outside` |
