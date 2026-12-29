@@ -111,6 +111,126 @@ pub fn strokes(v: [f32]) -> f32 {
     n.to_f32() / (level.len().to_f32() / 100.0)
 }
 
+/// One pass of the two filters that stand for the ear in ITU-R BS.1770: the head lifts high notes, and deep ones count little.
+@derive(Copy)
+struct Ear { a: [f64; 2] = [0.0; 2], b: [f64; 2] = [0.0; 2] }
+
+priv fn Ear.hear(mut e: Ear, x: f32) -> f64 {
+    let u = x.to_f64() + 1.69065929318241 * e.a[0] - 0.73248077421585 * e.a[1]
+    let y = 1.53512485958697 * u - 2.69169618940638 * e.a[0] + 1.19839281085285 * e.a[1]
+    e.a = [u, e.a[0]]
+    let v = y + 1.99004745483398 * e.b[0] - 0.99007225036621 * e.b[1]
+    let z = v - 2.0 * e.b[0] + e.b[1]
+    e.b = [v, e.b[0]]
+    z
+}
+
+/// How loud every tenth of a second is to the ear, as the energy of both sides together.
+priv fn heard(v: [f32]) -> Vec<f64> {
+    let ears = [Ear {}; 2]
+    let out: Vec<f64> = []
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for i in 0..(v.len / 2) {
+        for side in 0u64..2 {
+            let z = ears[side].hear(v[i * 2 + side])
+            sum += z * z
+        }
+        n += 1
+        if n == 4800 {
+            out.push(sum / 4800.0)
+            sum = 0.0
+            n = 0
+        }
+    }
+    out
+}
+
+priv fn lufs(energy: f64) -> f32 { (10.0 * std.f64.log10(std.f64.max(energy, 0.0000000001)) - 0.691).to_f32() }
+
+/// Loudness in LUFS over the whole of it. Music from a record is about -14, a quiet film -30.
+pub fn loudness(v: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    let all = heard(v)
+    for e in all { sum += e }
+    lufs(sum / std.num.max(all.len(), 1).to_f64())
+}
+
+/// The loudest 0.4 seconds in LUFS.
+pub fn loudest(v: [f32]) -> f32 {
+    let all = heard(v)
+    let most: f64 = 0.0
+    for i in 4..(all.len() + 1) { most = std.f64.max(most, (all[i - 1] + all[i - 2] + all[i - 3] + all[i - 4]) * 0.25) }
+    lufs(most)
+}
+
+/// Clicks: places where the sound breaks off or jumps. There one sample bends the curve far more than those within five
+/// milliseconds do. Answers how many there are, the worst of them as a multiple of what is usual there, and when it comes.
+pub fn clicks(v: [f32]) -> (u64, f32, f32) {
+    let n = v.len / 2
+    let many: u64 = 0
+    let worst: f32 = 0.0
+    let when: f32 = 0.0
+    let near: u64 = 240
+    for side in 0u64..2 {
+        let bend = Vec.filled<f32>(n, 0.0)
+        for i in 1..(n - 1) { bend[i] = v[i * 2 + 2 + side] - 2.0 * v[i * 2 + side] + v[i * 2 - 2 + side] }
+        let sum: Vec<f64> = [0.0]
+        for b in bend { sum.push(sum[sum.len() - 1] + b.to_f64() * b.to_f64()) }
+        let last: u64 = 0
+        for i in near..(n - near) {
+            // Less than this nobody hears.
+            if std.f32.abs(bend[i]) < 0.0005 { continue }
+            let around = sum[i + near] - sum[i - near] - (sum[i + 3] - sum[i - 2])
+            let usual = std.f64.sqrt(std.f64.max(around, 0.0) / (2 * near - 5).to_f64()).to_f32()
+            let much = std.f32.abs(bend[i]) / std.f32.max(usual, 0.00002)
+            if much > worst {
+                worst = much
+                when = i.to_f32() / 48000.0
+            }
+            if much > SNAP && i > last + near {
+                many += 1
+                last = i
+            }
+        }
+    }
+    (many, worst, when)
+}
+
+/// From so many times the usual bend on it is a click. Noise reaches 5, the hardest attack of a note 8.
+const SNAP: f32 = 12.0
+
+/// By how many decibels `call` stands out over `din` in the third of an octave where it does so best. From about 10 on it is
+/// heard without listening for it.
+pub fn above(call: [f32], din: [f32]) -> f32 {
+    let (a, b) = (thirds(call), thirds(din))
+    let best: f32 = -200.0
+    for k in 0..a.len() { best = std.f32.max(best, 10.0 * std.f32.log10((a[k] + 0.000000000001) / (b[k] + 0.000000000001))) }
+    best
+}
+
+/// Energy in each third of an octave from 100 Hz to 10 kHz.
+priv fn thirds(v: [f32]) -> [f32; 20] {
+    let out = [0.0f32; 20]
+    let n: u64 = 4096
+    let from: u64 = 0
+    let windows: f32 = 0.0
+    while from + n <= v.len / 2 {
+        let re = Vec.with_capacity<f32>(n)
+        for i in 0..n { re.push((v[(from + i) * 2] + v[(from + i) * 2 + 1]) * (0.5 - 0.5 * std.f32.cos(6.2831855 * i.to_f32() / n.to_f32()))) }
+        let im = Vec.filled<f32>(n, 0.0)
+        transform(mut re, mut im)
+        for k in 1..(n / 2) {
+            let place = std.f32.log2(k.to_f32() * 48000.0 / n.to_f32() / 100.0) * 3.0 + 0.5
+            if place >= 0.0 && place < 20.0 { out[place.to_u64()] += re[k] * re[k] + im[k] * im[k] }
+        }
+        windows += 1.0
+        from += n
+    }
+    for x in mut out { x = x / std.f32.max(windows, 1.0) }
+    out
+}
+
 pub fn decibels(x: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(x, 0.000001)) }
 
 pub fn record(mut m: millionfold.sound.Mixer, seconds: u64) -> Vec<f32> {
