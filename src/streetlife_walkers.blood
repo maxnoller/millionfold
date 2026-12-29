@@ -48,6 +48,9 @@ pub struct Person {
     patch: u32 = NONE
     trip: u32 = NONE
     leg: u32 = 0
+    /// Where they have to be, and how much of the way there is behind them.
+    errand: u32 = NONE
+    mark: u32 = 0
     hop: u32 = 0
     x: f32
     y: f32
@@ -69,6 +72,13 @@ pub struct Person {
 /// A park or square. Lengths in tiles, `y` in metres, `people` at the busiest hour.
 @derive(Copy)
 pub struct Patch { at: millionfold.roads.Point, radius: f32, y: f32, people: f32 }
+
+/// A door on a road: the segment in `Roads`, which side of it (0 right, 1 left) and metres along.
+@derive(Copy)
+pub struct Door { segment: u32, side: u32, along: f32 }
+
+/// A resident on foot with a place to be: the footways there, from where they set out or the window was taken up last.
+pub struct Errand { door: Door, home: bool, route: Vec<u32> }
 
 /// A place where a line stops, on foot.
 @derive(Copy)
@@ -94,6 +104,7 @@ pub struct Crowd {
     /// Trips on foot that begin on each pavement's segment: `begins[k] = (segment, trip)`, in order.
     begins: Vec<(u32, u32)>
     busy: Vec<bool>
+    errands: Vec<Errand> = []
     serial: u32 = 0
     turn: u64 = 0
     seed: u32
@@ -144,6 +155,11 @@ pub fn way_on(w: millionfold.streetlife.ways.Ways, k: u32, by: millionfold.stree
 
 /// Picks the segment to walk along after the next junction, and the first footway towards it.
 priv fn choose(q: Crowd, w: millionfold.streetlife.ways.Ways, mut p: Person) {
+    if p.errand != NONE {
+        let e: view Errand = q.errands[p.errand]
+        p.then = if p.mark.to_u64() + 1 < e.route.len() { e.route[p.mark + 1] } else { NONE }
+        return
+    }
     let f = w.feet[p.path]
     let k = if p.way > 0.0 { f.b } else { f.a }
     if f.sort == .Pavement {
@@ -180,6 +196,133 @@ priv fn choose(q: Crowd, w: millionfold.streetlife.ways.Ways, mut p: Person) {
     p.then = way_on(w, k, f.sort, p.aim)
 }
 
+/// How far along pavement `f` a door is.
+priv fn along(f: millionfold.streetlife.ways.Foot, d: Door) -> f32 { std.f32.clamp(d.along - f.skip, std.f32.min(0.5, f.len / 2.0), std.f32.max(f.len - 0.5, f.len / 2.0)) }
+
+/// The shortest way on foot from `s` on footway `path`, walking on in direction `way`, to a place on pavement `to`: the
+/// footways one after the other, and metres. `None` if the window has none.
+pub fn route(w: millionfold.streetlife.ways.Ways, path: u32, s: f32, way: f32, to: u32, at: f32) -> Option<(Vec<u32>, f32)> {
+    let f = w.feet[path]
+    if path == to && (at - s) * way >= 0.0 { return .Some(([path], (at - s) * way)) }
+    let nodes = w.corners.len()
+    let dist = Vec.filled<f32>(nodes, 1.0e9)
+    let via = Vec.filled<u32>(nodes, NONE)
+    let open: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    let first = if way > 0.0 { f.b } else { f.a }
+    dist[first] = if way > 0.0 { f.len - s } else { s }
+    via[first] = path
+    // The largest comes out first.
+    open.push((1.0e6 - dist[first] * 16.0).to_u64() << 32 | first.to_u64())
+    let (end, best) = (NONE, 1.0e9f32)
+    while open.pop() is .Some(top) {
+        let k = (top & 4294967295).to_u32()
+        let d = dist[k]
+        if (1.0e6 - d * 16.0).to_u64() != top >> 32 { continue }
+        if d >= best { break }
+        for p in w.corners[k] {
+            if p == NONE || p == via[k] { continue }
+            let g = w.feet[p]
+            if g.sort == .Pavement && g.width < 0.3 { continue }
+            if p == to {
+                let all = d + (if g.a == k { at } else { g.len - at })
+                if all < best {
+                    best = all
+                    end = k
+                }
+                continue
+            }
+            let o = if g.a == k { g.b } else { g.a }
+            // Nobody likes to wait at crossings.
+            let far = d + g.len + (if g.sort == .Crossing { 8.0 } else { 0.0 })
+            if far < dist[o] - 0.01 {
+                dist[o] = far
+                via[o] = p
+                open.push((1.0e6 - far * 16.0).to_u64() << 32 | o.to_u64())
+            }
+        }
+    }
+    if end == NONE { return .None }
+    let out: Vec<u32> = [to]
+    let k = end
+    while out.len() < 4000 {
+        let p = via[k]
+        out.push(p)
+        if p == path && k == first { break }
+        let g = w.feet[p]
+        k = if g.a == k { g.b } else { g.a }
+    }
+    out.reverse()
+    .Some((move out, best))
+}
+
+/// Finds the way for errand `e` from where `p` is, turning round only if that is much shorter. Answers whether there is one.
+priv fn set_out(w: millionfold.streetlife.ways.Ways, mut p: Person, mut e: Errand) -> bool {
+    if e.door.segment.to_u64() >= w.local.len() || w.local[e.door.segment] == NONE { return false }
+    let to = w.local[e.door.segment] * 2 + e.door.side
+    let at = along(w.feet[to], e.door)
+    let on = route(w, p.path, p.s, p.way, to, at)
+    let far = if on is .Some(x) { x.1 } else { 1.0e9 }
+    if far > 150.0 {
+        if route(w, p.path, p.s, - p.way, to, at) is .Some(x) { if x.1 < far * 0.6 {
+            on = .Some(x)
+            p.way = - p.way
+        } }
+    }
+    let .Some(x) = on else { return false }
+    e.route = x.0
+    p.mark = 0
+    p.goal = if e.route.len() == 1 { at } else { -1.0 }
+    true
+}
+
+/// Resident `who`, who is person `id` in the street, wants to get to a door. Answers whether there is a way for them.
+pub fn Crowd.guide(mut q: Crowd, w: millionfold.streetlife.ways.Ways, id: u32, who: u32, home: bool, door: Door) -> bool {
+    for i in 0..q.people.len() {
+        let p = q.people[i]
+        if p.id != id { continue }
+        if p.act == .Leave || p.act == .Gone || p.act == .Queue { return false }
+        if p.patch != NONE {
+            // Out of the park by the nearest pavement.
+            let best: f32 = 60.0
+            let path = NONE
+            for k in 0u32..w.segments.len().to_u32() * 2 {
+                let f = w.feet[k]
+                if f.width < 0.5 || f.len < 4.0 { continue }
+                let n = (f.len / 6.0).to_u32() + 1
+                for j in 0u32..n + 1 {
+                    let s = f.len * j.to_f32() / n.to_f32()
+                    let at = w.afoot(k, s, 0.0)
+                    let d = std.f32.hypot(at.x - p.x, at.z - p.z)
+                    if d < best {
+                        best = d
+                        path = k
+                        p.s = s
+                    }
+                }
+            }
+            if path == NONE { return false }
+            p.path = path
+        }
+        let e = Errand { door, home, route: [] }
+        if !set_out(w, mut p, mut e) { return false }
+        if p.patch != NONE {
+            if q.patch_here[p.patch] > 0 { q.patch_here[p.patch] -= 1 }
+            p.patch = NONE
+            p.side = lateral(p, w.feet[p.path].width)
+        }
+        if p.trip != NONE { q.busy[p.trip] = false }
+        p.trip = NONE
+        p.act = .Walk
+        p.who = who
+        p.errand = q.errands.len().to_u32()
+        q.errands.push(move e)
+        choose(q, w, mut p)
+        q.people[i] = p
+        return true
+    }
+    false
+}
+
 /// Comes onto the footway `path` from foot node `k`.
 priv fn enter(q: Crowd, w: millionfold.streetlife.ways.Ways, mut p: Person, path: u32, k: u32) {
     let f = w.feet[path]
@@ -188,6 +331,14 @@ priv fn enter(q: Crowd, w: millionfold.streetlife.ways.Ways, mut p: Person, path
     p.way = if f.a == k { 1.0 } else { -1.0 }
     p.s = if p.way > 0.0 { 0.0 } else { f.len }
     p.goal = -1.0
+    if p.errand != NONE {
+        p.mark += 1
+        if f.sort == .Pavement { p.side = lateral(p, f.width) }
+        let e: view Errand = q.errands[p.errand]
+        if p.mark.to_u64() + 1 == e.route.len() { p.goal = along(f, e.door) }
+        choose(q, w, mut p)
+        return
+    }
     if f.sort == .Pavement {
         p.hop += 1
         if old != .Pavement { p.leg += 1 }
@@ -418,12 +569,15 @@ priv fn Crowd.add(mut q: Crowd, w: millionfold.streetlife.ways.Ways, path: u32, 
 }
 
 /// Fills pavement `path` as busy as it should be at the moment.
-pub fn Crowd.fill(mut q: Crowd, w: millionfold.streetlife.ways.Ways, path: u32, tide: f32) {
+pub fn Crowd.fill(mut q: Crowd, w: millionfold.streetlife.ways.Ways, path: u32, tide: f32, first: bool) {
     let f = w.feet[path]
     if f.width < 0.5 || f.len < 4.0 { return }
     let n = q.want[path] * tide / 1.2
     let many = n.to_u32() + (if dice(path, q.seed ^ 77) < std.f32.fract(n) { 1 } else { 0 })
+    let from = q.people.len()
     for k in 0u32..many { q.add(w, path, (k.to_f32() + dice(path, k + 1)) / many.to_f32() * f.len, false, NONE) }
+    // Later ones come into sight little by little.
+    if !first { for k in from..q.people.len() { q.people[k].age = 0.0 } }
 }
 
 priv fn Crowd.join(mut q: Crowd, patch: u32, born: bool) {
@@ -530,7 +684,7 @@ pub fn Crowd.meet(mut q: Crowd, f: millionfold.streetlife.cars.Fleet) {
     }
 }
 
-/// Takes up a new window and keeps the people who are still inside.
+/// Takes up a new window and keeps the people who are still inside. The others fade, wherever they are.
 pub fn Crowd.attach(mut q: Crowd, w: millionfold.streetlife.ways.Ways, old: millionfold.streetlife.ways.Ways, r: millionfold.roads.Roads, d: millionfold.streetlife.Demand, known: bool, tide: f32) {
     let feet = w.feet.len()
     let segs = w.segments.len()
@@ -585,17 +739,34 @@ pub fn Crowd.attach(mut q: Crowd, w: millionfold.streetlife.ways.Ways, old: mill
     }
     let had = Vec.filled<bool>(segs * 2, false)
     for i in 0..old.segments.len() * 2 { if map[i] != NONE { had[map[i]] = true } }
+    let first = old.segments.len() == 0
     let keep: Vec<Person> = []
+    let ways = std.mem.take(mut q.errands)
     for x in q.people {
         let p = x
-        if p.act == .Queue || p.act == .Gone || p.patch != NONE && !known { continue }
+        if p.act == .Gone { continue }
+        if p.act == .Leave && p.path == NONE {
+            keep.push(p)
+            continue
+        }
+        if p.patch != NONE && (p.patch.to_u64() >= q.patches.len() || !same_place(p, q.patches[p.patch])) {
+            // Their park has another number now, or is gone.
+            p.patch = NONE
+            for k in 0..q.patches.len() { if same_place(p, q.patches[k]) { p.patch = k.to_u32() } }
+            if p.patch == NONE {
+                keep.push(fading(p))
+                continue
+            }
+        }
         if !known { p.trip = NONE }
         if p.patch == NONE {
-            if p.path == NONE || map[p.path] == NONE { continue }
+            if p.path == NONE || map[p.path] == NONE || old.feet[p.path].sort != w.feet[map[p.path]].sort {
+                keep.push(fading(p))
+                continue
+            }
             let was = old.feet[p.path]
             p.path = map[p.path]
             let f = w.feet[p.path]
-            if was.sort != f.sort { continue }
             p.s *= f.len / was.len
             if p.goal >= 0.0 { p.goal *= f.len / was.len }
             if p.aim != NONE {
@@ -603,8 +774,18 @@ pub fn Crowd.attach(mut q: Crowd, w: millionfold.streetlife.ways.Ways, old: mill
                 let seg = old.segments[p.aim / 2]
                 p.aim = if seg.to_u64() < w.local.len() && w.local[seg] != NONE { w.local[seg] * 2 + p.aim % 2 } else { NONE }
             }
-            if p.then != NONE { p.then = map[p.then] }
-            if p.then == NONE {
+            if p.errand != NONE {
+                // The same way as before, as long as it is still there.
+                let e = Errand { route: [], ..ways[p.errand] }
+                p.errand = NONE
+                if p.act != .Leave && set_out(w, mut p, mut e) {
+                    p.errand = q.errands.len().to_u32()
+                    q.errands.push(move e)
+                    choose(q, w, mut p)
+                }
+            }
+            if p.then != NONE && p.errand == NONE { p.then = map[p.then] }
+            if p.then == NONE && p.errand == NONE {
                 p.act = if p.act == .Wait { .Walk } else { p.act }
                 choose(q, w, mut p)
             }
@@ -612,16 +793,37 @@ pub fn Crowd.attach(mut q: Crowd, w: millionfold.streetlife.ways.Ways, old: mill
         keep.push(p)
     }
     q.people = move keep
-    if !known || q.patch_here.len() != q.patches.len() {
-        q.patch_here = Vec.filled<u32>(q.patches.len(), 0)
+    let fresh = !known || q.patch_here.len() != q.patches.len()
+    q.patch_here = Vec.filled<u32>(q.patches.len(), 0)
+    for p in q.people { if p.patch != NONE { q.patch_here[p.patch] += 1 } }
+    if fresh {
         for k in 0..q.patches.len() {
             let n = (q.patches[k].people * tide).to_u32()
-            for i in 0..n { q.join(k.to_u32(), false) }
-            q.patch_here[k] = n
+            while q.patch_here[k] < n {
+                q.join(k.to_u32(), !first)
+                q.patch_here[k] += 1
+            }
         }
     }
-    for i in 0..segs * 2 { if !had[i] { q.fill(w, i.to_u32(), tide) } }
+    for i in 0..segs * 2 { if !had[i] { q.fill(w, i.to_u32(), tide, first) } }
 }
+
+/// Somebody who has no place in the new window goes out like a light, but slowly.
+priv fn fading(x: Person) -> Person {
+    let p = x
+    p.act = .Leave
+    p.clock = 0.0
+    p.tx = p.x
+    p.tz = p.z
+    p.path = NONE
+    p.patch = NONE
+    p.stop = NONE
+    p.trip = NONE
+    p.errand = NONE
+    p
+}
+
+priv fn same_place(p: Person, a: Patch) -> bool { std.f32.hypot(p.x / 16.0 - a.at.x, p.z / 16.0 - a.at.z) < a.radius + 1.0 }
 
 /// Puts a waiting place on the pavement beside each stop, in the order of the fleet's stops.
 pub fn Crowd.stand_by(mut q: Crowd, w: millionfold.streetlife.ways.Ways, f: millionfold.streetlife.cars.Fleet) {
@@ -639,5 +841,27 @@ pub fn Crowd.stand_by(mut q: Crowd, w: millionfold.streetlife.ways.Ways, f: mill
             let s = (if ahead { along } else { total - along }) - p.skip
             q.halts.push(Halt { foot, s: std.f32.clamp(s, 0.5, std.f32.max(p.len - 0.5, 0.6)), side: 0.0, people: 7.0 })
         }
+    }
+    // Those who wait keep their stop, or walk on if there is none any more.
+    for i in 0..q.people.len() {
+        let p = q.people[i]
+        if p.act != .Queue { continue }
+        p.stop = NONE
+        let least: f32 = 14.0
+        for k in 0..q.halts.len() {
+            let off = std.f32.abs(q.halts[k].s - p.s)
+            if q.halts[k].foot == p.path && off < least {
+                least = off
+                p.stop = k.to_u32()
+            }
+        }
+        if p.stop != NONE {
+            p.s = q.halts[p.stop].s
+            q.halts[p.stop].here += 1
+        } else {
+            p.act = .Walk
+            choose(q, w, mut p)
+        }
+        q.people[i] = p
     }
 }
