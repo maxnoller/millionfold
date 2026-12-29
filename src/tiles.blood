@@ -1,0 +1,270 @@
+/// Roads kept as map tiles, turned into a `Net`, and the player's orders about them.
+/// Curved roads bring their own; nothing outside this file reads signs from tiles.
+namespace millionfold.tiles
+
+pub const NONE: u32 = 4294967295
+
+/// A bore between two road tiles in one row or column; whatever lies between is untouched.
+@derive(Copy, Eq)
+pub struct Tunnel { a: u32, b: u32, road: millionfold.world.Road }
+
+/// What the player has decided about roads, beyond where they are.
+pub struct Rules {
+    /// Per tile: the wish for the junction there.
+    control: Vec<millionfold.roads.Control>
+    /// Per tile: 0 for both ways, else one plus the only direction allowed (north, east, south, west).
+    oneway: Vec<u8>
+    tunnels: Vec<Tunnel>
+}
+
+pub fn Rules.none() -> Rules {
+    let t = millionfold.world.TILES
+    Rules { control: Vec.filled<millionfold.roads.Control>(t, .Auto), oneway: Vec.filled<u8>(t, 0), tunnels: [] }
+}
+
+/// The tile next to `i` in direction `d` (north, east, south, west), or `NONE` off the map.
+pub fn beside(i: u64, d: u64) -> u64 {
+    let n = millionfold.world.N
+    let x = i % n
+    let y = i / n
+    match d {
+        0 => if y > 0 { i - n } else { NONE.to_u64() }
+        1 => if x + 1 < n { i + 1 } else { NONE.to_u64() }
+        2 => if y + 1 < n { i + n } else { NONE.to_u64() }
+        _ => if x > 0 { i - 1 } else { NONE.to_u64() }
+    }
+}
+
+priv fn joined(road: [millionfold.world.Road], i: u64, d: u64) -> bool {
+    let j = beside(i, d)
+    j != NONE.to_u64() && road[j] != .None
+}
+
+/// Whether the road runs straight through a tile, with nothing joining from the side.
+priv fn straight(road: [millionfold.world.Road], i: u64) -> bool {
+    let n = joined(road, i, 0)
+    let e = joined(road, i, 1)
+    let s = joined(road, i, 2)
+    let w = joined(road, i, 3)
+    (n && s && !e && !w) || (e && w && !n && !s)
+}
+
+/// A tile is a junction unless the road runs straight through it unchanged.
+priv fn is_node(road: [millionfold.world.Road], rules: Rules, i: u64) -> bool {
+    if !straight(road, i) { return true }
+    let a = beside(i, if joined(road, i, 0) { 0 } else { 1 })
+    // Where a crossing follows at once, the change happens there.
+    (road[a] != road[i] || rules.oneway[a] != rules.oneway[i]) && straight(road, a)
+}
+
+/// The direction from tile `a` to tile `b` in the same row or column.
+pub fn heading(a: u64, b: u64) -> u64 {
+    let n = millionfold.world.N
+    if a % n == b % n { if b < a { 0 } else { 2 } } else if b > a { 1 } else { 3 }
+}
+
+/// The middle of a tile.
+pub fn middle(i: u64) -> millionfold.roads.Point {
+    let n = millionfold.world.N
+    millionfold.roads.Point { x: (i % n).to_f32() + 0.5, z: (i / n).to_f32() + 0.5 }
+}
+
+pub fn build(road: [millionfold.world.Road], rules: Rules) -> millionfold.traffic.Net {
+    let size = millionfold.world.N
+    let node_of = Vec.filled<u32>(road.len(), NONE)
+    let nodes: Vec<u32> = []
+    let spots: Vec<millionfold.traffic.Spot> = []
+    let bores: Vec<Tunnel> = [t for t in rules.tunnels if road[t.a] != .None && road[t.b] != .None]
+    for i in 0..road.len() {
+        if road[i] == .None { continue }
+        let portal = false
+        for t in bores { if t.a.to_u64() == i || t.b.to_u64() == i { portal = true } }
+        if !portal && !is_node(road, rules, i) { continue }
+        node_of[i] = nodes.len().to_u32()
+        nodes.push(i.to_u32())
+        let x = i % size
+        let y = i / size
+        spots.push(millionfold.traffic.Spot {
+            at: middle(i), key: i.to_u32(), control: rules.control[i], outside: x == 0 || y == 0 || x + 1 == size || y + 1 == size
+        })
+    }
+    let ways: Vec<millionfold.traffic.Way> = []
+    let starts: Vec<(u32, u32)> = []
+    for n in 0..nodes.len() {
+        let start = nodes[n].to_u64()
+        for d in 0u64..4 {
+            if !joined(road, start, d) { continue }
+            let mid = beside(start, d)
+            let i = mid
+            let len: f32 = 1.0
+            while node_of[i] == NONE {
+                i = beside(i, d)
+                len += 1.0
+            }
+            // Between two junctions side by side, both must allow the direction.
+            let one = if len > 1.0 { rules.oneway[mid] } else if rules.oneway[start] == rules.oneway[i] { rules.oneway[i] } else { 0 }
+            let kind = road[if len > 1.0 { mid } else { i }]
+            // A road is known by its northern or western end and its axis.
+            let back = d == 0 || d == 3
+            let end = if back { i } else { start }
+            starts.push((mid.to_u32(), d.to_u32()))
+            ways.push(millionfold.traffic.Way {
+                from: n.to_u32(), to: node_of[i], tiles: len, road: kind, speed: kind.speed()
+                key: (end * 4 + (d & 1) * 2).to_u32() + (if back { 1 } else { 0 })
+                curve: millionfold.roads.straight(middle(start), middle(i))
+                // Without oncoming traffic there is room for more lanes.
+                capacity: kind.capacity() * (if one != 0 { 1.8 } else { 1.0 }), barred: one != 0 && one.to_u64() != d + 1
+            })
+        }
+    }
+    let base = (road.len() * 4).to_u32()
+    for k in 0..bores.len() {
+        let t = bores[k]
+        let len = millionfold.traffic.apart(middle(t.a.to_u64()), middle(t.b.to_u64()))
+        for side in 0u32..2 {
+            let (from, to) = if side == 0 { (t.a, t.b) } else { (t.b, t.a) }
+            starts.push((NONE, 0))
+            ways.push(millionfold.traffic.Way {
+                from: node_of[from], to: node_of[to], tiles: len, road: t.road, speed: t.road.speed()
+                key: base + k.to_u32() * 2 + side, under: true, capacity: t.road.capacity()
+                curve: millionfold.roads.straight(middle(from.to_u64()), middle(to.to_u64()))
+            })
+        }
+    }
+    let net = millionfold.traffic.Net.weave(move spots, ways)
+    let edge_of = Vec.filled<u32>(road.len(), NONE)
+    for e in 0..net.edges.len() {
+        let g = net.edges[e]
+        if g.under { continue }
+        let from = nodes[g.from].to_u64()
+        let d = heading(from, nodes[g.to].to_u64())
+        let i = beside(from, d)
+        let steps: f32 = 1.0
+        while steps < g.tiles {
+            edge_of[i] = e.to_u32()
+            // Tiles between junctions belong to the end they are nearer to.
+            if steps <= g.tiles / 2.0 && node_of[i] == NONE { node_of[i] = g.from }
+            i = beside(i, d)
+            steps += 1.0
+        }
+    }
+    net.nodes = move nodes
+    net.node_of = move node_of
+    net.edge_of = move edge_of
+    net
+}
+
+/// The junction a square plot's people set out from, or `NONE` when no road is within three tiles.
+pub fn door(net: millionfold.traffic.Net, x0: u64, y0: u64, s: u64) -> u32 {
+    if net.node_of.len() == 0 { return NONE }
+    let n = millionfold.world.N
+    for d in 1u64..4 {
+        for k in 0..s {
+            let look = [
+                if y0 >= d { millionfold.world.at(x0 + k, y0 - d) } else { NONE.to_u64() }
+                if y0 + s - 1 + d < n { millionfold.world.at(x0 + k, y0 + s - 1 + d) } else { NONE.to_u64() }
+                if x0 >= d { millionfold.world.at(x0 - d, y0 + k) } else { NONE.to_u64() }
+                if x0 + s - 1 + d < n { millionfold.world.at(x0 + s - 1 + d, y0 + k) } else { NONE.to_u64() }
+            ]
+            for i in look {
+                if i == NONE.to_u64() { continue }
+                let v = net.node_of[i]
+                if v != NONE { return v }
+            }
+        }
+    }
+    NONE
+}
+
+/// Forgets signs on roads that are gone.
+pub fn Rules.tidy(mut r: Rules, road: [millionfold.world.Road]) {
+    for i in 0..road.len() {
+        if road[i] == .None {
+            r.oneway[i] = 0
+            r.control[i] = .Auto
+        }
+    }
+}
+
+/// Decides who goes first at a junction. `Auto` hands it back to the city.
+pub fn set_control(mut c: millionfold.city.City, x: u64, y: u64, control: millionfold.roads.Control) fails { millionfold.traffic.Denied } {
+    if x >= millionfold.world.N || y >= millionfold.world.N { fail millionfold.traffic.Denied.OffMap }
+    let i = millionfold.world.at(x, y)
+    if c.w.road[i] == .None { fail millionfold.traffic.Denied.NoRoad }
+    let ways: u64 = 0
+    for d in 0u64..4 { if joined(c.w.road, i, d) { ways += 1 } }
+    if ways < 3 { fail millionfold.traffic.Denied.NoJunction }
+    c.travel.plan.rules.control[i] = control
+    c.travel.plan.rev += 1
+}
+
+/// Every tile from one to another in a row or column.
+priv fn stretch(x0: u64, y0: u64, x1: u64, y1: u64) -> Vec<u64> fails { millionfold.traffic.Denied } {
+    let n = millionfold.world.N
+    if x0 >= n || y0 >= n || x1 >= n || y1 >= n { fail millionfold.traffic.Denied.OffMap }
+    if x0 != x1 && y0 != y1 { fail millionfold.traffic.Denied.NotInLine }
+    let end = millionfold.world.at(x1, y1)
+    let i = millionfold.world.at(x0, y0)
+    let out: Vec<u64> = [i]
+    while i != end {
+        i = beside(i, heading(i, end))
+        out.push(i)
+    }
+    out
+}
+
+/// Makes a stretch of road one-way, in the direction it is drawn.
+pub fn set_oneway(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) fails { millionfold.traffic.Denied } {
+    let run = stretch(x0, y0, x1, y1)?
+    if run.len() < 2 { fail millionfold.traffic.Denied.TooClose }
+    for i in run { if c.w.road[i] == .None { fail millionfold.traffic.Denied.NoRoad } }
+    let way = heading(run[0], run[run.len() - 1]).to_u8() + 1
+    for i in run { c.travel.plan.rules.oneway[i] = way }
+    c.travel.plan.rev += 1
+}
+
+/// Opens a stretch of road to both directions again.
+pub fn set_twoway(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) fails { millionfold.traffic.Denied } {
+    for i in stretch(x0, y0, x1, y1)? { c.travel.plan.rules.oneway[i] = 0 }
+    c.travel.plan.rev += 1
+}
+
+/// Rebuilds a stretch of existing road as another kind, for the difference in price. Zones and
+/// buildings beside it, signs and stops all stay.
+pub fn upgrade(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) fails { millionfold.traffic.Denied } {
+    let run = stretch(x0, y0, x1, y1)?
+    let cost: i64 = 0
+    for i in run {
+        if c.w.road[i] == .None || kind == .None { fail millionfold.traffic.Denied.NoRoad }
+        let wet: i64 = if c.w.height[i] < millionfold.world.SEA { 4 } else { 1 }
+        cost += std.num.max(kind.price() - c.w.road[i].price(), 0) * wet
+    }
+    millionfold.traffic.charge(mut c.w, cost)?
+    for i in run { c.w.road[i] = kind }
+    c.w.road_rev += 1
+}
+
+/// Bores a tunnel between two road tiles, under whatever lies between them.
+pub fn dig(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) fails { millionfold.traffic.Denied } {
+    let run = stretch(x0, y0, x1, y1)?
+    if run.len() < 5 { fail millionfold.traffic.Denied.TooClose }
+    if run.len() > 160 { fail millionfold.traffic.Denied.TooFar }
+    let (a, b) = (run[0], run[run.len() - 1])
+    if kind == .None || c.w.road[a] == .None || c.w.road[b] == .None { fail millionfold.traffic.Denied.NoRoad }
+    for t in c.travel.plan.rules.tunnels {
+        if (t.a.to_u64() == a && t.b.to_u64() == b) || (t.a.to_u64() == b && t.b.to_u64() == a) { fail millionfold.traffic.Denied.Blocked }
+    }
+    millionfold.traffic.charge(mut c.w, kind.price() * 9 * run.len().to_i64())?
+    c.travel.plan.rules.tunnels.push(Tunnel { a: a.to_u32(), b: b.to_u32(), road: kind })
+    c.travel.plan.rev += 1
+}
+
+/// Closes every tunnel that starts or ends on a tile.
+pub fn fill_in(mut c: millionfold.city.City, x: u64, y: u64) fails { millionfold.traffic.Denied } {
+    if x >= millionfold.world.N || y >= millionfold.world.N { fail millionfold.traffic.Denied.OffMap }
+    let i = millionfold.world.at(x, y).to_u32()
+    let n = c.travel.plan.rules.tunnels.len()
+    c.travel.plan.rules.tunnels.retain { t => t.a != i && t.b != i }
+    if c.travel.plan.rules.tunnels.len() == n { fail millionfold.traffic.Denied.NoWay }
+    c.travel.plan.rev += 1
+}
