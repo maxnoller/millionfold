@@ -16,6 +16,49 @@ const FAN: u64 = 7
 /// The kind of a patch where flood water thins out over deeper water: no foam, no shallow edge.
 const FADING: f32 = 4.0
 
+/// Water in a hollow that a flood gets to, its rim, where that water ends while the flood stands below the sill, and
+/// a hollow with nothing but rain. In place of shares and depths these hold what `sunken` packs, and one height: the brim,
+/// or for rain a height above the bottom.
+const HOLLOW: f32 = 5.0
+const RIM: f32 = 6.0
+const RAIN: f32 = 7.0
+/// Metres in a step of what is packed, and how many steps there are.
+const STEP: f32 = 0.005
+const STEPS: f32 = 4095.0
+
+/// A patch over a hollow: how deep it is and how far its sill lies below `top`, in one number of twice twelve bits.
+priv fn sunken(tile: u64, n: u64, kind: f32, h: millionfold.hollows.Hollow, brim: f32, mut out: Vec<f32>) {
+    let deep = std.f32.min(h.span() / STEP, STEPS)
+    let top = if kind == RAIN { h.bottom + deep.to_u32().to_f32() * STEP } else { brim }
+    let gap = if kind == RAIN { 0.0 } else { std.f32.clamp((brim - h.sill) / STEP, 0.0, STEPS) }
+    let packed = (gap.to_u32() << 12 | deep.to_u32()).to_f32()
+    for f in [(tile % n).to_f32(), (tile / n).to_f32(), kind, packed, top / 16.0, top / 16.0, top / 16.0, top / 16.0, 1000.0, 1000.0, 1000.0, 1000.0] { out.push(f) }
+}
+
+/// The tiles around hollows that are not in the same hollow, each once for each hollow it borders on.
+priv fn rims(n: u64, all: [millionfold.hollows.Hollow], kind: f32, brim: f32, mut out: Vec<f32>) {
+    let seen: Set<(u32, u32, u32)> = Set.new()
+    for h in all {
+        let (x, z) = (h.tile.to_u64() % n, h.tile.to_u64() / n)
+        for j in std.num.max(z, 1) - 1..std.num.min(z + 2, n) {
+            for i in std.num.max(x, 1) - 1..std.num.min(x + 2, n) {
+                let t = j * n + i
+                if t == h.tile.to_u64() { continue }
+                if millionfold.hollows.find(all, t) is .Some(o) { if o.sill == h.sill && o.bottom == h.bottom { continue } }
+                if seen.insert((t.to_u32(), std.f32.to_bits(h.sill), std.f32.to_bits(h.bottom))) { sunken(t, n, kind, h, brim, mut out) }
+            }
+        }
+    }
+}
+
+/// Rain in hollows no flood gets to. `Hazardview.stand` says how much there is.
+pub fn puddles(n: u64, bowls: [millionfold.hollows.Hollow]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for h in bowls { sunken(h.tile.to_u64(), n, RAIN, h, 0.0, mut out) }
+    rims(n, bowls, RAIN, 0.0, mut out)
+    out
+}
+
 /// The shares of the four corners of a patch in one number: whole 63rds, six bits each. Together they fill
 /// all that a float holds exactly, so whoever takes them apart must not add a half first.
 priv fn follow(s: [f32; 4]) -> f32 {
@@ -28,8 +71,9 @@ priv fn follow(s: [f32; 4]) -> f32 {
 /// The surface is even where the water is, and meets the land where the two cross, not at the edge of a tile.
 /// With `brim` it stands exactly so many metres high wherever it is: such a sheet is right for every lower level, too,
 /// once `Hazardview.stand` has said how high the water is. `low` is how many metres the rivers stand below their full
-/// level on each tile, see `Rivers.ebb`: the sheet thins out onto the water of the day.
-pub fn flood(land: millionfold.regionview.Land, depth: [f32], brim: f32 = 0.0, low: [f32] = []) -> Vec<f32> {
+/// level on each tile, see `Rivers.ebb`: the sheet thins out onto the water of the day. `sunk` are hollows that keep their
+/// water while the flood falls, in the order of the map.
+pub fn flood(land: millionfold.regionview.Land, depth: [f32], brim: f32 = 0.0, low: [f32] = [], sunk: [millionfold.hollows.Hollow] = []) -> Vec<f32> {
     let n = land.n
     let w = n + 1
     let out: Vec<f32> = []
@@ -102,9 +146,16 @@ pub fn flood(land: millionfold.regionview.Land, depth: [f32], brim: f32 = 0.0, l
                 if d[k] > 0.0 { any = true }
             }
             if !any { continue }
+            if kind == 0.0 && depth[z * n + x] > 0.0 && sunk.len() > 0 {
+                if millionfold.hollows.find(sunk, z * n + x) is .Some(b) {
+                    sunken(z * n + x, n, HOLLOW, b, brim, mut out)
+                    continue
+                }
+            }
             for f in [x.to_f32(), z.to_f32(), kind, follow(part), h[0] / 16.0, h[1] / 16.0, h[2] / 16.0, h[3] / 16.0, d[0], d[1], d[2], d[3]] { out.push(f) }
         }
     }
+    rims(n, sunk, RIM, brim, mut out)
     out
 }
 
@@ -558,21 +609,30 @@ pub fn puffs(list: [Plume], look: millionfold.regionview.Look, seconds: f32) -> 
 
 const PATCH_V: str = r#"
 layout(location=0) in vec4 a; layout(location=1) in vec4 h; layout(location=2) in vec4 d;
-out vec3 pos; out vec3 nor; out float much; flat out int kind; const int K[6]=int[6](0,2,1,1,2,3); uniform vec4 fall; // metres below the brim, metres above normal
-void main(){ int k=K[gl_VertexID]; pos=vec3(a.x+float(k&1),h[k],a.y+float(k>>1)); much=d[k]; kind=int(a.z+0.5);
-  if(kind==0||kind==4){ float part=float((int(a.w)>>(k*6))&63)/63.0; pos.y-=fall.x*part/16.0; much=part<0.99?much*clamp(fall.y,0.0,1.0):much-fall.x; } nor=normalize(vec3(h.x+h.z-h.y-h.w,2.0,h.x+h.y-h.z-h.w)); gl_Position=view*vec4(pos,1); }"#
+out vec3 pos; out vec3 nor; out float much; out float part; flat out int kind; const int K[6]=int[6](0,2,1,1,2,3); uniform vec4 fall; // metres below the brim, metres above normal, rain in the hollows, 1 while the water rises
+void main(){ int k=K[gl_VertexID]; pos=vec3(a.x+float(k&1),h[k],a.y+float(k>>1)); much=d[k]; kind=int(a.z+0.5); part=1.0; nor=normalize(vec3(h.x+h.z-h.y-h.w,2.0,h.x+h.y-h.z-h.w)); bool on=true;
+  if(kind==0||kind==4){ part=float((int(a.w)>>(k*6))&63)/63.0; pos.y-=fall.x*part/16.0; much=part<0.99?much*clamp(fall.y,0.0,1.0):much-fall.x; on=fall.y>0.001; }
+  // Hollows: how deep they are and how far their rims lie below the brim, in steps of 5 millimetres.
+  if(kind>4){ int q=int(a.w); float span=float(q&4095)*0.005,gap=float(q>>12)*0.005,top=h[0]*16.0-gap,low=top-span,up=low; if(kind<7){ if(fall.y>=top) up=fall.w>0.5?mix(low,fall.y,clamp((fall.y-top)/max(min(gap,0.25),0.01),0.0,1.0)):fall.y; else if(fall.w<0.5) up=low+span*max(fall.y,0.0)/max(top,0.01); }
+    up=max(up,low+min(fall.z,span)); on=up>low+0.01&&(kind!=6||fall.y<top); pos.y=up/16.0; much=up; }
+  gl_Position=on?view*vec4(pos,1):vec4(2,2,2,1); }"#
 
-const PATCH_F: str = r#"
-in vec3 pos; in vec3 nor; in float much; flat in int kind; out vec4 o; uniform float seconds; uniform vec4 fall;
+/// Flood water: the picture of `shaders.WATER` with mud in it. Where it spreads over a river it clears up and thins out.
+const FLOOD_F: str = r#"
+in vec3 pos; in vec3 nor; in float much; in float part; flat in int kind; out vec4 o; uniform vec4 fall;
+void main(){ vec2 p=pos.xz; float depth=pos.y-ground(p)+(part>0.99?(wide(p,9.0).r-0.5)*0.004:0.0); if(depth<=0.0) discard;
+  o=surface(pos,depth,vec2(0),smoothstep(0.0,0.85,part)*(kind>4&&fall.y<=0.001?0.75:1.0)); o.a*=smoothstep(0.0,0.0016,depth)*smoothstep(0.0,0.4,part)*(kind>4?1.0:smoothstep(0.0,0.3,fall.y)); }"#
+
+/// The same for a head without the pictures that `shaders.WATER` reads.
+const FLOOD_PLAIN: str = r#"
+in vec3 pos; in vec3 nor; in float much; in float part; flat in int kind; out vec4 o; uniform vec4 fall;
+void main(){ if(much<=0.0) discard; vec3 e=normalize(eye.xyz-pos); float a=max(1.0-exp(-much*2.0),pow(1.0-max(e.y,0.0),4.0)); o=vec4(finish(vec3(0.075,0.065,0.044),vec3(0,1,0),pos,vec3(0),1.0,0.85),a*smoothstep(0.0,0.4,part)); }"#
+
+const STAIN_F: str = r#"
+in vec3 pos; in vec3 nor; in float much; flat in int kind; out vec4 o;
 float hz_hash(vec2 p){ vec3 q=fract(vec3(p.xyx)*0.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
 float hz_noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(hz_hash(i),hz_hash(i+vec2(1,0)),f.x),mix(hz_hash(i+vec2(0,1)),hz_hash(i+vec2(1,1)),f.x),f.y); }
 void main(){ vec2 p=pos.xz;
-  if(kind==0||kind==4){ bool fan=kind==4; float m=much+(hz_noise(p*4.0)-0.5)*0.05; if(m<=0.0) discard; float l=distance(pos,eye.xyz); float calm=1.0/(1.0+l*0.06); float t=seconds*0.5;
-    vec2 w=vec2(hz_noise(p*2.6+t)-hz_noise(p*2.6+t+vec2(0.4,0)),hz_noise(p*2.6+t)-hz_noise(p*2.6+t+vec2(0,0.4)))*0.13*calm; vec3 n=normalize(vec3(w.x,1.0,w.y));
-    float drift=hz_noise(p*0.55+vec2(t*0.05,0.0)); vec3 c=mix(vec3(0.44,0.36,0.24),vec3(0.27,0.24,0.17),smoothstep(0.1,1.8,fan?max(m,1.3):m)); c*=0.88+0.24*drift;
-    float edge=fan?0.0:smoothstep(0.16,0.03,m); float foam=edge*smoothstep(0.35,0.7,hz_noise(p*9.0+t*0.3)); float scum=smoothstep(0.70,0.80,hz_noise(p*5.0+vec2(t*0.2,0.0)))*smoothstep(0.55,0.75,drift)*(1.0-smoothstep(12.0,45.0,l));
-    c=mix(c,vec3(0.72,0.68,0.58),foam*0.8); c=mix(c,vec3(0.30,0.22,0.13),scum*0.7); float a=mix(0.60,0.95,1.0-exp(-m*2.2)); vec3 e=normalize(eye.xyz-pos); a=max(a,pow(1.0-max(e.y,0.0),4.0));
-    o=vec4(finish(lin(c),n,pos,vec3(0),1.0,0.85),a*smoothstep(0.0,fan?1.6:0.03,m)*smoothstep(0.0,0.3,fall.y)); return; } // The last of it fades.
   float k=hz_noise(p*1.7)*0.6+hz_noise(p*6.0)*0.4; float a=smoothstep(0.25,0.75,much*1.25+(k-0.5)*0.7)*0.93; if(a<0.01) discard;
   vec3 c=kind==1?mix(vec3(0.10,0.095,0.09),vec3(0.27,0.25,0.23),smoothstep(0.5,0.85,k)):kind==2?mix(vec3(0.36,0.29,0.19),vec3(0.48,0.40,0.28),k):vec3(0.64,0.61,0.56);
   float px=length(fwidth(p)); c*=0.85+0.3*mix(0.5,hz_noise(p*30.0),1.0-smoothstep(0.02,0.06,px)); vec3 g=vec3(0); if(kind==1) g=vec3(1.0,0.28,0.04)*smoothstep(0.80,0.90,hz_noise(p*11.0))*smoothstep(0.95,1.0,much)*dusk()*0.8;
@@ -595,6 +655,7 @@ void main(){ float cs=cos(turn),sn=sin(turn); vec2 q=mat2(cs,sn,-sn,cs)*at; floa
 /// The drawing part.
 pub struct Hazardview {
     patch: u32
+    flood: u32
     puff: u32
     water: millionfold.gl.Batch
     marks: millionfold.gl.Batch
@@ -604,13 +665,28 @@ pub struct Hazardview {
     /// The highest level the sheet of water was made for, and how high it stands now, in metres.
     brim: f32 = 0.0
     level: f32 = 0.0
+    /// Metres of rain in the hollows of the sheet, and whether the flood is rising.
+    pools: f32 = 0.0
+    rising: bool = false
+    /// The sheet lies as it was made, without a brim.
+    fixed: bool = false
+    /// Water on its way to the card, a piece in each frame: how much of it is there, and its brim. `next` changes places with `water`.
+    next: millionfold.gl.Batch
+    coming: Vec<f32> = []
+    sent: u64 = 0
+    soon: f32 = 0.0
+    /// How often new water has been taken.
+    poured: u64 = 0
 }
 
-pub fn Hazardview.new(head: str) -> Hazardview needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
-    let patch = millionfold.gl.program(millionfold.regionview.joined(head, "", PATCH_V), millionfold.regionview.joined(head, "", PATCH_F))?
+/// `water` is `shaders.WATER` when `head` has what that needs; without it floods are plain sheets.
+pub fn Hazardview.new(head: str, water: str = "") -> Hazardview needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    let patch = millionfold.gl.program(millionfold.regionview.joined(head, "", PATCH_V), millionfold.regionview.joined(head, "", STAIN_F))?
+    let wet: str = if water.len() > 0 { "$water$FLOOD_F" } else { FLOOD_PLAIN.clone() }
+    let flood = millionfold.gl.program(millionfold.regionview.joined(head, "", PATCH_V), millionfold.regionview.joined(head, "", wet))?
     let puff = millionfold.gl.program(millionfold.regionview.joined(head, "", PUFF_V), millionfold.regionview.joined(head, "", PUFF_F))?
     Hazardview {
-        patch, puff, water: millionfold.gl.Batch.new(3, true), marks: millionfold.gl.Batch.new(3, true), smoke: millionfold.gl.Batch.new(3, true)
+        patch, flood, puff, water: millionfold.gl.Batch.new(3, true), next: millionfold.gl.Batch.new(3, true), marks: millionfold.gl.Batch.new(3, true), smoke: millionfold.gl.Batch.new(3, true)
         ruins: millionfold.regionview.Fixed.new(), plumes: []
     }
 }
@@ -618,6 +694,7 @@ pub fn Hazardview.new(head: str) -> Hazardview needs { millionfold.gl.G } fails 
 /// New flood depths, whenever the simulation has them; an empty list dries everything.
 pub fn Hazardview.set_flood(mut h: Hazardview, land: millionfold.regionview.Land, depth: [f32]) needs { millionfold.gl.G } {
     h.pour(if depth.len() == 0 { [] } else { flood(land, depth) }, 0.0)
+    h.fixed = true
 }
 
 /// A flood that `flood` has worked out somewhere else, and the `brim` it was made with.
@@ -625,10 +702,50 @@ pub fn Hazardview.pour(mut h: Hazardview, sheet: Vec<f32>, brim: f32) needs { mi
     h.water.fill(sheet, PATCH)
     h.brim = brim
     h.level = brim
+    h.fixed = false
+    h.coming = []
+    h.poured += 1
 }
 
+/// Floats that go to the card in one frame: half a megabyte.
+const PIECE: u64 = 131072
+
+/// The same without holding up a frame: the old water stays until `flow` has brought all of the new.
+pub fn Hazardview.bring(mut h: Hazardview, move sheet: Vec<f32>, brim: f32) needs { millionfold.gl.G } {
+    if sheet.len() <= PIECE { return h.pour(sheet, brim) }
+    h.next.make_room(sheet.len())
+    h.coming = move sheet
+    h.sent = 0
+    h.soon = brim
+}
+
+/// Brings on the water that is on its way; once a frame.
+pub fn Hazardview.flow(mut h: Hazardview) needs { millionfold.gl.G } {
+    let all = h.coming.len()
+    if all == 0 { return }
+    let to = std.num.min(h.sent + PIECE, all)
+    millionfold.gl.G.bind_buffer(0x8892, h.next.buffer)
+    millionfold.gl.G.sub_data(0x8892, (h.sent * 4).to_i64(), ((to - h.sent) * 4).to_i64(), h.coming[h.sent..to])
+    h.sent = to
+    if to < all { return }
+    std.mem.swap(mut h.water, mut h.next)
+    h.water.count = (all / PATCH).to_i32()
+    h.brim = h.soon
+    h.fixed = false
+    h.coming = []
+    h.poured += 1
+}
+
+/// Takes the water away, if there is any.
+pub fn Hazardview.dry(mut h: Hazardview) needs { millionfold.gl.G } { if h.water.count > 0 || h.brim > 0.0 || h.coming.len() > 0 { h.pour([], 0.0) } }
+
 /// How high the water of a sheet with a brim stands in the next frame, in metres above normal.
-pub fn Hazardview.stand(mut h: Hazardview, level: f32) { h.level = std.f32.min(level, h.brim) }
+/// A hollow fills once a `rising` flood has passed its rim, and empties slowly while it falls; `pools` metres of rain stand in it.
+pub fn Hazardview.stand(mut h: Hazardview, level: f32, rising: bool = false, pools: f32 = 0.0) {
+    h.level = std.f32.min(level, h.brim)
+    h.rising = rising
+    h.pools = pools
+}
 
 /// Meshes of damage made somewhere else.
 pub fn Hazardview.set_ruins(mut h: Hazardview, chunks: Vec<millionfold.regionview.Chunk>) needs { millionfold.gl.G } { h.ruins.fill(chunks) }
@@ -652,16 +769,15 @@ pub fn Hazardview.cast(h: Hazardview, r: millionfold.regionview.Regionview) need
 /// Ruins and stained ground, with the land and the houses. Call it after `Regionview.draw`.
 pub fn Hazardview.solids(h: Hazardview, r: millionfold.regionview.Regionview) needs { millionfold.gl.G } {
     h.ruins.draw(r.solid)
-    if h.marks.count > 0 { patches_of(h.patch, h.marks, 0.0, 0.0, 0.0) }
+    if h.marks.count > 0 { patches_of(h.patch, h.marks, [0.0; 4]) }
 }
 
-/// `fall` is how far below its brim the water stands, and `level` how high above normal.
-priv fn patches_of(p: u32, b: millionfold.gl.Batch, seconds: f32, fall: f32, level: f32) needs { millionfold.gl.G } {
+/// `fall`: how far below its brim the water stands, how high above normal, how much rain the hollows hold, and 1 while it rises.
+priv fn patches_of(p: u32, b: millionfold.gl.Batch, fall: [f32; 4]) needs { millionfold.gl.G } {
     millionfold.gl.G.enable(0x0BE2)
     millionfold.gl.G.blend(0x0302, 0x0303)
     millionfold.gl.G.use_program(p)
-    millionfold.gl.G.set_f(millionfold.gl.G.uniform(p, c"seconds"), seconds)
-    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(p, c"fall"), fall, level, 0.0, 0.0)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(p, c"fall"), fall[0], fall[1], fall[2], fall[3])
     millionfold.gl.G.bind_vao(b.vao)
     millionfold.gl.G.draw_many(4, 0, 6, b.count)
     millionfold.gl.G.disable(0x0BE2)
@@ -669,8 +785,9 @@ priv fn patches_of(p: u32, b: millionfold.gl.Batch, seconds: f32, fall: f32, lev
 
 /// Water and smoke, after the sea. `right` and `up` are the axes of the camera.
 pub fn Hazardview.air(h: Hazardview, right: [f32; 3], up: [f32; 3], seconds: f32) needs { millionfold.gl.G } {
-    // Without a brim the sheet lies as it was made.
-    if h.water.count > 0 && (h.brim <= 0.0 || h.level > 0.001) { patches_of(h.patch, h.water, seconds, h.brim - h.level, if h.brim > 0.0 { h.level } else { 1.0 }) }
+    if h.water.count > 0 && (h.fixed || h.level > 0.001 || h.pools > 0.001) {
+        patches_of(h.flood, h.water, if h.fixed { [0.0, 1.0, 0.0, 0.0] } else { [h.brim - h.level, h.level, h.pools, if h.rising { 1.0 } else { 0.0 }] })
+    }
     if h.smoke.count == 0 { return }
     millionfold.gl.G.enable(0x0BE2)
     millionfold.gl.G.blend(0x0302, 0x0303)
