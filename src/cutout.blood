@@ -1,0 +1,529 @@
+/// A part of the city that can be put down again elsewhere: its roads, zones, services and decoration.
+///
+/// `take` cuts it out of a rectangle of tiles and `paste` puts it down, turned as wished. What does not fit stays away and is
+/// named with its reason; `rehearse` tells beforehand on a copy of the world what would come of it. A part refers to nothing in
+/// the city it was taken from, so it can be written into a file (`text`, `read`) and used in any other city.
+namespace millionfold.cutout
+
+/// Tiles along each side of a part, at most.
+pub const WIDEST: u64 = 96
+/// Tiles between a zoned lot of the part and a lot that may take its zone.
+const NEAR: f32 = 1.2
+
+/// Places in a part are in tiles from its middle, x to the east and z to the south.
+@derive(Copy)
+pub struct Strip {
+    curve: millionfold.roads.Curve
+    /// Metres above the ground at both ends.
+    lift_a: f32 = 0.0
+    lift_b: f32 = 0.0
+    kind: millionfold.world.Road
+    foot: bool = false
+    one_way: bool = false
+    right: u16 = 0
+    left: u16 = 0
+}
+
+@derive(Copy)
+pub struct Crossing { at: millionfold.roads.Point, control: millionfold.roads.Control }
+
+/// A lot. One without a zone is kept as well, for beside it nothing is zoned.
+@derive(Copy)
+pub struct Plot { at: millionfold.roads.Point, zone: millionfold.world.Zone }
+
+/// `what` is its name in the catalog, `size` the tiles of its side.
+pub struct Service { at: millionfold.roads.Point, what: str, size: u64 }
+
+pub struct Part {
+    name: str = ""
+    wide: f32 = 0.0
+    deep: f32 = 0.0
+    strips: Vec<Strip> = []
+    crossings: Vec<Crossing> = []
+    plots: Vec<Plot> = []
+    services: Vec<Service> = []
+    items: Vec<millionfold.decor.Item> = []
+    patches: Vec<millionfold.decor.Patch> = []
+}
+
+/// Lots with a zone.
+pub fn Part.zoned(p: Part) -> u64 {
+    let k: u64 = 0
+    for q in p.plots { if q.zone != .None { k += 1 } }
+    k
+}
+
+pub fn Part.is_empty(p: Part) -> bool { p.strips.len() + p.zoned() + p.services.len() + p.items.len() + p.patches.len() == 0 }
+
+/// What of a part is put down.
+@derive(Copy, Eq)
+pub struct Choice { roads: bool = true, zones: bool = true, services: bool = true, decoration: bool = true }
+
+/// Where the middle goes, and by how much the part is turned, in radians: a quarter turn takes what looked to the south to the east.
+@derive(Copy, Eq)
+pub struct Spot { at: millionfold.roads.Point, turn: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Road, Plot, Service, Decoration }
+
+/// Something that stays away. `which` is its number in its list of the part.
+@derive(Copy)
+pub struct Miss { sort: Sort, which: u32, at: millionfold.roads.Point, why: millionfold.world.Refusal }
+
+pub struct Outcome {
+    cost: i64 = 0
+    /// How much of each there is now.
+    metres: f32 = 0.0
+    plots: u64 = 0
+    services: u64 = 0
+    things: u64 = 0
+    misses: Vec<Miss> = []
+    /// Buildings from mods, for `Rules.note`.
+    raised: Vec<millionfold.rules.Placed> = []
+}
+
+pub fn Outcome.anything(o: Outcome) -> bool { o.metres > 0.0 || o.plots + o.services + o.things > 0 }
+
+// ---- Places ----
+
+const QUARTER: f32 = 1.5707964
+
+/// Sine and cosine, exact at quarter turns, so that what stood on tiles stands on tiles again.
+priv fn compass(turn: f32) -> (f32, f32) {
+    let k = std.f32.round(turn / QUARTER)
+    if std.f32.abs(turn - k * QUARTER) > 0.0005 { return (std.f32.sin(turn), std.f32.cos(turn)) }
+    match std.f32.rem_euclid(k, 4.0).to_u64() % 4 { 0 => (0.0, 1.0), 1 => (1.0, 0.0), 2 => (0.0, -1.0), _ => (-1.0, 0.0) }
+}
+
+/// Where a place of the part lies on the map.
+pub fn Spot.on_map(s: Spot, p: millionfold.roads.Point) -> millionfold.roads.Point {
+    let (sn, cs) = compass(s.turn)
+    millionfold.roads.Point { x: s.at.x + p.x * cs + p.z * sn, z: s.at.z - p.x * sn + p.z * cs }
+}
+
+priv fn Spot.curve(s: Spot, c: millionfold.roads.Curve) -> millionfold.roads.Curve {
+    millionfold.roads.Curve { a: s.on_map(c.a), b: s.on_map(c.b), c: s.on_map(c.c), d: s.on_map(c.d) }
+}
+
+/// The nearest spot at which the edges of the part run along tiles, if it is turned by quarters.
+pub fn Part.snapped(p: Part, s: Spot) -> Spot {
+    let k = std.f32.round(s.turn / QUARTER)
+    if std.f32.abs(s.turn - k * QUARTER) > 0.0005 { return s }
+    let across = std.f32.rem_euclid(k, 2.0) > 0.5
+    let (w, d) = if across { (p.deep, p.wide) } else { (p.wide, p.deep) }
+    Spot { at: millionfold.roads.Point { x: std.f32.round(s.at.x - w / 2.0) + w / 2.0, z: std.f32.round(s.at.z - d / 2.0) + d / 2.0 }, turn: s.turn }
+}
+
+/// Its four corners on the map, one after the other.
+pub fn Part.frame(p: Part, s: Spot) -> Vec<millionfold.roads.Point> {
+    let (w, d) = (p.wide / 2.0, p.deep / 2.0)
+    [s.on_map(millionfold.roads.Point { x: 0.0 - w, z: 0.0 - d }), s.on_map(millionfold.roads.Point { x: w, z: 0.0 - d }), s.on_map(millionfold.roads.Point { x: w, z: d }), s.on_map(millionfold.roads.Point { x: 0.0 - w, z: d })]
+}
+
+// ---- Cutting out ----
+
+priv fn holds(b: millionfold.roads.Bounds, p: millionfold.roads.Point) -> bool { p.x >= b.x0 && p.x <= b.x1 && p.z >= b.z0 && p.z <= b.z1 }
+
+/// The stretches of a curve inside the box, from where to where along it.
+priv fn within(c: millionfold.roads.Curve, b: millionfold.roads.Bounds) -> Vec<(f32, f32)> {
+    let steps = std.num.clamp(std.f32.ceil(c.length() * 4.0).to_u64(), 4, 400)
+    let out: Vec<(f32, f32)> = []
+    let from: Option<f32> = if holds(b, c.at(0.0)) { .Some(0.0) } else { .None }
+    for k in 1..=steps {
+        let (t0, t1) = ((k - 1).to_f32() / steps.to_f32(), k.to_f32() / steps.to_f32())
+        let now = holds(b, c.at(t1))
+        if now == (from is .Some(_)) { continue }
+        // The edge lies between the last two steps.
+        let (lo, hi) = (t0, t1)
+        for _q in 0u64..12 {
+            let mid = (lo + hi) / 2.0
+            if holds(b, c.at(mid)) == now { hi = mid } else { lo = mid }
+        }
+        match from {
+            .Some(f) => {
+                out.push((f, lo))
+                from = .None
+            }
+            .None => from = .Some(hi)
+        }
+    }
+    if from is .Some(f) { out.push((f, 1.0)) }
+    out
+}
+
+priv fn inside(b: millionfold.roads.Bounds, q: millionfold.roads.Point) -> bool { q.x >= b.x0 && q.x < b.x1 && q.z >= b.z0 && q.z < b.z1 }
+
+/// Cuts out what lies on the tiles from (x0, y0) to (x1, y1), both included. Roads are cut at the edge; lots, services and
+/// decoration belong to it when their middle does.
+pub fn take(c: millionfold.city.City, r: millionfold.rules.Rules, x0: u64, y0: u64, x1: u64, y1: u64) -> Part {
+    let top = millionfold.world.N - 1
+    let (ax, ay) = (std.num.min(std.num.min(x0, x1), top), std.num.min(std.num.min(y0, y1), top))
+    let bx = std.num.min(std.num.min(std.num.max(x0, x1), top), ax + WIDEST - 1)
+    let by = std.num.min(std.num.min(std.num.max(y0, y1), top), ay + WIDEST - 1)
+    let box = millionfold.roads.Bounds { x0: ax.to_f32(), z0: ay.to_f32(), x1: bx.to_f32() + 1.0, z1: by.to_f32() + 1.0 }
+    let m = millionfold.roads.Point { x: (box.x0 + box.x1) / 2.0, z: (box.z0 + box.z1) / 2.0 }
+    let p = Part { wide: box.x1 - box.x0, deep: box.z1 - box.z0 }
+    let land = millionfold.roadcity.ground(c.w)
+    let found = c.w.roads.segments_in(box)
+    found.sort_unstable()
+    for id in found {
+        let s = c.w.roads.segments[id]
+        if !s.alive { continue }
+        for (t0, t1) in within(s.curve, box) {
+            let k = s.curve.part(t0, t1)
+            if k.length() < millionfold.roads.SHORTEST { continue }
+            let (a, b) = if s.form == .Ground { (0.0f32, 0.0f32) } else {
+                (c.w.roads.height_at(id, t0) - land.at(k.a), c.w.roads.height_at(id, t1) - land.at(k.d))
+            }
+            // Lanes of a one-way road run along the strip.
+            let back = s.ahead == 0 && s.back > 0
+            let curve = if back { k.flipped() } else { k }
+            let here = millionfold.roads.Curve { a: curve.a.minus(m), b: curve.b.minus(m), c: curve.c.minus(m), d: curve.d.minus(m) }
+            p.strips.push(Strip {
+                curve: here, kind: s.kind, foot: s.is_foot(), one_way: !s.is_foot() && (s.ahead == 0 || s.back == 0)
+                lift_a: if back { b } else { a }, lift_b: if back { a } else { b }, right: if back { s.left } else { s.right }, left: if back { s.right } else { s.left }
+            })
+        }
+    }
+    let joints = c.w.roads.joints_in(box)
+    joints.sort_unstable()
+    for id in joints {
+        let j = c.w.roads.joints[id]
+        if j.alive && j.control != .Auto && inside(box, j.at) { p.crossings.push(Crossing { at: j.at.minus(m), control: j.control }) }
+    }
+    let lots = c.w.roads.lots_in(box)
+    lots.sort_unstable()
+    for id in lots {
+        let l = c.w.roads.lots[id]
+        if l.alive && inside(box, l.middle()) { p.plots.push(Plot { at: l.middle().minus(m), zone: l.zone }) }
+    }
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || b.zone != .None || b.kind == .Landmark { continue }
+        let half = b.size.to_f32() / 2.0
+        // Cheap before exact: the middle on its tiles is never far from the middle on its lot.
+        if b.x.to_f32() + half + 3.0 < box.x0 || b.x.to_f32() + half > box.x1 + 3.0 || b.y.to_f32() + half + 3.0 < box.z0 || b.y.to_f32() + half > box.z1 + 3.0 { continue }
+        let .Some(design) = r.entry_of(c, i) else { continue }
+        let s = millionfold.roadcity.stance(c.w, i.to_u32())
+        let at = millionfold.roads.Point { x: s.x, z: s.z }
+        if inside(box, at) { p.services.push(Service { at: at.minus(m), what: r.cat.buildings[design].id.clone(), size: r.cat.buildings[design].size }) }
+    }
+    let d = c.w.style.decor
+    let chosen = d.select([millionfold.roads.Point { x: box.x0, z: box.z0 }, millionfold.roads.Point { x: box.x1, z: box.z0 }, millionfold.roads.Point { x: box.x1, z: box.z1 }, millionfold.roads.Point { x: box.x0, z: box.z1 }])
+    for id in chosen.items { p.items.push(millionfold.decor.Item { at: d.items[id].at.minus(m), ..d.items[id] }) }
+    for id in chosen.patches {
+        let q = d.patches[id]
+        p.patches.push(millionfold.decor.Patch { outline: [o.minus(m) for o in q.outline], surface: q.surface, colour: q.colour, group: q.group, kerb: q.kerb })
+    }
+    p
+}
+
+// ---- Putting down ----
+
+/// The road of a strip at a spot.
+pub fn Strip.order(s: Strip, at: Spot) -> millionfold.roads.Order {
+    millionfold.roads.Order {
+        paths: [millionfold.roads.Path { curve: at.curve(s.curve), lift_a: s.lift_a, lift_b: s.lift_b }], kind: s.kind, one_way: s.one_way, foot: s.foot, right: s.right, left: s.left
+    }
+}
+
+/// The north-west tile of a service at a spot, if it lies on the map.
+pub fn Service.corner(s: Service, at: Spot) -> Option<(u64, u64)> {
+    let m = at.on_map(s.at)
+    let half = s.size.to_f32() / 2.0
+    let (x, y) = (std.f32.round(m.x - half), std.f32.round(m.z - half))
+    let top = (millionfold.world.N - s.size).to_f32()
+    if x >= 0.0 && y >= 0.0 && x <= top && y <= top { .Some((x.to_u64(), y.to_u64())) } else { .None }
+}
+
+/// What decoration may answer, as the reasons of the map.
+priv fn plainly(r: millionfold.decor.Refusal) -> millionfold.world.Refusal {
+    match r { .OffMap => .OffMap, .Water => .Water, .NoMoney => .NoMoney, .NothingThere => .NothingThere, _ => .Occupied }
+}
+
+priv fn off_map(c: millionfold.roads.Curve) -> bool {
+    let n = millionfold.world.N.to_f32()
+    for p in [c.a, c.b, c.c, c.d] { if !(p.x >= 0.0 && p.z >= 0.0 && p.x <= n && p.z <= n) { return true } }
+    false
+}
+
+/// Puts a part down as far as it fits and the money goes: roads first, then services, zones and decoration.
+pub fn paste(mut w: millionfold.world.World, r: millionfold.rules.Rules, p: Part, at: Spot, what: Choice) -> Outcome {
+    let o = Outcome {}
+    if what.roads {
+        // Bridges and ramps meet the roads on the ground, so those lie first.
+        for high in [false, true] {
+            for k in 0..p.strips.len() {
+                let s = p.strips[k]
+                if (s.lift_a != 0.0 || s.lift_b != 0.0) != high { continue }
+                let way = s.order(at)
+                let mid = way.paths[0].curve.at(0.5)
+                if off_map(way.paths[0].curve) {
+                    o.misses.push(Miss { sort: .Road, which: k.to_u32(), at: mid, why: .OffMap })
+                    continue
+                }
+                match try millionfold.roadcity.lay(mut w, way) {
+                    .Ok(e) => {
+                        o.cost += e.cost
+                        o.metres += s.curve.length() * millionfold.roads.TILE
+                    }
+                    .Err(e) => o.misses.push(Miss { sort: .Road, which: k.to_u32(), at: mid, why: millionfold.roadcity.refusal(e) })
+                }
+            }
+        }
+        for c in p.crossings {
+            if w.roads.nearest_joint(at.on_map(c.at), 0.7) is .Some(j) {
+                match try millionfold.roadcity.govern(mut w, j, c.control) {
+                    .Ok(_) => {}
+                    // A crossing that lost arms has nothing to govern; the roads that stay away are told already.
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    if what.services {
+        for k in 0..p.services.len() {
+            let s = p.services[k]
+            let m = at.on_map(s.at)
+            let done: Result<millionfold.rules.Placed, millionfold.world.Refusal> = match (r.cat.building(s.what), s.corner(at)) {
+                (.None, _) => .Err(.NothingThere)
+                (_, .None) => .Err(.OffMap)
+                (.Some(design), .Some((x, y))) => try r.put_up(mut w, design, x, y)
+            }
+            match done {
+                .Ok(it) => {
+                    o.cost += r.price(it.design.to_u64())
+                    o.services += 1
+                    o.raised.push(it)
+                }
+                .Err(why) => o.misses.push(Miss { sort: .Service, which: k.to_u32(), at: m, why })
+            }
+        }
+    }
+    if what.zones && p.zoned() > 0 { zone(mut w, p, at, mut o) }
+    if what.decoration && p.items.len() + p.patches.len() > 0 {
+        let items = [millionfold.decor.Item { at: at.on_map(i.at), turn: std.f32.rem_euclid(i.turn + at.turn, std.f32.TAU), ..i } for i in p.items]
+        let patches = [millionfold.decor.Patch { outline: [at.on_map(q) for q in a.outline], surface: a.surface, colour: a.colour, group: a.group, kerb: a.kerb } for a in p.patches]
+        millionfold.style.follow(mut w)
+        // Which of them stay away, before they are there.
+        for k in 0..items.len() {
+            if (try w.style.decor.check(w, items[k].kind, items[k].at)).err() is .Some(why) {
+                o.misses.push(Miss { sort: .Decoration, which: k.to_u32(), at: items[k].at, why: plainly(why) })
+            }
+        }
+        let many = items.len() + patches.len()
+        match try millionfold.style.carry_out(mut w, .Set { items: move items, patches: move patches }) {
+            .Ok(done) => {
+                o.cost += done.cost
+                o.things = many - done.skipped.to_u64()
+            }
+            .Err(why) => if why is .Things { why: .NoMoney } { o.misses.push(Miss { sort: .Decoration, which: 0, at: at.at, why: .NoMoney }) }
+        }
+    }
+    o
+}
+
+priv fn cell(v: f32) -> i64 { std.f32.floor(v / 2.0).to_i64() }
+
+/// Free lots without a zone take that of the nearest lot of the part.
+priv fn zone(mut w: millionfold.world.World, p: Part, at: Spot, mut o: Outcome) {
+    let cells: Map<(i64, i64), Vec<u32>> = Map.new()
+    let places = [at.on_map(q.at) for q in p.plots]
+    let box = millionfold.roads.Bounds { x0: 1.0e9, z0: 1.0e9, x1: -1.0e9, z1: -1.0e9 }
+    for k in 0..places.len() {
+        let q = places[k]
+        let key = (cell(q.x), cell(q.z))
+        let list = cells.remove(key) ?? []
+        list.push(k.to_u32())
+        cells.insert(key, move list)
+        box = millionfold.roads.Bounds { x0: std.f32.min(box.x0, q.x), z0: std.f32.min(box.z0, q.z), x1: std.f32.max(box.x1, q.x), z1: std.f32.max(box.z1, q.z) }
+    }
+    let lots = w.roads.lots_in(box.grown(NEAR))
+    lots.sort_unstable()
+    let met = Vec.filled<bool>(places.len(), false)
+    let taken: Map<u64, Vec<u32>> = Map.new()
+    let ours = millionfold.roadcity.ground(w)
+    for id in lots {
+        let l = w.roads.lots[id]
+        if !l.alive { continue }
+        let m = l.middle()
+        let best: Option<u32> = .None
+        let gap = NEAR
+        for dz in [-1i64, 0, 1] { for dx in [-1i64, 0, 1] {
+            let near = cells.lookup((cell(m.x) + dx, cell(m.z) + dz)) ?? continue
+            for k in near {
+                let far = places[k].gap(m)
+                if far < NEAR { met[k] = true }
+                if far < gap {
+                    gap = far
+                    best = .Some(k)
+                }
+            }
+        } }
+        let .Some(k) = best else { continue }
+        if l.building != 0 || l.zone != .None || p.plots[k].zone == .None || !ours.ours(m) { continue }
+        let key = number(p.plots[k].zone)
+        let list = taken.remove(key) ?? []
+        list.push(id)
+        taken.insert(key, move list)
+    }
+    for z in std.Variants.values<millionfold.world.Zone>() {
+        if taken.lookup(number(z)) is .Some(list) { o.plots += millionfold.roadcity.zone_lots(mut w, list, z) }
+    }
+    for k in 0..places.len() { if !met[k] && p.plots[k].zone != .None { o.misses.push(Miss { sort: .Plot, which: k.to_u32(), at: places[k], why: .TooFar }) } }
+}
+
+priv fn number(z: millionfold.world.Zone) -> u64 {
+    let all = std.Variants.values<millionfold.world.Zone>()
+    for k in 0..all.len() { if all[k] == z { return k } }
+    0
+}
+
+/// What `paste` would do with all the money in the world, on a copy that is thrown away. The people stay at home meanwhile, for
+/// they are most of a city.
+pub fn rehearse(mut w: millionfold.world.World, r: millionfold.rules.Rules, p: Part, at: Spot, what: Choice) -> Outcome {
+    let people = std.mem.take(mut w.residents)
+    let log = std.mem.take(mut w.style.log)
+    let stage = w.clone()
+    w.residents = move people
+    w.style.log = move log
+    stage.money = 1 << 50
+    paste(mut stage, r, p, at, what)
+}
+
+// ---- Files ----
+
+const HEAD: str = "millionfold plan 1"
+/// A file may hold this many of each sort, so that a broken one cannot fill the memory.
+const MOST: u64 = 20000
+
+priv fn n(v: f32) -> str { std.text.fmt_f32_fixed(v, 4) }
+
+/// `HomesLow` for `Zone.HomesLow`.
+priv fn bare(shown: str) -> str {
+    let at = (try shown.rfind(".")).ok() ?? return shown.clone()
+    shown[at + 1..shown.len()].clone()
+}
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// A part as a text of one line for each thing.
+pub fn Part.text(p: Part) -> str {
+    let t = "$HEAD\nname ${p.name.replace("\n", " ")}\nsize ${n(p.wide)} ${n(p.deep)}\n"
+    for s in p.strips {
+        let c = s.curve
+        t.push("road ${bare("${s.kind}")} ${flag(s.foot)} ${flag(s.one_way)} ${s.right} ${s.left} ${n(s.lift_a)} ${n(s.lift_b)}")
+        for q in [c.a, c.b, c.c, c.d] { t.push(" ${n(q.x)} ${n(q.z)}") }
+        t.push("\n")
+    }
+    for c in p.crossings { t.push("crossing ${bare("${c.control}")} ${n(c.at.x)} ${n(c.at.z)}\n") }
+    for q in p.plots { t.push("plot ${bare("${q.zone}")} ${n(q.at.x)} ${n(q.at.z)}\n") }
+    for s in p.services { t.push("service ${s.size} ${n(s.at.x)} ${n(s.at.z)} ${s.what}\n") }
+    for i in p.items { t.push("thing ${bare("${i.kind}")} ${n(i.at.x)} ${n(i.at.z)} ${n(i.turn)} ${n(i.scale)} ${n(i.long)} ${n(i.lift)} ${i.colour} ${i.group}\n") }
+    for a in p.patches {
+        t.push("area ${bare("${a.surface}")} ${a.colour} ${a.group} ${flag(a.kerb)}")
+        for q in a.outline { t.push(" ${n(q.x)} ${n(q.z)}") }
+        t.push("\n")
+    }
+    t
+}
+
+/// A file that is no plan, or a damaged one: the line at fault.
+@derive(Copy, Show)
+pub struct Unreadable { line: u64 }
+
+priv fn real(words: [str], k: u64, most: f32) -> f32 fails { std.NotFound } {
+    if k >= words.len() { fail std.NotFound {} }
+    let v = std.num.parse_f32(words[k]) catch { _ => fail std.NotFound {} }
+    if v >= 0.0 - most && v <= most { v } else { fail std.NotFound {} }
+}
+
+priv fn whole(words: [str], k: u64, most: u64) -> u64 fails { std.NotFound } {
+    if k >= words.len() { fail std.NotFound {} }
+    let v = std.num.parse_u64(words[k]) catch { _ => fail std.NotFound {} }
+    if v <= most { v } else { fail std.NotFound {} }
+}
+
+/// The value of an enum that is written so.
+priv fn named<T: std.Variants + std.Show + std.Clone>(words: [str], k: u64) -> T fails { std.NotFound } {
+    if k >= words.len() { fail std.NotFound {} }
+    for v in std.Variants.values<T>() { if bare("$v") == words[k] { return v.clone() } }
+    fail std.NotFound {}
+}
+
+const FAR: f32 = 200.0
+
+priv fn place(words: [str], k: u64) -> millionfold.roads.Point fails { std.NotFound } {
+    millionfold.roads.Point { x: real(words, k, FAR)?, z: real(words, k + 1, FAR)? }
+}
+
+priv fn Part.line(mut p: Part, line: str) fails { std.NotFound } {
+    let words = line.split(" ")
+    match words[0] {
+        "name" => p.name = if line.len() > 5 { short(line[5..line.len()].clone()) } else { "" }
+        "size" => {
+            p.wide = real(words, 1, WIDEST.to_f32())?
+            p.deep = real(words, 2, WIDEST.to_f32())?
+        }
+        "road" => p.strips.push(Strip {
+            kind: named<millionfold.world.Road>(words, 1)?, foot: whole(words, 2, 1)? == 1, one_way: whole(words, 3, 1)? == 1
+            right: whole(words, 4, 511)?.to_u16(), left: whole(words, 5, 511)?.to_u16(), lift_a: real(words, 6, 400.0)?, lift_b: real(words, 7, 400.0)?
+            curve: millionfold.roads.Curve { a: place(words, 8)?, b: place(words, 10)?, c: place(words, 12)?, d: place(words, 14)? }
+        })
+        "crossing" => p.crossings.push(Crossing { control: named<millionfold.roads.Control>(words, 1)?, at: place(words, 2)? })
+        "plot" => p.plots.push(Plot { zone: named<millionfold.world.Zone>(words, 1)?, at: place(words, 2)? })
+        "service" => {
+            if words.len() != 5 { fail std.NotFound {} }
+            p.services.push(Service { size: std.num.max(whole(words, 1, 64)?, 1), at: place(words, 2)?, what: words[4].clone() })
+        }
+        "thing" => p.items.push(millionfold.decor.Item {
+            kind: named<millionfold.decor.Thing>(words, 1)?, at: place(words, 2)?, turn: real(words, 4, 100.0)?, scale: real(words, 5, 4.0)?
+            long: real(words, 6, 40.0)?, lift: real(words, 7, 50.0)?, colour: whole(words, 8, 4294967295)?.to_u32(), group: whole(words, 9, 4294967295)?.to_u32()
+        })
+        "area" => {
+            let outline: Vec<millionfold.roads.Point> = []
+            if words.len() < 11 || words.len() % 2 != 1 { fail std.NotFound {} }
+            let k: u64 = 5
+            while k < words.len() {
+                outline.push(place(words, k)?)
+                k += 2
+            }
+            p.patches.push(millionfold.decor.Patch {
+                outline: move outline, surface: named<millionfold.decor.Surface>(words, 1)?, colour: whole(words, 2, 4294967295)?.to_u32()
+                group: whole(words, 3, 4294967295)?.to_u32(), kerb: whole(words, 4, 1)? == 1
+            })
+        }
+        // A newer game may know more; what is not known here stays away.
+        _ => {}
+    }
+    if p.strips.len() + p.plots.len() + p.services.len() + p.items.len() + p.patches.len() > MOST { fail std.NotFound {} }
+}
+
+/// Names longer than this do not fit the list.
+pub fn short(name: str) -> str {
+    let out: str = ""
+    let k: u64 = 0
+    for ch in name.trim().chars() {
+        if k >= 32 { break }
+        if ch >= 32 { std.text.push_char(mut out, ch) }
+        k += 1
+    }
+    out
+}
+
+/// Reads what `text` wrote. Everything is checked, because the file may come from anybody.
+pub fn read(text: str) -> Part fails { Unreadable } {
+    let p = Part {}
+    let k: u64 = 0
+    for line in text.lines() {
+        k += 1
+        if k == 1 {
+            if line.trim() != HEAD { fail Unreadable { line: 1 } }
+            continue
+        }
+        if line.trim().is_empty() { continue }
+        p.line(line) catch { _ => fail Unreadable { line: k } }
+    }
+    if k == 0 || !(p.wide >= 1.0 && p.deep >= 1.0) { fail Unreadable { line: k } }
+    p
+}

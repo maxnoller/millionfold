@@ -16,6 +16,7 @@ echo "$i files in $parts parts, output in $out"
 for p in "$out"/part*; do
   (
     s=$(date +%s)
+    # shellcheck disable=SC2046 # one word for each file
     BLOOD_THREADS=3 BLOOD_JOBS=3 blood test --release --timeout 300 --slowest 3 $(cat "$p") > "$p.log" 2>&1
     echo $? > "$p.code"
     echo "$(basename "$p"): exit $(cat "$p.code") after $(($(date +%s) - s)) s, $(grep -E 'listed=' "$p.log" | head -1)"
