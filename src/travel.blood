@@ -233,7 +233,7 @@ priv struct Job {
     /// People without a car in each chunk, and taxi trips to be had.
     keen: Vec<u32>
     taxis: u64 = 0
-    seekers: Vec<millionfold.paths.Scout>
+    seekers: Vec<millionfold.paths.Sweep>
     chunks: Vec<Chunk>
     /// Goods, newcomers and through traffic, before they are sorted.
     extra: Vec<Fresh>
@@ -387,7 +387,7 @@ pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks
     true
 }
 
-priv fn begin(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
+priv fn begin(mut c: millionfold.city.City) {
     refresh(mut c)
     let day = c.w.day
     let before = c.travel.crashes.len()
@@ -601,7 +601,7 @@ priv fn set_fares(mut c: millionfold.city.City, deadline: u64) needs { std.tasks
         c.travel.job.at = 1
     }
     let fares = std.mem.take(mut c.travel.fares)
-    std.tasks.par_for_chunks_mut(mut fares, 1) { i, mut t => let _ = t[0].price(c.travel.ladder, deadline) }
+    std.tasks.par_for_chunks_mut(mut fares, 1) { _, mut t => let _ = t[0].price(c.travel.ladder, deadline) }
     let ready = true
     for t in fares { if t.done != c.travel.ladder.n { ready = false } }
     c.travel.fares = move fares
@@ -928,36 +928,41 @@ priv const PASSING: f32 = 0.5
 priv fn through(mut c: millionfold.city.City, deadline: u64) {
     let gates = c.net.gates()
     let n = gates.len()
-    if n > 1 && c.travel.job.seekers.len() == 0 { c.travel.job.seekers.push(millionfold.paths.Scout.new(c.travel.ladder)) }
-    let way: Vec<u32> = []
-    while c.travel.job.at < n * n && n > 1 {
-        let a = gates[c.travel.job.at / n]
-        let b = gates[c.travel.job.at % n]
-        c.travel.job.at += 1
-        let round = rim(c.net.spots[a].at, c.net.spots[b].at)
-        // Roads that leave side by side lead to the same places.
-        if a == b || round < millionfold.world.N.to_f32() / 8.0 { continue }
+    if n > 1 && c.travel.job.seekers.len() == 0 { c.travel.job.seekers.push(millionfold.paths.Sweep.new(c.travel.ladder.n)) }
+    while c.travel.job.at < n && n > 1 {
+        let first = c.travel.job.at
+        let last = std.num.min(first + millionfold.paths.LANES, n)
         let seekers = std.mem.take(mut c.travel.job.seekers)
-        way.clear()
-        let cost = seekers[0].way(c.travel.ladder, c.travel.fares[CAR], a, c.travel.goal_of[b], mut way)
-        c.travel.job.seekers = move seekers
-        if cost < millionfold.paths.FAR {
-            let carry = std.f32.min(c.net.edges[c.net.first[a]].capacity, c.net.edges[c.net.first[b]].capacity)
-            let want = PASSING * carry / (n - 1).to_f32()
-            let round_time = round / millionfold.world.Road.Highway.speed() + 60.0
-            let share = 1.0 / (1.0 + std.f32.exp(std.f32.clamp((cost.to_f32() / 100.0 - round_time) / 120.0, -20.0, 20.0)))
-            let come = (want * share + 0.5).to_u64()
-            c.travel.job.stats.passed += come
-            c.travel.job.stats.skirted += std.num.max(want.to_u64(), come) - come
-            let from = c.travel.ladder.rank[a]
-            let to = c.travel.ladder.rank[b]
-            for k in 0..come { ship(mut c.travel.job, .Through, from, to, (NONE, NONE)) }
+        let goals: Vec<u32> = [c.travel.goal_at[c.travel.ladder.rank[gates[k]]] for k in first..last]
+        seekers[0].search(c.travel.ladder, c.travel.fares[CAR], goals)
+        for b in first..last {
+            for a in 0..n { cross(mut c, gates[a], gates[b], n, seekers[0].cost(c.travel.ladder.rank[gates[a]], b - first)) }
         }
-        if std.perf.now_ns() > deadline { return }
+        c.travel.job.seekers = move seekers
+        c.travel.job.at = last
+        if std.perf.now_ns() > deadline { break }
     }
+    if n > 1 && c.travel.job.at < n { return }
     c.travel.job.seekers.clear()
     c.travel.job.at = 0
     c.travel.job.stage = .Goods
+}
+
+/// The strangers bound from one of `n` gates to another, where crossing costs `cost`.
+priv fn cross(mut c: millionfold.city.City, a: u32, b: u32, n: u64, cost: i32) {
+    let round = rim(c.net.spots[a].at, c.net.spots[b].at)
+    // Roads that leave side by side lead to the same places.
+    if a == b || round < millionfold.world.N.to_f32() / 8.0 || cost >= millionfold.paths.FAR { return }
+    let carry = std.f32.min(c.net.edges[c.net.first[a]].capacity, c.net.edges[c.net.first[b]].capacity)
+    let want = PASSING * carry / (n - 1).to_f32()
+    let round_time = round / millionfold.world.Road.Highway.speed() + 60.0
+    let share = 1.0 / (1.0 + std.f32.exp(std.f32.clamp((cost.to_f32() / 100.0 - round_time) / 120.0, -20.0, 20.0)))
+    let come = (want * share + 0.5).to_u64()
+    c.travel.job.stats.passed += come
+    c.travel.job.stats.skirted += std.num.max(want.to_u64(), come) - come
+    let from = c.travel.ladder.rank[a]
+    let to = c.travel.ladder.rank[b]
+    for k in 0..come { ship(mut c.travel.job, .Through, from, to, (NONE, NONE)) }
 }
 
 /// Hands the free taxis out among those without a car, evenly: to exactly as many as there are.
@@ -1176,14 +1181,18 @@ priv fn route(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Tas
     let workers = std.mem.take(mut c.travel.workers)
     while workers.len() < width {
         workers.push(Worker {
-            sweeps: [millionfold.paths.Sweep.new(n) for k in 0..WAYS]
-            loads: [millionfold.paths.Loads.new(c.travel.ladder) for k in 0..WAYS]
-            parked: Vec.filled<u32>(n, 0), modes: [0, 0, 0, 0, 0, 0, 0], lost: [0, 0, 0, 0, 0, 0, 0, 0], minutes: 0
+            sweeps: [], loads: [], parked: [], modes: [0, 0, 0, 0, 0, 0, 0], lost: [0, 0, 0, 0, 0, 0, 0, 0], minutes: 0
             boarded: 0, done: [], goals: []
         })
     }
     let next = std.sync.Atomic.new(c.travel.job.at)
-    std.tasks.par_for_chunks_mut(mut workers, 1) { i, mut mine =>
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut mine =>
+        if mine[0].sweeps.len() == 0 {
+            // Some megabytes each, so every thread sets up its own.
+            mine[0].sweeps = [millionfold.paths.Sweep.new(n) for k in 0..WAYS]
+            mine[0].loads = [millionfold.paths.Loads.new(c.travel.ladder) for k in 0..WAYS]
+            mine[0].parked = Vec.filled<u32>(n, 0)
+        }
         // At least one part is always done; another only if one like it still fits.
         let t = std.perf.now_ns()
         let took: u64 = 0
@@ -1339,7 +1348,7 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
     }
     if k < WAYS * 3 {
         // Wiped now, ready for tomorrow.
-        std.tasks.par_for_chunks_mut(mut workers, 1) { i, mut w => w[0].loads[k - WAYS * 2].clear() }
+        std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut w => w[0].loads[k - WAYS * 2].clear() }
         c.travel.workers = move workers
         c.travel.job.at += 1
         return
@@ -1356,7 +1365,7 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
         for k in w.sweeps { landed += k.landed }
         minutes += w.minutes
     }
-    std.tasks.par_for_chunks_mut(mut workers, 1) { i, mut w =>
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut w =>
         std.slice.fill(mut w[0].parked, 0)
         w[0].lost = [0, 0, 0, 0, 0, 0, 0, 0]
         w[0].modes = [0, 0, 0, 0, 0, 0, 0]
