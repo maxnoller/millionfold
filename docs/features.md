@@ -6,11 +6,11 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 35 | 55 | 16 | 106 |
+| ☑ Built and proven | 35 | 56 | 16 | 107 |
 | ☐ Partly built: something is missing | 1 | 3 | 0 | 4 |
 | ☐ Partly built: there, but the Test is not fully shown | 8 | 10 | 1 | 19 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
-| ☐ Missing | 0 | 8 | 4 | 12 |
+| ☐ Missing | 0 | 7 | 4 | 11 |
 | All | 44 | 76 | 21 | 141 |
 
 Of the 141 abilities, 44 were gaps in the first plan (G1 to G44), 10 were found missing in this list itself (G45 to G54), and 87 were in somebody's brief (F).
@@ -26,16 +26,15 @@ The order is my judgement of how much a player would miss each one, core first. 
 | 3 | G49 | important | Time runs on through a disaster. | App and interface: a setting per kind of notice that sets the pace to zero. | small |
 | 4 | G46 | important | A building cannot be turned to the road one wants. | App and interface with services: a side kept with the plan and with the building, asked by `models.facing`. | small |
 | 5 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 6 | G52 | important | Refuse, funerals, mail and telephone, and who lives where have no map. | City life with app and interface: the numbers exist per building; more kinds of `Overlay`, drawn like the present ones. | medium |
-| 7 | G47 | important | A finished road cannot be bent, moved or raised. | Curved roads and lots: an order that replaces the segments at one joint, with preview, price and undo. | large |
-| 8 | G51 | important | Houses hide the road one works on. | App and interface with graphics: fade what stands near the tool, and let the pointer pass through. | medium |
-| 9 | G48 | important | Roads have no speed limits. | Traffic and city transit: a limit per segment, read by routing, noise and street life, and saved. | medium |
-| 10 | G50 | important | Nothing in the city can be found by its name. | App and interface with names: search the given names first, then streets, firms and residents. | medium |
-| 11 | G16 | important | Bicycle stands do nothing. | Traffic and city transit: count the stands near a destination in the choice of the bicycle. | small |
-| 12 | G53 | extra | Places of the camera cannot be kept. | App and interface: a short list of cameras, saved with the city. | small |
-| 13 | G54 | extra | A part of the city cannot be copied. | Curved roads and lots: an order of paths, options, zones and buildings, turned and moved as one. | large |
-| 14 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 15 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 6 | G47 | important | A finished road cannot be bent, moved or raised. | Curved roads and lots: an order that replaces the segments at one joint, with preview, price and undo. | large |
+| 7 | G51 | important | Houses hide the road one works on. | App and interface with graphics: fade what stands near the tool, and let the pointer pass through. | medium |
+| 8 | G48 | important | Roads have no speed limits. | Traffic and city transit: a limit per segment, read by routing, noise and street life, and saved. | medium |
+| 9 | G50 | important | Nothing in the city can be found by its name. | App and interface with names: search the given names first, then streets, firms and residents. | medium |
+| 10 | G16 | important | Bicycle stands do nothing. | Traffic and city transit: count the stands near a destination in the choice of the bicycle. | small |
+| 11 | G53 | extra | Places of the camera cannot be kept. | App and interface: a short list of cameras, saved with the city. | small |
+| 12 | G54 | extra | A part of the city cannot be copied. | Curved roads and lots: an order of paths, options, zones and buildings, turned and moved as one. | large |
+| 13 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 14 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Waits for a branch
 
@@ -121,7 +120,7 @@ I read code and tests and ran none of them, so "proven" rests on the suite passi
 | ☐ G49 | Feedback | have the clock stop by itself when something serious happens, and choose for what | At full pace a fire is over before the player has read of it. | With the setting on, a fire or an empty treasury pauses the game at that message. Off, time runs on. | **Missing.** Notices appear, and time runs on. | important | GAP | J |
 | ☐ G50 | Interface | find a street, district, firm or resident by name and go there | A name in the news leads nowhere in a city of a million. | Typing part of a name lists the matches, and choosing one moves the camera there. With 1,000,000 residents the list appears within 0.1 s. | **Missing.** The search holds tools, sheets, maps, windows and the handbook, but nothing that stands in the city. | important | GAP | J |
 | ☐ G51 | Interface | look past houses and trees while working on roads in a dense centre | Towers hide the street that must be changed. | With the switch on, buildings and trees near the road tool sink or fade, the road and its plots stay visible, and the pointer finds the road behind a tower. | **Missing.** Only the view below ground takes buildings away, and it is made for tunnels and pipes. | important | GAP | J |
-| ☐ G52 | Feedback | see on maps where refuse waits, where the dead wait, how far mail and telephone reach, and who lives where by age, learning and income | A complaint about refuse names a number but no place. | Each map agrees with the counts of 100 random buildings, and the names and colours are explained beside it. | **Missing.** There are maps for fire cover, health care, policing, schools and leisure, but none of these. | important | GAP | J |
+| ☑ G52 | Feedback | see on maps where refuse waits, where the dead wait, how far mail and telephone reach, and who lives where by age, learning and income | A complaint about refuse names a number but no place. | Each map agrees with the counts of 100 random buildings, and the names and colours are explained beside it. | **Proven.** `quarters` "seven maps agree with the counts of 100 buildings: refuse, the dead, mail, telephone, age, schooling and income"; `quarters` "the people are counted once a day, and the old count stays until the new one is whole"; `readings` "on every map the pointer tells the value of its tile, and the legend has units"; `readings` "the maps of people keep their count while the city lives a day behind the frames". | important | GAP | J |
 | ☐ G53 | Interface | keep places of the camera and return to them with one key | The player scrolls across 16 km between two building sites. | Keep three places, save, load: each key returns to its place, direction and height. | **Missing.** Only "Back to the start" and the small map exist. | extra | GAP | J |
 | ☐ G54 | Roads | copy a part of the city, roads and zones and service buildings together, and lay it again elsewhere | A junction that took an hour must be built by hand every time. | Copy a block and lay it turned by 30 degrees on free land: the roads join, the price is shown first, and one step takes it back. | **Missing.** Only decoration can be copied. | extra | GAP | J |
 
