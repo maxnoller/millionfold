@@ -64,32 +64,26 @@ pub fn edge_of(net: millionfold.traffic.Net, key: u32) -> Option<u32> {
     .None
 }
 
-/// The two road tiles a tunnel drawn between two places would join: in one row or column, whichever is longer.
-pub fn bore(w: millionfold.world.World, from: millionfold.roads.Point, to: millionfold.roads.Point) -> ((u64, u64), (u64, u64)) fails { millionfold.traffic.Denied } {
-    let a = (from.x.to_u64(), from.z.to_u64())
-    let b = (to.x.to_u64(), to.z.to_u64())
-    let level = (from.x - to.x).abs() >= (from.z - to.z).abs()
-    // Across the tunnel its end keeps to the row or column of its beginning.
-    let .Some(p) = shaft(w, a, level) else { fail millionfold.traffic.Denied.NoRoad }
-    let .Some(q) = shaft(w, if level { (b.0, a.1) } else { (a.0, b.1) }, level) else { fail millionfold.traffic.Denied.NoRoad }
-    (p, q)
+/// The tunnel meant by a line drawn from one road to another, as an order for the road network.
+pub fn bore(w: millionfold.world.World, from: millionfold.roads.Point, to: millionfold.roads.Point) -> millionfold.roads.Order fails { millionfold.traffic.Denied } {
+    let r = w.roads
+    let .Some(a) = r.nearest_segment(from, REACH) else { fail millionfold.traffic.Denied.NoRoad }
+    let .Some(b) = r.nearest_segment(to, REACH) else { fail millionfold.traffic.Denied.NoRoad }
+    let long = millionfold.traffic.apart(a.at, b.at)
+    if long < (millionfold.tiles.SHORTEST - 1).to_f32() { fail millionfold.traffic.Denied.TooClose }
+    if long > millionfold.tiles.LONGEST.to_f32() { fail millionfold.traffic.Denied.TooFar }
+    if r.segments[a.segment].is_foot() || r.segments[b.segment].is_foot() { fail millionfold.traffic.Denied.WrongRoad }
+    let path = millionfold.roads.Path { curve: millionfold.roads.straight(a.at, b.at), lift_a: -9.0, lift_b: -9.0 }
+    millionfold.roads.Order { paths: [path], kind: r.segments[a.segment].kind }
 }
 
-/// The road tile for an end of a tunnel: the pointer may miss it by a tile or two along the tunnel.
-priv fn shaft(w: millionfold.world.World, p: (u64, u64), level: bool) -> Option<(u64, u64)> {
-    let at = if level { p.0 } else { p.1 }
-    for k in [0u64, 1, 2, 3, 4] {
-        let far = (k + 1) / 2
-        if k % 2 == 1 && at < far { continue }
-        let q = if k % 2 == 1 { at - far } else { at + far }
-        let t = if level { (q, p.1) } else { (p.0, q) }
-        if q < millionfold.world.N && w.road[millionfold.world.at(t.0, t.1)] != .None { return .Some(t) }
-    }
-    .None
-}
+/// How far the pointer may miss the road at an end of a tunnel, in tiles.
+const REACH: f32 = 2.5
 
 /// Does what the player ordered, whole or not at all.
 pub fn arrange(mut c: millionfold.city.City, o: Works) fails { millionfold.traffic.Denied } {
+    // The first roads of a land that has not lived a moment lie on tiles still.
+    let _ = millionfold.roadcity.adopt(mut c)
     match o {
         .Begin { line, ride, colour, at } => {
             let all = c.travel.plan.lines.len()
@@ -117,37 +111,30 @@ pub fn arrange(mut c: millionfold.city.City, o: Works) fails { millionfold.traff
         .Junction { at, control } => {
             c.refresh_net()
             let .Some(n) = junction_at(c.net, at) else { fail millionfold.traffic.Denied.NoJunction }
-            let key = c.net.spots[n].key.to_u64()
-            if millionfold.roadcity.is_curved(c.w) {
-                c.w.roads.joints[key].control = control
-                c.w.road_rev += 1
-            } else {
-                c.travel.plan.rules.control[key] = control
-                c.travel.plan.rev += 1
-            }
+            let _ = millionfold.roadcity.govern(mut c.w, c.net.spots[n].key, control) catch { e => fail millionfold.tiles.denied(e) }
         }
         .Steer { from, to, one } => {
             c.refresh_net()
-            let way = way_between(c.net, from, to)?
-            if millionfold.roadcity.is_curved(c.w) { steer_segments(mut c, way, one) }
-            else { millionfold.tiles.steer(mut c, way, one)? }
+            let all = segments_of(c.net, way_between(c.net, from, to)?)
+            for s in all { if c.w.roads.segments[s.0].is_foot() { fail millionfold.traffic.Denied.WrongRoad } }
+            millionfold.roadtool.perform(mut c.w, .Direct { roads: move all, both: !one }) catch { e => fail millionfold.tiles.denied(e) }
         }
         .Cycle { from, to, on } => {
             c.refresh_net()
-            let way = way_between(c.net, from, to)?
-            if millionfold.roadcity.is_curved(c.w) { cycle_segments(mut c, way, on)? }
-            else { millionfold.tiles.paint_cycle(mut c, way, on)? }
+            let (all, cost) = cycle_plan(c, way_between(c.net, from, to)?, on)?
+            if !c.w.unlimited && cost > c.w.money { fail millionfold.traffic.Denied.NoMoney }
+            for s in all { let _ = millionfold.roadcity.equip(mut c.w, [s.0], s.1, s.2) catch { e => fail millionfold.tiles.denied(e) } }
         }
         .Dig { from, to } => {
-            // Curved roads go below ground where the road tool lays them so.
-            if millionfold.roadcity.is_curved(c.w) { fail millionfold.traffic.Denied.Blocked }
-            let (a, b) = bore(c.w, from, to)?
-            let kind = c.w.road[millionfold.world.at(a.0, a.1)]
-            millionfold.tiles.dig(mut c, a.0, a.1, b.0, b.1, kind)?
+            c.w.roads.refresh()
+            let order = bore(c.w, from, to)?
+            let _ = millionfold.roadcity.lay(mut c.w, order) catch { e => fail millionfold.tiles.denied(e) }
         }
         .FillIn { at } => {
-            let .Some(i) = mouth(c, at) else { fail millionfold.traffic.Denied.NoWay }
-            millionfold.tiles.fill_in(mut c, i % millionfold.world.N, i / millionfold.world.N)?
+            c.w.roads.refresh()
+            let .Some(j) = mouth(c, at) else { fail millionfold.traffic.Denied.NoWay }
+            let ids = c.w.roads.sunken(millionfold.roadcity.ground(c.w), j)
+            let _ = millionfold.roadcity.remove(mut c.w, ids) catch { e => fail millionfold.tiles.denied(e) }
         }
         .Turn { into, out, open } => {
             c.refresh_net()
@@ -165,58 +152,48 @@ pub fn arrange(mut c: millionfold.city.City, o: Works) fails { millionfold.traff
     if o.line() is .Some(id) && !(o is .Fare { .. } | .Close { .. }) { millionfold.transit.plan_now(mut c, id) }
 }
 
-/// The tunnel mouth meant by a place on the map, as a tile.
-pub fn mouth(c: millionfold.city.City, at: millionfold.roads.Point) -> Option<u64> {
-    let best: Option<u64> = .None
+/// The tunnel mouth meant by a place on the map: the joint from which its ramp leads down.
+pub fn mouth(c: millionfold.city.City, at: millionfold.roads.Point) -> Option<u32> {
+    let best: Option<u32> = .None
     let near = NEAR
-    for t in c.travel.plan.rules.tunnels {
-        for i in [t.a.to_u64(), t.b.to_u64()] {
-            let d = millionfold.traffic.apart(millionfold.tiles.middle(i), at)
-            if d < near {
-                near = d
-                best = .Some(i)
-            }
+    let g = millionfold.roadcity.ground(c.w)
+    for j in c.w.roads.joints_in(millionfold.roads.Bounds.around(at, NEAR)) {
+        let q = c.w.roads.joints[j]
+        let d = millionfold.traffic.apart(q.at, at)
+        if d < near && q.y > g.at(q.at) - 2.0 && c.w.roads.sunken(g, j).len() > 0 {
+            near = d
+            best = .Some(j)
         }
     }
     best
 }
 
-/// The curved roads along a way, each with whether the way runs from its start to its end. A road only touched at one
-/// end is left out unless it is all there is.
+/// The roads along a way, each with whether the way runs from its start to its end. Those only touched at one end are
+/// left out, unless there are no others.
 priv fn segments_of(net: millionfold.traffic.Net, way: [millionfold.traffic.Step]) -> Vec<(u32, bool)> {
     let out: Vec<(u32, bool)> = []
-    for s in way { if way.len() == 1 || s.to - s.from >= 0.3 { out.push((net.edges[s.edge].key / 2, net.edges[s.edge].key % 2 == 0)) } }
+    let most: f32 = 0.0
+    for s in way { most = std.f32.max(most, s.to - s.from) }
+    for s in way {
+        let q = (net.edges[s.edge].key / 2, net.edges[s.edge].key % 2 == 0)
+        if s.to - s.from >= std.f32.min(most, 0.3) && !out.contains(q) { out.push(q) }
+    }
     out
 }
 
-priv fn steer_segments(mut c: millionfold.city.City, way: [millionfold.traffic.Step], one: bool) {
-    for s in segments_of(c.net, way) {
-        let g = c.w.roads.segments[s.0]
-        let lanes = millionfold.roads.spec(g.kind).lanes
-        let (ahead, back) = if !one { (lanes, lanes) } else if s.1 { (lanes * 2, 0u8) } else { (0u8, lanes * 2) }
-        c.w.roads.segments[s.0] = millionfold.roads.Segment { ahead, back, ..g }
-        // The same options once more, so that whoever draws the road hears of it.
-        let _ = try millionfold.roadcity.equip(mut c.w, [s.0], g.right, g.left)
-    }
-    c.w.road_rev += 1
-}
-
-priv fn cycle_segments(mut c: millionfold.city.City, way: [millionfold.traffic.Step], on: bool) fails { millionfold.traffic.Denied } {
-    let all = segments_of(c.net, way)
-    let cost: i64 = 0
+/// The options of the roads along a way with cycle lanes or without them, and what that costs; taking them off is free.
+pub fn cycle_plan(c: millionfold.city.City, way: [millionfold.traffic.Step], on: bool) -> (Vec<(u32, u16, u16)>, i64) fails { millionfold.traffic.Denied } {
     let bit = millionfold.roads.SIDE_CYCLE
-    for s in all {
-        let g = c.w.roads.segments[s.0]
-        if g.kind == .Highway || (on && (!g.has_room(g.right | bit) || !g.has_room(g.left | bit))) { fail millionfold.traffic.Denied.WrongRoad }
-        if on { cost += (millionfold.roads.option_price(bit & ~g.right) + millionfold.roads.option_price(bit & ~g.left)) * (c.w.roads.length(s.0) + 1.0).to_i64() }
+    let rich = millionfold.roads.Land { purse: 1_000_000_000_000, ..millionfold.roadcity.ground(c.w) }
+    let out: Vec<(u32, u16, u16)> = []
+    let cost: i64 = 0
+    for q in segments_of(c.net, way) {
+        let s = c.w.roads.segments[q.0]
+        let (right, left) = if on { (s.right | bit, s.left | bit) } else { (s.right & ~bit, s.left & ~bit) }
+        cost += c.w.roads.plan_options(rich, [q.0], right, left) catch { e => fail millionfold.tiles.denied(e) }
+        out.push((q.0, right, left))
     }
-    if !c.w.unlimited && cost > c.w.money { fail millionfold.traffic.Denied.NoMoney }
-    for s in all {
-        let g = c.w.roads.segments[s.0]
-        let (right, left) = if on { (g.right | bit, g.left | bit) } else { (g.right & ~bit, g.left & ~bit) }
-        let _ = millionfold.roadcity.equip(mut c.w, [s.0], right, left) catch { _ => fail millionfold.traffic.Denied.NoMoney }
-    }
-    c.w.road_rev += 1
+    (move out, cost)
 }
 
 /// The line an order is about.
@@ -254,6 +231,7 @@ pub fn denied(why: millionfold.traffic.Denied) -> str {
 
 /// Carries out an order with a memory, so that it can be taken back.
 pub fn arranged(mut c: millionfold.city.City, mut h: millionfold.undo.History, o: Works) fails { millionfold.traffic.Denied } {
+    let _ = millionfold.roadcity.adopt(mut c)
     h.begin_city(c)
     let went = try arrange(mut c, o)
     let _ = h.finish_city(c, o.name(), 0)

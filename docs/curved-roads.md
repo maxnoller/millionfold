@@ -1,4 +1,4 @@
-# Curved roads: what there is, and how the city moves onto them
+# Curved roads: what there is, and what remains to be done
 
 ## The parts
 | File | Holds |
@@ -12,76 +12,79 @@
 | `lots.blood` | Dividing land, `paint*`, `fill_block`, `plan_site`, `claim`, `occupy`, `vacate` |
 | `roadgraph.blood`, `roadnet.blood` | `Roads.graph` (nodes and ways), `Graph.net` (today's `traffic.Net`), `Roads.shade` |
 | `roadtiles.blood` | `from_tiles` |
-| `roadcity.blood` | Everything a `World` needs on the day of the switch |
+| `roadalong.blood` | `overlay` and `quote`: a road along what is there already; taking out a short piece |
+| `roadcity.blood` | The network in a `World`: orders, shadow, buildings on lots, conversion |
 | `roadaudit.blood`, `roadview.blood`, `roadbench.blood` | Invariants, SVG pictures, timings |
 
 Conventions: a point is (x, z) in tiles, heights are metres. `Lot.turn` points from the lot to its road, (sin, cos) in (x, z).
 Side 1 is right of the segment's direction. `Lot.building` is the index plus one, `Edit.displaced` holds plain indices.
 After writing `joints`, `segments` or `lots` by hand, add one to `rev` and call `refresh`; commands do so themselves, queries do not.
 
-## The idea of the switch
-`World.roads` becomes the truth. `World.road` and `World.zone` become its shadow, which `roadcity` redraws in the boxes an edit
-touched (`Edit.areas`). **Everything that reads tiles goes on working; everything that writes them must change on that day.**
-The shadow leaves out bridges, tunnels and footpaths, and `World.plot` follows lots instead of squares.
+## How the city runs on them
+`World.roads` is the truth as soon as `Roads.live` is set, and `World.road` and `World.zone` are its shadow, which `roadcity` redraws in
+the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on working; whoever writes them must go through `World` or
+`roadcity`.** The shadow leaves out bridges, tunnels and footpaths. `World.plot` still holds the square a building covers.
 
-## Steps, in order
-1. **Traffic.** Done: `travel.refresh`, `travel.restore` and `foresight` ask `roadcity.net(mut w, rules)`, which builds from curves as soon as
-   the world has any, through `Graph.net` and `Net.weave`. `curved_travel_tests.blood` runs days, lines, footpaths, turn rules and saves on
-   curves. What remains with the writers: after `convert` in a running city call `turns.forget_all(mut c)`, and after every command
-   `turns.forget(mut c, edit.segments)`.
-2. **Loading, new maps, undo.** At the end of `save` loading and after `maps` has drawn its highways: `if !roadcity.is_curved(w)
-   { roadcity.convert(mut w) } else { roadcity.restore(mut w) }`. The save already holds every field of the network, `rise_b` and
-   `rise_c` included. A save holds the traffic by the numbers of the segments and builds the `Net` anew, so nothing need be dropped. After `undo.roads` call `roadcity.restore`.
-3. **Writers** (table below), and `roadtool`: `preview` returns `roadcity.sketch(w, order)`, `commit` calls `roadcity.lay`.
-4. **Growth and siting.** `City.grow` draws a random lot instead of a random tile: skip it unless alive, free and zoned; then
-   `roadcity.raise(mut w, lot, building)`. `World.place` calls `Roads.claim` with the footprint, then writes the building and
-   `roadcity.occupy`. `World.bulldoze` calls `roadcity.raze` for a building and `roadcity.remove` for `Roads.under(p).road`.
-5. **Upkeep**: `roadcity.upkeep(w)` instead of the loop over tiles.
-6. **Drawing** (road meshes, `roadmesh`). `World.height` stays the natural ground; `Graded.height` is the ground with cuttings and banks.
-   - At the start: `Works.new(N)`, `Graded.new(w.height, N, chunks)`, then one update as below.
-   - After every road command, undo or loading: `let chunks = works.update(w.roads)`, `let tiles = graded.update(works, w.roads, w.height, chunks)`,
-     then `works.build_all(...)` for the chunks into the renderer's store, and the land drawn anew at `tiles`. `Works.update` finds the
-     changes by itself, so it is enough to watch `w.roads.rev`; several commands in one frame need one update.
-   - After terraforming: `works.touch(box)` first, then the same with the chunks it answers.
-   - Natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. Graded ground: everything that is drawn or stands on the
-     land, such as buildings, plants, lamps, cars beside roads, and the pointer.
-   - Heights on a road come from `Roads.height_at` only (cubic, with `rise_b` and `rise_c`; settled, do not change), and near a
-     junction from the flat plate of the mesh, whose length `roadlayout` knows.
-   - Buildings: `Lot.at` and `Lot.turn`. Until all this is in, the shadow is drawn, blocky but right.
-7. Delete `World.lay_road`, `lay_line`, `paint_zone`, `near_road`, `tiles.build` and `tiles.blood`, one reader after another.
+- A new `World` is not live: `World.lay_road` sketches tiles there, for generators and old saves. The first order for a road or zone
+  (`roadcity.ensure`), the first day (`travel.refresh`) and saving call `roadcity.adopt`, which converts the tiles with their signs, cycle
+  lanes, one-way streets and tunnels, and says in `Losses` what found no place.
+- On a live world `lay_line` lays the whole line or nothing, upgrades what already lies along it, fills only the gaps and joins pieces
+  laid bit by bit. `roadcity.preview_line` answers the same price and the same refusal without changing anything.
+- `World.raise` puts up a building and gives it a lot (`roadcity.house`); `World.place` does so for the player's. A building whose road
+  goes stays and stands free (`Edit.stranded`, `Roads.stand_free`), and gets an address again when a road comes near. Roads keep off
+  buildings that stand free unless the order says `clear`.
+- Along straight roads parallel to the grid, lots are cut on whole tiles (`to_grid` in `lots.blood`), three deep, with land behind
+  houses kept as back lots of one tile. A wide road takes a strip of `BITE` from the tiles beside it; their lots, and houses set
+  on them (`Lot.trimmed`), are that much smaller. That is for growth by squares; when growth goes by lots, it can go.
+- Zoning takes whole lots, so a strip one tile deep zones land three deep. `paint_zone` answers how many tiles that was.
+- Undo holds segments and lots, not tiles, and redraws the shadow. Roads that hang together come back together or not at all
+  (`Roads.fits`). `index.gone` tells the traffic which numbers of segments went, so that turn rules and crossings are forgotten.
+- Loading an old save converts it. A city of a million: 0.35 s, and 2 of 60,882 buildings end up without a lot; they stay and work.
+- Upkeep comes from `roadcity.upkeep`.
 
-Steps 1 to 5 belong into one commit: after the first `convert`, any tile written by old code vanishes with the next edit beside it.
+## What remains, in order
+1. **Growth and siting** by lots, after city life: `City.grow` draws a random lot instead of a random tile, skips it unless alive, free
+   and zoned, then `roadcity.raise(mut w, lot, building)`; the player's buildings by `Roads.claim`.
+2. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
 
-### Writers of road and zone tiles
-| Caller | On the day of the switch |
-|---|---|
-| `rules`, `script`, `progress`, `steward`, `stress`: `lay_line` | `roadcity.lay_line`, same arguments and refusals |
-| the same: `paint_zone` | `roadcity.paint_zone`, same arguments; counts lots, not tiles |
-| `bench`, `synth`, `shot`, `travel_bench`, `economy_bench`, `maps.across`: tile by tile | leave them, then one `roadcity.convert` at the end |
-| `app`: razing and zoning | `roadcity.raze`, `remove`, `paint_zone`; `Roads.fill_block` for blocks, then `shade` |
-| `undo`: `w.road[i] = …`, `w.zone[i] = …` | leave them, `roadcity.restore` afterwards |
-| `siting`, `terraform`: `w.zone[i] = .None` | also `Roads.paint_box(box, .None)`, or the zone returns with the next edit |
-| `tiles.set_oneway`, `set_twoway`, `upgrade` | `Roads.street` + `roadcity.upgrade`; `Roads.reverse` turns a street round |
-| `tiles.set_control` | `Roads.govern(joint, …)`; `Joint.control` replaces `Rules.control` |
-| `tiles.set_cycle` | `roadcity.equip` with `SIDE_CYCLE` on both sides |
-| `tiles.dig`, `fill_in` | an `Order` with negative `lift`; `roadcity.remove` |
+## How it is drawn
+- `World.height` stays the natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. `Land.graded.height` is the ground with
+  cuttings and banks: everything that is drawn or stands on the land. Tests: `land_tests.blood`.
+- `Land.step` follows `w.roads.rev` by itself at the start of each sweep (`Land.carve`): `Works.update` finds the changed chunks, `Graded.update`
+  their ground, and `Land.follow` takes in and sends only the corners around it; all of the map only where shores have moved.
+  `Works.shifted` names the chunks whose land may differ, `Works.nudged` those where only plots changed: `Land.patch` cuts a few of these a
+  frame. Roads that wear get new meshes and no new land. An edit in a city of a million costs about 1 ms to find.
+- The pointer meets roads as they lie, on bridges and in cuttings (`Lens.ground`, `Roads.deck_at`).
+- The time-lapse keeps joints, segments and the lots of buildings as rows of numbers (`timelapse.blood`).
+- `Scene.roads` (`roadstock.Feed`) models chunks, the nearest first, at most `ROADS` a frame. `Scene.signal` lights the signals.
+- Buildings stand as `roadcity.stance` says: upright on their square where the lot is one, otherwise turned on a lot of its own shape.
+- Heights on a road come from `Roads.height_at` only (cubic, with `rise_b` and `rise_c`; settled, do not change), and near a junction from the
+  flat plate of the mesh, whose length `roadlayout` knows.
+- To look at: `millionfold shot bends PREFIX "x,z,turn,tilt,dist,hour[,overlay=1]" --hidden` (`roadstage.town`: bends, roundabout, bridges, tunnel).
+- To measure: `millionfold.roadbench.main -- edit 1000000`, and `millionfold shot mega PREFIX time 2 roads --hidden`.
+
+## The tools
+- `roadkit.blood` holds the kits: roads (straight, bend, arc, freehand, grid; height, one way, a second road beside), junctions, and
+  rebuilding. Their state is `App.pencil`. Orders leave as `Command.Net(Deed)`.
+- `roaddeed.blood`: a `Deed` is one order; `rehearse` answers the preview and `perform` carries it out, with the same price and refusal.
+- A grid leaves out stretches along which a road runs already (`Roads.missing`).
+- To look at: `millionfold ui-shot PREFIX 1280 720 road-bend|road-hand|road-grid|road-ring|road-verges en|de --hidden`.
+- Street life has numbers of its own for segments (`Town.known`), because the network gives those of roads that are gone to new ones.
 
 ### Readers of road tiles
 | Caller | Works on the shadow? |
 |---|---|
-| Economy `covered`, `ledger` | Yes for land use. The ledger's cost of roads: `roadcity.upkeep` |
+| Economy `covered` | Yes |
 | Economy: capacity by tile (`economy.blood`, `w.road[i].capacity()`) | Yes, a little less because bridges are missing |
 | `World.near_road`, `can_place`, `siting`, `steward`, `ground` | Yes |
 | `terraform` mask | Yes, and it already looks at `w.roads` itself |
 | `rail` over roads | Yes: level crossings only where the road lies on the ground. `level_crossings` takes `Segment.curve` |
 | `regional`: road at the map's edge | Yes for a road on the ground; exact: `Node.outside` |
 | `City.door`, noise and smoke by `edge_of`, traffic overlay | Yes, through `Graph.net`. Exact: `Graph.node_of[Roads.door(lot)]` |
-| `foresight` | Done: it calls `roadcity.net` |
-| `app.way` (walks from tile to tile) | Only without bridges: use `roadcity.way(graph, from, to)` |
 | `streets.course` (cars straight from node to node) | No: drive along `Way.curve` |
 | `streets.walk`, `land` (road surface), `models.facing` | Until curved meshes and `Lot.turn` replace them |
 | `flora`, `panels`, small map, `console`, `scene` textures, script `tile()` | Yes |
-| `stress`: "a road runs through building" | No longer true tile by tile; use `Roads.audit`, which checks the real shapes |
+| `stress.broken` | Yes, and it asks `Roads.audit` as well |
 
 ### From `Roads.graph()` to `Net.weave`
 ```
@@ -96,4 +99,5 @@ let net = Net.weave(move spots, ways)
 ```
 `Graph.net` does this and then fills `nodes`, `node_of` and `edge_of`. Ways that are barred in both directions (footpaths, streets for walkers)
 carry walkers and cyclists only: they join no pieces, make no junction, and `Net.nearest_road` passes over them. The numbers of removed segments
-are used again, so turn rules and closed crossings whose `key / 2` is in `Edit.segments` of a command must be forgotten: `turns.forget`.
+are used again. `Roads.index.gone` therefore logs, in order, what each segment became (`Passing`), and `turns.settle` lets turn rules and
+closed crossings follow their road when it is cut, joined or turned round, and forget those of roads that went. `travel.catch_up` and `undo` call it.

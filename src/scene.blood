@@ -101,6 +101,8 @@ pub struct Mood {
 @derive(Copy)
 pub struct Cost {
     sweep: u64 = 0, cars: u64 = 0, plan: u64 = 0, calls: u64 = 0
+    /// Of `sweep`: road meshes and their signals.
+    roads: u64 = 0
     chunks: u64 = 0, rebuilt: u64 = 0
     parts: u64 = 0, triangles: u64 = 0, shadow_parts: u64 = 0, shadow_triangles: u64 = 0
 }
@@ -109,6 +111,8 @@ pub struct Cost {
 const POOL: i32 = 1024
 const TOWN: i32 = 2048
 const GLOWS: u64 = 5
+/// Chunks of road meshes built anew in one frame.
+const ROADS: u64 = 3
 
 /// Pictures drawn to before the result reaches the window; made anew when its size changes.
 struct Stage {
@@ -143,6 +147,8 @@ pub struct Scene {
     empty: u32
     meshes: millionfold.meshes.Meshes
     land: millionfold.land.Land
+    /// Meshes of curved roads, and whether somebody has lit their signals for the next picture.
+    roads: millionfold.roadstock.Feed, signalled: bool = false
     streets: millionfold.streets.Streets
     /// Cars and people of this frame.
     moving: millionfold.gl.Batch
@@ -311,10 +317,11 @@ pub fn Scene.new(font: Vec<u8>) -> Scene needs { millionfold.gl.G, std.tasks.Tas
     let nowhere: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
     let layer = stock.layer([], false)
     let buildings = millionfold.buildings.Buildings.new(mut stock)
+    let roads = millionfold.roadstock.Feed.new(mut stock)
     let decor = millionfold.decor_draw.Artist.new(mut stock)
     Scene {
         stock: move stock, buildings: move buildings, decor: move decor, paint: millionfold.ground_draw.Overlay.new(), labels: millionfold.label_draw.Writer.new()?, flora: millionfold.flora.Flora.new(), p, screen, empty, meshes: move meshes
-        land: millionfold.land.Land.new(shapes, layer), streets: millionfold.streets.Streets.new()
+        land: millionfold.land.Land.new(shapes, layer), roads: move roads, streets: millionfold.streets.Streets.new()
         moving: millionfold.gl.Batch { vao: millionfold.gl.herd(shapes, moving), buffer: moving }
         ground, orders: [], orders_buffer: orders, frame_buffer
         ui: millionfold.gl.Batch.new(2, false), shining: lamp_batch()
@@ -776,9 +783,18 @@ priv fn Scene.lap(mut s: Scene, name: str) needs { millionfold.gl.G } {
     s.lap_at = now
 }
 
+/// Lights the signals beside curved roads in the next picture; without this they keep to a fixed round.
+pub fn Scene.signal(mut s: Scene, v: View, state: millionfold.roadmesh.Signal -> millionfold.roadmesh.Light) {
+    s.roads.signals(mut s.stock, v.camera.eye(), v.scale() * s.quality.grade().rough, state)
+    s.signalled = true
+}
+
+/// How much coarser than in a picture 900 pixels high things may be drawn at a distance.
+fn View.scale(v: View) -> f32 { 900.0 * v.part[3] / v.height.to_f32() * v.camera.half() / 0.4142 }
+
 /// Draws a frame into the window. Afterwards the window's own buffer is bound, depth testing is off and
 /// blending is on, ready for the interface.
-pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) needs { millionfold.gl.G } {
+pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) needs { millionfold.gl.G, std.tasks.Tasks } {
     s.quality = if s.software && !v.raw { .Low } else { Quality.chosen(v.quality) }
     s.time += dt
     s.turned += dt * (0.3 + 2.4 * v.sky.wind)
@@ -809,13 +825,24 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let before = s.land.rebuilt
     let first = !s.land.begun || v.whole
     s.land.step(c, mut s.buildings, s.stand_ins.buildings, mut s.stock, mut s.flora, v.overlay, s.time, cam.x, cam.z, 1_200_000, v.whole)
+    let paved = std.perf.now_ns()
+    let scale = v.scale()
+    let coarse = scale * grade.rough
+    let all = first || v.still
+    while s.roads.step(mut s.stock, s.land.works, c.w.roads, c.w.height, eye, coarse, if all { 256 } else { ROADS }) > 0 {
+        if !all && std.perf.now_ns() - paved > 1_000_000 { break }
+    }
+    let now = s.time.to_f64()
+    if !s.signalled { s.signal(v) { h => h.on_time(now) } }
+    s.signalled = false
+    s.cost.roads = std.perf.now_ns() - paved
     s.decor.step(c.w.style.decor, s.land, mut s.stock, mut s.flora, 500_000, first)
     s.paint.refresh(c.w.style.ground, first)
     s.flora.step(c.w, s.land, cam.x, cam.z, 800_000, first)
     s.cost.rebuilt = s.land.rebuilt - before
     let t1 = std.perf.now_ns()
-    if s.stand_ins.cars { s.streets.drive(c, s.land, dt, l.day, eye, planes, grade.cars) } else { s.streets.park() }
-    let close: i64 = if cam.dist < 48.0 && s.stand_ins.people { grade.crowd } else { 0 }
+    if s.stand_ins.cars && !c.w.roads.live { s.streets.drive(c, s.land, dt, l.day, eye, planes, grade.cars) } else { s.streets.park() }
+    let close: i64 = if cam.dist < 48.0 && s.stand_ins.people && !c.w.roads.live { grade.crowd } else { 0 }
     s.streets.walk(c, s.land, s.time, l.day, cam.x, cam.z, close)
     let t2 = std.perf.now_ns()
 
@@ -871,7 +898,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     push3(mut block, l.sun, l.cloud)
     push3(mut block, l.moon, (1.0 - l.day) * (1.0 - l.cloud * 0.9))
     push3(mut block, [sky.season, sky.rain, std.f32.max(sky.cover, sky.snow * 0.6)], sky.snow)
-    let paint: f32 = match v.overlay { .None => 0.0, .Traffic | .Delay | .Smoke | .Noise => 1.0, .Soil => 3.0, .Ore => 4.0, .Oil => 5.0, .Stone => 6.0, _ => 2.0 }
+    let paint: f32 = match v.overlay { .None => 0.0, .Traffic | .Delay => 1.0, .Smoke | .Noise => 1.25, .Soil => 3.0, .Ore => 4.0, .Oil => 5.0, .Stone => 6.0, _ => 2.0 }
     let cx: f32 = match v.cursor { .Some(p) => p.0.to_f32(), .None => -1.0 }
     let cy: f32 = match v.cursor { .Some(p) => p.1.to_f32(), .None => -1.0 }
     push3(mut block, [if v.zones { 1.0 } else { 0.0 }, paint, cx], cy)
@@ -896,7 +923,6 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     s.ground.fill(patches, 4)
     let ashore = (dry_and_wet / 4).to_i32()
     s.orders.clear()
-    let scale = 900.0 * v.part[3] / v.height.to_f32() * half / 0.4142
     let visible = s.look_around(planes, eye, scale)
     // What is near hides what is far, and hidden facades cost nothing.
     visible.sort_by { (a: (u32, f32), b: (u32, f32)) -> Ordering => a.1.cmp(b.1) }
