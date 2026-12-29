@@ -1,0 +1,268 @@
+/// The view below ground: tunnels, metro lines, water, sewers and cables as coloured ribbons with nodes, and
+/// what of them is under the cursor.
+///
+/// Draw the normal picture first, then `Underground.draw`: a veil fades the ground, and the lines lie on top of
+/// it whatever is in between. Lines never get thinner than a few pixels, so they can be read from any height.
+/// Besides its colour every layer has a pattern of its own, for players who do not see all colours.
+namespace millionfold.underground
+
+@derive(Copy, Eq, Show)
+pub enum Layer { Tunnel, Metro, Water, Sewer, Power }
+
+pub const LAYERS: [Layer; 5] = [.Tunnel, .Metro, .Water, .Sewer, .Power]
+
+pub fn Layer.id(l: Layer) -> u32 { match l { .Tunnel => 0, .Metro => 1, .Water => 2, .Sewer => 3, .Power => 4 } }
+
+/// The bit of a layer in a mask of layers to show.
+pub fn Layer.bit(l: Layer) -> u32 { 1u32 << l.id() }
+
+pub const ALL: u32 = 31
+
+/// A line below ground. `owner` is the number the simulation knows it by.
+pub struct Duct {
+    layer: Layer
+    owner: u32
+    /// Corners in tiles; bends are best given with a point for every few tiles.
+    line: Vec<Corner>
+    /// Real width in metres.
+    width: f32 = 0.0
+    /// Red, green and blue; 0 takes the colour of the layer. Metro lines carry their own.
+    colour: u32 = 0
+    /// Movement along the line, for water and sewers: how full it runs, 0..1, against the line when negative.
+    flow: f32 = 0.0
+}
+
+/// A place in tiles; `y` counts from the sea and is negative below it.
+@derive(Copy)
+pub struct Corner { x: f32, y: f32, z: f32 }
+
+/// A stop, shaft, pump, valve or junction.
+@derive(Copy)
+pub struct Node { layer: Layer, owner: u32, at: Corner, colour: u32 = 0, large: bool = false }
+
+pub fn Layer.colour(l: Layer) -> u32 {
+    match l { .Tunnel => 0xC9CFD6, .Metro => 0xF05A3C, .Water => 0x35B6F2, .Sewer => 0xB98A4A, .Power => 0xFFD23E }
+}
+
+/// Usual width in metres, and the least width on the screen in pixels.
+priv fn Layer.widths(l: Layer) -> (f32, f32) {
+    match l { .Tunnel => (12.0, 7.0), .Metro => (7.0, 6.0), .Water => (3.0, 3.6), .Sewer => (3.4, 3.6), .Power => (2.0, 3.0) }
+}
+
+/// The picture under the lines: camera matrix (column by column), size in pixels, and the angle of a pixel.
+@derive(Copy)
+pub struct Lens { view: [f32; 16], eye: [f32; 3], width: f32, height: f32, pixel: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum Found { Line, Node }
+
+/// What the cursor points at. `along` counts tiles from the start of a line.
+@derive(Copy)
+pub struct Hit { found: Found, layer: Layer, owner: u32, index: u32, along: f32, at: Corner }
+
+/// A place on the screen in pixels, with its distance along the view; `.None` behind the camera.
+pub fn Lens.project(l: Lens, p: Corner) -> Option<(f32, f32, f32)> {
+    let m = l.view
+    let w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    if w < 0.02 { return .None }
+    let x = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]
+    let y = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]
+    .Some(((x / w * 0.5 + 0.5) * l.width, (0.5 - y / w * 0.5) * l.height, w))
+}
+
+/// How far from a line the cursor may be, in pixels, beyond its own width.
+const SLACK: f32 = 5.0
+
+/// What lies under the pixel. Nodes win over lines, then layers drawn on top, then what is nearest to the cursor.
+/// `show` is a mask of layer bits; a line seen through the ground counts like any other.
+pub fn pick(lens: Lens, ducts: Vec<Duct>, nodes: [Node], show: u32, px: f32, py: f32) -> Option<Hit> {
+    let best: Option<Hit> = .None
+    let score: f32 = 1000000.0
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if (show & n.layer.bit()) == 0 { continue }
+        let .Some(q) = lens.project(n.at) else { continue }
+        let d = std.f32.hypot(q.0 - px, q.1 - py)
+        let r = node_size(n, q.2, lens.pixel)
+        if d > r + 2.0 || d >= score { continue }
+        score = d
+        best = .Some(Hit { found: .Node, layer: n.layer, owner: n.owner, index: i.to_u32(), along: 0.0, at: n.at })
+    }
+    if best.is_some() { return best }
+    for i in 0..ducts.len() {
+        let c: view Duct = ducts[i]
+        if (show & c.layer.bit()) == 0 { continue }
+        let along: f32 = 0.0
+        for k in 1..c.line.len() {
+            let a = c.line[k - 1]
+            let b = c.line[k]
+            let long = std.f32.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + (b.z - a.z) * (b.z - a.z))
+            let start = along
+            along += long
+            let .Some(cut) = lens.shorten(a, b) else { continue }
+            let .Some(p) = lens.project(cut.0) else { continue }
+            let .Some(q) = lens.project(cut.1) else { continue }
+            let dx = q.0 - p.0
+            let dy = q.1 - p.1
+            let t = std.f32.clamp(((px - p.0) * dx + (py - p.1) * dy) / std.f32.max(dx * dx + dy * dy, 0.0001), 0.0, 1.0)
+            let d = std.f32.hypot(p.0 + dx * t - px, p.1 + dy * t - py)
+            // Along the line itself, distance shortens what is far.
+            let u = t * p.2 / std.f32.max(q.2 + (p.2 - q.2) * t, 0.0001)
+            let far = p.2 + (q.2 - p.2) * u
+            let half = duct_half(c, far, lens.pixel)
+            if d > half + SLACK { continue }
+            // Every layer on top is worth more than any distance within reach.
+            let s = std.f32.max(d - half, 0.0) + d * 0.01 - c.layer.id().to_f32() * 100.0
+            if s >= score { continue }
+            score = s
+            let v = cut.2 + (cut.3 - cut.2) * u
+            best = .Some(Hit {
+                found: .Line, layer: c.layer, owner: c.owner, index: i.to_u32(), along: start + long * v
+                at: Corner { x: a.x + (b.x - a.x) * v, y: a.y + (b.y - a.y) * v, z: a.z + (b.z - a.z) * v }
+            })
+        }
+    }
+    best
+}
+
+/// The part of a line in front of the camera and where it lies between its ends.
+priv fn Lens.shorten(l: Lens, a: Corner, b: Corner) -> Option<(Corner, Corner, f32, f32)> {
+    let least: f32 = 0.05
+    let wa = l.view[3] * a.x + l.view[7] * a.y + l.view[11] * a.z + l.view[15]
+    let wb = l.view[3] * b.x + l.view[7] * b.y + l.view[11] * b.z + l.view[15]
+    if wa < least && wb < least { return .None }
+    let from: f32 = if wa < least { (least - wa) / (wb - wa) } else { 0.0 }
+    let to: f32 = if wb < least { (least - wa) / (wb - wa) } else { 1.0 }
+    .Some((between(a, b, from), between(a, b, to), from, to))
+}
+
+priv fn between(a: Corner, b: Corner, t: f32) -> Corner { Corner { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+
+/// Half the width of a line on the screen, in pixels.
+priv fn duct_half(d: Duct, far: f32, pixel: f32) -> f32 {
+    let (usual, least) = d.layer.widths()
+    let w = if d.width > 0.0 { d.width } else { usual }
+    std.f32.max(w / 16.0 / (far * pixel), least) / 2.0
+}
+
+priv fn node_size(n: Node, far: f32, pixel: f32) -> f32 {
+    let (usual, least) = n.layer.widths()
+    let k: f32 = if n.large { 1.7 } else { 1.0 }
+    std.f32.max(usual * k / 16.0 / (far * pixel) * 1.1, least * k * 1.35 + 1.5)
+}
+
+const LINE_V: str = r#"#version 430 core
+layout(location=0) in vec4 a; layout(location=1) in vec4 b; layout(location=2) in vec4 c;
+uniform mat4 view; uniform vec4 size; // width, height, pixel angle, 0
+out vec2 at; flat out vec4 what; flat out vec3 tint; flat out vec2 ends; flat out float thick;
+vec3 rgb(float k){ return vec3(floor(k/65536.0),mod(floor(k/256.0),256.0),mod(k,256.0))/255.0; }
+void main(){
+  // a = one end, start along the line; b = other end, layer (and 8 for a node); c = width, least pixels, colour, flow.
+  vec4 p=view*vec4(a.xyz,1), q=view*vec4(b.xyz,1); float l=distance(a.xyz,b.xyz), s0=0.0, s1=l; bool node=b.w>7.5; const float near=0.05;
+  if(p.w<near&&q.w<near){ gl_Position=vec4(2,2,2,1); return; }
+  if(!node){ if(p.w<near){ float t=(near-p.w)/(q.w-p.w); p=mix(p,q,t); s0=l*t; } else if(q.w<near){ float t=(near-p.w)/(q.w-p.w); q=mix(p,q,t); s1=l*t; } }
+  vec2 half_size=size.xy*0.5; vec2 P=p.xy/p.w*half_size, Q=q.xy/q.w*half_size; vec2 d=Q-P; float len=length(d); vec2 u=len>0.001?d/len:vec2(1,0); vec2 n=vec2(-u.y,u.x);
+  const vec2 K[6]=vec2[6](vec2(0,-1),vec2(1,-1),vec2(1,1),vec2(0,-1),vec2(1,1),vec2(0,1)); vec2 k=K[gl_VertexID];
+  float hp=max(c.x/(p.w*size.z),c.y)*0.5, hq=max(c.x/(q.w*size.z),c.y)*0.5; float h=mix(hp,hq,k.x); if(node){ h=max(c.x*1.1/(p.w*size.z),c.y*1.35+1.5); }
+  float edge=h+3.0; vec2 S=mix(P,Q,k.x)+u*(k.x*2.0-1.0)*edge+n*k.y*edge; float w=mix(p.w,q.w,k.x);
+  at=vec2(node?(k.x*2.0-1.0)*edge:k.x*len+(k.x*2.0-1.0)*edge,k.y*edge); ends=vec2(len,(s1-s0)); thick=h; what=vec4(mod(b.w,8.0),a.w+s0,c.w,node?1.0:0.0); tint=rgb(c.z);
+  gl_Position=vec4(S/half_size,clamp(0.2+w/4000.0,0.0,0.99),1); }"#
+
+const LINE_F: str = r#"#version 430 core
+in vec2 at; flat in vec4 what; flat in vec3 tint; flat in vec2 ends; flat in float thick; out vec4 o; uniform float seconds;
+void main(){ int m=int(what.x+0.5); vec3 c=tint; vec3 dark=c*0.22;
+  if(what.w>0.5){ float r=length(at); float a=clamp(thick+2.0-r,0.0,1.0); vec3 k=mix(vec3(1.0),dark,smoothstep(0.55,0.70,r/thick)); k=mix(k,c,smoothstep(0.42,0.30,r/thick)*float(m!=1)); o=vec4(mix(k,vec3(0.02),clamp(r-thick,0.0,1.0)),a); return; }
+  float x=clamp(at.x,0.0,ends.x); float d=length(vec2(at.x-x,at.y)); float a=clamp(thick+1.5-d,0.0,1.0); if(a<=0.0) discard;
+  float e=d/thick; float s=what.y+(ends.x>0.01?x/ends.x:0.0)*ends.y; float per=ends.y/max(ends.x,0.01); // tiles in a pixel
+  float across=at.y/thick; vec3 k=c;
+  if(m==0){ float wall=smoothstep(0.62,0.72,abs(across)); float hatch=smoothstep(0.35,0.65,abs(fract(s*1.5+across*0.35)-0.5)*2.0)*(1.0-smoothstep(0.2,0.5,per)); k=mix(mix(dark*0.8,c*0.42,hatch),c,wall); a*=mix(0.80,1.0,wall); }
+  else if(m==1){ k=mix(c,vec3(1.0),0.85*(1.0-smoothstep(0.10,0.22,abs(across)))*step(4.0,thick)); }
+  else if(m==4){ float dash=smoothstep(0.42,0.50,abs(fract(s*0.55)-0.5)*2.0); k=mix(mix(dark,c,dash),c,smoothstep(0.35,0.6,per)); }
+  else { float v=what.z; if(abs(v)>0.001){ float q=s*0.8-abs(across)*0.35*sign(v)-seconds*v*1.6; float arrow=smoothstep(0.5,0.62,abs(fract(q)-0.5)*2.0); k=mix(k,m==2?vec3(0.85,0.97,1.0):vec3(0.98,0.90,0.74),arrow*0.75*(1.0-smoothstep(0.25,0.6,per))); }
+    if(m==3) k=mix(k,dark,smoothstep(0.55,0.75,abs(across))*step(2.5,thick)); }
+  o=vec4(mix(k,vec3(0.02,0.03,0.05),clamp(d-thick+0.7,0.0,1.0)),a); }"#
+
+const VEIL_V: str = r#"#version 430 core
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0; gl_Position=vec4(p,0,1); }"#
+
+const VEIL_F: str = r#"#version 430 core
+out vec4 o; uniform vec4 veil; void main(){ o=veil; }"#
+
+/// The drawing part.
+pub struct Underground {
+    line: u32
+    veil: u32
+    empty: u32
+    batch: millionfold.gl.Batch
+}
+
+pub fn Underground.new() -> Underground needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    let line = millionfold.gl.program(LINE_V, LINE_F)?
+    let veil = millionfold.gl.program(VEIL_V, VEIL_F)?
+    let empty: u32 = 0
+    millionfold.gl.G.gen_vaos(1, mut empty)
+    Underground { line, veil, empty, batch: millionfold.gl.Batch.new(3, true) }
+}
+
+/// The instances of the lines and nodes, twelve floats each, lower layers first.
+pub fn instances(ducts: Vec<Duct>, nodes: [Node], show: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for layer in LAYERS {
+        if (show & layer.bit()) == 0 { continue }
+        let (usual, least) = layer.widths()
+        for d in ducts {
+            if d.layer != layer { continue }
+            let colour = if d.colour == 0 { layer.colour() } else { d.colour }
+            let width = (if d.width > 0.0 { d.width } else { usual }) / 16.0
+            let along: f32 = 0.0
+            for k in 1..d.line.len() {
+                let a = d.line[k - 1]
+                let b = d.line[k]
+                let row: [f32; 12] = [a.x, a.y, a.z, along, b.x, b.y, b.z, layer.id().to_f32(), width, least, colour.to_f32(), d.flow]
+                for f in row { out.push(f) }
+                along += std.f32.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + (b.z - a.z) * (b.z - a.z))
+            }
+        }
+        for n in nodes {
+            if n.layer != layer { continue }
+            let k: f32 = if n.large { 1.7 } else { 1.0 }
+            let colour = if n.colour == 0 { layer.colour() } else { n.colour }
+            let row: [f32; 12] = [n.at.x, n.at.y, n.at.z, 0.0, n.at.x, n.at.y, n.at.z, layer.id().to_f32() + 8.0, usual / 16.0 * k, least * k, colour.to_f32(), 0.0]
+            for f in row { out.push(f) }
+        }
+    }
+    out
+}
+
+/// Takes the lines over. Call it when they, or the layers shown, change.
+pub fn Underground.set(mut u: Underground, ducts: Vec<Duct>, nodes: [Node], show: u32) needs { millionfold.gl.G } {
+    u.batch.fill(instances(ducts, nodes, show), 12)
+}
+
+/// Fades the picture by `fade` (0 to 1). Trains below ground are drawn between this and `lines`.
+pub fn Underground.cover(u: Underground, fade: f32) needs { millionfold.gl.G } {
+    millionfold.gl.G.disable(0x0B71)
+    millionfold.gl.G.enable(0x0BE2)
+    millionfold.gl.G.blend(0x0302, 0x0303)
+    millionfold.gl.G.use_program(u.veil)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(u.veil, c"veil"), 0.045, 0.065, 0.095, 0.80 * fade)
+    millionfold.gl.G.bind_vao(u.empty)
+    millionfold.gl.G.draw(4, 0, 3)
+    millionfold.gl.G.disable(0x0BE2)
+    millionfold.gl.G.enable(0x0B71)
+}
+
+pub fn Underground.lines(u: Underground, lens: Lens, seconds: f32) needs { millionfold.gl.G } {
+    if u.batch.count == 0 { return }
+    millionfold.gl.G.disable(0x0B71)
+    millionfold.gl.G.enable(0x0BE2)
+    millionfold.gl.G.blend(0x0302, 0x0303)
+    millionfold.gl.G.use_program(u.line)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(u.line, c"view"), 1, 0, lens.view)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(u.line, c"size"), lens.width, lens.height, lens.pixel, 0.0)
+    millionfold.gl.G.set_f(millionfold.gl.G.uniform(u.line, c"seconds"), seconds)
+    millionfold.gl.G.bind_vao(u.batch.vao)
+    millionfold.gl.G.draw_many(4, 0, 6, u.batch.count)
+    millionfold.gl.G.disable(0x0BE2)
+    millionfold.gl.G.enable(0x0B71)
+}

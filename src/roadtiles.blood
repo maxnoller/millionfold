@@ -1,0 +1,181 @@
+/// Reads cities whose roads were kept as map tiles.
+namespace millionfold.roads
+
+/// What became of a tile city.
+pub struct Moved {
+    roads: Roads
+    /// Buildings (not plus one) too far from any road to stand on a lot.
+    stranded: Vec<u32>
+}
+
+/// The neighbour of tile `i` in direction `d` (north, east, south, west), or `NONE`.
+priv fn step_from(i: u64, d: u64, side: u64) -> u64 {
+    let none = NONE.to_u64()
+    match d {
+        0 => if i >= side { i - side } else { none }
+        1 => if i % side + 1 < side { i + 1 } else { none }
+        2 => if i + side < side * side { i + side } else { none }
+        _ => if i % side > 0 { i - 1 } else { none }
+    }
+}
+
+priv fn is_road(road: [millionfold.world.Road], i: u64) -> bool { i != NONE.to_u64() && road[i] != .None }
+
+/// Whether something other than plain road happens on a tile: an end, a corner, a crossing, a change of kind.
+priv fn is_knot(road: [millionfold.world.Road], i: u64, side: u64) -> bool {
+    let n = is_road(road, step_from(i, 0, side))
+    let e = is_road(road, step_from(i, 1, side))
+    let s = is_road(road, step_from(i, 2, side))
+    let w = is_road(road, step_from(i, 3, side))
+    if !((n && s && !e && !w) || (e && w && !n && !s)) { return true }
+    road[step_from(i, if n { 0 } else { 1 }, side)] != road[i]
+}
+
+/// Heights for all road tiles that never climb faster than each road may: halfway between the lowest
+/// such surface above the wish and the highest below it. `up` picks which of the two.
+priv fn ease(road: [millionfold.world.Road], wish: [f32], side: u64, up: bool) -> Vec<f32> {
+    let sign: f32 = if up { -1.0 } else { 1.0 }
+    let out: Vec<f32> = [w * sign for w in wish]
+    let queue: Vec<u32> = [i.to_u32() for i in 0..road.len() if road[i] != .None]
+    let waits: Vec<bool> = [q != .None for q in road]
+    // Lower values spread to their neighbours until nothing changes.
+    let head: u64 = 0
+    while head < queue.len() {
+        let i = queue[head].to_u64()
+        head += 1
+        waits[i] = false
+        for d in 0u64..4 {
+            let j = step_from(i, d, side)
+            if !is_road(road, j) { continue }
+            let rise = std.f32.min(spec(road[i]).slope, spec(road[j]).slope) * TILE * 0.95
+            if out[j] > out[i] + rise + 0.0001 {
+                out[j] = out[i] + rise
+                if !waits[j] {
+                    waits[j] = true
+                    queue.push(j.to_u32())
+                }
+            }
+        }
+        if head > 100000 {
+            queue.drop_front(head)
+            head = 0
+        }
+    }
+    if up { for v in mut out { v = 0.0 - v } }
+    out
+}
+
+priv fn centre_of(i: u64, side: u64) -> Point { Point { x: (i % side).to_f32() + 0.5, z: (i / side).to_f32() + 0.5 } }
+
+/// Turns tile roads into segments, gives every building the lot it stands on, divides the rest of the
+/// land, and zones the new lots as the tiles were. Roads keep within a tile, so that nothing collides.
+pub fn from_tiles(w: millionfold.world.World, g: Land) -> Moved {
+    let side = g.side
+    let road = w.road.view_of()
+    let wish: Vec<f32> = []
+    for i in 0..road.len() {
+        let p = centre_of(i, side)
+        wish.push(if road[i] == .None { 0.0 } else if g.wet(p) { g.level(p) + CLEARANCE } else { std.f32.max(g.at(p), g.level(p) + 1.0) })
+    }
+    let low = ease(road, wish, side, false)
+    let y = ease(road, wish, side, true)
+    for i in 0..y.len() { y[i] = (y[i] + low[i]) / 2.0 }
+    let r = Roads.sized(side)
+    r.refresh()
+    let joint = Vec.filled<u32>(road.len(), NONE)
+    for i in 0..road.len() { if road[i] != .None && is_knot(road, i, side) { joint[i] = r.put_joint(centre_of(i, side), y[i]) } }
+    for i in 0..road.len() {
+        if joint[i] == NONE { continue }
+        // East and south only, so that every stretch is found once.
+        for d in 1u64..3 {
+            let j = step_from(i, d, side)
+            if !is_road(road, j) { continue }
+            let run: Vec<u64> = [i]
+            let kind = road[j]
+            while !is_knot(road, j, side) {
+                run.push(j)
+                j = step_from(j, d, side)
+            }
+            run.push(j)
+            if run.len() == 2 { kind = if spec(road[i]).width < spec(road[j]).width { road[i] } else { road[j] } }
+            let todo: Vec<(u64, u64)> = [(0, run.len() - 1)]
+            while todo.len() > 0 {
+                let (a, b) = todo[todo.len() - 1]
+                todo.truncate(todo.len() - 1)
+                let worst: f32 = 0.0
+                let over = false
+                for k in a..=b {
+                    let even = y[run[a]] + (y[run[b]] - y[run[a]]) * (k - a).to_f32() / (b - a).to_f32()
+                    worst = std.f32.max(worst, std.f32.abs(even - y[run[k]]))
+                    let p = centre_of(run[k], side)
+                    if k > a && k < b && (g.wet(p) || even - g.at(p) > 4.6) { over = true }
+                }
+                if b - a > 16 || (worst > 1.0 && b - a > 3) {
+                    let m = (a + b) / 2
+                    joint[run[m]] = r.put_joint(centre_of(run[m], side), y[run[m]])
+                    todo.push((m, b))
+                    todo.push((a, m))
+                    continue
+                }
+                let s = spec(kind)
+                let from = joint[run[a]]
+                let to = joint[run[b]]
+                let _ = r.put_segment(Segment {
+                    from, to, curve: straight(r.joints[from].at, r.joints[to].at), kind, ahead: s.lanes, back: s.lanes
+                    width: std.f32.min(s.width, 1.0), form: if over { .Bridge } else { .Ground }
+                })
+            }
+        }
+    }
+    let lone: Vec<u32> = [i.to_u32() for i in 0..r.joints.len() if r.index.links[i].len() == 0]
+    for j in lone { r.drop_joint(j) }
+    let stranded: Vec<u32> = []
+    for i in 0..w.buildings.len() {
+        let b = w.buildings[i]
+        if !b.alive { continue }
+        match r.lot_under(b.x.to_f32(), b.y.to_f32(), b.size.to_f32()) {
+            .Some(l) => {
+                let _ = r.put_lot(Lot { zone: b.zone, building: i.to_u32() + 1, ..l })
+            }
+            .None => stranded.push(i.to_u32())
+        }
+    }
+    let whole = Bounds { x0: 0.0, z0: 0.0, x1: side.to_f32(), z1: side.to_f32() }
+    for id in r.index.segments.find(whole) { r.divide(g, id, []) }
+    for id in r.index.lots.find(whole) {
+        let l = r.lots[id]
+        if l.building != 0 { continue }
+        // The first of these places that was zoned decides.
+        for deep in [0.5f32, 0.2, 0.8] {
+            let z = w.zone[tile_of(l.at.beyond(l.facing(), 0.0 - l.depth * deep), side)]
+            if z != .None {
+                r.lots[id].zone = z
+                break
+            }
+        }
+    }
+    let _ = r.finish([], 0)
+    Moved { roads: move r, stranded: move stranded }
+}
+
+/// The lot that a square of tiles forms at the nearest road, square to the map.
+priv fn Roads.lot_under(r: Roads, x: f32, z: f32, size: f32) -> Option<Lot> {
+    let m = Point { x: x + size / 2.0, z: z + size / 2.0 }
+    let best: Option<Lot> = .None
+    let least: f32 = size + 4.0
+    for id in r.index.segments.find(Bounds.around(m, least)) {
+        let s = r.segments[id]
+        let (t, _) = r.index.tracks[id].near(m)
+        let v = s.curve.at(t).minus(m)
+        let h = s.curve.heading(t)
+        // Straight across from the road; past its ends only when nothing better is near.
+        let past = std.f32.abs(v.dot(h))
+        let far = std.f32.abs(v.cross(h)) + past
+        if far >= least || past > size / 2.0 + 0.5 { continue }
+        least = far
+        let f = if std.f32.abs(h.x) > 0.5 { Point { x: 0.0, z: std.f32.signum(v.z) } } else { Point { x: std.f32.signum(v.x), z: 0.0 } }
+        let side: i8 = if h.cross(v) < 0.0 { 1 } else { -1 }
+        best = .Some(Lot { segment: id, side, along: r.index.tracks[id].along_at(t), at: m.beyond(f, size / 2.0), turn: std.f32.atan2(f.x, f.z), width: size, depth: size })
+    }
+    best
+}
