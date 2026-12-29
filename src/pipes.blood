@@ -127,6 +127,8 @@ pub struct Net {
     street: Vec<u32> = []
     /// Units a day a street pipe carries.
     cap: u32 = millionfold.power.FREE
+    /// Days so far, by which a shortage makes the rounds.
+    day: u64 = 0
     report: Report = Report {}
 }
 
@@ -459,9 +461,25 @@ priv fn Net.push_flow(mut n: Net, mut give: Vec<i32>, mut take: Vec<i32>) {
     }
 }
 
+/// What each street gets, or gets rid of, at first when `have` is less than all of them ask for: the same share for
+/// all. `.None` when there is enough.
+priv fn ration(asked: [i32], have: i64) -> Option<Vec<i32>> {
+    let sum: i64 = 0
+    for a in asked { sum += a.to_i64() }
+    if have >= sum { return .None }
+    .Some([(a.to_i64() * std.num.max(have, 0) / sum).to_i32() for a in asked])
+}
+
+priv fn total(v: [i32]) -> i64 {
+    let sum: i64 = 0
+    for a in v { sum += a.to_i64() }
+    sum
+}
+
 /// One day of the network. `need` must have been filled by `millionfold.grids.gather`.
 pub fn Net.step(mut n: Net) {
     n.refresh()
+    n.day += 1
     let r = Report { unreached: n.unreached.to_i64() }
     for i in 0..n.knots.len() {
         n.knots[i].made = 0
@@ -487,10 +505,18 @@ priv fn Net.supply(mut n: Net, mut r: Report) {
     let none = Vec.filled<i32>(n.knots.len(), 0)
     // First the city's own works, then what the towers hold, then what the contracts let in.
     let works = n.gauge { k => if k.job == .Works && k.powered { k.room } else { 0 } }
-    n.push_flow(mut works, mut streets)
     let towers = n.gauge { k => if k.job == .Tower { k.stored } else { 0 } }
-    n.push_flow(mut towers, mut streets)
     let bought = n.gauge { k => if k.job == .Border && k.made == 0 { k.room } else { 0 } }
+    // In a shortage all streets get the same share first, or the last of them would get nothing at all.
+    if ration(streets, total(works) + total(towers) + total(bought)) is .Some(part) {
+        for i in 0..part.len() { streets[i] -= part[i] }
+        n.push_flow(mut works, mut part)
+        n.push_flow(mut towers, mut part)
+        n.push_flow(mut bought, mut part)
+        for i in 0..part.len() { streets[i] += part[i] }
+    }
+    n.push_flow(mut works, mut streets)
+    n.push_flow(mut towers, mut streets)
     n.push_flow(mut bought, mut streets)
     // Towers that were not needed fill up from what the works have left, then exports leave.
     let fill = none.clone()
@@ -541,12 +567,20 @@ priv fn Net.drain_away(mut n: Net, mut r: Report) {
     let streets = n.gauge { k => k.need }
     // Treatment first, then the neighbour's, and only what is left goes into the river as it is.
     let works = n.gauge { k => if k.job == .Works && k.powered { k.room } else { 0 } }
-    n.push_flow(mut streets, mut works)
     let sold = n.gauge { k => if k.job == .Border { k.stored } else { 0 } }
-    n.push_flow(mut streets, mut sold)
     let guests = n.gauge { k => if k.job == .Border { k.room } else { 0 } }
-    n.push_flow(mut guests, mut works)
     let raw = n.gauge { k => if k.job == .Outfall { k.room } else { 0 } }
+    // Where not all of it finds room, every street gets rid of the same share first.
+    if ration(streets, total(works) + total(sold) + total(raw)) is .Some(part) {
+        for i in 0..part.len() { streets[i] -= part[i] }
+        n.push_flow(mut part, mut works)
+        n.push_flow(mut part, mut sold)
+        n.push_flow(mut part, mut raw)
+        for i in 0..part.len() { streets[i] += part[i] }
+    }
+    n.push_flow(mut streets, mut works)
+    n.push_flow(mut streets, mut sold)
+    n.push_flow(mut guests, mut works)
     n.push_flow(mut streets, mut raw)
     for i in 0..n.knots.len() {
         let k = n.knots[i]
@@ -581,15 +615,16 @@ pub fn Net.ready(n: Net) -> i64 {
 /// All that the streets asked for today, in reach of a hub or not.
 pub fn Net.wanted(n: Net) -> i64 { n.report.asked + n.report.unreached }
 
-/// True when a building at `p` gets its water, or gets rid of it. When a hub runs short, some blocks
-/// around it stay dry, the same ones from day to day.
+/// True when a building at `p` gets its water, or gets rid of it. When a hub or a street runs
+/// short, some blocks around it stay dry, others every day.
 pub fn Net.flows(n: Net, p: millionfold.roads.Point) -> bool {
     if n.area.len() == 0 { return false }
     let c = millionfold.siting.cell(p)
     if n.area[c] == 0 { return false }
     let k = n.knots[n.area[c] - 1]
     if k.need == 0 { return k.head > DRY }
-    let luck = (millionfold.world.mix(c.to_u32()) & 1023).to_u64()
+    // The step is odd and near the golden section of 1024, so that the dry days of a block lie far apart.
+    let luck = (millionfold.world.mix(c.to_u32()).to_u64() + n.day * 633) & 1023
     luck * k.need.to_u64() < k.served.to_u64() * 1024
 }
 
@@ -603,7 +638,7 @@ pub fn Net.upkeep(n: Net) -> i64 {
 
 /// Whether everything fits together, for mains or sewers that come from a file.
 pub fn Net.sound(n: Net) -> bool {
-    if n.cap == 0 || n.cap > millionfold.power.FREE { return false }
+    if n.cap == 0 || n.cap > millionfold.power.FREE || n.day > millionfold.siting.PLENTY { return false }
     let reach = millionfold.world.N.to_f32() * 2.0
     for k in n.knots {
         if !millionfold.siting.is_on_map(k.at) || !millionfold.siting.is_height(k.y) || !millionfold.siting.within(k.reach, 0.0, 1000.0) || !millionfold.siting.within(k.taint, 0.0, 1.0) { return false }
