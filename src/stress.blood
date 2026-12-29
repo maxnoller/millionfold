@@ -85,6 +85,7 @@ priv fn bench(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.St
         let sum: u64 = 0
         // Somewhere something is built every day, so the service covers have to be renewed.
         c.w.build_rev += 1
+        if day == 1 { c.travel.laps = [0; 19] }
         for k in 0..millionfold.city.PHASES {
             let t = std.perf.now_ns()
             c.phase(k)
@@ -131,6 +132,9 @@ priv fn bench(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.St
         say("${pad(name, 12)}${pad(ms(low), 9)}${pad(ms(percentile(t, 50)), 9)}${pad(ms(percentile(t, 90)), 9)}${pad(ms(percentile(t, 99)), 9)}${pad(ms(percentile(t, 100)), 9)}  $note")
         lines.push("${key(people, name)} ${low / 1000}\n")
     }
+    let stages: str = "of traffic, on average:"
+    for k in 0..c.travel.laps.len { if c.travel.laps[k] / std.num.max(days, 1) >= 500_000 { stages.push("  ${millionfold.travel.STAGES[k]} ${ms(c.travel.laps[k] / std.num.max(days, 1))}") } }
+    say(stages)
     say(memory(c))
     if option(args, "save") is .Some(path) { save(path, lines)? }
     if slower > 0 { 1 } else { 0 }
@@ -196,15 +200,19 @@ priv fn budget(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails
         // Somewhere something is built every day, so the service covers have to be renewed.
         c.w.build_rev += 1
         for k in 0..millionfold.city.PHASES {
-            let t = std.perf.now_ns()
-            c.phase(k)
-            let took = std.perf.now_ns() - t
-            if day > 0 {
-                f.add(phase_name(k), last[k], took)
-                worst[k] = std.num.max(worst[k], took)
-                sum += took
+            // Traffic comes in slices, as in the game.
+            let done = false
+            while !done {
+                let t = std.perf.now_ns()
+                done = c.phase_step(k, limit)
+                let took = std.perf.now_ns() - t
+                if day > 0 {
+                    f.add(phase_name(k), last[k], took)
+                    worst[k] = std.num.max(worst[k], took)
+                    sum += took
+                }
+                last[k] = took
             }
-            last[k] = took
         }
     }
     say("map ${millionfold.world.N}  people ${c.stats.people}  budget ${ms(limit)} ms a frame  $days days on ${std.tasks.Tasks.width()} threads")
@@ -218,6 +226,77 @@ priv fn budget(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails
     0
 }
 
+// ---- What surrounds the day ----
+
+/// Times what the game does with a whole city beside its days: the picture for the next one, the memory of an order,
+/// saving and loading, and the traffic cut into slices of `MS` milliseconds.
+priv fn around(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.world.Refusal, millionfold.save.Trouble } {
+    let people = number(args, 1, 1_000_000)
+    let limit = number(args, 2, 4) * 1_000_000
+    let c = millionfold.synth.build(7, people)?
+    for _ in 0u64..2 { c.pass_day() }
+    say("map ${millionfold.world.N}  people ${c.stats.people}  ${std.tasks.Tasks.width()} threads")
+    let slices: Vec<u64> = []
+    let days: Vec<u64> = []
+    for _ in 0u64..5 {
+        for k in 0..millionfold.city.PHASES {
+            if k != ROUTE { c.phase(k) }
+            else {
+                let whole = std.perf.now_ns()
+                let done = false
+                while !done {
+                    let t = std.perf.now_ns()
+                    done = c.phase_step(k, limit)
+                    slices.push(std.perf.now_ns() - t)
+                }
+                days.push(std.perf.now_ns() - whole)
+            }
+        }
+    }
+    say("traffic in slices of ${limit / 1_000_000} ms: ${slices.len() / 5} a day")
+    timed("traffic, a slice", mut slices)
+    timed("traffic, all slices of a day", mut days)
+    let picture: Vec<u64> = []
+    let begin: Vec<u64> = []
+    let finish: Vec<u64> = []
+    let pack: Vec<u64> = []
+    let unpack: Vec<u64> = []
+    let h = millionfold.undo.History.new()
+    for k in 0u64..5 {
+        let t = std.perf.now_ns()
+        let p = millionfold.app.picture(mut c)
+        picture.push(std.perf.now_ns() - t)
+        if p.w.buildings.len() != c.w.buildings.len() { return 1 }
+        let t2 = std.perf.now_ns()
+        h.begin_city(c)
+        let t3 = std.perf.now_ns()
+        begin.push(t3 - t2)
+        c.w.trees[k] = c.w.trees[k] ^ 1
+        let t4 = std.perf.now_ns()
+        let _ = h.finish_city(c, "tree", 0)
+        finish.push(std.perf.now_ns() - t4)
+    }
+    let size: u64 = 0
+    for _ in 0u64..3 {
+        let s = millionfold.save.Session {}
+        let t = std.perf.now_ns()
+        let bytes = millionfold.save.encode(mut c, mut s, std.time.Timestamp { ns: 0 })
+        let t2 = std.perf.now_ns()
+        pack.push(t2 - t)
+        size = bytes.len()
+        let (back, _) = millionfold.save.decode(bytes)?
+        unpack.push(std.perf.now_ns() - t2)
+        if digest(back) != digest(c) { say("the loaded city differs"); return 1 }
+    }
+    timed("picture for the next day", mut picture)
+    timed("order, before", mut begin)
+    timed("order, after", mut finish)
+    timed("saving, ${mb(size)}", mut pack)
+    timed("loading", mut unpack)
+    say(memory(c))
+    0
+}
+
 // ---- Pieces for large maps ----
 
 priv fn timed(name: str, mut times: Vec<u64>) needs { std.sys.Stdio } {
@@ -225,42 +304,48 @@ priv fn timed(name: str, mut times: Vec<u64>) needs { std.sys.Stdio } {
     say("${pad(name, 44)} min ${pad(ms(times[0]), 7)} ms, p50 ${pad(ms(percentile(times, 50)), 7)} ms")
 }
 
-/// Times the pieces of `millionfold.region` on the fields of a real city, and checks the covers they press.
+/// The covers as they were first written, building by building, to check the quick ones against.
+pub fn plain_cover(c: millionfold.city.City) -> Vec<f32> {
+    let t = millionfold.world.TILES
+    let cover = Vec.filled<f32>(t * millionfold.city.LAYERS, 0.0)
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        let (layer, radius, strength) = millionfold.city.reach(b.kind)
+        if !b.alive || layer == millionfold.city.LAYERS { continue }
+        let does = c.bureau.facilities.does(i, b)
+        let force = strength * millionfold.ledger.quality(c, layer) * does.share * does.room * does.skill
+        if force <= 0.0 { continue }
+        let half = b.size.to_u64() / 2
+        let at = millionfold.world.at(b.x.to_u64() + half, b.y.to_u64() + half)
+        millionfold.city.stamp(mut cover.items.slice_mut(layer * t, (layer + 1) * t), at, (radius.to_f32() * does.reach).to_i64(), force) { k => c.bureau.facilities.covers(i, c.dist.of[k]) }
+    }
+    cover
+}
+
+/// Times the service covers and the pieces of `millionfold.region` on the fields of a real city, and checks the covers.
 priv fn pieces(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.world.Refusal } {
     let n = millionfold.world.N
     let t = millionfold.world.TILES
     let c = millionfold.synth.build(7, number(args, 1, 1_000_000))?
+    c.pass_day()
     let rounds = 15u64
-    let old: Vec<u64> = []
+    let all: Vec<u64> = []
+    let none: Vec<u64> = []
     let blur: Vec<u64> = []
     let coarse: Vec<u64> = []
-    let press: Vec<u64> = []
     let slice: Vec<u64> = []
-    let stamps: Vec<Vec<millionfold.region.Stamp>> = [[] for _ in 0..millionfold.city.LAYERS]
-    for b in c.w.buildings {
-        let (layer, radius, strength) = millionfold.city.reach(b.kind)
-        if !b.alive || layer == millionfold.city.LAYERS { continue }
-        let half = (b.size / 2).to_i64()
-        stamps[layer].push(millionfold.region.Stamp { x: b.x.to_i64() + half, y: b.y.to_i64() + half, radius, strength })
-    }
-    let cover = Vec.filled<f32>(t * millionfold.city.LAYERS, 0.0)
     let small = millionfold.region.Coarse.new(n, 4, 0.1)
     let field = c.f.smoke.clone()
     let spare = Vec.filled<f32>(t, 0.0)
     for round in 0..rounds {
-        // Phase 0 with and without the covers to redo; the difference is what they cost.
-        c.w.build_rev += 1
+        c.f.marks = [0; 8]
         let a = std.perf.now_ns()
-        c.phase(0)
+        millionfold.covers.refresh(mut c)
         let b = std.perf.now_ns()
-        c.phase(0)
-        let d = std.perf.now_ns()
-        old.push((b - a) - std.num.min(d - b, b - a))
-        for l in 0..millionfold.city.LAYERS {
-            millionfold.region.press(mut cover.items.slice_mut(l * t, (l + 1) * t), n, stamps[l])
-        }
+        all.push(b - a)
+        millionfold.covers.refresh(mut c)
         let e = std.perf.now_ns()
-        press.push(e - d)
+        none.push(e - b)
         millionfold.region.blur(mut field, mut spare, n, 0.95)
         let g = std.perf.now_ns()
         blur.push(g - e)
@@ -274,14 +359,15 @@ priv fn pieces(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails
             slice.push(std.perf.now_ns() - q)
         }
     }
-    timed("covers as city.blood does them", mut old)
-    timed("covers pressed in parallel bands", mut press)
+    timed("covers, every layer drawn", mut all)
+    timed("covers, nothing to do", mut none)
     timed("blur, one pass, every tile", mut blur)
     timed("blur, one pass, a cell for 4 by 4 tiles", mut coarse)
     timed("blur, 64 rows on one thread", mut slice)
+    let plain = plain_cover(c)
     let wrong: u64 = 0
-    for i in 0..cover.len() { if cover[i] != c.f.cover[i] { wrong += 1 } }
-    say("covers that differ from those of city.blood: $wrong of ${cover.len()}")
+    for i in 0..plain.len() { if std.f32.to_bits(plain[i]) != std.f32.to_bits(c.f.cover[i]) { wrong += 1 } }
+    say("covers that differ from the plain ones: $wrong of ${plain.len()}")
     if wrong > 0 { 1 } else { 0 }
 }
 
@@ -369,9 +455,10 @@ pub fn broken(c: millionfold.city.City) -> Option<str> {
     for i in 0..w.buildings.len() {
         let b = w.buildings[i]
         if !b.alive { continue }
-        // A firm that cuts posts keeps its people until they have left one by one, but never more than fit in.
+        // A firm that cuts posts, closes a wing or gives up keeps its people until they have left one by one, but
+        // there are never more than fit into the building with all its wings.
         let work = b.kind is .Shops | .Works | .Offices
-        let room = if work { std.num.max(b.cap, millionfold.city.capacity(b.zone, b.size, b.level)) } else { b.cap }
+        let room = if work { std.num.max(b.cap, millionfold.economy.jobs_in(b, millionfold.economy.WINGS)) } else { b.cap }
         if b.used > room { return .Some("overfull: building $i (${b.kind}) holds ${b.used} of $room") }
         let size = b.size.to_u64()
         if b.x.to_u64() + size > millionfold.world.N || b.y.to_u64() + size > millionfold.world.N {
@@ -635,6 +722,7 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(r#"usage: stress COMMAND
   bench [PEOPLE] [DAYS] [save=FILE] [against=FILE] [limit=PERCENT]   time of each phase; fails when slower than the baseline
   budget [PEOPLE] [DAYS] [MS]                 packs the phases into frames and reports the worst one
+  around [PEOPLE] [MS]                        times the picture of a city, undo, saves and sliced traffic
   pieces [PEOPLE]                             times the parts of region.blood on a real city
   soak [SEED] [SEEDS] [STEPS] [PEOPLE] [jobs=N]   random players against the rules of the city
   one SEED STEPS PEOPLE [ACT,ACT,..]          one seed of the soak, or only some of its acts
@@ -648,6 +736,7 @@ pub fn main() -> u8 {
         try {
             if word == "bench" { bench(args)? }
             else if word == "budget" { budget(args)? }
+            else if word == "around" { around(args)? }
             else if word == "pieces" { pieces(args)? }
             else if word == "hash" { hashes(args)? }
             else if word == "same" { same(args)? }
