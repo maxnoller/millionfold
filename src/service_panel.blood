@@ -1,0 +1,522 @@
+/// The sheet of a building the player placed: how it is run, its add-ons, where it stands, and what a power
+/// station lives on. `App.about_building` draws the first page and hands the others over to `App.service_sheet`.
+///
+/// Every button is a `Task`, which goes through `App.serve`: it is done to the city on the screen, and again to the
+/// real one when that comes home from its day. An act names its building by number and seed, so that it can never
+/// reach another one that has taken the slot in the meantime.
+namespace millionfold.app
+
+@derive(Copy)
+pub enum Task {
+    Extend { addon: u8 }
+    Strip { slot: u64 }
+    Overhaul { slot: u64 }
+    Switch { on: bool }
+    Budget { percent: u64 }
+    /// The first `count` of `list` are the only districts served; none lifts the limit.
+    Limit { list: [u8; 4], count: u64 }
+    Move { x: u64, y: u64 }
+    /// Cents for a day in a car park.
+    Fee { cents: u64 }
+    Inspect
+    ShipSpent
+}
+
+@derive(Copy)
+pub struct Order { id: u32, tag: u32, act: Task }
+
+@derive(Copy)
+pub enum Snag { Service { why: millionfold.facilities.Refusal }, Power { why: millionfold.energy.Refusal } }
+
+/// What the sheet remembers between two frames.
+@derive(Copy)
+pub struct Desk {
+    page: u64 = 0
+    /// The building it was last drawn for; another one closes what was open.
+    of: u32 = 4294967295
+    /// The next click on the map says where the building goes.
+    moving: bool = false
+    snag: Option<millionfold.facilities.Refusal> = .None
+    /// Sliders under the pointer: percent of the budget, and cents for parking.
+    budget: Option<u64> = .None
+    fee: Option<u64> = .None
+}
+
+/// A district as the player knows it.
+pub struct Quarter { number: u8, name: str }
+
+/// The districts a building can be limited to. There are none until the city keeps districts.
+pub fn quarters(_c: millionfold.city.City) -> Vec<Quarter> { [] }
+
+/// Does what the player ordered, whole or not at all.
+pub fn serve(mut c: millionfold.city.City, o: Order) fails { Snag } {
+    if o.id.to_u64() >= c.w.buildings.len() || c.w.buildings[o.id].seed != o.tag { fail Snag.Service { why: .NotAService } }
+    // A building set down today has no record before the morning.
+    if o.id.to_u64() >= c.bureau.facilities.items.len() || c.bureau.facilities.items[o.id].sort == .None { c.bureau.facilities.sync(c.w) }
+    let purse = c.bureau.open(c.w)
+    match o.act {
+        .Inspect => c.bureau.energy.inspect(o.id, mut purse) catch { why => fail Snag.Power { why } }
+        .ShipSpent => { let _ = c.bureau.energy.ship_spent(o.id, mut purse) catch { why => fail Snag.Power { why } } }
+        _ => run_building(mut c, o, mut purse) catch { why => fail Snag.Service { why } }
+    }
+    c.bureau.close(mut c.w, purse)
+}
+
+priv fn run_building(mut c: millionfold.city.City, o: Order, mut purse: millionfold.purse.Purse) fails { millionfold.facilities.Refusal } {
+    let people = c.stats.people
+    match o.act {
+        .Extend { addon } => { let _ = c.bureau.facilities.extend(mut c.w, o.id, addon, people, mut purse)? }
+        .Strip { slot } => { let _ = c.bureau.facilities.strip(mut c.w, o.id, slot, mut purse)? }
+        .Overhaul { slot } => c.bureau.facilities.overhaul(c.w, o.id, slot, mut purse)?
+        .Switch { on } => c.bureau.facilities.switch(mut c.w, o.id, on)?
+        .Budget { percent } => c.bureau.facilities.set_budget(c.w, o.id, percent)?
+        .Limit { list, count } => {
+            let wanted: Vec<u8> = [list[k] for k in 0..std.num.min(count, 4)]
+            let most: u64 = 0
+            for q in quarters(c) { most = std.num.max(most, q.number.to_u64() + 1) }
+            c.bureau.facilities.limit(c.w, o.id, wanted, most)?
+        }
+        .Move { x, y } => { let _ = c.bureau.facilities.relocate(mut c.w, o.id, x, y, mut purse)? }
+        .Fee { cents } => millionfold.parking.set_price(mut c.bureau.facilities, c.w, o.id, cents)?
+        .Inspect | .ShipSpent => {}
+    }
+}
+
+/// What an order is called when it is taken back.
+pub fn Order.name(o: Order) -> str {
+    match o.act {
+        .Extend { addon } => millionfold.catalogue.addon_name(addon), .Strip { .. } => "Tear down an add-on"
+        .Overhaul { .. } => "Renew an add-on", .Switch { on } => if on { "Open again" } else { "Close down" }
+        .Budget { .. } => "Spending", .Limit { .. } => "Districts served", .Move { .. } => "Move the building"
+        .Fee { .. } => "Price of parking", .Inspect => "Inspection", .ShipSpent => "Spent fuel taken away"
+    }
+}
+
+/// Gives an order for the open building, and says why if it is refused.
+pub fn App.serve(mut a: App, act: Task) -> bool {
+    let o = Order { id: a.building, tag: a.city.w.buildings[a.building].seed, act }
+    match (try serve(mut a.city, o)).err() {
+        .Some(why) => {
+            a.say(snag(why), true)
+            false
+        }
+        .None => {
+            if a.away { a.waiting.push(.Service(o)) }
+            for s in mut a.spare { let _ = try serve(mut s, o) }
+            a.fresh = true
+            a.look_over()
+            true
+        }
+    }
+}
+
+pub fn snag(s: Snag) -> str {
+    match s {
+        .Service { why } => service_refusal(why)
+        .Power { why } => power_refusal(why)
+    }
+}
+
+/// The same order on the real city after its day, in which the money may have gone or the building burnt down.
+pub fn App.serve_late(mut a: App, o: Order) {
+    if (try serve(mut a.city, o)).err() is .Some(why) { a.say(snag(why), true) }
+    for s in mut a.spare { let _ = try serve(mut s, o) }
+}
+
+/// The record of the open building, if it is one of the player's own.
+priv fn App.record_of(mut a: App, id: u32) -> Option<millionfold.facilities.Facility> {
+    let known = (try a.city.bureau.facilities.find(a.city.w, id)).ok()
+    if known is .Some(_) { return known }
+    a.city.bureau.facilities.sync(a.city.w)
+    (try a.city.bureau.facilities.find(a.city.w, id)).ok()
+}
+
+/// The row of pages under the title of a service building. Answers whether another page than the first is open.
+pub fn App.service_tabs(mut a: App, r: millionfold.ui.Rect, y: f32) -> bool {
+    if a.desk.of != a.building { a.desk = Desk { page: a.desk.page, of: a.building } }
+    let .Some(f) = a.record_of(a.building) else { return false }
+    let names: Vec<str> = ["Overview", "Operation", "Add-ons"]
+    if millionfold.energy.source_of(f.sort) is .Some(_) { names.push("Power") }
+    if a.desk.page >= names.len() { a.desk.page = 0 }
+    let wide = (r.w - 6.0 * (names.len() - 1).to_f32()) / names.len().to_f32()
+    for k in 0..names.len() {
+        let at = millionfold.ui.rect(r.x + k.to_f32() * (wide + 6.0), y, wide, 28.0)
+        if a.ui.button(at, "Service ${names[k]}", names[k], a.desk.page == k) { a.desk.page = k }
+    }
+    a.desk.page > 0
+}
+
+/// The pages behind the first.
+pub fn App.service_sheet(mut a: App, r: millionfold.ui.Rect, y: f32) {
+    let .Some(f) = a.record_of(a.building) else { return }
+    let b = a.city.w.buildings[a.building]
+    match a.desk.page {
+        1 => a.operation(r, y, b, f)
+        2 => a.addons(r, y, b, f)
+        _ => a.supply_of(r, y, b, f)
+    }
+}
+
+priv fn App.heading(mut a: App, r: millionfold.ui.Rect, y: f32, s: str) {
+    a.ui.fill(millionfold.ui.rect(r.x, y - 16.0, r.w, 1.0), millionfold.ui.RULE)
+    let _ = a.ui.bold(r.x, y, 15.0, millionfold.ui.INK, s)
+}
+
+priv fn App.operation(mut a: App, r: millionfold.ui.Rect, y0: f32, b: millionfold.world.Building, f: millionfold.facilities.Facility) {
+    let y = y0
+    let on = a.ui.toggle(millionfold.ui.rect(r.x - 6.0, y - 14.0, r.w + 6.0, 28.0), "In operation", f.on)
+    if on != f.on { let _ = a.serve(.Switch { on }) }
+    y += 32.0
+    // The slider moves in steps of five, and the order goes out when it is let go.
+    let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "Spending")
+    let shown = a.desk.budget ?? f.budget.to_u64()
+    let v = a.ui.slider(millionfold.ui.rect(r.x + 120.0, y - 12.0, r.w - 180.0, 24.0), "Service spending", (shown.to_f32() - 50.0) / 100.0)
+    let next = 50 + std.f32.round(v * 20.0).to_u64() * 5
+    if next != shown && a.ui.hold != 0 { a.desk.budget = .Some(next) }
+    a.ui.right(r.right(), y, 14.0, millionfold.ui.INK, "$shown%")
+    if a.ui.released && a.desk.budget is .Some(percent) {
+        a.desk.budget = .None
+        if percent != f.budget.to_u64() { let _ = a.serve(.Budget { percent }) }
+    }
+    y += 26.0
+    let plan = millionfold.facilities.Facility { budget: shown.to_u8(), ..f }
+    a.row(r, y, "Running cost", a.ui.sentence("{} a day", [millionfold.names.euros(plan.upkeep(b.kind))]))
+    y += 24.0
+    let share = plan.working().share
+    a.meter(r, y, "Performance", share / 1.25, millionfold.names.percent(share), grade(share))
+    y += 24.0
+    a.row(r, y, "Posts filled", a.ui.sentence("{} of {}", ["${b.used}", "${b.cap}"]))
+    let does = f.working()
+    if f.sort.model().vehicles > 0 || does.vehicles > 0 {
+        y += 24.0
+        let all = millionfold.facilities.Facility { on: true, ..f }.working().vehicles
+        a.row(r, y, "Vehicles with a crew", a.ui.sentence("{} of {}", ["${f.crews(b)}", "$all"]))
+    }
+    if f.on && f.warm < 100 {
+        y += 24.0
+        let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.OCHRE, "It takes three days to get going again.")
+    }
+    if millionfold.parking.is_park(f.sort) {
+        y += 30.0
+        let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "A day costs")
+        let cents = a.desk.fee ?? f.fee.to_u64()
+        let w = a.ui.slider(millionfold.ui.rect(r.x + 120.0, y - 12.0, r.w - 180.0, 24.0), "Service parking price", cents.to_f32() / millionfold.parking.DEAREST.to_f32())
+        let step = std.f32.round(w * millionfold.parking.DEAREST.to_f32() / 50.0).to_u64() * 50
+        if step != cents && a.ui.hold != 0 { a.desk.fee = .Some(step) }
+        let small = cents % 100
+        a.ui.right(r.right(), y, 14.0, millionfold.ui.INK, "\u{20AC}${cents / 100}.${small / 10}${small % 10}")
+        if a.ui.released && a.desk.fee is .Some(c) {
+            a.desk.fee = .None
+            if c != f.fee.to_u64() { let _ = a.serve(.Fee { cents: c }) }
+        }
+        y += 24.0
+        a.row(r, y, "Spaces", millionfold.names.whole((f.sort.model().places.to_f32() * does.room).to_i64()))
+    }
+    y += 42.0
+    a.heading(r, y, "Districts served")
+    y += 28.0
+    let all = quarters(a.city)
+    if all.len() == 0 {
+        y += a.ui.prose(r.x, y, r.w, 13.0, millionfold.ui.FADED, "The city has no districts yet, so it serves everyone in reach.")
+    } else {
+        let line = millionfold.ui.rect(r.x - 6.0, y - 13.0, r.w + 6.0, 26.0)
+        if a.ui.toggle(line, "The whole city", f.limits == 0) && f.limits > 0 { let _ = a.serve(.Limit { list: [0, 0, 0, 0], count: 0 }) }
+        for q in all {
+            y += 26.0
+            a.district(millionfold.ui.rect(r.x - 6.0, y - 13.0, r.w + 6.0, 26.0), f, q)
+        }
+        y += 16.0
+    }
+    y += 34.0
+    a.heading(r, y, "Another place")
+    y += 30.0
+    let fee = millionfold.names.euros(f.move_fee(b.kind))
+    y += a.ui.prose(r.x, y, r.w, 13.0, millionfold.ui.FADED, if a.desk.moving { "Click where it should go. Escape leaves it here." } else { "Add-ons and staff come along, and it takes three days to get going again." })
+    y += 8.0
+    let caption = if a.desk.moving { a.ui.told("Leave it here") } else { a.ui.sentence("Move for {}", [fee]) }
+    if a.ui.button(millionfold.ui.rect(r.x, y, 190.0, 30.0), "Move building", caption, a.desk.moving) { a.start_move(!a.desk.moving) }
+}
+
+/// One district with a switch; at most four can be chosen.
+priv fn App.district(mut a: App, line: millionfold.ui.Rect, f: millionfold.facilities.Facility, q: Quarter) {
+    let name = a.ui.own(q.name)
+    let has = f.limits > 0 && f.serves(q.number)
+    if a.ui.toggle(line, name, has) == has { return }
+    let list: [u8; 4] = [0, 0, 0, 0]
+    let count: u64 = 0
+    for k in 0..f.limits.to_u64() {
+        if f.districts[k] == q.number { continue }
+        list[count] = f.districts[k]
+        count += 1
+    }
+    if !has {
+        if count == 4 {
+            a.say(service_refusal(.TooManyDistricts), true)
+            return
+        }
+        list[count] = q.number
+        count += 1
+    }
+    let _ = a.serve(.Limit { list, count })
+}
+
+/// What an add-on brings, in a few words.
+priv fn App.brings(mut a: App, d: millionfold.catalogue.Addon) -> str {
+    let out: Vec<str> = []
+    for e in [("{} room", d.room), ("{} reach", d.reach), ("{} quality", d.skill), ("{} output", d.output), ("{} store", d.store), ("{} smoke", d.smoke - 1.0)] {
+        if e.1 == 0.0 { continue }
+        let n = millionfold.names.percent(e.1)
+        out.push(a.ui.sentence(e.0, [if e.1 > 0.0 { "+$n" } else { n }]))
+    }
+    if d.vehicles > 0 { out.push(a.ui.sentence(if d.vehicles == 1 { "{} vehicle" } else { "{} vehicles" }, ["+${d.vehicles}"])) }
+    if d.posts > 0 { out.push(a.ui.sentence(if d.posts == 1 { "{} post" } else { "{} posts" }, ["${d.posts}"])) }
+    let s: str = ""
+    for o in out {
+        if s.len() > 0 { s.push(", ") }
+        s.push(o)
+    }
+    a.ui.own(s)
+}
+
+priv fn App.addons(mut a: App, r: millionfold.ui.Rect, y0: f32, b: millionfold.world.Building, f: millionfold.facilities.Facility) {
+    let y = y0
+    let there: u64 = 0
+    for k in 0..millionfold.facilities.SLOTS {
+        let .Some(d) = millionfold.catalogue.addon(f.addons[k]) else { continue }
+        there += 1
+        let _ = a.ui.text(r.x, y, 15.0, millionfold.ui.INK, a.ui.fitted(15.0, r.w - 100.0, millionfold.catalogue.addon_name(f.addons[k])))
+        a.ui.right(r.right(), y, 13.0, millionfold.ui.FADED, a.ui.sentence("{} a day", [millionfold.names.euros(d.upkeep)]))
+        y += 20.0
+        let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.FADED, a.ui.fitted(13.0, r.w, a.brings(d)))
+        y += 22.0
+        let whole = f.worn[k].to_f32() / 255.0
+        a.meter(r, y, "Condition", whole, millionfold.names.percent(whole), grade(whole * 1.6))
+        y += 16.0
+        let half = (r.w - 8.0) / 2.0
+        let cost = millionfold.names.euros(millionfold.facilities.overhaul_price(f.addons[k], f.worn[k]))
+        let back = millionfold.names.euros(millionfold.facilities.salvage(f.addons[k], f.worn[k]))
+        if f.worn[k] < 255 {
+            if a.ui.button(millionfold.ui.rect(r.x, y, half, 28.0), "Renew $k", a.ui.sentence("Renew for {}", [cost]), false) { let _ = a.serve(.Overhaul { slot: k }) }
+        }
+        if a.ui.button(millionfold.ui.rect(r.x + half + 8.0, y, half, 28.0), "Strip $k", a.ui.sentence("Tear down, {} back", [back]), false) { let _ = a.serve(.Strip { slot: k }) }
+        y += 48.0
+    }
+    if there == 0 {
+        let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "Nothing has been added yet.")
+        y += 30.0
+    }
+    let open = millionfold.catalogue.addons_for(f.sort)
+    y += 8.0
+    a.heading(r, y, "To build")
+    y += 26.0
+    if open.len() == 0 { let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "There is nothing to add to this building.") }
+    for id in open {
+        let .Some(d) = millionfold.catalogue.addon(id) else { continue }
+        let offer = try a.city.bureau.facilities.offer(a.city.w, a.building, id, a.city.stats.people)
+        let _ = a.ui.text(r.x, y, 15.0, if offer.is_ok() { millionfold.ui.INK } else { millionfold.ui.FADED }, a.ui.fitted(15.0, r.w - 104.0, millionfold.catalogue.addon_name(id)))
+        if offer.is_ok() {
+            let price = millionfold.names.euros(d.price)
+            if a.ui.button(millionfold.ui.rect(r.right() - 96.0, y - 13.0, 96.0, 28.0), "Extend $id", price, false) { let _ = a.serve(.Extend { addon: id }) }
+        }
+        y += 20.0
+        let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.FADED, a.ui.fitted(13.0, r.w, a.brings(d)))
+        y += 18.0
+        let more = a.ui.sentence("{} a day", [millionfold.names.euros(d.upkeep)])
+        match offer.err() {
+            .None => { let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.FADED, more) }
+            .Some(.CityTooSmall) => { let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.OCHRE, a.ui.sentence("From {} residents", [millionfold.names.whole(d.people.to_i64())])) }
+            .Some(.NeedsAnother) => { let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.OCHRE, a.ui.fitted(13.0, r.w, a.ui.sentence("Needs this first: {}", [millionfold.catalogue.addon_name(d.after)]))) }
+            .Some(why) => { let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.OCHRE, a.ui.fitted(13.0, r.w, service_refusal(why))) }
+        }
+        y += 30.0
+    }
+}
+
+/// How tall the sheet has to be for the page that is open.
+pub fn App.service_height(mut a: App) -> f32 {
+    let .Some(f) = a.record_of(a.building) else { return 604.0 }
+    match a.desk.page {
+        0 => 640.0
+        1 => 512.0 + 26.0 * quarters(a.city).len().to_f32() + (if millionfold.parking.is_park(f.sort) { 54.0 } else { 0.0 })
+        2 => {
+            let there: u64 = 0
+            for k in f.addons { if k != millionfold.catalogue.NIL { there += 1 } }
+            196.0 + (if there == 0 { 30.0 } else { 0.0 }) + 106.0 * there.to_f32() + 68.0 * millionfold.catalogue.addons_for(f.sort).len().to_f32()
+        }
+        _ => if f.sort == .Reactor { 584.0 } else { 400.0 }
+    }
+}
+
+/// What a power station makes, and what it lives on.
+priv fn App.supply_of(mut a: App, r: millionfold.ui.Rect, y0: f32, _b: millionfold.world.Building, f: millionfold.facilities.Facility) {
+    let y = y0
+    let plant: Option<millionfold.energy.Plant> = .None
+    for p in a.city.bureau.energy.plants { if p.building == a.building && p.tag == f.tag { plant = .Some(p) } }
+    let .Some(p) = plant else {
+        let _ = a.ui.prose(r.x, y, r.w, 14.0, millionfold.ui.FADED, "It starts work tomorrow morning.")
+        return
+    }
+    let g = p.source.engine()
+    let fine = p.state == .Fine
+    let _ = a.ui.bold(r.x, y, 15.0, if fine { millionfold.ui.MOSS } else { millionfold.ui.BRICK }, a.ui.fitted(15.0, r.w, plant_state(p.state)))
+    y += 28.0
+    a.meter(r, y, "Power taken", p.made / std.f32.max(p.can, 1.0), millionfold.names.percent(p.made / std.f32.max(p.can, 1.0)), millionfold.ui.TEAL)
+    y += 24.0
+    a.row(r, y, "Could make today", a.ui.own(power(p.can)))
+    if g.burn > 0 {
+        let tank = g.tank.to_f32() * f.working().store
+        y += 24.0
+        let full = p.stock.to_f32() / std.f32.max(tank, 1.0)
+        a.meter(r, y, if p.source == .River { "Water behind it" } else { "In store" }, full, millionfold.names.percent(full), grade(full * 2.0))
+        y += 24.0
+        a.row(r, y, "Lasts at full power", a.days(p.days_left()))
+        if p.source != .River {
+            let coming: i64 = 0
+            for n in p.coming { coming += n.to_i64() }
+            y += 24.0
+            a.row(r, y, "Lorries today", "${p.lorries}")
+            y += 24.0
+            a.row(r, y, "On its way", a.ui.sentence("{} loads", [millionfold.names.whole((coming + g.load.to_i64() - 1) / g.load.to_i64())]))
+        }
+    }
+    if p.source == .River {
+        y += 24.0
+        a.row(r, y, "Height of the dam", a.metres(p.site))
+        y += 24.0
+        let flow = a.city.bureau.energy.river.flow
+        a.meter(r, y, "River today", flow / 2.0, millionfold.names.percent(flow), grade(flow))
+    }
+    if p.source == .Heat {
+        y += 24.0
+        a.meter(r, y, "Heat of the ground", p.site, millionfold.names.percent(p.site), grade(p.site))
+        y += 24.0
+        a.meter(r, y, "Heat left", p.warmth, millionfold.names.percent(p.warmth), grade(p.warmth))
+    }
+    if p.source is .SeaWind | .Nuclear {
+        y += 24.0
+        a.meter(r, y, "Condition", p.sound, millionfold.names.percent(p.sound), grade(p.sound))
+    }
+    if p.smoke > 0.0 {
+        y += 24.0
+        a.row(r, y, "Smoke", millionfold.names.whole(std.f32.round(p.smoke).to_i64()))
+    }
+    if p.source == .Nuclear { a.reactor(r, y + 40.0, f, p) }
+}
+
+/// Inspections and spent fuel, with a button for each.
+priv fn App.reactor(mut a: App, r: millionfold.ui.Rect, y0: f32, f: millionfold.facilities.Facility, p: millionfold.energy.Plant) {
+    let y = y0
+    a.heading(r, y, "Safety")
+    y += 28.0
+    let late = p.unchecked.to_u64() > millionfold.energy.INSPECTION
+    a.row(r, y, "Last inspection", a.ui.sentence(if p.unchecked == 1 { "{} day ago" } else { "{} days ago" }, ["${p.unchecked}"]))
+    y += 24.0
+    let full = p.pool.to_f32() / (millionfold.energy.POOL.to_f32() * f.working().store)
+    a.meter(r, y, "Spent fuel", full, millionfold.names.percent(full), grade(1.0 - full))
+    if p.down > 0 {
+        y += 24.0
+        a.row(r, y, "Back in service in", a.days(p.down.to_f32()))
+    }
+    y += 22.0
+    let half = (r.w - 8.0) / 2.0
+    let check = a.ui.sentence("Inspect for {}", [millionfold.names.euros(millionfold.energy.INSPECTION_FEE)])
+    if a.ui.button(millionfold.ui.rect(r.x, y, half, 30.0), "Inspect reactor", check, late) { let _ = a.serve(.Inspect) }
+    let ship = a.ui.sentence("Take away for {}", [millionfold.names.euros(p.pool.to_i64() * millionfold.energy.SPENT_FEE)])
+    if p.pool > 0 && a.ui.button(millionfold.ui.rect(r.x + half + 8.0, y, half, 30.0), "Ship spent fuel", ship, full > 0.8) { let _ = a.serve(.ShipSpent) }
+}
+
+priv fn tenths(f: f32) -> str {
+    let n = std.f32.round(f * 10.0).to_i64()
+    "${n / 10}.${n % 10}"
+}
+
+/// Kilowatts, or megawatts from ten of them on.
+priv fn power(kw: f32) -> str { if kw < 9950.0 { "${millionfold.names.whole(std.f32.round(kw).to_i64())} kW" } else { "${millionfold.names.whole(std.f32.round(kw / 1000.0).to_i64())} MW" } }
+
+priv fn App.days(mut a: App, d: f32) -> str { a.ui.sentence("{} days", [tenths(d)]) }
+
+priv fn App.metres(mut a: App, m: f32) -> str { a.ui.own("${tenths(m)} m") }
+
+// ---- Moving ----
+
+priv fn App.start_move(mut a: App, on: bool) {
+    a.desk.moving = on
+    a.desk.snag = .None
+    a.tool = .Inspect
+    a.drawer = NO_GROUP
+    a.drag = .None
+}
+
+/// Takes the pointer while a building is being moved: shows its new plot, and orders the move on a click.
+pub fn App.shift(mut a: App, to: (u64, u64)) -> bool {
+    if !a.desk.moving { return false }
+    if a.panel != .Building || a.tool != .Inspect || a.desk.of != a.building || !a.city.w.buildings[a.building].alive {
+        a.desk.moving = false
+        return false
+    }
+    let b = a.city.w.buildings[a.building]
+    let half = (b.size.to_u64() - 1) / 2
+    let x = to.0 - std.num.min(half, to.0)
+    let y = to.1 - std.num.min(half, to.1)
+    a.desk.snag = (try a.city.bureau.facilities.fits(mut a.city.w, a.building, x, y)).err()
+    if !a.ui.released || a.drag is .None { return true }
+    a.drag = .None
+    if a.serve(.Move { x, y }) { a.desk.moving = false }
+    true
+}
+
+/// Draws the new plot under the pointer with the fee, or with what stands in the way.
+pub fn App.new_plot(mut a: App, l: Lens) {
+    if !a.desk.moving || a.panel != .Building || a.ui.over { return }
+    let .Some(to) = a.hover else { return }
+    let b = a.city.w.buildings[a.building]
+    let size = b.size.to_u64()
+    let half = (size - 1) / 2
+    let x = to.0 - std.num.min(half, to.0)
+    let y = to.1 - std.num.min(half, to.1)
+    let ink = if a.desk.snag is .None { millionfold.ui.MOSS.fade(0.55) } else { millionfold.ui.BRICK.fade(0.55) }
+    for ty in y..std.num.min(y + size, millionfold.world.N) {
+        for tx in x..std.num.min(x + size, millionfold.world.N) { a.square(l, tx, ty, 1, ink) }
+    }
+    let .Some(f) = a.record_of(a.building) else { return }
+    let s = match a.desk.snag {
+        .Some(why) => a.ui.told(service_refusal(why))
+        .None => a.ui.sentence("Move for {}", [millionfold.names.euros(f.move_fee(b.kind))])
+    }
+    a.ui.bubble(a.ui.x + 16.0, a.ui.y + 20.0, s, if a.desk.snag is .None { millionfold.ui.INK } else { millionfold.ui.BRICK })
+}
+
+// ---- Words ----
+
+pub fn service_refusal(r: millionfold.facilities.Refusal) -> str {
+    match r {
+        .OffMap => "Beyond the edge of the map", .Water => "This needs dry land", .Steep => "The ground is too steep"
+        .Occupied => "Something is in the way", .NoMoney => "Not enough money"
+        .TooDry => "This needs open water close by", .NoBank => "A dam must stand across the edge of a river"
+        .NotAtSea => "This needs open water, away from land", .HomesNear => "Homes are too near for a reactor"
+        .NotAService => "This building is no longer yours to run", .OutOfOrder => "The building has to be repaired first"
+        .NoSuchAddon => "There is no such add-on", .WrongBuilding => "This does not belong to this building"
+        .Full => "All four places for add-ons are taken", .Enough => "The building takes no more of these"
+        .CityTooSmall => "The city is still too small for this", .NeedsAnother => "Another add-on has to come first"
+        .StillNeeded => "Another add-on relies on this one", .AsGoodAsNew => "It is as good as new"
+        .SamePlace => "It stands here already", .NoChange => "It is like that already", .OutOfRange => "That is more than is possible"
+        .TooManyDistricts => "Four districts are the most for one building", .NoSuchDistrict => "That district is gone"
+        .ListedTwice => "That district is chosen already"
+    }
+}
+
+pub fn power_refusal(r: millionfold.energy.Refusal) -> str {
+    match r {
+        .NotAPlant => "It starts work tomorrow morning.", .NotAReactor => "Only reactors need this"
+        .NothingToShip => "The pool is empty", .NoMoney => "Not enough money", .TooSoon => "The last inspection was only days ago"
+    }
+}
+
+pub fn plant_state(s: millionfold.energy.State) -> str {
+    match s {
+        .Fine => "Running", .SwitchedOff => "Closed down", .OutOfOrder => "Has to be repaired", .NoStaff => "Nobody works here"
+        .NoFuel => "Nothing left to burn", .LowWater => "Too little water", .Calm => "Too little wind or sun", .Storm => "Stopped for the storm"
+        .NoCooling => "Too little cooling water", .PoolFull => "No room for spent fuel", .NotInspected => "Inspection long overdue"
+        .Inspection => "Being inspected", .Tripped => "Shut down after an incident"
+    }
+}
