@@ -1,0 +1,439 @@
+/// From the region's own lists to things that can be drawn: `Region.strands` and `Region.posts` become track,
+/// platforms, quays, runways, pylons and lines below ground; `Region.crafts` becomes trains, ships and aircraft.
+/// It only reads the plain types of `millionfold.craft`.
+namespace millionfold.regiondraw
+
+/// What stands still. Make it anew when something was built or removed, and the nodes when their state changed.
+pub struct Scenery {
+    items: Vec<millionfold.regionview.Item>
+    ducts: Vec<millionfold.underground.Duct>
+    nodes: Vec<millionfold.underground.Node>
+}
+
+/// Metres between the tracks of a station, in tiles, as `millionfold.rail` lays them.
+const PITCH: f32 = 0.8
+/// The length of the airliner and the freighter that the region counts with, against that of their models.
+const PLANE: f32 = 40.0 / 62.0
+const M: f32 = 0.0625
+
+/// Two colours for each livery; none belongs to a real company.
+const LIVERIES: [(u32, u32); 8] = [
+    (0x2F6FA8, 0xE3B23C), (0xB8322A, 0x3A4048), (0x2F8F6B, 0xF0F0EA), (0xD9772B, 0x33383E)
+    (0x6A4C93, 0xE9E2D0), (0xE8E6DF, 0xB23A48), (0x1F4E5F, 0xF2A65A), (0x8AA644, 0x2D3A4A)
+]
+
+pub fn livery(tint: f32) -> (u32, u32) { LIVERIES[(std.f32.clamp(tint, 0.0, 0.999) * 8.0).to_u64()] }
+
+fn yaw_of(h: millionfold.roads.Point) -> f32 { std.f32.atan2(h.x, h.z) }
+
+/// A number for a place, so that two ends in the same spot are known as one.
+fn key(p: millionfold.roads.Point) -> u64 { (std.f32.max(p.x + 64.0, 0.0) * 4.0 + 0.5).to_u64() * 65536 + (std.f32.max(p.z + 64.0, 0.0) * 4.0 + 0.5).to_u64() }
+
+fn straight_way(a: millionfold.roads.Point, b: millionfold.roads.Point, y0: f32, y1: f32) -> millionfold.regionview.Way {
+    millionfold.regionview.Way.new([millionfold.regionview.Stretch { curve: millionfold.roads.straight(a, b), y0, y1 }])
+}
+
+fn corner(p: millionfold.roads.Point, y: f32) -> millionfold.underground.Corner { millionfold.underground.Corner { x: p.x, y: y * M, z: p.z } }
+
+pub fn scenery(strands: [millionfold.craft.Drawn], posts: [millionfold.craft.Placement], land: millionfold.regionview.Land) -> Scenery {
+    let out: Vec<millionfold.regionview.Item> = []
+    let ducts: Vec<millionfold.underground.Duct> = []
+    let nodes: Vec<millionfold.underground.Node> = []
+    let low: Vec<millionfold.craft.Drawn> = []
+    let high: Vec<millionfold.craft.Drawn> = []
+    for s in strands {
+        match s.kind {
+            .Track | .Platform | .Yard => {
+                let w = millionfold.regionview.Way.new([millionfold.regionview.Stretch { curve: s.curve, y0: s.y0, y1: s.y1 }])
+                millionfold.regionview.lay_track(mut out, w, land, millionfold.regionview.Track { form: s.form, wired: s.kind != .Yard })
+                if s.underground { ducts.push(duct(s, .Tunnel, w)) }
+            }
+            .Wires => low.push(s)
+            .HighWires => high.push(s)
+            .Cable => ducts.push(line_duct(s, .Power))
+            .WaterMain => ducts.push(line_duct(s, .Water))
+            .Sewer => ducts.push(line_duct(s, .Sewer))
+            .Runway => {
+                millionfold.regionview.lay_runway(mut out, s.curve.a, s.curve.d, s.y0 + 0.02)
+                millionfold.regionview.lay_approach(mut out, s.curve.a, s.curve.d, land)
+                millionfold.regionview.lay_approach(mut out, s.curve.d, s.curve.a, land)
+            }
+            .Taxiway => {
+                let w = straight_way(s.curve.a, s.curve.d, s.y0 + 0.02, s.y1 + 0.02)
+                millionfold.regionview.lay(mut out, w, .Taxiway, 0.0, w.length(), 0.0, 0.0, 0, 0)
+            }
+            // The berths decide what a quay looks like; see its post.
+            .Quay | .ShippingLane => {}
+        }
+    }
+    for p in posts {
+        match p.kind {
+            .Station | .FreightYard => station(mut out, p)
+            .Harbour => harbour(mut out, p, strands, land)
+            .Airfield => airfield(mut out, p)
+            _ => works(mut out, mut nodes, p, land)
+        }
+    }
+    overhead(mut out, low, posts, land, false)
+    overhead(mut out, high, posts, land, true)
+    single_masts(mut out)
+    Scenery { items: move out, ducts: move ducts, nodes: move nodes }
+}
+
+/// Keeps one mast where the ends of several tracks meet.
+priv fn single_masts(mut out: Vec<millionfold.regionview.Item>) {
+    let seen: Map<u64, bool> = Map.new()
+    let kept: Vec<millionfold.regionview.Item> = []
+    for q in out {
+        if q.shape == .Mast {
+            let k = key(millionfold.roads.Point { x: q.x, z: q.z })
+            if seen.contains(k) { continue }
+            seen.insert(k, true)
+        }
+        kept.push(q)
+    }
+    out = move kept
+}
+
+// ---- Below ground --------------------------------------------------------------------------------
+
+priv fn duct(s: millionfold.craft.Drawn, layer: millionfold.underground.Layer, w: millionfold.regionview.Way) -> millionfold.underground.Duct {
+    let line: Vec<millionfold.underground.Corner> = []
+    let n = w.panels(1.5)
+    for i in 0..=n {
+        let p = w.at(w.length() * i.to_f32() / n.to_f32())
+        line.push(millionfold.underground.Corner { x: p.x, y: p.y, z: p.z })
+    }
+    millionfold.underground.Duct { layer, owner: s.id, line: move line }
+}
+
+/// Pipes and cables are straight. The flow is shown by its arrows, so a dry pipe has none.
+priv fn line_duct(s: millionfold.craft.Drawn, layer: millionfold.underground.Layer) -> millionfold.underground.Duct {
+    millionfold.underground.Duct {
+        layer, owner: s.id, line: [corner(s.curve.a, s.y0), corner(s.curve.d, s.y1)], width: std.f32.max(s.width * 16.0, 1.6)
+        flow: if s.live { std.f32.clamp(s.load, -1.0, 1.0) } else { 0.0 }
+        colour: if s.live || layer != .Power { 0 } else { 0x7A6F55 }
+    }
+}
+
+// ---- Buildings of the region ---------------------------------------------------------------------
+
+/// Platforms between and beside the tracks, their roofs, and a house; or stacks of containers in a yard.
+priv fn station(mut out: Vec<millionfold.regionview.Item>, p: millionfold.craft.Placement) {
+    let n = std.f32.round((p.width - 1.0) / PITCH).to_u64()
+    if n == 0 { return }
+    let freight = p.kind == .FreightYard
+    let half = millionfold.rail.platform_length(freight) / 2.0
+    let side = (n - 1).to_f32() * PITCH / 2.0
+    let main = 0x2F6FA8u32
+    if freight {
+        // Containers wait along one side, a crane on wheels stands over them; lamps on the other side.
+        let beyond = side + 0.53
+        for i in 0u64..11 {
+            if i % 5 == 3 { continue }
+            let q = millionfold.siting.beside(p.at, p.heading, (i.to_f32() - 5.0) * 2.0, beyond)
+            out.push(millionfold.regionview.Item { shape: .Stack, x: q.x, y: p.y * M, z: q.z, yaw: yaw_of(p.heading) + (if i % 2 == 0 { 0.0 } else { std.f32.PI }) })
+        }
+        for s in [-4.0f32, 6.2] {
+            let q = millionfold.siting.beside(p.at, p.heading, s, beyond)
+            out.push(millionfold.regionview.Item { shape: .YardCrane, x: q.x, y: p.y * M, z: q.z, yaw: yaw_of(p.heading), main: 0xD9A02B })
+        }
+        return
+    }
+    // Between two tracks an island serves both.
+    for k in 0..n - 1 {
+        let q = side - (k.to_f32() + 0.5) * PITCH
+        let w = straight_way(millionfold.siting.beside(p.at, p.heading, - half, q), millionfold.siting.beside(p.at, p.heading, half, q), p.y, p.y)
+        millionfold.regionview.lay(mut out, w, .Island, 0.0, half * 2.0, 0.0, 0.0, main, 0)
+        millionfold.regionview.lay(mut out, w, .IslandRoof, half * 0.4, half * 1.6, 0.0, 0.0, main, 0)
+    }
+    for s in [-1.0f32, 1.0] {
+        let a = millionfold.siting.beside(p.at, p.heading, - half, side * s)
+        let b = millionfold.siting.beside(p.at, p.heading, half, side * s)
+        // Platforms lie to the left of their way.
+        let w = straight_way(a, b, p.y, p.y)
+        millionfold.regionview.lay_platform(mut out, w, 0.0, half * 2.0, if s > 0.0 { .Right } else { .Left }, true)
+    }
+    let q = millionfold.siting.beside(p.at, p.heading, 0.0, side + 0.65)
+    out.push(millionfold.regionview.Item { shape: .StationHall, x: q.x, y: p.y * M + 0.02, z: q.z, yaw: yaw_of(p.heading) + std.f32.PI, c: 0.62, d: 1.12, main })
+}
+
+/// A quay with cranes and boxes for freight, or with a hall at each berth for ferries.
+priv fn harbour(mut out: Vec<millionfold.regionview.Item>, p: millionfold.craft.Placement, strands: [millionfold.craft.Drawn], land: millionfold.regionview.Land) {
+    let freight = p.width > 5.5
+    let pier: f32 = 0.0
+    for s in strands { if s.kind == .Quay && s.id == p.id { pier = s.width } }
+    let half = p.length / 2.0
+    // The water lies on the left of `heading`; the wall is laid the other way, with the water on its right.
+    let edge = 0.0 - p.width / 2.0 - pier
+    let a = millionfold.siting.beside(p.at, p.heading, half, edge)
+    let b = millionfold.siting.beside(p.at, p.heading, - half, edge)
+    let wall = straight_way(a, b, p.y, p.y)
+    let whole = wall.length()
+    millionfold.regionview.lay(mut out, wall, .Quay, 0.0, whole, 0.0, 0.0, 0, 0)
+    let deep = p.width + pier
+    let off: f32 = 1.55
+    while off < deep - 0.05 {
+        millionfold.regionview.lay(mut out, wall, .Apron, 0.0, whole, std.f32.min(off, deep - 1.0), 0.0, 0, 0)
+        off += 1.0
+    }
+    // The short ends of a pier stand in the water too.
+    let inland = millionfold.siting.beside(p.at, p.heading, half, p.width / 2.0)
+    let home = millionfold.siting.beside(p.at, p.heading, - half, p.width / 2.0)
+    for w in [straight_way(inland, a, p.y, p.y), straight_way(b, home, p.y, p.y)] { millionfold.regionview.lay(mut out, w, .Embankment, 0.0, w.length(), 0.0, 0.0, 0, 0) }
+    let yaw = yaw_of(p.heading) + std.f32.PI
+    let (main, trim) = livery((p.id * 5 % 8).to_f32() / 8.0)
+    let berth: f32 = if freight { 13.0 } else { 6.0 }
+    let n = std.f32.round(p.length / berth).to_u64()
+    for k in 0..n {
+        let mid = (k.to_f32() + 0.5) * berth
+        // Tiles along the wall and inland from it.
+        if freight {
+            for s in [-3.0f32, 2.2] { out.push(on_quay(.QuayCrane, wall, mid + s, 0.215, p.y, yaw, main, trim)) }
+            for i in 0u64..12 {
+                let far = 2.3 + (i / 6).to_f32() * 1.3
+                if far > deep - 1.5 || i % 6 == 3 { continue }
+                out.push(on_quay(.Stack, wall, mid - 5.0 + (i % 6).to_f32() * 1.9, far, p.y, yaw + (if i % 3 == 0 { std.f32.PI } else { 0.0 }), main, trim))
+            }
+            out.push(on_quay(.YardCrane, wall, mid - 1.3, 2.3, p.y, yaw, main, trim))
+            if deep > 5.0 { for s in [-3.4f32, 2.6] { out.push(on_quay(.Shed, wall, mid + s, deep - 1.0, p.y, yaw, main, trim)) } }
+        } else {
+            out.push(on_quay(.FerryHouse, wall, mid, -0.3, p.y - 0.6, yaw, main, trim))
+            if deep > 3.0 { out.push(on_quay(.StationHall, wall, mid, deep - 0.7, p.y, yaw, main, trim)) }
+        }
+    }
+}
+
+priv fn on_quay(shape: millionfold.regionview.Shape, wall: millionfold.regionview.Way, along: f32, inland: f32, y: f32, yaw: f32, main: u32, trim: u32) -> millionfold.regionview.Item {
+    let p = wall.at(along)
+    millionfold.regionview.Item { shape, x: p.x + p.hz * inland, y: (y + 0.02) * M, z: p.z - p.hx * inland, yaw, main, trim }
+}
+
+/// Aprons, stands, a terminal, the tower and hangars. Runway and taxiways are strands of their own. The numbers
+/// across are those by which `millionfold.air` moves its planes.
+priv fn airfield(mut out: Vec<millionfold.regionview.Item>, p: millionfold.craft.Placement) {
+    let half = (p.length - 4.0) / 2.0
+    let stands: u64 = if half < 40.0 { 4 } else if half < 80.0 { 10 } else { 24 }
+    let step = std.f32.min((half * 2.0 - 16.0) / stands.to_f32(), 5.0)
+    let row = (stands - 1).to_f32() / 2.0 * step
+    let (main, trim) = livery((p.id * 3 % 8).to_f32() / 8.0)
+    let y = p.y + 0.02
+    // Concrete from the taxiway to the terminal, with its line running against the heading so that it spreads right.
+    for i in 0u64..5 {
+        let q = 1.3 + i.to_f32()
+        let w = straight_way(across(p, row + 2.4, q), across(p, - row - 2.4, q), y, y)
+        millionfold.regionview.lay(mut out, w, .Apron, 0.0, w.length(), 0.0, -0.002, 0, 0)
+    }
+    // Ways across: from the runway after landing, and to it for take-off.
+    let off = half * 0.55
+    for w in [
+        straight_way(across(p, off, -5.5), across(p, off + 4.0, 0.5), y - 0.01, y - 0.01), straight_way(across(p, 2.0 - half, 0.5), across(p, 2.0 - half, -5.5), y - 0.01, y - 0.01)
+        straight_way(across(p, half - 2.0, 0.5), across(p, half - 2.0, -5.5), y - 0.01, y - 0.01)
+    ] { millionfold.regionview.lay(mut out, w, .Taxiway, 0.0, w.length(), 0.0, 0.0, 0, 0) }
+    // Planes face away from the runway.
+    let nose = std.f32.atan2(0.0 - p.heading.z, p.heading.x)
+    for k in 0..stands {
+        let s = (k.to_f32() - (stands - 1).to_f32() / 2.0) * step
+        let q = across(p, s, 4.0)
+        out.push(millionfold.regionview.Item { shape: .Stand, x: q.x, y: (y + 0.03) * M, z: q.z, yaw: nose, c: PLANE })
+        let b = across(p, s + 0.22, 6.12)
+        out.push(millionfold.regionview.Item { shape: .JetBridge, x: b.x, y: y * M, z: b.z, yaw: nose + std.f32.PI, c: PLANE, d: 1.15, main, trim })
+    }
+    let long = row + 1.6
+    millionfold.regionview.lay_terminal(mut out, straight_way(across(p, - long, 7.17), across(p, long, 7.17), y, y), main)
+    let t = across(p, - long - 4.0, 6.4)
+    out.push(millionfold.regionview.Item { shape: .Tower, x: t.x, y: y * M, z: t.z, main, trim })
+    for i in 0u64..2 {
+        let h = across(p, long + 5.0 + i.to_f32() * 4.6, 5.8)
+        if long + 7.0 + i.to_f32() * 4.6 < half { out.push(millionfold.regionview.Item { shape: .Hangar, x: h.x, y: y * M, z: h.z, yaw: nose + std.f32.PI, main, trim }) }
+    }
+    let s = across(p, 6.0 - half, -3.4)
+    out.push(millionfold.regionview.Item { shape: .Windsock, x: s.x, y: y * M, z: s.z, yaw: 0.6 })
+}
+
+priv fn across(p: millionfold.craft.Placement, s: f32, q: f32) -> millionfold.roads.Point { millionfold.siting.beside(p.at, p.heading, s, q) }
+
+/// Small works above ground, and a node in the underground view for everything that has a line below.
+priv fn works(mut out: Vec<millionfold.regionview.Item>, mut nodes: Vec<millionfold.underground.Node>, p: millionfold.craft.Placement, land: millionfold.regionview.Land) {
+    let yaw = yaw_of(p.heading)
+    let base = millionfold.regionview.Item { shape: .Cabinet, x: p.at.x, y: land.at(p.at.x, p.at.z) * M, z: p.at.z, yaw, lit: if p.live { 1.0 } else { 0.0 } }
+    match p.kind {
+        .Kiosk => out.push(base)
+        .District => out.push(millionfold.regionview.Item { shape: .Substation, c: 0.55, ..base })
+        .Major => out.push(millionfold.regionview.Item { shape: .Substation, c: 0.8, ..base })
+        .Battery => out.push(millionfold.regionview.Item { shape: .Battery, main: 0x4FA36B, ..base })
+        .WaterPump => out.push(millionfold.regionview.Item { shape: .PumpHouse, c: 0.8, yaw: downhill(land, p.at), main: 0x3B7DA0, ..base })
+        .SewerLift => out.push(millionfold.regionview.Item { shape: .PumpHouse, c: 0.6, yaw: downhill(land, p.at), main: 0x8A6B45, ..base })
+        .WaterTower => out.push(millionfold.regionview.Item { shape: .WaterTower, main: 0x3B7DA0, ..base })
+        .Outfall => out.push(millionfold.regionview.Item { shape: .Outfall, yaw: downhill(land, p.at), ..base })
+        .SeaGate => out.push(millionfold.regionview.Item { shape: .Beacon, y: 0.0, ..base })
+        _ => {}
+    }
+    let layer: millionfold.underground.Layer = match p.kind {
+        .Kiosk | .District | .Major | .Battery | .PowerBorder => .Power
+        .WaterHub | .WaterPump | .WaterTower | .WaterJoint | .WaterBorder => .Water
+        .SewerHub | .SewerLift | .SewerJoint | .Outfall | .SewerBorder => .Sewer
+        _ => { return }
+    }
+    let large = p.kind is .Major | .Battery | .WaterPump | .WaterTower | .SewerLift | .Outfall
+    let deep: f32 = match layer { .Power => 1.5, .Water => 2.0, _ => 3.0 }
+    nodes.push(millionfold.underground.Node { layer, owner: p.id, at: corner(p.at, p.y - deep), large, colour: if p.live { 0 } else { 0xE5484D } })
+}
+
+/// The turn that points -x of a shape down the slope, where the water is.
+priv fn downhill(land: millionfold.regionview.Land, p: millionfold.roads.Point) -> f32 {
+    let best: f32 = 0.0
+    let least = std.f32.INFINITY
+    for i in 0u64..8 {
+        let yaw = i.to_f32() * std.f32.TAU / 8.0
+        let (s, c) = std.f32.sin_cos(yaw)
+        let h = land.at(p.x - c * 2.5, p.z + s * 2.5)
+        if h < least - 0.01 {
+            least = h
+            best = yaw
+        }
+    }
+    best
+}
+
+// ---- Power lines ---------------------------------------------------------------------------------
+
+/// Joins lines that go on from mast to mast into one, so that every mast stands square to its bend, and sets
+/// more masts where a line is longer than a wire can span.
+priv fn overhead(mut out: Vec<millionfold.regionview.Item>, lines: Vec<millionfold.craft.Drawn>, posts: [millionfold.craft.Placement], land: millionfold.regionview.Land, tall: bool) {
+    let ends: Map<u64, Vec<u32>> = Map.new()
+    for i in 0..lines.len() {
+        for p in [lines[i].curve.a, lines[i].curve.d] {
+            let list = ends.get(key(p)) ?? []
+            list.push(i.to_u32())
+            ends.insert(key(p), move list)
+        }
+    }
+    let masts: Map<u64, bool> = Map.new()
+    for p in posts { if p.kind == .Mast { masts.insert(key(p.at), true) } }
+    let done = Vec.filled<bool>(lines.len(), false)
+    let span: f32 = if tall { 18.0 } else { 2.6 }
+    // First the chains that begin somewhere, then rings.
+    for pass in 0u64..2 {
+        for i in 0..lines.len() {
+            for from in [lines[i].curve.a, lines[i].curve.d] {
+                if done[i] { break }
+                let through = masts.contains(key(from)) && (ends.get(key(from)) ?? []).len() == 2
+                if pass == 0 && through { continue }
+                let chain: Vec<millionfold.roads.Point> = [from]
+                let at = from
+                let next = i
+                loop {
+                    done[next] = true
+                    let c = lines[next].curve
+                    at = if key(c.a) == key(at) { c.d } else { c.a }
+                    chain.push(at)
+                    let more = ends.get(key(at)) ?? []
+                    if !masts.contains(key(at)) || more.len() != 2 { break }
+                    let to = if more[0].to_u64() == next { more[1].to_u64() } else { more[0].to_u64() }
+                    if done[to] { break }
+                    next = to
+                }
+                string_up(mut out, chain, masts, land, tall, span)
+            }
+        }
+    }
+}
+
+priv fn string_up(mut out: Vec<millionfold.regionview.Item>, chain: Vec<millionfold.roads.Point>, masts: Map<u64, bool>, land: millionfold.regionview.Land, tall: bool, span: f32) {
+    let tops: Vec<millionfold.regionview.Support> = []
+    for i in 1..chain.len() {
+        let a = chain[i - 1]
+        let b = chain[i]
+        let l = std.f32.hypot(b.x - a.x, b.z - a.z)
+        if l < 0.05 { continue }
+        // A line ends just outside of the yard it leads to.
+        let clear = std.f32.min(if tall { 1.5f32 } else { 0.7 }, l * 0.25)
+        let s0: f32 = if masts.contains(key(a)) { 0.0 } else { clear }
+        let s1: f32 = if masts.contains(key(b)) { l } else { l - clear }
+        let n = std.num.max(std.f32.ceil((s1 - s0) / span - 0.05).to_u64(), 1)
+        for k in (if tops.len() == 0 { 0u64 } else { 1 })..=n {
+            let s = s0 + (s1 - s0) * k.to_f32() / n.to_f32()
+            let x = a.x + (b.x - a.x) * s / l
+            let z = a.z + (b.z - a.z) * s / l
+            tops.push(millionfold.regionview.Support { x, z, y: std.f32.max(land.at(x, z), -2.0) })
+        }
+    }
+    if tops.len() > 1 { millionfold.regionview.lay_power(mut out, tops, tall) }
+}
+
+// ---- What moves ----------------------------------------------------------------------------------
+
+/// Shapes for every car, ship and plane. Trains in tunnels are left out and come as nodes for the underground
+/// view instead. `seconds` lets ships ride the swell.
+pub fn vehicles(list: [millionfold.craft.Placed], land: millionfold.regionview.Land, seconds: f32) -> (Vec<millionfold.regionview.Item>, Vec<millionfold.underground.Node>) {
+    let out = Vec.with_capacity<millionfold.regionview.Item>(list.len() + 16)
+    let below: Vec<millionfold.underground.Node> = []
+    let k: u64 = 0
+    while k < list.len() {
+        let c = list[k]
+        if c.kind is .Engine | .Coach | .Wagon {
+            let to = k + 1
+            while to < list.len() && list[to].id == c.id && list[to].kind is .Coach | .Wagon | .Engine { to += 1 }
+            train(mut out, mut below, list[k..to], land)
+            k = to
+            continue
+        }
+        k += 1
+        let (main, trim) = livery(c.tint)
+        let base = millionfold.regionview.Item { shape: .Ferry, x: c.at.x, y: c.y * M, z: c.at.z, yaw: yaw_of(c.heading), main, trim }
+        if c.kind is .Ferry | .Freighter {
+            let heave = std.f32.sin(seconds * 0.7 + c.id.to_f32() * 1.7)
+            let small = c.kind == .Ferry
+            out.push(millionfold.regionview.Item { shape: if small { .Ferry } else { .Freighter }, c: if small { 60.0 / 62.0 } else { 180.0 / 190.0 }, b: heave * (if small { 0.010 } else { 0.004 }), ..base })
+            continue
+        }
+        // Going up the nose points along the climb; coming down it stays a little above the horizon.
+        let nose = std.f32.atan(c.pitch) + (if c.pitch < -0.01 { 0.10 } else { 0.0 })
+        let plane = millionfold.regionview.Item { shape: .Airliner, a: nose, c: PLANE, lit: if c.kind == .CargoPlane { 0.0 } else { 1.0 }, ..base }
+        out.push(plane)
+        if c.y - land.at(c.at.x, c.at.z) < 45.0 { out.push(millionfold.regionview.Item { shape: .AirlinerGear, ..plane }) }
+    }
+    (move out, move below)
+}
+
+/// One train, its cars in the order in which they travel. The engine may be at either end.
+priv fn train(mut out: Vec<millionfold.regionview.Item>, mut below: Vec<millionfold.underground.Node>, cars: [millionfold.craft.Placed], land: millionfold.regionview.Land) {
+    let first = cars[0]
+    let (main, trim) = livery(first.tint)
+    let freight = false
+    for c in cars { if c.kind == .Wagon { freight = true } }
+    // Lines of the lighter half of the liveries run the plainer trains.
+    let quick = first.tint >= 0.45
+    for i in 0..cars.len() {
+        let c = cars[i]
+        let last = i + 1 == cars.len()
+        if c.y < land.at(c.at.x, c.at.z) - 4.0 && c.at.x >= 0.0 && c.at.z >= 0.0 && c.at.x < land.n.to_f32() && c.at.z < land.n.to_f32() {
+            if i == 0 { below.push(millionfold.underground.Node { layer: .Tunnel, owner: c.id, at: corner(c.at, c.y), colour: main, large: true }) }
+            continue
+        }
+        let yaw = yaw_of(c.heading)
+        let slope = std.f32.atan(c.pitch)
+        let base = millionfold.regionview.Item { shape: .Engine, x: c.at.x, y: c.y * M, z: c.at.z, yaw, a: slope, main, trim, more: if last { 1.0 } else { 0.0 } }
+        if freight {
+            // The engine is a little longer than the 16 m that a car of freight takes.
+            if c.kind == .Engine { out.push(millionfold.regionview.Item { c: 0.85, ..base }) } else { out.push(wagon(base, c)) }
+            continue
+        }
+        // Each end has a cab; the one behind looks back.
+        let ends = i == 0 || last
+        let shape: millionfold.regionview.Shape = if quick { if ends { .ExpressEnd } else { .ExpressCar } } else if ends { .LocalEnd } else { .LocalCar }
+        let size: f32 = match shape { .ExpressEnd => 0.945, .ExpressCar => 0.975, .LocalEnd => 1.09, _ => 1.12 }
+        let back = last && i > 0
+        out.push(millionfold.regionview.Item { shape, c: size, yaw: if back { yaw + std.f32.PI } else { yaw }, a: if back { 0.0 - slope } else { slope }, d: 1.0 / size, ..base })
+    }
+}
+
+/// Wagons of a kind come in groups, by their place in the train.
+priv fn wagon(base: millionfold.regionview.Item, c: millionfold.craft.Placed) -> millionfold.regionview.Item {
+    let boxes: [u32; 6] = [0xB9402F, 0x2C5A8C, 0xD8812B, 0x3C7A55, 0xC9CDD0, 0x7A3B2E]
+    let h = millionfold.world.mix(c.id * 64 + c.part / 4)
+    let shape: millionfold.regionview.Shape = match h % 5 { 0 => .BoxWagon, 1 => .TankWagon, 2 => .HopperWagon, _ => .FlatWagon }
+    let main = if shape == .FlatWagon { boxes[millionfold.world.mix(c.id * 64 + c.part) % 6] } else { base.main }
+    millionfold.regionview.Item { shape, main, ..base }
+}
