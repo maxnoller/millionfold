@@ -371,7 +371,7 @@ pub fn cross(u: millionfold.roads.Curve, v: millionfold.roads.Curve) -> Option<(
 }
 
 /// A track ready to be built: what `lay` checks before it pays.
-priv struct Draft { curve: millionfold.roads.Curve, tiles: Vec<u32>, y0: f32, y1: f32, price: i64, from: u32, to: u32 }
+priv struct Draft { curve: millionfold.roads.Curve, tiles: Vec<u32>, y0: f32, y1: f32, price: i64, from: u32, to: u32, ground: millionfold.earthwork.Plan }
 
 priv fn Rail.draft(
     r: Rail, w: millionfold.world.World
@@ -441,7 +441,12 @@ priv fn Rail.draft(
         }
     }
     let rate: f32 = match form { .Ground => 1.0, .Bridge => 3.5, .Tunnel => 5.0 }
-    Draft { curve: c, tiles: move tiles, y0, y1, from, to, price: (length * rate * TRACK_PRICE.to_f32()).to_i64() }
+    let legs = if form == .Ground { millionfold.earthwork.along(c, y0, y1) } else { [] }
+    // The ground of a station it joins is level already.
+    let own = [i for i in tiles if w.land.claim[i] != .Station]
+    let ground = millionfold.earthwork.survey(w, legs, own, 1.65)
+    let price = (length * rate * TRACK_PRICE.to_f32()).to_i64() + ground.price()
+    Draft { curve: c, tiles: move tiles, y0, y1, from, to, price, ground: move ground }
 }
 
 /// True when a track leaving `joint` along `h` runs on smoothly from some track there, or it is free.
@@ -479,6 +484,8 @@ pub fn Rail.lay(
         if t != NONE { r.split(t, s)? }
     }
     let d = r.draft(w, curve, form)?
+    millionfold.siting.afford(w, d.price)?
+    millionfold.earthwork.dig(mut w, d.ground.clone())?
     millionfold.siting.pay(mut w, d.price)?
     let from = if d.from != NONE { d.from } else { r.add_joint(d.curve.a, d.y0, NONE, NONE) }
     let to = if d.to != NONE { d.to } else { r.add_joint(d.curve.d, d.y1, NONE, NONE) }
@@ -587,10 +594,14 @@ pub fn Rail.build_station(
     let (length, width) = station_size(freight, platforms)
     let tiles = millionfold.siting.rectangle(at, along, length, width)?
     millionfold.siting.clear_site(w, tiles, 8.0)?
-    millionfold.siting.pay(mut w, station_price(freight, platforms))?
+    let (y, _) = millionfold.siting.survey(w, tiles)
+    let site = millionfold.earthwork.site(at, along, length, width, y)
+    let ground = millionfold.earthwork.survey(w, [site], tiles, millionfold.earthwork.WHOLE)
+    let price = station_price(freight, platforms) + ground.price()
+    millionfold.siting.afford(w, price)?
+    millionfold.earthwork.dig(mut w, move ground)?
+    millionfold.siting.pay(mut w, price)?
     millionfold.siting.take(mut w, tiles, .Station)
-    let y: f32 = 0.0
-    for i in tiles { y += w.height[i] / tiles.len().to_f32() }
     let id = r.stations.len().to_u32()
     let half = platform_length(freight) / 2.0
     let west = r.add_joint(millionfold.siting.beside(at, along, 0.0 - length / 2.0, 0.0), y, NONE, id)
@@ -1509,6 +1520,66 @@ pub fn Rail.draw(r: Rail, mut out: Vec<millionfold.craft.Drawn>) {
             load: if r.is_busy(i.to_u32()) { 1.0 } else { 0.0 }
         })
     }
+}
+
+/// Every place where a track parts into two, for each end the straighter one going through. Lengths and
+/// positions are up to date after this call.
+pub fn Rail.turnouts(mut r: Rail) -> Vec<millionfold.craft.Turnout> {
+    r.refresh()
+    let at = Vec.filled<Vec<u32>>(r.joints.len(), [])
+    for i in 0..r.tracks.len() {
+        if !r.tracks[i].alive { continue }
+        at[r.tracks[i].from].push(i.to_u32() * 2)
+        at[r.tracks[i].to].push(i.to_u32() * 2 + 1)
+    }
+    let out: Vec<millionfold.craft.Turnout> = []
+    for j in 0..at.len() {
+        if at[j].len() < 2 { continue }
+        let done = Vec.filled<bool>(at[j].len(), false)
+        for a in 0..at[j].len() {
+            if done[a] { continue }
+            let h = r.tracks[at[j][a] / 2].bearing(at[j][a] & 1 == 1, false)
+            // All that leave to the same side, and of them the one that bends least.
+            let side: Vec<u32> = []
+            let through = at[j][a]
+            for b in a..at[j].len() {
+                let g = r.tracks[at[j][b] / 2].bearing(at[j][b] & 1 == 1, false)
+                if done[b] || h.x * g.x + h.z * g.z < 0.3 { continue }
+                done[b] = true
+                side.push(at[j][b])
+                if tightest(r.tracks[at[j][b] / 2].curve) > tightest(r.tracks[through / 2].curve) { through = at[j][b] }
+            }
+            for e in side {
+                if e == through { continue }
+                let (p, q) = (r.tracks[through / 2], r.tracks[e / 2])
+                let far = std.f32.min(std.f32.min(p.length, q.length), 12.0)
+                let u = p.curve.at(p.param(if through & 1 == 1 { p.length - far } else { far }))
+                let v = q.curve.at(q.param(if e & 1 == 1 { q.length - far } else { far }))
+                let way = p.bearing(through & 1 == 1, false)
+                out.push(millionfold.craft.Turnout {
+                    at: r.joints[j].at, y: r.joints[j].y, heading: way, through: through / 2, branch: e / 2, length: r.joints[j].clear, id: j.to_u32()
+                    right: way.x * (v.z - u.z) - way.z * (v.x - u.x) > 0.0, thrown: r.is_thrown(j.to_u32(), e / 2)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// True when the train that has the joint runs over the track.
+priv fn Rail.is_thrown(r: Rail, joint: u32, track: u32) -> bool {
+    let block = r.joints[joint].block
+    let owner = r.owner[block]
+    if owner == 0 { return false }
+    let t = r.trains[owner - 1]
+    for k in t.held..t.granted {
+        if t.route[k].block != block { continue }
+        // The joint lies between the tracks before and after it on the route.
+        if t.route[k].track == track { return true }
+        if k > 0 && t.route[k - 1].track == track { return true }
+        if k.to_u64() + 1 < t.route.len() && t.route[k + 1].track == track { return true }
+    }
+    false
 }
 
 /// The place `s` tiles along a route, which must lie in or near `step`.
