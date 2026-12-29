@@ -1,0 +1,131 @@
+/// The font as distances to the outline of each letter, sharp at any size. `tools/font.py` bakes the file.
+///
+/// File: "MFGLYPH1", then six u32: glyph count, sheet width, sheet height, texels to an em, reach, bytes of
+/// the sheet. A record per glyph follows: face u32, character u32, x, y, w, h u16 on the sheet, and as f32 the
+/// left edge, the top edge and the advance, in ems from the pen on the baseline with y down. The sheet comes
+/// last, compressed with zlib: one byte a texel, 127.5 on the outline, 255 at `reach` texels inside.
+namespace millionfold.glyphs
+
+pub const FILE: str = "assets/font/glyphs.bin"
+
+@derive(Copy, Eq, Show)
+pub enum Face { Plain, Bold }
+
+@derive(Copy)
+pub struct Glyph {
+    /// Corners on the sheet, 0..1.
+    s0: f32, t0: f32, s1: f32, t1: f32
+    /// Corners in ems from the pen on the baseline, y down. Equal for a space.
+    x0: f32, y0: f32, x1: f32, y1: f32
+    advance: f32
+}
+
+pub struct Font {
+    width: u32
+    height: u32
+    em: f32
+    reach: f32
+    sheet: Vec<u8>
+    glyphs: Vec<Glyph>
+    /// Glyph index plus one for each character below `LOW`, the bold ones after the plain.
+    near: Vec<u16>
+    far: Map<u32, u16>
+}
+
+priv const LOW: u64 = 592
+
+/// The part of a fragment shader that turns the sheet into ink; `font` is the sheet and `uv` a place on it.
+/// Bind the texture with linear filtering and no mipmaps. Small print is drawn a little heavier.
+pub const INK: str = r#"float ink(sampler2D font, vec2 uv){
+ vec2 step=max(fwidth(uv)*vec2(textureSize(font,0)),vec2(1e-4));
+ float range=10.0/max(step.x,step.y);
+ return clamp((texture(font,uv).r-0.5)*range+0.5+0.14*(1.0-smoothstep(3.0,6.0,range)),0.0,1.0); }
+"#
+
+priv fn real(mut r: std.bytes.Reader) -> f32 fails { std.Malformed } {
+    let .Some(bits) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+    std.f32.from_bits(bits)
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u32 fails { std.Malformed } {
+    let .Some(n) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn half(mut r: std.bytes.Reader) -> f32 fails { std.Malformed } {
+    let .Some(n) = r.u16_le() else { fail std.Malformed { at: r.pos() } }
+    n.to_f32()
+}
+
+pub fn Font.read(data: [u8]) -> Font fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(magic) = r.take(8) else { fail std.Malformed { at: 0 } }
+    if std.bytes.cmp(magic, b"MFGLYPH1") != .Equal { fail std.Malformed { at: 0 } }
+    let count = word(mut r)?
+    let width = word(mut r)?
+    let height = word(mut r)?
+    let em = word(mut r)?.to_f32()
+    let reach = word(mut r)?.to_f32()
+    let size = word(mut r)?.to_u64()
+    if count > 60000 || width > 16384 || height > 16384 || size != width.to_u64() * height.to_u64() || em < 1.0 {
+        fail std.Malformed { at: 8 }
+    }
+    let f = Font { width, height, em, reach, sheet: [], glyphs: [], near: Vec.filled<u16>(LOW * 2, 0), far: Map.new<u32, u16>() }
+    for i in 0..count {
+        let bold = word(mut r)? != 0
+        let code = word(mut r)?
+        let x = half(mut r)?
+        let y = half(mut r)?
+        let w = half(mut r)?
+        let h = half(mut r)?
+        let left = real(mut r)?
+        let top = real(mut r)?
+        let advance = real(mut r)?
+        let sw = width.to_f32()
+        let sh = height.to_f32()
+        f.glyphs.push(Glyph {
+            s0: x / sw, t0: y / sh, s1: (x + w) / sw, t1: (y + h) / sh
+            x0: left, y0: top, x1: left + w / em, y1: top + h / em, advance
+        })
+        let id = f.glyphs.len().to_u16()
+        let shift: u64 = if bold { LOW } else { 0 }
+        if code.to_u64() < LOW { f.near[code.to_u64() + shift] = id } else { f.far.insert(far_key(bold, code), id) }
+    }
+    f.sheet = std.compress.deflate.inflate_zlib(data[r.pos()..], .{ max_out: size, size_hint: size }) catch { _ => { fail std.Malformed { at: r.pos() } } }
+    if f.sheet.len() != size || f.near[63] == 0 { fail std.Malformed { at: r.pos() } }
+    f
+}
+
+priv fn far_key(bold: bool, code: u32) -> u32 { if bold { code | 0x80000000 } else { code } }
+
+priv fn Font.find(f: Font, bold: bool, code: u32) -> u16 {
+    if code.to_u64() < LOW { return f.near[code.to_u64() + if bold { LOW } else { 0 }] }
+    match f.far.get_view(far_key(bold, code)) { .Some(id) => id, .None => 0 }
+}
+
+/// True when the font draws this character itself.
+pub fn Font.has(f: Font, face: Face, code: u32) -> bool { f.find(face == .Bold, code) != 0 }
+
+/// A character the face lacks comes from the plain one; one that both lack is a question mark.
+pub fn Font.glyph(f: Font, face: Face, code: u32) -> Glyph {
+    let id = f.find(face == .Bold, code)
+    if id == 0 { id = f.find(false, code) }
+    if id == 0 { id = f.near[63] }
+    f.glyphs[id - 1]
+}
+
+/// The width of a line in the unit of `size`, which is the height of an em.
+pub fn Font.measure(f: Font, face: Face, size: f32, s: str) -> f32 {
+    let w: f32 = 0.0
+    for c in s.chars() { w += f.glyph(face, c).advance }
+    w * size
+}
+
+/// The size next to `pixels` whose small letters are a whole number of pixels high, which looks crispest.
+pub fn crisp(pixels: f32) -> f32 {
+    if pixels > 24.0 { return std.f32.round(pixels) }
+    let rows = std.f32.max(std.f32.round(pixels * 0.547), 1.0)
+    let near = rows / 0.547
+    // Keep the size when the rounding would show.
+    if std.f32.abs(near - pixels) > pixels * 0.06 { pixels } else { near }
+}
