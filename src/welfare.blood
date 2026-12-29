@@ -1,0 +1,283 @@
+/// People without a home: where they sleep, and how the welfare office gets them a roof again.
+///
+/// The city lists its homeless households and its vacant homes as plain data, and carries out what comes back.
+namespace millionfold.welfare
+
+/// A household without a home, or one that cannot pay its rent.
+@derive(Copy)
+pub struct Case {
+    /// The resident who speaks for the household.
+    who: u32
+    size: u8 = 1
+    /// What the household has to live on, in coins a day.
+    income: i32 = 0
+    /// Where they stay, or lived last.
+    at: millionfold.roads.Point
+    district: u8 = 0
+    /// Days without a home. The longest wait comes first.
+    days: u16 = 0
+}
+
+/// Vacant space in a residential building.
+@derive(Copy)
+pub struct Room {
+    home: u32
+    free: u16
+    /// Rent of one person, in coins a day.
+    rent: i32
+    at: millionfold.roads.Point
+}
+
+pub const ROUGH: u32 = 4294967295
+
+/// Where a homeless household spends the night: a shelter's building number, or `ROUGH`.
+@derive(Copy)
+pub struct Night {
+    who: u32
+    shelter: u32 = 4294967295
+    at: millionfold.roads.Point
+    skill: f32 = 1.0
+}
+
+/// A household moves into `home`, and the city pays `support` coins of its rent each day.
+@derive(Copy)
+pub struct Placing { who: u32, home: u32, support: i32 }
+
+@derive(Copy)
+pub struct Support {
+    who: u32
+    coins: i32
+    /// The day it ends unless the household is looked at again.
+    until: u64
+}
+
+/// A shelter with beds, or an office with time for cases, open today.
+@derive(Copy)
+pub struct House {
+    building: u32
+    at: millionfold.roads.Point
+    left: u32
+    room: u32
+    skill: f32
+    facility: millionfold.facilities.Facility
+}
+
+@derive(Copy)
+pub struct Tally {
+    homeless: u32 = 0
+    sheltered: u32 = 0
+    rough: u32 = 0
+    beds: u32 = 0
+    /// Households seen, given a home, and kept in the one they had.
+    seen: u32 = 0
+    placed: u32 = 0
+    kept: u32 = 0
+    support: i64 = 0
+}
+
+pub struct Welfare {
+    shelters: Vec<House>
+    offices: Vec<House>
+    supports: Vec<Support>
+    /// The most the city adds to one person's rent, in coins a day. The player sets it, from 0 to `MOST_SUPPORT`.
+    generosity: i32 = 6
+    nights: Vec<Night>
+    placings: Vec<Placing>
+    tally: Tally = Tally {}
+}
+
+pub const MOST_SUPPORT: i32 = 20
+/// Coins for the deposit and a first set of furniture, for each person.
+pub const DEPOSIT: i64 = 40
+/// Days support is granted for.
+pub const TERM: u64 = 36
+/// Tiles people go to a shelter, and tiles from where they lived a new home may be.
+priv const WALK: f32 = 140.0
+priv const MOVE: f32 = 260.0
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { OutOfRange }
+
+pub fn Welfare.new() -> Welfare { Welfare { shelters: [], offices: [], supports: [], nights: [], placings: [] } }
+
+pub fn Welfare.set_generosity(mut a: Welfare, coins: i32) fails { Refusal } {
+    if coins < 0 || coins > MOST_SUPPORT { fail .OutOfRange }
+    a.generosity = coins
+}
+
+/// Lists the open shelters and offices. Beds need no staff to be slept in, but no shelter opens without any.
+pub fn Welfare.muster(mut a: Welfare, w: millionfold.world.World, fs: millionfold.facilities.Facilities) {
+    a.shelters.clear()
+    a.offices.clear()
+    a.tally = Tally {}
+    for id in fs.list {
+        let f = fs.items[id]
+        if f.sort != .NightShelter && f.sort != .WelfareOffice { continue }
+        let b = w.buildings[id]
+        let does = f.working()
+        if does.share <= 0.0 || b.used == 0 || (b.flags & 152) != 0 { continue }
+        let places = f.sort.model().places.to_f32() * does.room
+        let staffed = b.used.to_f32() / std.num.max(b.cap, 1).to_f32()
+        let room = (if f.sort == .NightShelter { places * std.f32.min(staffed * 2.0, 1.0) } else { places * staffed * does.share }).to_u32()
+        let h = House { building: id, at: millionfold.depots.middle(b), left: room, room, skill: does.skill, facility: f }
+        if f.sort == .NightShelter {
+            a.shelters.push(h)
+            a.tally.beds += room
+        } else { a.offices.push(h) }
+    }
+}
+
+/// The cases in the order of their wait, the longest first.
+priv fn by_wait(cases: [Case]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..cases.len() { order.push(((65535 - cases[i].days).to_u64() << 32) | i) }
+    std.slice.sort_u64(mut order)
+    order
+}
+
+/// The nearest house with room for `size` that serves the district.
+priv fn nearest(houses: [House], index: millionfold.reach.Index, c: Case, size: u32) -> Option<u64> {
+    let best = index.nearest(c.at, WALK) { h => houses[h].left >= size && houses[h].facility.serves(c.district) }
+    if best == millionfold.reach.NOWHERE { .None } else { .Some(best.to_u64()) }
+}
+
+/// Finds a bed for every household without a home; households stay together. Those left over sleep rough.
+pub fn Welfare.shelter(mut a: Welfare, cases: [Case]) {
+    a.nights.clear()
+    let index = millionfold.reach.Index.build([h.at for h in a.shelters], 32.0)
+    for key in by_wait(cases) {
+        let c = cases[key & 4294967295]
+        let size = std.num.max(c.size, 1).to_u32()
+        a.tally.homeless += size
+        match nearest(a.shelters, index, c, size) {
+            .Some(h) => {
+                a.shelters[h].left -= size
+                if a.shelters[h].left == 0 { index.drop(h.to_u32()) }
+                a.tally.sheltered += size
+                a.nights.push(Night { who: c.who, shelter: a.shelters[h].building, at: a.shelters[h].at, skill: a.shelters[h].skill })
+            }
+            .None => {
+                a.tally.rough += size
+                a.nights.push(Night { who: c.who, at: c.at })
+            }
+        }
+    }
+}
+
+/// The mood and the health a night like this leads to, on the city's scales of 0 to 100.
+pub fn Night.effect(n: Night) -> (f32, f32) {
+    if n.shelter == ROUGH { (6.0, 38.0) } else { (std.f32.min(22.0 * n.skill, 36.0), std.f32.min(56.0 + 8.0 * n.skill, 70.0)) }
+}
+
+/// What a household can pay for a home without help: two fifths of what it has.
+pub fn affordable(income: i32) -> i32 { std.num.max(income, 0) * 2 / 5 }
+
+/// Homes an office looks at for one household before it puts the case off until tomorrow.
+priv const PATIENCE: u64 = 90
+/// How often a household looks for another home on the day somebody else took its first choice.
+priv const ROUNDS: u64 = 4
+
+/// A case an office works on: the most the household can pay with help, and the home it would like best.
+@derive(Copy)
+priv struct Search { case: u32, most: i32, best: u32 = 4294967295 }
+
+/// The offices find homes for people without one, the longest wait first: a near one that is large enough and
+/// that the household can pay, with support if need be. The city pays the deposit, and stops when it cannot.
+/// `rooms` loses the space that is taken. The results are in `placings`.
+pub fn Welfare.place(mut a: Welfare, cases: [Case], mut rooms: Vec<Room>, day: u64, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
+    a.placings.clear()
+    if a.offices.len() == 0 || cases.len() == 0 || rooms.len() == 0 { return }
+    let index = millionfold.reach.Index.build([h.at for h in a.offices], 32.0)
+    let homes = millionfold.reach.Index.build([r.at for r in rooms], 16.0)
+    let work: Vec<Search> = []
+    for key in by_wait(cases) {
+        let c = cases[key & 4294967295]
+        let .Some(h) = nearest(a.offices, index, c, 1) else { continue }
+        a.offices[h].left -= 1
+        if a.offices[h].left == 0 { index.drop(h.to_u32()) }
+        // Good advice finds money and landlords that others miss.
+        let help = (a.generosity.to_f32() * a.offices[h].skill).to_i32() * std.num.max(c.size, 1).to_i32()
+        work.push(Search { case: (key & 4294967295).to_u32(), most: affordable(c.income) + help })
+    }
+    a.tally.seen += work.len().to_u32()
+    // Everyone looks round at once, and then they choose in turn. Whoever finds the home gone looks again with
+    // the others, and waits for tomorrow after a few disappointments.
+    for round in 0u64..ROUNDS {
+        std.tasks.par_for_chunks_mut(mut work, 64) { _, mut part =>
+            for k in 0..part.len() {
+                let c = cases[part[k].case]
+                part[k].best = homes.look(c.at, MOVE, PATIENCE) { r => suits(rooms[r], c, part[k].most) }
+            }
+        }
+        let again: Vec<Search> = []
+        for s in work {
+            if s.best == millionfold.reach.NOWHERE { continue }
+            let c = cases[s.case]
+            let room = rooms[s.best]
+            if !suits(room, c, s.most) {
+                again.push(s)
+                continue
+            }
+            let size = std.num.max(c.size, 1)
+            if (try purse.pay(.Welfare, DEPOSIT * size.to_i64())).is_err() { continue }
+            rooms[s.best].free = room.free - size.to_u16()
+            if rooms[s.best].free == 0 { homes.drop(s.best) }
+            let support = std.num.max(room.rent * size.to_i32() - affordable(c.income), 0)
+            a.placings.push(Placing { who: c.who, home: room.home, support })
+            a.grant(c.who, support, day)
+            a.tally.placed += 1
+        }
+        work = move again
+    }
+}
+
+priv fn suits(r: Room, c: Case, most: i32) -> bool {
+    let size = std.num.max(c.size, 1).to_i32()
+    r.free.to_i32() >= size && r.rent * size <= most
+}
+
+/// Helps households that still have a home but cannot pay for it. `cases[i]` owes `rent[i]` coins a day.
+/// Whoever is refused gets no support and may lose the home; the answer tells who is kept.
+pub fn Welfare.keep(mut a: Welfare, cases: [Case], rent: [i32], day: u64) -> Vec<bool> {
+    let kept = Vec.filled<bool>(cases.len(), false)
+    let index = millionfold.reach.Index.build([h.at for h in a.offices], 32.0)
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let gap = rent[i] - affordable(c.income)
+        if gap <= 0 {
+            kept[i] = true
+            continue
+        }
+        let .Some(h) = nearest(a.offices, index, c, 1) else { continue }
+        a.offices[h].left -= 1
+        a.tally.seen += 1
+        if gap > (a.generosity.to_f32() * a.offices[h].skill).to_i32() * std.num.max(c.size, 1).to_i32() { continue }
+        a.grant(c.who, gap, day)
+        a.tally.kept += 1
+        kept[i] = true
+    }
+    kept
+}
+
+priv fn Welfare.grant(mut a: Welfare, who: u32, coins: i32, day: u64) {
+    if coins > 0 { a.supports.push(Support { who, coins, until: day + TERM }) }
+}
+
+/// Pays the day's rent support. It ends with its term, or when `still` says that the household has moved away,
+/// died or found the money. A household granted support again has only the latest one.
+pub fn Welfare.pay_day(mut a: Welfare, day: u64, mut purse: millionfold.purse.Purse, still: u32 -> bool) {
+    // The latest grant of each household is the last in the list.
+    let latest: std.Map<u32, u64> = std.Map.new()
+    for i in 0..a.supports.len() { latest.insert(a.supports[i].who, i) }
+    let kept: Vec<Support> = []
+    let sum: i64 = 0
+    for i in 0..a.supports.len() {
+        let s = a.supports[i]
+        if s.until <= day || (latest.lookup(s.who) ?? i) != i || !still(s.who) { continue }
+        sum += s.coins.to_i64()
+        kept.push(s)
+    }
+    a.supports = move kept
+    a.tally.support = sum
+    purse.charge(.Welfare, sum)
+}
