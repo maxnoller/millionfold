@@ -61,6 +61,10 @@ pub struct Shelf {
     maps: Vec<millionfold.save.Listing> = []
     /// Cities and maps in the folder shared with other players.
     gifts: Vec<millionfold.save.Listing> = []
+    /// Pictures that can become land in the map editor.
+    heights: Vec<str> = []
+    /// Parts of cities that were kept, see `scissors.blood`.
+    plans: Vec<KeptPlan> = []
     /// Now, and how many seconds the player's clock is ahead of the world's.
     now: i64 = 0
     zone: i64 = 0
@@ -82,6 +86,10 @@ pub enum Job {
     KeepMap { title: str }
     /// The same from the map editor, in the place of an older one, and with what is written about it.
     KeepDraft { title: str, about: str }
+    /// Writes the land's heights as a picture.
+    Relief { title: str }
+    /// Keeps a copied part of the city as a file.
+    KeepPlan { part: millionfold.cutout.Part }
     /// Sets the map in the editor aside and founds a city on it, and goes back to the map.
     Try
     Return
@@ -146,8 +154,19 @@ pub struct Errand {
     sight: Option<millionfold.aftermath.Sight> = .None
     /// The water on the screen, which need not be made again; see `aftermath.sheet_key`.
     wet: u64 = 0
+    /// What the player did while the city was away, see `App.hand_over`, and the memory for taking it back.
+    late: Vec<Command> = []
+    past: Option<millionfold.undo.History> = .None
+    /// How often the errand has been given late orders, and which of them came to nothing.
+    rounds: u64 = 0
+    refused: Vec<str> = []
     answer: Answer = .Nothing
 }
+
+/// After so many rounds an errand no longer comes back for so few late orders: they are done on the spot. Whoever draws with a brush
+/// all the while leaves more behind in every round, and waits for the city until the brush is lifted, but never for a frame.
+const ROUNDS: u64 = 3
+const FEW: u64 = 2
 
 /// A copy of the city to look at, without its people.
 pub fn picture(mut c: millionfold.city.City) -> millionfold.city.City { millionfold.snapshot.take(mut c, mut []) }
@@ -202,9 +221,11 @@ priv fn join(move city: millionfold.city.City, move cat: millionfold.mods.data.C
 /// The world a new city would stand on: `ground` names one of the game's maps, or begins with `file:`,
 /// `mod:`, `scenario:` or, for the scenarios of the game itself, `trial:`.
 priv fn grow(ground: str, seed: u64, rules: millionfold.rules.Rules) -> millionfold.city.City
-    needs { std.sys.Fs, std.tasks.Tasks } fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused } {
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused, millionfold.png.Refusal, millionfold.mapedit.Refusal } {
     let c = if ground.starts_with("file:") { millionfold.save.found(ground[5..ground.len()].clone(), "")?.0 }
         else if ground == "blank" { blank(seed) }
+        else if ground.starts_with("heights:") { from_heights(ground, seed)? }
         else if ground.starts_with("mod:") { rules.found(ground[4..ground.len()].clone(), seed)? }
         else if ground.starts_with("trial:") { (millionfold.scenario.named(ground[6..ground.len()].clone()) ?? millionfold.scenario.SCENARIOS[0]).open() }
         else if ground.starts_with("scenario:") { rules.start(ground[9..ground.len()].clone())? }
@@ -255,6 +276,7 @@ pub fn untaken(dir: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.
 
 /// Does the errand. What goes wrong becomes an answer; the city it was given always comes back.
 pub fn Errand.run(mut e: Errand) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if e.late.len() > 0 { return e.catch_up() }
     e.answer = try { e.perform()? } catch {
         std.sys.IoError { kind, path } => match kind {
             .Exists => Answer.Wrong { text: "There is already one by that name.", gaps: [] }
@@ -262,7 +284,41 @@ pub fn Errand.run(mut e: Errand) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Cl
             _ => Answer.Wrong { text: "The disk refuses: {} ({})", gaps: [path.clone(), kind.message()] }
         }
         millionfold.rules.Refused { text } => Answer.Wrong { text: "{}", gaps: [text.clone()] }
+        millionfold.png.Refusal.TooLarge => Answer.Wrong { text: "This picture is too large.", gaps: [] }
+        millionfold.png.Refusal.Interlaced => Answer.Wrong { text: "This picture is interlaced. Save it as a plain PNG.", gaps: [] }
+        millionfold.png.Refusal.NotPng | millionfold.png.Refusal.Damaged | millionfold.png.Refusal.Unsupported => Answer.Wrong { text: "This is not a PNG picture that can be read.", gaps: [] }
+        millionfold.mapedit.Refusal.TooSmall | millionfold.mapedit.Refusal.Built => Answer.Wrong { text: "This picture is too small for a map.", gaps: [] }
         t => trouble(t)
+    }
+}
+
+/// Does to the real city, and to the picture for the next day, what the player did meanwhile.
+priv fn Errand.catch_up(mut e: Errand) {
+    let late = std.mem.take(mut e.late)
+    let h = std.mem.replace(mut e.past, .None) ?? millionfold.undo.History.new()
+    for r in mut e.realm {
+        let stale = false
+        for k in late {
+            if r.redo(mut h, k) is .Some(why) { e.refused.push(why) }
+            if k.unique() { stale = true } else { for p in mut e.next { let _ = try carry_out(mut p, mut r.rules, k) } }
+        }
+        if stale { for p in mut e.next { millionfold.snapshot.freshen(mut p, mut r.city) } }
+    }
+    e.past = .Some(move h)
+}
+
+priv fn Realm.redo(mut r: Realm, mut h: millionfold.undo.History, k: Command) -> Option<str> { redo(mut r.city, mut r.rules, mut h, k) }
+
+/// Does something again that the player has already seen happen on the picture. Answers why, if it can no longer be done.
+priv fn redo(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, mut h: millionfold.undo.History, k: Command) -> Option<str> {
+    match k {
+        .Rule(d) => match try ruled(mut c, mut h, d) { .Err(why) => .Some(upset(why)), .Ok(_) => .None }
+        .Style { order, grip } => match try adorned(mut c, mut h, order, grip) { .Err(why) => .Some(why.text()), .Ok(_) => .None }
+        .Service(o) => match try recorded(mut c, mut h, o) { .Err(why) => .Some(snag(why)), .Ok(_) => .None }
+        .Traffic(o) => match try arranged(mut c, mut h, o) { .Err(why) => .Some(denied(why)), .Ok(_) => .None }
+        .Works(o) => match try put_up(mut c, mut h, o) { .Err(why) => .Some(millionfold.works.refusal(o, why)), .Ok(_) => .None }
+        // The day may have cost the money the player had already spent.
+        _ => match try enact(mut c, mut r, mut h, k) { .Err(why) => if k.touch() { .None } else { .Some(millionfold.names.refusal(why)) }, .Ok(_) => .None }
     }
 }
 
@@ -277,7 +333,7 @@ pub fn trouble(t: millionfold.save.Trouble) -> Answer {
 }
 
 priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
-    fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused } {
+    fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused, millionfold.png.Refusal, millionfold.mapedit.Refusal } {
     let job = e.job.clone()
     match job {
         .Day => {
@@ -322,6 +378,17 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
         .KeepDraft { title, about } => {
             for r in e.realm { let _ = millionfold.save.store_map(r.city, title, e.places.saves, about)? }
             .Moved { text: "The land is kept as {}", title }
+        }
+        .Relief { title } => {
+            let dir = std.path.join(e.places.saves, "heights")
+            std.sys.Fs.make_dir_all(dir)?
+            let to = untaken(dir, "${millionfold.save.file_name(title)}.png")?
+            for r in e.realm { std.sys.Fs.write_durable(to, millionfold.png.encode(millionfold.mapedit.export(r.city.w, millionfold.mapedit.Meta { name: title.clone(), author: "", about: "" }), 6), .Ordered)? }
+            .Moved { text: "The heights lie in {}", title: to }
+        }
+        .KeepPlan { part } => {
+            keep_plan(part, e.places.saves)?
+            .Moved { text: "The plan is kept as {}", title: part.name.clone() }
         }
         .Try => {
             for r in e.realm { if unfit(r.city, "file:") is .Some(why) { return .Unfit { why } } }
@@ -400,7 +467,13 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             let now = std.sys.Clock.wall()
             let gifts = millionfold.save.list(e.places.share)
             for m in millionfold.save.list_maps(e.places.share) { gifts.push(m.clone()) }
+            let heights: Vec<str> = []
+            let dir = std.path.join(e.places.saves, "heights")
+            let lying: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+            for f in lying { if f.name.len() > 4 && std.text.lower(f.name).ends_with(".png") { heights.push(std.path.join(dir, f.name)) } }
+            heights.sort()
             .Seen { shelf: Shelf {
+                heights, plans: list_plans(e.places.saves)
                 cities: millionfold.save.list(e.places.saves), maps: millionfold.save.list_maps(e.places.saves), gifts
                 now: now.ns, zone: std.sys.Clock.zone_offset(now) ?? 0
             } }
@@ -486,10 +559,11 @@ pub fn App.next_errand(mut a: App) -> Option<Errand> {
 
 /// Sends an errand on its way, with the real city if it needs it. The player sees a picture meanwhile.
 pub fn App.send_off(mut a: App, move job: Job) -> Errand {
+    a.laps.begin()
     a.out = true
     if job is .Load { .. } | .Found { .. } | .Try | .Return { a.busy = true }
     // On the start screen there is no city that mods could play with.
-    let brings = job is .Day | .Flood | .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Try || job is .Mods && a.begun
+    let brings = job is .Day | .Flood | .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Relief { .. } | .Try || job is .Mods && a.begun
     let opens = job is .Load { .. } | .Found { .. } | .Land { .. } | .Try
     let e = Errand {
         job: move job, realm: [], session: a.session(), places: a.places.clone(), switches: a.switches.clone()
@@ -498,9 +572,11 @@ pub fn App.send_off(mut a: App, move job: Job) -> Errand {
     if e.job is .Develop && a.studio.plates.len() > 0 { e.plate = (try a.studio.plates.remove(0)).ok() }
     if !brings { return e }
     if e.job is .Day { a.clock = 0.0 }
+    a.laps.lap("send off: notes for the errand")
     // What the player did to the land since the picture was made is quickly drawn into it.
     if a.stale { for p in mut a.spare { millionfold.snapshot.freshen(mut p, mut a.city) } }
     a.stale = false
+    a.laps.lap("send off: picture brought up to date")
     let face = a.spare.pop() ?? millionfold.snapshot.take(mut a.city, mut a.scrap)
     a.spare.clear()
     e.scrap = std.mem.take(mut a.scrap)
@@ -509,19 +585,34 @@ pub fn App.send_off(mut a: App, move job: Job) -> Errand {
     millionfold.travel.hand_over(mut a.city.travel, mut face.travel)
     // Nobody can be counted in it, so it gets the count.
     std.mem.swap(mut a.city.quarters, mut face.quarters)
+    a.laps.lap("send off: new picture, if there was none")
     let rules = a.rules.clone()
     e.realm.push(Realm {
         city: std.mem.replace(mut a.city, move face), rules: std.mem.replace(mut a.rules, move rules), scripts: std.mem.replace(mut a.scripts, no_scripts()), tape: std.mem.replace(mut a.footage, .None)
     })
+    a.laps.lap("send off: rules and scripts")
     e
+}
+
+/// Gives a day that has been lived what the player did meanwhile, and says whether the errand has to run once more for that.
+/// In a large city this takes longer than a frame. `welcome` does on the spot what comes after the last round.
+pub fn App.hand_over(mut a: App, mut e: Errand) -> bool {
+    if !(e.job is .Day) || e.realm.is_empty() || a.waiting.is_empty() || a.maker.on { return false }
+    if e.rounds >= ROUNDS && a.waiting.len() <= FEW { return false }
+    e.late = std.mem.take(mut a.waiting)
+    // Meanwhile the player's orders are kept in mind by the shadow, as they were during the day.
+    if e.rounds == 0 { e.past = .Some(std.mem.replace(mut a.past, millionfold.undo.History.new())) }
+    e.rounds += 1
+    true
 }
 
 /// Takes back an errand. A city that was away gets what the player did meanwhile.
 pub fn App.welcome(mut a: App, move e: Errand) {
+    a.laps.begin()
     a.out = false
     a.busy = false
     let busy = a.waiting.len() > 0
-    let Errand { job, realm, session, next, answer, catalog, report, sight, .. } = move e
+    let Errand { job, realm, session, next, answer, catalog, report, sight, past, rounds, refused, .. } = move e
     if answer is .Opened { .. } {
         if job is .Try && (try next.pop()).ok() is .Some(map) { a.set_aside(move map) }
         if (try realm.pop()).ok() is .Some(r) { a.move_in(move r) }
@@ -536,49 +627,25 @@ pub fn App.welcome(mut a: App, move e: Errand) {
         a.away = false
         if sight.is_some() { a.sight = move sight }
         if job is .Flood { a.scarred = 0 }
+        if move past is .Some(h) { a.past = move h }
+        for why in refused { a.say(why, true) }
         if std.mem.replace(mut a.shadow, .None) is .Some(s) { a.past.reclaim(move s) }
         a.spare = std.mem.take(mut next)
         a.stale = false
         // After an errand that left the city as it was, its picture is still good.
-        if job is .Flood | .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } { a.spare.push(move face) } else { a.scrap = [move face] }
+        if job is .Flood | .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Relief { .. } { a.spare.push(move face) } else { a.scrap = [move face] }
+        a.laps.lap("welcome: the city itself")
         let late = std.mem.take(mut a.waiting)
         for k in late {
-            if k is .Rule(d) {
-                if (try ruled(mut a.city, mut a.past, d)).err() is .Some(why) { a.say(upset(why), true) }
-                if job is .Day { a.repeat(k) }
-                continue
-            }
-            if k is .Style { order, grip } {
-                if (try adorned(mut a.city, mut a.past, order, grip)).err() is .Some(why) { a.say(why.text(), true) }
-                if job is .Day { a.repeat(k) }
-                continue
-            }
-            if k is .Service(o) {
-                if (try recorded(mut a.city, mut a.past, o)).err() is .Some(why) { a.say(snag(why), true) }
-                if job is .Day { a.repeat(k) }
-                continue
-            }
-            if k is .Traffic(o) {
-                if (try arranged(mut a.city, mut a.past, o)).err() is .Some(why) { a.say(denied(why), true) }
-                if job is .Day { a.repeat(k) }
-                continue
-            }
-            if k is .Works(o) {
-                if (try put_up(mut a.city, mut a.past, o)).err() is .Some(why) { a.say(millionfold.works.refusal(o, why), true) }
-                if job is .Day { a.repeat(k) }
-                continue
-            }
-            // The day may have cost the money the player had already spent.
-            if (try enact(mut a.city, mut a.rules, mut a.past, k)).err() is .Some(why) {
-                if !k.touch() { a.say(millionfold.names.refusal(why), true) }
-            }
+            if redo(mut a.city, mut a.rules, mut a.past, k) is .Some(why) { a.say(why, true) }
             if job is .Day { a.repeat(k) }
         }
+        a.laps.lap("welcome: orders that waited")
         if job is .Day {
             a.report = move report
             a.day_done()
             // The report knows nothing of what the player did meanwhile.
-            if late.len() > 0 {
+            if late.len() + rounds > 0 {
                 a.survey_due = true
                 a.facts_due = true
             }
@@ -648,7 +715,7 @@ pub fn App.welcome(mut a: App, move e: Errand) {
         }
     }
     if job is .Return { a.take_up() }
-    if job is .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Give { .. } | .Take { .. } | .Rename { .. } | .Delete { .. } { a.ask_for(.Look) }
+    if job is .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Relief { .. } | .Give { .. } | .Take { .. } | .Rename { .. } | .Delete { .. } | .KeepPlan { .. } { a.ask_for(.Look) }
 }
 
 /// Puts another city in the place of this one.

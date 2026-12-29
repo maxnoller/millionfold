@@ -52,6 +52,12 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - Rented machines have no graphics card, and their timings say nothing: pictures and measurements stay here.
 - Before finishing: `blood check`, `blood lint` on your files, `tools/cloud.sh test 2`.
 
+## GitHub
+- `.github/workflows/ci.yml` runs check, lint, all tests in eight parts, and the packed game without a screen. Try a workflow with
+  `actionlint`. `tools/shard.sh`, `tools/package.sh` and `tools/smoke.sh` do the work and run here as well.
+- `soak.yml` holds the long runs, twice a week. A tag `v0.1.0` runs CI and publishes the game. Only the lead pushes and tags.
+- The repository is public: no names of people, addresses, paths of this computer or keys in files and commit messages.
+
 ## Merging
 - The lead merges into `millionfold`. Bring `millionfold` into your own branch before you report, and solve the conflicts there:
   you know your code best. After a merge run the check, your tests and everybody else's.
