@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tests on rented machines (boat.dev), so that they do not wait for this one. Needs `boat login` once.
-# Twelve machines at most start in a minute, and 200 in a day.
+# Twelve machines at most start in a minute, 60 in an hour and 200 in a day.
 # usage: tools/cloud.sh base                       makes the machine image, once for each version of Blood
 #        tools/cloud.sh test [MACHINES] [FILE...]  runs the test files spread over so many machines; without files: all
 #        tools/cloud.sh run 'COMMAND' ...          each command in a checkout on a machine of its own, side by side, for
@@ -20,17 +20,22 @@ trap 'exit 130' INT TERM
 
 # The pictures of the documents are large and no test reads them.
 pack() { [ -z "$(git status --porcelain)" ] || echo "note: only what is committed is sent"; mkdir "$out/src"; git archive --format=tar HEAD | tar -x -C "$out/src" --exclude="docs/*.png" --exclude="docs/*.jpg"; }
-# So many machines. The limit of a minute passes by itself; paid extra starts stay off.
+# So many machines. The limits of a minute and an hour pass by themselves; paid extra starts stay off.
 start() {
   n=0
   until "$boat" new --from "$base" --type large --no-env --allow-from me --ttl "$2" --count "$1" --label "$label" --json > "$out/new"; do
     n=$((n + 1))
-    if [ $n -gt 12 ] || ! grep -q rate_limited "$out/new"; then cat "$out/new"; exit 1; fi
+    if [ $n -gt 90 ] || ! grep -q rate_limited "$out/new"; then cat "$out/new"; exit 1; fi
+    [ $n = 13 ] && echo "the 60 starts of this hour are used up, waiting for up to a quarter of an hour"
     sleep 10
   done
 }
-# A fresh machine fetches its disk late, and then the compiler cannot read its own library: every file is read once first.
-warm='find ~/.blood/toolchains/ -type f -exec cat {} + > /dev/null; export PATH=$HOME/.blood/bin:$PATH'
+# On some fresh machines the disk fails under the compiler ("the compiler store could not be read"): its store lives in
+# memory, and `blood` tries again when it could not even start. A test that failed is never repeated.
+warm='export PATH=$HOME/.blood/bin:$PATH; mkdir -p /dev/shm/blood; blood() { t=0; while :; do
+  BLOOD_DB=${BLOOD_DB:-/dev/shm/blood/db} command blood "$@" > /dev/shm/said.$$ 2>&1; c=$?; t=$((t + 1))
+  if [ $c != 0 ] && [ $t -lt 4 ] && grep -q "compiler store could not be read" /dev/shm/said.$$ && ! grep -q "executed=[1-9]" /dev/shm/said.$$; then echo "the compiler could not start, once more"; sleep 3; continue; fi
+  cat /dev/shm/said.$$; return $c; done; }'
 # The answers come as lines of JSON with the text in "data".
 plain() {
   python3 -c 'import json,sys
@@ -51,7 +56,7 @@ base)
   ;;
 test)
   shift
-  machines=${1:-12}
+  machines=${1:-6}
   [ $# -gt 0 ] && shift
   pack
   files=${*:-$(grep -rlE '^[[:space:]]*test ' src --include='*.blood' | xargs ls -S)}
@@ -71,16 +76,8 @@ test)
       for p in "$a" "$b"; do
         [ -f "$p" ] || continue
         (
-          # Once more while the compiler could not start and not a single test was run. A test that failed is never repeated.
-          t=0
-          while :; do
-            "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "$warm; rm -rf /tmp/$(basename "$p"); mkdir -p /tmp/$(basename "$p"); BLOOD_THREADS=4 BLOOD_JOBS=4 blood test --db /tmp/$(basename "$p")/db --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
-            echo $? > "$p.code"
-            t=$((t + 1))
-            [ $t -lt 4 ] && grep -q "compiler store could not be read" "$p.log" && grep -q "executed=0 " "$p.log" || break
-            echo "$(basename "$p") on $id: the compiler could not start, once more"
-            sleep 5
-          done
+          "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "$warm; BLOOD_DB=/dev/shm/blood/$(basename "$p") BLOOD_THREADS=4 BLOOD_JOBS=4; export BLOOD_DB BLOOD_THREADS BLOOD_JOBS; blood test --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
+          echo $? > "$p.code"
           echo "$(basename "$p") on $id: exit $(cat "$p.code") after $(($(date +%s) - s)) s, $(grep -aoE 'listed=[^\\]*' "$p.log" | head -1)"
         ) &
       done
