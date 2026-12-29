@@ -1,0 +1,269 @@
+namespace millionfold.depots
+
+priv struct Town {
+    w: millionfold.world.World
+    fs: millionfold.facilities.Facilities
+    r: millionfold.roads.Roads
+    c: Care
+    purse: millionfold.purse.Purse
+}
+
+/// A grid of 12 by 12 joints, 8 tiles apart, with traffic on every road and no depots yet.
+priv fn town() -> Town {
+    Town {
+        w: millionfold.service_bench.meadow(), fs: millionfold.facilities.Facilities.new()
+        r: millionfold.service_bench.streets(12, 8.0, 100.0), c: Care.new(), purse: millionfold.purse.Purse.open(1_000_000, false)
+    }
+}
+
+priv fn Town.add(mut t: Town, sort: millionfold.catalogue.Sort, x: u64, y: u64) -> u32 {
+    millionfold.service_bench.found(mut t.fs, mut t.w, sort, .TownHall, x, y)
+}
+
+priv fn Town.day(mut t: Town, flow: f32, sky: Frost) needs { std.tasks.Tasks } {
+    let cars = Vec.filled<f32>(t.r.segments.len(), flow)
+    t.fs.sync(t.w)
+    t.c.age(mut t.r, cars, sky)
+    t.c.muster(t.w, t.fs)
+    for k in [Task.Mend, .Plough, .Tow] {
+        t.c.plan(k, t.r, [])
+        t.c.send(k, t.r, mut t.purse)
+    }
+    t.c.finish(mut t.r)
+}
+
+priv fn Town.condition(t: Town) -> f32 {
+    let sum: f32 = 0.0
+    for s in t.r.segments { sum += s.condition.to_f32() }
+    sum / t.r.segments.len().to_f32()
+}
+
+priv fn Town.pace(t: Town) -> f32 {
+    let sum: f32 = 0.0
+    for w in t.c.ways { sum += w.pace }
+    sum / t.c.ways.len().to_f32()
+}
+
+priv const MILD: Frost = Frost { temperature: 12.0, snowfall: 0.0, rain: 0.2 }
+
+/// No crew works longer than its shift, no yard sends more crews than it has, and stops follow one another.
+priv fn Town.lawful(t: Town) -> bool {
+    let used = Vec.filled<u32>(t.w.buildings.len(), 0)
+    for r in t.c.rounds {
+        used[r.building] += 1
+        let clock: f32 = 0.0
+        for k in r.first..r.first + r.count {
+            let s = t.c.stops[k]
+            if s.at < clock || s.hours <= 0.0 { return false }
+            clock = s.at + s.hours
+        }
+        if clock > r.hours + 0.001 || r.hours > 8.01 { return false }
+    }
+    for id in t.fs.list {
+        if used[id] > t.fs.items[id].crews(t.w.buildings[id]).to_u32() { return false }
+    }
+    true
+}
+
+test "without a yard roads and speed go down over a year; with one they hold" {
+    provide { std.tasks.PoolTasks } {
+        let bare = town()
+        let kept = town()
+        let _ = kept.add(.RoadYard, 141, 141)
+        for day in 0u64..12 {
+            let sky = if day % 12 >= 9 { Frost { temperature: -1.0, snowfall: 0.0, rain: 0.4 } } else { MILD }
+            bare.day(700.0, sky)
+            kept.day(700.0, sky)
+            assert kept.lawful()
+        }
+        assert bare.condition() < 190.0
+        assert bare.pace() < 0.97
+        assert kept.condition() > 200.0
+        assert kept.pace() > 0.98
+        assert bare.purse.coins == 1_000_000
+        assert kept.purse.coins < 1_000_000
+        assert kept.purse.sum() == kept.purse.coins - 1_000_000
+    }
+}
+
+test "traffic, frost, salt and bridges wear a road; a quiet tunnel hardly wears" {
+    let s = town().r.segments[1]
+    let cold = Frost { temperature: 0.0, snowfall: 0.0, rain: 1.0 }
+    assert wear_of(s, 1000.0, false, MILD) > wear_of(s, 100.0, false, MILD)
+    assert wear_of(s, 100.0, false, cold) > wear_of(s, 100.0, false, MILD)
+    assert wear_of(s, 100.0, true, cold) > wear_of(s, 100.0, false, cold)
+    let bridge = millionfold.roads.Segment { form: .Bridge, ..s }
+    let tunnel = millionfold.roads.Segment { form: .Tunnel, ..s }
+    assert wear_of(bridge, 100.0, false, cold) > wear_of(s, 100.0, false, cold)
+    assert wear_of(tunnel, 100.0, false, cold) == wear_of(tunnel, 100.0, false, MILD)
+}
+
+test "snow slows a road until a plough has passed, and salt holds the next fall off" {
+    provide { std.tasks.PoolTasks } {
+        let bare = town()
+        let kept = town()
+        let _ = kept.add(.WinterYard, 141, 141)
+        let storm = Frost { temperature: -4.0, snowfall: 15.0, rain: 0.0 }
+        bare.day(300.0, storm)
+        kept.day(300.0, storm)
+        assert kept.lawful()
+        assert bare.pace() < 0.75
+        assert kept.pace() > bare.pace() + 0.1
+        assert kept.c.tally.reached[1] == kept.r.segments.len().to_u32()
+        // The first stops are free sooner than the last.
+        let first = kept.c.stops[0].segment
+        assert kept.c.ways[first].snow < 0.5
+        let flurry = Frost { temperature: -4.0, snowfall: 3.0, rain: 0.0 }
+        kept.day(300.0, flurry)
+        assert kept.c.tally.wanted[1] == 0
+        // Spring clears the rest.
+        bare.day(300.0, Frost { temperature: 9.0, snowfall: 0.0, rain: 0.0 })
+        assert bare.pace() > 0.95
+    }
+}
+
+test "few ploughs clear the main roads first" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        // One plough with a long way to go.
+        let yard = t.add(.WinterYard, 141, 141)
+        t.w.buildings[yard].used = 2
+        for s in mut t.r.segments { s.ahead = 4 }
+        t.day(300.0, Frost { temperature: -4.0, snowfall: 30.0, rain: 0.0 })
+        assert t.c.rounds.len() == 1
+        assert t.c.tally.reached[1] < t.c.tally.wanted[1]
+        let clear: [f32; 2] = [0.0, 0.0]
+        let all: [f32; 2] = [0.0, 0.0]
+        for i in 0..t.r.segments.len() {
+            let k: u64 = if t.r.segments[i].kind == .Avenue { 0 } else { 1 }
+            all[k] += 1.0
+            if t.c.ways[i].snow < 1.0 { clear[k] += 1.0 }
+        }
+        assert clear[0] / all[0] > clear[1] / all[1]
+    }
+}
+
+test "a wreck blocks a road for three days, or until it is towed away" {
+    provide { std.tasks.PoolTasks } {
+        let bare = town()
+        let kept = town()
+        let _ = kept.add(.TowPost, 141, 141)
+        bare.day(300.0, MILD)
+        kept.day(300.0, MILD)
+        for t in [40u32, 41, 42] {
+            bare.c.crash(t)
+            kept.c.crash(t)
+        }
+        bare.c.crash(4000000)
+        bare.day(300.0, MILD)
+        kept.day(300.0, MILD)
+        assert bare.c.ways[40].wreck == 2
+        assert bare.c.ways[40].pace < 0.5
+        assert kept.c.ways[40].wreck == 0
+        assert kept.c.ways[40].pace > 0.5
+        assert kept.c.cleared == [40, 41, 42]
+        assert kept.purse.coins == 1_000_000 + 3 * TOW_FEE
+        bare.day(300.0, MILD)
+        bare.day(300.0, MILD)
+        assert bare.c.ways[40].wreck == 0
+        assert bare.c.ways[40].pace > 0.9
+    }
+}
+
+test "a yard limited to a district works only there, and one switched off nowhere" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        let yard = t.add(.WinterYard, 141, 141)
+        t.fs.limit(t.w, yard, [2], 5)?
+        t.fs.sync(t.w)
+        let district: Vec<u8> = [if i % 2 == 0 { 2 } else { 1 } for i in 0..t.r.segments.len()]
+        t.c.age(mut t.r, [], Frost { temperature: -4.0, snowfall: 15.0, rain: 0.0 })
+        t.c.muster(t.w, t.fs)
+        t.c.plan(.Plough, t.r, district)
+        t.c.send(.Plough, t.r, mut t.purse)
+        for s in t.c.stops { assert s.segment % 2 == 0 }
+        assert t.c.tally.reached[1] == t.r.segments.len().to_u32() / 2
+        t.fs.switch(mut t.w, yard, false)?
+        t.day(100.0, Frost { temperature: -4.0, snowfall: 15.0, rain: 0.0 })
+        assert t.c.stops.len() == 0
+    }
+}
+
+test "crews need people, extra bays more of them, and nobody drives to roads that are cut off" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        let yard = t.add(.RoadYard, 141, 141)
+        // Two joints and a road of their own, far from the rest.
+        let from = t.r.joints.len()
+        t.r.joints.push(millionfold.roads.Joint { at: millionfold.roads.Point { x: 300.0, z: 300.0 }, y: 5.0 })
+        t.r.joints.push(millionfold.roads.Joint { at: millionfold.roads.Point { x: 308.0, z: 300.0 }, y: 5.0 })
+        millionfold.service_bench.join(mut t.r, from, from + 1, .Street)
+        for s in mut t.r.segments { s.condition = 100 }
+        t.w.buildings[yard].used = 11
+        t.day(300.0, MILD)
+        assert t.c.rounds.len() == 2
+        t.w.buildings[yard].used = 45
+        t.day(300.0, MILD)
+        assert t.c.rounds.len() == 8
+        let _ = t.fs.extend(mut t.w, yard, 41, 0, mut t.purse)?
+        t.day(300.0, MILD)
+        assert t.c.rounds.len() == 11
+        t.w.buildings[yard].used = 63
+        t.day(300.0, MILD)
+        assert t.c.rounds.len() == 12
+        assert t.lawful()
+        for s in t.c.stops { assert s.segment.to_u64() + 1 != t.r.segments.len() }
+    }
+}
+
+test "an empty purse stops the mending but not the wear" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        let _ = t.add(.RoadYard, 141, 141)
+        for s in mut t.r.segments { s.condition = 100 }
+        t.purse.coins = 0
+        t.day(300.0, MILD)
+        assert t.c.tally.broke
+        assert t.c.stops.len() == 0
+        assert t.purse.coins == 0
+        assert t.condition() < 100.0
+    }
+}
+
+test "a road the player relays is as good as new" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        for day in 0u64..6 { t.day(900.0, MILD) }
+        assert t.r.segments[3].condition < 230
+        t.r.segments[3].condition = 255
+        t.day(900.0, MILD)
+        assert t.r.segments[3].condition > 240
+        // A segment that is pulled up leaves nothing behind.
+        t.r.segments[4].alive = false
+        t.r.rev += 1
+        t.day(900.0, MILD)
+        assert !t.c.ways[4].known
+    }
+}
+
+test "the same day comes out the same on one thread and on many" {
+    let a = town()
+    let b = town()
+    for i in 0u64..6 {
+        let _ = a.add(.RoadYard, 101 + i * 16, 125)
+        let _ = b.add(.RoadYard, 101 + i * 16, 125)
+        let _ = a.add(.WinterYard, 101 + i * 16, 157)
+        let _ = b.add(.WinterYard, 101 + i * 16, 157)
+    }
+    for s in mut a.r.segments { s.condition = 120 }
+    for s in mut b.r.segments { s.condition = 120 }
+    let sky = Frost { temperature: -3.0, snowfall: 9.0, rain: 0.0 }
+    provide { std.tasks.PoolTasks } { for day in 0u64..3 { a.day(800.0, sky) } }
+    provide { std.tasks.Tasks.Deterministic } { for day in 0u64..3 { b.day(800.0, sky) } }
+    assert a.purse.coins == b.purse.coins
+    assert a.c.stops.len() == b.c.stops.len()
+    for i in 0..a.c.ways.len() {
+        assert a.c.ways[i].sound == b.c.ways[i].sound
+        assert a.c.ways[i].pace == b.c.ways[i].pace
+    }
+}

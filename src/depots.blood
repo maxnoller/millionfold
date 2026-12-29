@@ -1,7 +1,7 @@
 /// Roads wear out, snow over and get blocked by accidents; crews from the depots put that right.
 ///
 /// `Roads` holds the condition of each segment; `Care` keeps the rest beside it, under the same numbers.
-/// A day runs `age`, `muster`, `send` for each task, and `finish`, each a phase of its own.
+/// A day runs `age`, `muster`, then `plan` and `send` for each task, and `finish`, each a phase of its own.
 namespace millionfold.depots
 
 @derive(Copy, Eq, Show)
@@ -34,6 +34,8 @@ pub struct Way {
     flow: f32 = 0.0
     /// Today's speed next to that of a new, dry, free road.
     pace: f32 = 1.0
+    /// Cents of material that went into it on the last day a crew came.
+    cents: i32 = 0
     known: bool = false
 }
 
@@ -89,13 +91,17 @@ pub struct Care {
     /// Segments whose wreck was towed away today, for whoever keeps the accidents.
     cleared: Vec<u32>
     tally: Tally = Tally {}
+    /// Today's plan for the task planned last: every job, and the jobs of yard `y` at `mine[start[y]..start[y + 1]]`.
+    jobs: Vec<Job>
+    mine: Vec<u32>
+    start: Vec<u32>
 }
 
 pub fn Care.new() -> Care {
     Care {
         graph: millionfold.reach.Graph.new(), ways: [], yards: [[], [], []]
         reach: [millionfold.reach.Reach.new(), millionfold.reach.Reach.new(), millionfold.reach.Reach.new()]
-        sources: [[], [], []], rounds: [], stops: [], cleared: []
+        sources: [[], [], []], rounds: [], stops: [], cleared: [], jobs: [], mine: [], start: [0]
     }
 }
 
@@ -116,7 +122,7 @@ priv const DETOUR: f32 = 1.35
 
 /// How fast traffic runs on a road in this state, next to a new, dry and free one.
 pub fn pace_of(sound: f32, snow: f32, blocked: bool) -> f32 {
-    let surface = 0.5 + 0.5 * std.f32.min(sound / 176.0, 1.0)
+    let surface = 0.5 + 0.5 * std.f32.min(sound / 205.0, 1.0)
     let grip = 1.0 - 0.5 * std.f32.min(snow / 24.0, 1.0)
     surface * grip * (if blocked { 0.4 } else { 1.0 })
 }
@@ -222,9 +228,17 @@ pub fn Care.scout(mut c: Care, t: Task) {
     c.scouted[k] = c.graph.rev
 }
 
-/// A segment that needs a crew.
+/// A segment that needs a crew: how long it takes without extra skill, and how urgent it is, 0 for not at all.
 @derive(Copy)
-priv struct Job { segment: u32, yard: u32, hours: f32, score: u8 }
+pub struct Job { segment: u32 = 0, from: u32 = 0, yard: u32 = 4294967295, hours: f32 = 0.0, score: u8 = 0 }
+
+/// The hours a yard still has to give, and what decides who gets them.
+@derive(Copy)
+priv struct Offer { left: f32, skill: f32, facility: millionfold.facilities.Facility }
+
+/// What crews of one yard did on a segment: hours in all, and when the first of them came.
+@derive(Copy)
+priv struct Done { yard: u32 = 4294967295, hours: f32 = 0.0, at: f32 = 0.0 }
 
 /// Hours a crew without extra skill needs for the whole job.
 priv fn hours_of(t: Task, s: millionfold.roads.Segment, w: Way, tiles: f32) -> f32 {
@@ -255,35 +269,41 @@ priv struct Shift { rounds: Vec<Round>, stops: Vec<Stop> }
 @derive(Copy)
 priv struct Piece { segment: u32, hours: f32 }
 
-/// Sends the crews of one task out and puts the roads right where they get to.
+/// Decides which depot looks after which segment today.
 ///
 /// The jobs are ranked by need and by distance from the nearest depot, and each goes to the nearest depot that
-/// still has hours to give and serves the district. Depots cut their jobs into sectors, one for each crew, and
-/// a crew takes the worst places of its sector first, always the next nearest. `district` has a number for each
-/// segment, or is empty where there are no districts.
-pub fn Care.send(mut c: Care, t: Task, r: millionfold.roads.Roads, district: [u8], mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
+/// still has hours to give and serves the district. `district` has a number for each segment, or is empty where
+/// there are no districts.
+pub fn Care.plan(mut c: Care, t: Task, r: millionfold.roads.Roads, district: [u8]) needs { std.tasks.Tasks } {
+    c.jobs.clear()
+    c.mine.clear()
     let k = t.index()
     let all = c.yards[k].len()
-    let needy: Vec<(u32, f32)> = []
-    for i in 0..c.ways.len() {
-        let need = need_of(t, r.segments[i], c.ways[i])
-        if need > 0.0 && r.segments[i].alive { needy.push((i.to_u32(), need)) }
+    let found = Vec.filled<Job>(c.ways.len(), Job {})
+    if all > 0 { c.scout(t) }
+    std.tasks.par_for_chunks_mut(mut found, CHUNK) { ci, mut out =>
+        for n in 0..out.len() {
+            let i = ci * CHUNK + n
+            let s = r.segments[i]
+            let need = need_of(t, s, c.ways[i])
+            if need <= 0.0 || !s.alive { continue }
+            // Without a depot in reach it stays on the list, but nobody can be sent.
+            let near: f32 = if all == 0 { -1.0 } else { match c.reach[k].at(s.from, 0) { .Some((_, secs)) => secs, .None => -1.0 } }
+            out[n] = Job {
+                segment: i.to_u32(), from: s.from, yard: if near < 0.0 { millionfold.reach.NOWHERE } else { 0 }
+                hours: hours_of(t, s, c.ways[i], c.graph.tiles[i])
+                score: std.f32.clamp(need * 255.0 / (1.0 + std.f32.max(near, 0.0) / 900.0), 1.0, 255.0).to_u8()
+            }
+        }
     }
-    c.tally.wanted[k] = needy.len().to_u32()
-    if needy.len() == 0 || all == 0 { return }
-    c.scout(t)
     let ranks = Vec.filled<u32>(257, 0)
-    let jobs: Vec<Job> = []
-    for (i, need) in needy {
-        let .Some((_, near)) = c.reach[k].at(r.segments[i].from, 0) else { continue }
-        let score = std.f32.clamp(need * 255.0 / (1.0 + near / 900.0), 0.0, 255.0).to_u8()
-        jobs.push(Job { segment: i, yard: 0, hours: hours_of(t, r.segments[i], c.ways[i], c.graph.tiles[i]), score })
-        ranks[256 - score.to_u64()] += 1
-    }
-    if jobs.len() == 0 { return }
-    if !purse.solvent() {
-        c.tally.broke = true
-        return
+    let jobs = std.mem.take(mut c.jobs)
+    for j in found {
+        if j.score == 0 { continue }
+        c.tally.wanted[k] += 1
+        if j.yard == millionfold.reach.NOWHERE { continue }
+        jobs.push(j)
+        ranks[256 - j.score.to_u64()] += 1
     }
     for i in 0u64..256 { ranks[i + 1] += ranks[i] }
     let order = Vec.filled<u32>(jobs.len(), 0)
@@ -294,16 +314,18 @@ pub fn Care.send(mut c: Care, t: Task, r: millionfold.roads.Roads, district: [u8
     }
     // Hand the jobs out. The hours a job takes include a share of the way there.
     let trip: f32 = match t { .Mend => 0.3, .Plough => 0.03, .Tow => 2.0 }
-    let left: Vec<f32> = [y.crews.to_f32() * y.hours * 1.1 for y in c.yards[k]]
+    let offers: Vec<Offer> = [
+        Offer { left: y.crews.to_f32() * y.hours * 1.1, skill: y.skill, facility: y.facility } for y in c.yards[k]
+    ]
     let start = Vec.filled<u32>(all + 1, 0)
     for i in order {
         let j = jobs[i]
         let place: u8 = if j.segment.to_u64() < district.len() { district[j.segment] } else { 0 }
         jobs[i].yard = millionfold.reach.NOWHERE
         for n in 0..millionfold.reach.KNOWN {
-            let .Some((y, secs)) = c.reach[k].at(r.segments[j.segment].from, n) else { break }
-            if left[y] <= 0.0 || !c.yards[k][y].facility.serves(place) { continue }
-            left[y] -= j.hours / c.yards[k][y].skill + secs / 3600.0 * trip
+            let .Some((y, secs)) = c.reach[k].at(j.from, n) else { break }
+            if offers[y].left <= 0.0 || !offers[y].facility.serves(place) { continue }
+            offers[y].left -= j.hours / offers[y].skill + secs / 3600.0 * trip
             jobs[i].yard = y
             start[y.to_u64() + 1] += 1
             break
@@ -318,20 +340,36 @@ pub fn Care.send(mut c: Care, t: Task, r: millionfold.roads.Roads, district: [u8
         mine[fill[y]] = i
         fill[y] += 1
     }
+    c.jobs = move jobs
+    c.mine = move mine
+    c.start = move start
+}
+
+/// Sends the crews out as planned and puts the roads right where they get to. Depots cut their jobs into sectors,
+/// one for each crew, and a crew takes the worst places of its sector first, always the next nearest.
+/// Call it right after `plan` for the same task. A city without money for materials sends nobody.
+pub fn Care.send(mut c: Care, t: Task, r: millionfold.roads.Roads, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
+    if c.mine.len() == 0 { return }
+    if !purse.solvent() {
+        c.tally.broke = true
+        return
+    }
+    let k = t.index()
+    let all = c.yards[k].len()
     let numbers: Vec<u32> = [y.to_u32() for y in 0..all]
     let shifts = std.tasks.par_map_dynamic(numbers, 4) { y =>
-        drive_round(t, c.yards[k][y], jobs, mine[start[y]..start[y.to_u64() + 1]], c.graph.middle)
+        drive_round(t, c.yards[k][y], c.jobs, c.mine[c.start[y]..c.start[y.to_u64() + 1]], c.graph.middle)
     }
-    let cents: i64 = 0
-    let touched = Vec.filled<bool>(c.ways.len(), false)
+    let done = Vec.filled<Done>(c.ways.len(), Done {})
     for y in 0..all {
-        let yard = c.yards[k][y]
         let base = c.stops.len().to_u32()
         for stop in shifts[y].stops {
             c.stops.push(stop)
-            cents += c.put_right(t, yard, stop, r.segments[stop.segment])
-            if !touched[stop.segment] { c.tally.reached[k] += 1 }
-            touched[stop.segment] = true
+            let d = done[stop.segment]
+            if d.hours == 0.0 { c.tally.reached[k] += 1 }
+            done[stop.segment] = Done {
+                yard: y.to_u32(), hours: d.hours + stop.hours, at: if d.hours == 0.0 { stop.at } else { std.f32.min(d.at, stop.at) }
+            }
         }
         for round in shifts[y].rounds {
             c.rounds.push(Round { first: base + round.first, ..round })
@@ -339,20 +377,33 @@ pub fn Care.send(mut c: Care, t: Task, r: millionfold.roads.Roads, district: [u8
             c.tally.hours[k] += round.hours
         }
     }
+    let ways = std.mem.take(mut c.ways)
+    std.tasks.par_for_chunks_mut(mut ways, CHUNK) { ci, mut out =>
+        for n in 0..out.len() {
+            let i = ci * CHUNK + n
+            let d = done[i]
+            if d.hours > 0.0 { put_right(mut out[n], t, c.yards[k][d.yard], d, r.segments[i], c.graph.tiles[i]) }
+        }
+    }
+    let cents: i64 = 0
+    for i in 0..ways.len() {
+        if done[i].hours == 0.0 { continue }
+        cents += ways[i].cents.to_i64()
+        if t == .Tow && ways[i].wreck == 0 { c.cleared.push(i.to_u32()) }
+    }
+    c.ways = move ways
     let line: millionfold.purse.Line = match t { .Mend => .Roads, .Plough => .Winter, .Tow => .Salvage }
     let before = purse.coins
     purse.book_cents(line, 0 - cents)
     c.tally.cost[k] = before - purse.coins
 }
 
-/// What a stop does to its segment. Answers the materials in cents.
-priv fn Care.put_right(mut c: Care, t: Task, yard: Yard, stop: Stop, s: millionfold.roads.Segment) -> i64 {
-    let w = c.ways[stop.segment]
-    let tiles = c.graph.tiles[stop.segment]
+/// What the crews' work does to a segment.
+priv fn put_right(mut w: Way, t: Task, yard: Yard, d: Done, s: millionfold.roads.Segment, tiles: f32) {
     let lanes = std.num.max(s.ahead + s.back, 1).to_f32()
-    let share = std.f32.min(stop.hours * yard.skill / std.f32.max(hours_of(t, s, w, tiles), 0.0001), 1.0)
+    let share = std.f32.min(d.hours * yard.skill / std.f32.max(hours_of(t, s, w, tiles), 0.0001), 1.0)
     // The road is as it was until the crew comes.
-    let early = 1.0 - std.f32.min(stop.at / DAYTIME, 1.0)
+    let early = 1.0 - std.f32.min(d.at / DAYTIME, 1.0)
     let cents: f32 = 0.0
     match t {
         .Mend => {
@@ -360,7 +411,7 @@ priv fn Care.put_right(mut c: Care, t: Task, yard: Yard, stop: Stop, s: millionf
             w.sound = std.f32.min(w.sound + gain, 255.0)
             let after = pace_of(w.sound, w.snow, w.wreck > 0)
             // One side is closed while they work.
-            w.pace = (w.pace + (after - w.pace) * early * share) * (1.0 - 0.3 * std.f32.min(stop.hours / DAYTIME, 1.0))
+            w.pace = (w.pace + (after - w.pace) * early * share) * (1.0 - 0.3 * std.f32.min(d.hours / DAYTIME, 1.0))
             cents = tiles * s.kind.price().to_f32() * 50.0 * gain / 255.0
         }
         .Plough => {
@@ -372,12 +423,10 @@ priv fn Care.put_right(mut c: Care, t: Task, yard: Yard, stop: Stop, s: millionf
         .Tow => if share > 0.98 {
             w.wreck = 0
             w.pace += (pace_of(w.sound, w.snow, false) - w.pace) * early
-            c.cleared.push(stop.segment)
             cents = (0 - TOW_FEE * 100).to_f32()
         }
     }
-    c.ways[stop.segment] = w
-    cents.to_i64()
+    w.cents = cents.to_i32()
 }
 
 /// Jobs one crew keeps in view at a time.
