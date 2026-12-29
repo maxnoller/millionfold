@@ -136,7 +136,7 @@ pub fn stance(w: millionfold.world.World, id: u32) -> Stance {
     if lot == millionfold.roads.NONE {
         return upright(b, millionfold.models.facing(w.road, b.x.to_u64(), b.y.to_u64(), b.size.to_u64(), b.seed))
     }
-    let l = w.roads.lots[lot]
+    let l = w.roads.lots[lot].footprint()
     let side = std.f32.round(l.turn / QUARTER)
     let m = l.middle()
     if std.f32.abs(l.turn - side * QUARTER) < 0.01 && m.gap(mid) < 0.6 && std.f32.abs(l.width - 2.0 * half) < 0.2 && std.f32.abs(l.depth - 2.0 * half) < 0.2 { return upright(b, std.f32.rem_euclid(side, 4.0).to_u64() % 4) }
@@ -166,13 +166,25 @@ pub fn anchor(w: millionfold.world.World, id: u32) -> u64 {
     let corner = millionfold.world.at(b.x.to_u64(), b.y.to_u64())
     if w.plot[corner] == id + 1 { return corner }
     let lot = w.roads.home(id + 1)
-    if lot != millionfold.roads.NONE { for i in tiles_of(w.roads.lots[lot]) { if w.plot[i] == id + 1 { return i } } }
+    if lot == millionfold.roads.NONE { return corner }
+    for i in tiles_of(w.roads.lots[lot]) { if w.plot[i] == id + 1 { return i } }
+    for i in touched_by(w.roads.lots[lot].footprint()) { if w.plot[i] == id + 1 { return i } }
     corner
 }
 
-/// Draws the lots of buildings on `World.plot`; a building always gets at least one tile.
+/// The tiles that the middle and the corners of a lot lie on.
+pub fn touched_by(l: millionfold.roads.Lot) -> Vec<u64> {
+    let out: Vec<u64> = [millionfold.roads.tile_of(l.middle(), millionfold.world.N)]
+    for c in l.corners() {
+        let i = millionfold.roads.tile_of(c.mix(l.middle(), 0.1), millionfold.world.N)
+        if !out.contains(i) { out.push(i) }
+    }
+    out
+}
+
+/// Draws the ground of a building on `World.plot`, without its garden; a building always gets at least one tile.
 pub fn occupy(mut w: millionfold.world.World, lot: u32) {
-    let l = w.roads.lots[lot]
+    let l = w.roads.lots[lot].footprint()
     let some = false
     for i in tiles_of(l) {
         if w.plot[i] != 0 { continue }
@@ -181,14 +193,41 @@ pub fn occupy(mut w: millionfold.world.World, lot: u32) {
         some = true
     }
     if some { return }
-    let i = millionfold.roads.tile_of(l.middle(), millionfold.world.N)
-    if w.plot[i] == 0 { w.plot[i] = l.building }
+    // Squeezed in between others: a free tile that it touches, or one of a neighbour on a lot that can spare it.
+    let touched = touched_by(l)
+    for i in touched {
+        if w.plot[i] != 0 || w.wet(i) { continue }
+        w.plot[i] = l.building
+        w.trees[i] = 0
+        return
+    }
+    for i in touched {
+        let other = w.plot[i]
+        if other == 0 || stance(w, other - 1).square { continue }
+        let home = w.roads.home(other)
+        if home == millionfold.roads.NONE || [t for t in tiles_of(w.roads.lots[home].footprint()) if w.plot[t] == other].len() < 2 { continue }
+        w.plot[i] = l.building
+        return
+    }
 }
 
-/// Puts a building on a lot. Its tiles in `World.plot` follow the lot, not a square.
+/// Puts a building on the lots of a parcel, which become one; see `raise`.
+pub fn raise_on(mut w: millionfold.world.World, p: millionfold.roads.Parcel, b: millionfold.world.Building) -> u32 {
+    if p.is_whole() { return raise(mut w, p.from[0], b) }
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let lot = r.merge(ground(w), p)
+    let e = r.finish([], 0)
+    w.roads = move r
+    shade(mut w, e.areas)
+    raise(mut w, lot, b)
+}
+
+/// Puts a building at the front of a lot, as large as it says and the lot allows. Its tiles in `World.plot` follow the lot, not
+/// a square.
 pub fn raise(mut w: millionfold.world.World, lot: u32, b: millionfold.world.Building) -> u32 {
-    let l = w.roads.lots[lot]
+    let l = w.roads.lots[lot].footprint()
     let size = std.f32.clamp(std.f32.round(std.f32.min(l.width, l.depth)), 1.0, 8.0)
+    if b.size > 0 { size = std.f32.min(size, b.size.to_f32()) }
     let m = l.middle()
     let top = millionfold.world.N.to_f32() - size
     let new = millionfold.world.Building {
@@ -209,6 +248,34 @@ pub fn raise(mut w: millionfold.world.World, lot: u32, b: millionfold.world.Buil
     occupy(mut w, lot)
     w.build_rev += 1
     id
+}
+
+/// Whether a kind of building turns to a road that runs by at a slant. What stands in the water goes by the water.
+pub fn goes_beside(kind: millionfold.world.Kind) -> bool { !(kind is .RiverDam | .SeaWind) }
+
+/// Where a building on a square of tiles would stand instead, because a road runs by there in a bend or at a slant: at its edge,
+/// facing it. Nothing where roads run with the grid of the map, or none is near enough, or there is no room.
+pub fn beside(w: millionfold.world.World, x: u64, y: u64, size: u64) -> Option<millionfold.roads.Site> {
+    if !w.roads.live || size == 0 || x + size > millionfold.world.N || y + size > millionfold.world.N { return .None }
+    let half = size.to_f32() / 2.0
+    let m = millionfold.roads.Point { x: x.to_f32() + half, z: y.to_f32() + half }
+    let .Some(n) = w.roads.nearest_segment(m, half + 2.2) else { return .None }
+    let s = w.roads.segments[n.segment]
+    let h = s.curve.heading(n.t)
+    if s.form != .Ground || !s.spec().lots || n.gap - s.half() > half + 1.2 || (s.curve.is_straight() && std.f32.abs(h.x * h.z) < 0.001) { return .None }
+    let g = ground(w)
+    let .Ok(site) = (try w.roads.plan_site(g, m, size.to_f32(), size.to_f32(), false)) else { return .None }
+    for p in site.lot.corners() { if !g.ours(p) { return .None } }
+    if g.ours(site.lot.middle()) { .Some(move site) } else { .None }
+}
+
+/// Puts a building where `beside` has found room for it.
+pub fn raise_beside(mut w: millionfold.world.World, b: millionfold.world.Building, move s: millionfold.roads.Site) -> u32 {
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let c = r.take_site(ground(w), move s, 0)
+    w.roads = move r
+    shade(mut w, c.edit.areas)
+    raise(mut w, c.lot, b)
 }
 
 /// Gives a building that stands on a square of tiles an address, if a road is near enough.
