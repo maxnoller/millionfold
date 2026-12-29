@@ -144,6 +144,14 @@ pub fn Economy.add_trade(mut e: Economy, name: str, r: Recipe) -> u64 fails { Ta
     e.trades.len() - 1
 }
 
+/// What a firm ran out of first today.
+@derive(Copy, Eq, Show)
+pub enum Lack { Nothing, FirstGood, SecondGood, Ground, Room }
+
+/// Why a firm wants as many people as it does.
+@derive(Copy, Eq, Show)
+pub enum Why { Opening, Growing, Thriving, Outbid, StoresFull, InTheRed }
+
 /// The company in one building. Firm `i` works in building `i`.
 @derive(Copy)
 pub struct Firm {
@@ -152,7 +160,7 @@ pub struct Firm {
     good: u8 = 255
     /// Wings added to the building, each worth a tenth more jobs.
     wing: u8 = 0
-    /// Days of trouble, falling again on good days. At `RUIN` the firm closes.
+    /// Days of trouble, falling again on good days. At `Rules.patience` the firm closes.
     bad: u8 = 0
     /// Days of thriving with a full staff.
     good_days: u8 = 0
@@ -190,12 +198,20 @@ pub struct Firm {
     wages: i64 = 0
     tax: i64 = 0
     fees: i64 = 0
-    /// Paid to people outside the city: carriers' surcharges, filters, builders.
-    other: i64 = 0
+    // Paid to people outside the city.
+    carriage: i64 = 0
+    builders: i64 = 0
+    filters: i32 = 0
+    /// Batches the staff could have made, and what kept them from it.
+    able: i32 = 0
+    lack: Lack = .Nothing
+    why: Why = .Opening
+    /// Flags of the building while the firm worked.
+    seen: u8 = 0
     dividend: i64 = 0
 }
 
-pub const RUIN: u8 = 14
+pub fn Firm.outside(f: Firm) -> i64 { f.carriage + f.builders + f.filters.to_i64() }
 
 const CLOSE: u8 = 1
 /// Due for a new lease on the ground.
@@ -284,6 +300,9 @@ pub struct Market {
     scrapped: [i64; 40]
     /// Share of demand that went unmet, smoothed over about a week.
     short: [f32; 40]
+    /// Yesterday's prices, and how far shortage or glut pushed each of them since.
+    before: [f32; 40]
+    push: [f32; 40]
 }
 
 /// What crosses the map edge, one number per good, in units and cents a day. This is all the
@@ -319,13 +338,13 @@ pub struct Ground {
     ore: Vec<u16>
     oil: Vec<u16>
     stone: Vec<u16>
-    /// Units dug up by firms that then found the ground too poor to stay.
+    /// Units firms had leave to dig when they closed.
     lost: i64 = 0
 }
 
 /// A firm that has just closed or opened, for the chronicle.
 @derive(Copy)
-pub struct Turn { firm: u32, trade: u8, opened: bool }
+pub struct Turn { firm: u32, trade: u8, opened: bool, why: Why = .Opening, lack: Lack = .Nothing }
 
 pub struct Economy {
     goods: Vec<Good>
@@ -388,7 +407,7 @@ pub fn Economy.new(w: millionfold.world.World) -> Economy {
         firms: [], ground: Ground.survey(w)
         market: Market {
             price, offer: z, want: z, others_want: z, others_got: z, others_paid: z, sold: z, earned: z
-            bought: z, spent: z, scrapped: z, short: [0.0f32; 40]
+            bought: z, spent: z, scrapped: z, short: [0.0f32; 40], before: price, push: [0.0f32; 40]
         }
         blocks: [], sum: Tally.zero(), late: Tally.zero(), pull: [0.5f32; 3], turns: []
     }
@@ -505,48 +524,40 @@ priv fn reach_of(at: u64) -> (u64, u64, u64, u64) {
     (x - std.num.min(x, r), std.num.min(x + r + 1, n), y - std.num.min(y, r), std.num.min(y + r + 1, n))
 }
 
-/// Moves up to `ask` units from the ground around `at` into a firm's keeping.
+/// Moves up to `ask` units from the ground around `at` into a firm's keeping, taking the same
+/// share of every tile. Answers 0 and digs nothing where there is less than a twentieth of that.
 priv fn dig(mut c: millionfold.city.City, craft: Craft, at: u64, ask: i64) -> i64 {
     let n = millionfold.world.N
     let (x0, x1, y0, y1) = reach_of(at)
+    let all: i64 = 0
+    for y in y0..y1 {
+        for i in (y * n + x0)..(y * n + x1) {
+            if c.eco.ground.craft[i] == craft && !covered(c, i) { all += reserve_at(c, craft, i) }
+        }
+    }
+    if all < ask / 20 || all <= 0 { return 0 }
     let got: i64 = 0
-    // Two rounds: first an even share from every tile, then whatever fills the order.
-    let even = ask / 100 + 1
-    for round in 0u64..2 {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = y * n + x
-                if got >= ask { return got }
-                if c.eco.ground.craft[i] != craft || covered(c, i) { continue }
-                let has = reserve_at(c, craft, i)
-                let take = std.num.min(std.num.min(has, ask - got), if round == 0 { even } else { ask })
-                if take <= 0 { continue }
-                match craft {
-                    .Forestry => {
-                        // Trees fall whole, so a yard may dig a little less than it asked.
-                        let steps = take / LOGS_A_STEP
-                        c.w.trees[i] -= steps.to_u8()
-                        got += steps * LOGS_A_STEP
-                    }
-                    .Farming => {
-                        c.eco.ground.soil[i] -= take.to_u16()
-                        got += take
-                    }
-                    .Mining => {
-                        c.eco.ground.ore[i] -= take.to_u16()
-                        got += take
-                    }
-                    .Drilling => {
-                        c.eco.ground.oil[i] -= take.to_u16()
-                        got += take
-                    }
-                    .Quarrying => {
-                        c.eco.ground.stone[i] -= take.to_u16()
-                        got += take
-                    }
-                    .None => {}
-                }
+    for y in y0..y1 {
+        for i in (y * n + x0)..(y * n + x1) {
+            if c.eco.ground.craft[i] != craft || covered(c, i) { continue }
+            let has = reserve_at(c, craft, i)
+            let take = std.num.min(if all <= ask { has } else { has * ask / all + 1 }, std.num.min(has, ask - got))
+            if take <= 0 { continue }
+            if craft == .Forestry {
+                // Trees fall whole, so a yard may dig a little less than it asked.
+                let steps = take / LOGS_A_STEP
+                c.w.trees[i] -= steps.to_u8()
+                got += steps * LOGS_A_STEP
+                continue
             }
+            match craft {
+                .Farming => c.eco.ground.soil[i] -= take.to_u16()
+                .Mining => c.eco.ground.ore[i] -= take.to_u16()
+                .Drilling => c.eco.ground.oil[i] -= take.to_u16()
+                .Quarrying => c.eco.ground.stone[i] -= take.to_u16()
+                _ => {}
+            }
+            got += take
         }
     }
     got
@@ -707,6 +718,8 @@ priv fn clear(mut c: millionfold.city.City) {
         let press = (d - s).to_f32() / (d + s + 100).to_f32()
         let moved = c.eco.market.price[g] * (1.0 + 0.08 * press)
         let base = good.base.to_f32()
+        c.eco.market.before[g] = c.eco.market.price[g]
+        c.eco.market.push[g] = moved - c.eco.market.price[g]
         c.eco.market.price[g] = if good.tradable {
             // Nobody pays more than an import costs, unless imports cannot get through.
             let floor = std.f32.max(px.to_f32() * 0.9, base * 0.4)
@@ -841,12 +854,27 @@ priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, m: Market, k
         * (if r.craft == .Farming { k.harvest } else { 1.0 })
     let able = (hands * PACE * eff).to_i64()
     let batches = able
-    if r.a != NIL { batches = std.num.min(batches, f.a.to_i64() / r.a_n) }
-    if r.b != NIL { batches = std.num.min(batches, f.b.to_i64() / r.b_n) }
-    if raw { batches = std.num.min(batches, f.pit.to_i64() / r.n) }
+    f.able = able.to_i32()
+    f.seen = b.flags
+    f.lack = .Nothing
+    if r.a != NIL && f.a.to_i64() / r.a_n < batches {
+        batches = f.a.to_i64() / r.a_n
+        f.lack = .FirstGood
+    }
+    if r.b != NIL && f.b.to_i64() / r.b_n < batches {
+        batches = f.b.to_i64() / r.b_n
+        f.lack = .SecondGood
+    }
+    if raw && f.pit.to_i64() / r.n < batches {
+        batches = f.pit.to_i64() / r.n
+        f.lack = .Ground
+    }
     // Stores hold six days of work; after that nobody makes more until something sells.
     let room = std.num.max(able * r.n * 6 - f.out.to_i64(), 0) / r.n
-    batches = std.num.max(std.num.min(batches, room), 0)
+    if room < batches {
+        batches = room
+        f.lack = .Room
+    }
     f.made = (batches * r.n).to_i32()
     f.used_a = if r.a != NIL { (batches * r.a_n).to_i32() } else { 0 }
     f.used_b = if r.b != NIL { (batches * r.b_n).to_i32() } else { 0 }
@@ -856,9 +884,10 @@ priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, m: Market, k
     if raw { f.pit -= f.made }
     f.wages = (hands * r.wage.to_f32() * k.pay).to_i64()
     f.fees = (hands * k.fees * (fx.power + fx.water) * 0.5).to_i64()
-    let carried = if sector == 2 { 0.0 } else { (f.earned + f.spent).to_f32() * fx.haul }
-    f.other = (carried + if sector == 1 { hands * fx.filters } else { 0.0 }).to_i64()
-    let net = f.earned - f.spent - f.wages - f.fees - f.other
+    f.carriage = if sector == 2 { 0 } else { ((f.earned + f.spent).to_f32() * fx.haul).to_i64() }
+    f.filters = if sector == 1 { (hands * fx.filters).to_i32() } else { 0 }
+    f.builders = 0
+    let net = f.earned - f.spent - f.wages - f.fees - f.outside()
     f.gain += (net - f.gain) / 8
     let nursed = fx.nursery && f.age < 60
     f.tax = if f.gain > 0 && !nursed { (f.gain.to_f32() * k.tax[sector]).to_i64() } else { 0 }
@@ -920,7 +949,7 @@ priv fn count(firms: [Firm], trades: [Recipe]) -> Tally {
         t.room[f.trade] += f.jobs.to_i64()
         t.fees += f.fees
         t.wages += f.wages
-        t.other += f.other
+        t.other += f.outside()
         t.dividends += f.dividend
         t.cash += f.cash
         t.gain += f.gain
@@ -949,7 +978,7 @@ priv fn climate(c: millionfold.city.City) -> Climate {
     for g in 0..c.eco.goods.len() { base[g] = c.eco.goods[g].base }
     Climate {
         price: c.eco.market.price, base, pay: c.eco.pay
-        tax: [c.taxes.shops, c.taxes.works, c.taxes.offices]
+        tax: [c.taxes.shops * c.rules.taxes, c.taxes.works * c.rules.taxes, c.taxes.offices * c.rules.taxes]
         fees: c.books.fee(millionfold.ledger.FEE_POWER) + c.books.fee(millionfold.ledger.FEE_WATER)
         skill: [p.custom, (0.94 + 0.05 * wise) * p.output, (0.80 + 0.17 * wise) * p.wits]
         harvest: p.harvest
@@ -1043,14 +1072,14 @@ priv fn is_premises(b: millionfold.world.Building) -> bool {
 priv fn decide(mut f: Firm, r: Recipe, b: millionfold.world.Building, craft: Craft, m: Mood, due: bool) {
     f.todo = 0
     let lost_ground = r.craft != .None && r.craft != craft
-    if !is_premises(b) || b.seed != f.site || lost_ground || f.bad >= RUIN {
+    if !is_premises(b) || b.seed != f.site || lost_ground || f.bad >= m.patience {
         f.todo = CLOSE | if b.alive && b.seed != f.site { FRESH } else { 0 }
         return
     }
     if f.good_days >= 30 && f.wing < 5 && f.cash > f.jobs.to_i64() * 25_000 {
         let bill = f.jobs.to_i64() * 6_000
         f.cash -= bill
-        f.other += bill
+        f.builders = bill
         f.wing += 1
         f.good_days = 0
         f.todo = WING
@@ -1059,7 +1088,8 @@ priv fn decide(mut f: Firm, r: Recipe, b: millionfold.world.Building, craft: Cra
         f.bad = 8
     }
     f.jobs = jobs_in(b, f.wing)
-    f.post = hiring(f, r, b, m)
+    f.why = hiring(f, r, m)
+    f.post = std.num.min(f.why.aim(f.staff.to_u32()), f.jobs.to_u32()).to_u16()
     if r.craft != .None && due { f.todo = f.todo | LEASE }
 }
 
@@ -1133,11 +1163,11 @@ priv fn close(mut c: millionfold.city.City, i: u64) {
     c.eco.ground.lost += f.pit.to_i64()
     c.eco.abroad += f.cash
     c.eco.closed += 1
-    c.eco.turns.push(Turn { firm: i.to_u32(), trade: f.trade, opened: false })
+    c.eco.turns.push(Turn { firm: i.to_u32(), trade: f.trade, opened: false, why: f.why, lack: f.lack })
     // Today's books still need the firm's last flows, but it starts no more business.
     c.eco.late.wages += f.wages
     c.eco.late.dividends += f.dividend
-    c.eco.late.other += f.other
+    c.eco.late.other += f.outside()
     c.eco.late.fees += f.fees
     c.eco.late.tax[r.sector] += f.tax
     c.eco.late.made[r.out] += f.made.to_i64()
@@ -1145,6 +1175,15 @@ priv fn close(mut c: millionfold.city.City, i: u64) {
     if r.b != NIL { c.eco.late.used[r.b] += f.used_b.to_i64() }
     c.eco.firms[i] = Firm { site: f.site, rest: 4 + (luck(c, i, 5) & 3).to_u8() }
 }
+
+/// How strongly a trade draws a founder. The city's help makes up for a poor market.
+priv fn draw(score: f32, r: Recipe, favour: u8) -> f32 {
+    let s = if favour != NIL && r.out == favour && !r.store { std.f32.max(score, 0.12) * 3.0 } else { score }
+    s * s
+}
+
+/// Cents a job the city gives a new firm that makes the favoured good.
+pub const START_AID: i64 = 5_000
 
 /// Weighs the trades open to a workplace and starts a firm in one of them. `have` is what each
 /// trade already makes, so that a wave of new firms spreads over what is missing.
@@ -1156,17 +1195,20 @@ priv fn found(mut c: millionfold.city.City, i: u64, mut score: [f32; 48], mut ha
     let sector = match b.kind { .Shops => SHOPS, .Offices => OFFICES, _ => WORKS }
     // On painted ground a works can only be of that craft, and such trades open nowhere else.
     let want: Craft = if sector == WORKS { craft } else { .None }
+    let favour = millionfold.districts.favour_at(c, at)
     let total: f32 = 0.0
     for t in 0..c.eco.trades.len() {
-        if c.eco.trades[t].sector == sector && c.eco.trades[t].craft == want { total += score[t] * score[t] }
+        if c.eco.trades[t].sector == sector && c.eco.trades[t].craft == want { total += draw(score[t], c.eco.trades[t], favour) }
     }
     if total < (if want == .None { 0.004 } else { 0.0001 }) { return false }
     let trade: u64 = 0
     let pick = (luck(c, i, 11) >> 8).to_f32() / 16777216.0 * total
     for t in 0..c.eco.trades.len() {
-        if c.eco.trades[t].sector != sector || c.eco.trades[t].craft != want || score[t] <= 0.0 { continue }
+        if c.eco.trades[t].sector != sector || c.eco.trades[t].craft != want { continue }
+        let part = draw(score[t], c.eco.trades[t], favour)
+        if part <= 0.0 { continue }
         trade = t
-        pick -= score[t] * score[t]
+        pick -= part
         if pick <= 0.0 { break }
     }
     let more = jobs.to_f32() * PACE * c.eco.trades[trade].n.to_f32()
@@ -1188,16 +1230,17 @@ priv fn found(mut c: millionfold.city.City, i: u64, mut score: [f32; 48], mut ha
     if want != .None {
         let got = dig(mut c, craft, at, lease(jobs))
         // Worked-out ground draws nobody.
-        if got < lease(jobs) / 20 {
-            f.pit = 0
-            c.eco.ground.lost += got
-            return false
-        }
+        if got == 0 { return false }
         f.pit = got.to_i32()
     }
     c.eco.abroad -= f.cash
+    if favour != NIL && c.eco.trades[trade].out == favour && !c.eco.trades[trade].store {
+        let aid = jobs.to_i64() * START_AID
+        f.cash += aid
+        c.books.book_cents(millionfold.ledger.POLICIES, -aid)
+    }
     c.eco.firms[i] = f
-    c.w.buildings[i].cap = hiring(f, c.eco.trades[trade], b, Mood { usual: 0.0, tight: false })
+    c.w.buildings[i].cap = std.num.min(f.why.aim(0), jobs.to_u32()).to_u16()
     c.eco.firms[i].post = c.w.buildings[i].cap
     c.w.buildings[i].flags = b.flags & 239
     c.eco.opened += 1
@@ -1256,7 +1299,11 @@ priv fn turn_over(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
             if (todo & LOOK) != 0 && found(mut c, i, mut score, mut have) { continue }
             if (todo & (CLOSE | LOOK)) != 0 && is_premises(b) {
                 // An empty shell offers no work.
-                if (todo & CLOSE) == 0 { c.eco.firms[i].rest = 3 + (luck(c, i, 17) & 3).to_u8() }
+                if (todo & CLOSE) == 0 {
+                    // Poor ground stays poor for longer than a poor market does.
+                    let painted = b.kind == .Works && c.eco.ground.craft[centre(b)] != .None
+                    c.eco.firms[i].rest = if painted { 24 + (luck(c, i, 17) & 15).to_u8() } else { 3 + (luck(c, i, 17) & 3).to_u8() }
+                }
                 c.eco.firms[i].shell = true
                 c.w.buildings[i].cap = 0
                 c.w.buildings[i].flags = b.flags | 16
@@ -1273,16 +1320,16 @@ priv fn renew(mut c: millionfold.city.City, i: u64, b: millionfold.world.Buildin
     let at = centre(b)
     let got = dig(mut c, c.eco.ground.craft[at], at, ask)
     c.eco.firms[i].pit += got.to_i32()
-    if got < ask / 20 && f.pit.to_i64() < ask / 20 {
+    if got == 0 && f.pit.to_i64() < ask / 20 {
         // Nothing left to dig: the yard packs up tomorrow.
-        c.eco.firms[i].bad = RUIN
+        c.eco.firms[i].bad = 200
         millionfold.chronicle.tell(mut c, .DugOut, 12, at.to_u32() + 1, 0, f.trade.to_i64())
     }
 }
 
 /// What decides how firms hire: the usual profit per worker in cents, and whether hands are short.
 @derive(Copy)
-priv struct Mood { usual: f32, tight: bool }
+priv struct Mood { usual: f32, tight: bool, patience: u8 }
 
 priv fn mood_of(c: millionfold.city.City) -> Mood {
     let staff = c.eco.sum.staff[0] + c.eco.sum.staff[1] + c.eco.sum.staff[2]
@@ -1290,24 +1337,31 @@ priv fn mood_of(c: millionfold.city.City) -> Mood {
     Mood {
         usual: std.f32.max(c.eco.sum.gain.to_f32() / std.num.max(staff, 1).to_f32(), 0.0)
         tight: (s.workers - std.num.min(s.employed, s.workers)) * 20 < s.workers
+        patience: c.rules.patience
     }
 }
 
 /// How many people a firm wants: more while goods sell and money comes in, fewer when the stores
 /// are full or the books are red. When hands are short, firms that earn little from each worker
 /// lose them to those that earn a lot. Staff above this number are let go.
-priv fn hiring(f: Firm, r: Recipe, b: millionfold.world.Building, m: Mood) -> u16 {
-    let now = b.used.to_u32()
+priv fn hiring(f: Firm, r: Recipe, m: Mood) -> Why {
+    let now = f.staff.to_u32()
     let daily = (now.to_f32() * PACE * r.n.to_f32()).to_i64()
-    let full = f.out.to_i64() > daily * 4 && f.out > 200
-    let poor = f.gain < 0 && f.age > 12
+    if f.out.to_i64() > daily * 4 && f.out > 200 { return .StoresFull }
+    if f.gain < 0 && f.age > 12 { return .InTheRed }
     let each = f.gain.to_f32() / std.num.max(now, 1).to_f32()
-    let outbid = m.tight && f.age > 12 && each < m.usual * 0.6
-    let goal = if full || poor { std.num.max(now * 93 / 100, 3) }
-        else if outbid { std.num.max(now * 97 / 100, 3) }
-        else if each > m.usual * 1.5 { now + now / 2 + 15 }
-        else { now + now / 4 + 8 }
-    std.num.min(goal, f.jobs.to_u32()).to_u16()
+    if m.tight && f.age > 12 && each < m.usual * 0.6 { return .Outbid }
+    if each > m.usual * 1.5 { Why.Thriving } else { .Growing }
+}
+
+/// The staff a firm with `now` people would like, before it runs out of room for them.
+pub fn Why.aim(w: Why, now: u32) -> u32 {
+    match w {
+        .StoresFull | .InTheRed => std.num.max(now * 93 / 100, 3)
+        .Outbid => std.num.max(now * 97 / 100, 3)
+        .Thriving => now + now / 2 + 15
+        .Growing | .Opening => now + now / 4 + 8
+    }
 }
 
 /// Lorries the firm in a building sent or received today, for traffic: a lorry carries sixty units.
@@ -1333,22 +1387,14 @@ pub fn set_wages(mut c: millionfold.city.City) {
     c.eco.pay += (goal - c.eco.pay) * 0.05
 }
 
-/// What people and firms would build next, 0..1 for each kind of zone.
+/// What people and firms would build next, 0..1 for each kind of zone. The sums are made in
+/// `millionfold.causes`, where the interface can read them term by term.
 pub fn weigh_demand(mut c: millionfold.city.City) {
     set_wages(mut c)
-    let s = c.stats
-    let people = std.f32.max(s.people.to_f32(), 400.0)
-    let spare = (s.beds.to_f32() - s.people.to_f32()) / people
-    let open = (s.jobs.to_f32() - s.employed.to_f32()) / people
-    let idle = (s.workers.to_f32() - s.employed.to_f32()) / people
-    c.demand.homes = std.f32.clamp(0.75 - spare * 4.0 + open * 2.0 - idle * 2.0 + (s.mood - 50.0) * 0.01, 0.0, 1.0)
-    // Firms come where hands are free, the trade pays and few premises stand empty.
-    let shells = c.eco.vacant.to_f32() * 60.0 / people
-    let hands = std.f32.clamp(0.25 + idle * 5.0 - open * 5.0 - shells, 0.0, 1.0)
-    let bricks = 1.0 - 0.3 * c.eco.market.short[KITS]
-    c.demand.shops = std.f32.clamp((hands * 0.6 + 0.4) * c.eco.pull[0] * 1.5 * bricks - (c.taxes.shops - 0.10) * 5.0, 0.0, 1.0)
-    c.demand.works = std.f32.clamp(hands * c.eco.pull[1] * 1.5 * bricks - (c.taxes.works - 0.10) * 5.0, 0.0, 1.0)
-    c.demand.offices = std.f32.clamp(hands * c.eco.pull[2] * 1.5 * bricks - (c.taxes.offices - 0.10) * 5.0 - 0.05, 0.0, 1.0)
+    c.demand.homes = millionfold.causes.total(millionfold.causes.homes_demand(c)).to_f32()
+    c.demand.shops = millionfold.causes.total(millionfold.causes.firms_demand(c, SHOPS)).to_f32()
+    c.demand.works = millionfold.causes.total(millionfold.causes.firms_demand(c, WORKS)).to_f32()
+    c.demand.offices = millionfold.causes.total(millionfold.causes.firms_demand(c, OFFICES)).to_f32()
 }
 
 /// Every cent there is: with the city, on its way to it, with households, firms and abroad.
