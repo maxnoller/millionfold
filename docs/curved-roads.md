@@ -68,7 +68,7 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
   rebuilding. Their state is `App.pencil`. Orders leave as `Command.Net(Deed)`.
 - `roaddeed.blood`: a `Deed` is one order; `rehearse` answers the preview and `perform` carries it out, with the same price and refusal.
 - A grid leaves out stretches along which a road runs already (`Roads.missing`).
-- To look at: `millionfold ui-shot PREFIX 1280 720 road-bend|road-hand|road-grid|road-ring|road-way|road-verges en|de --hidden`.
+- To look at: `millionfold ui-shot PREFIX 1280 720 road-bend|road-hand|road-grid|road-ring|road-verges en|de --hidden`.
 - Street life has numbers of its own for segments (`Town.known`), because the network gives those of roads that are gone to new ones.
 
 ### Readers of road tiles
