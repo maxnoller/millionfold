@@ -37,6 +37,8 @@ tidy() {
 }
 give_back() {
   for id in $mine; do now > "$pool/$id/used"; : > "$pool/$id/busy"; done
+  # The logs stay; the copy of the sources does not, for /tmp is memory.
+  [ ! -d "$out/src" ] || rm -r "$out/src"
   if [ -n "$mine" ]; then (trap '' HUP; sleep 1220; tidy) > /dev/null 2>&1 < /dev/null & fi
 }
 trap give_back EXIT
