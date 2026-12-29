@@ -46,10 +46,14 @@ pub struct Town {
     bus: u32
     main: u32
     drain: u32
-    /// Units of each good it buys and sells in a day.
+    /// How keenly it buys and sells each good: trade is shared out among the towns by these. What a town does not
+    /// deal in itself it still passes on, but little of it.
     wants: [u32; 16]
     offers: [u32; 16]
     road_open: bool = false
+    /// People and units of goods its roads let through each way in a day.
+    road_people: u32 = ROAD_PEOPLE
+    road_goods: u32 = ROAD_GOODS
     /// Waiting there for a way to the city, by mode and class.
     queue: Vec<u32>
     /// Residents of the city staying there, and its people staying in the city.
@@ -68,6 +72,8 @@ pub struct Terminal {
     /// How many people or firms live nearby, for sharing out travellers. The city may set it.
     weight: f32 = 1.0
     today: Handover
+    /// The last whole day, for the traffic and the interface.
+    last: Handover
 }
 
 /// What passed between the streets and a terminal in the last day. The traffic part routes it.
@@ -110,10 +116,20 @@ pub struct Outcome {
     upkeep: i64
     roads: Vec<RoadDay>
     terminals: Vec<Handover>
-    residents_away: u32
-    visitors_here: u32
-    /// Noise to add to the city's field, as (place, amount).
-    noise: Vec<(millionfold.roads.Point, f32)>
+    guests: Guests
+}
+
+/// Travellers over the map edge, by every way there is.
+@derive(Copy)
+pub struct Guests {
+    /// Visitors staying in the city, and residents of it staying elsewhere.
+    here: u32 = 0
+    away: u32 = 0
+    /// Visitors who reached the city since the day before, and residents who came home.
+    came: u32 = 0
+    back: u32 = 0
+    /// Residents who set out today.
+    left: u32 = 0
 }
 
 @derive(Copy, Eq, Show, std.Variants)
@@ -146,7 +162,22 @@ pub struct Ledger { out: [u64; 18], back: [u64; 18], sent: [u64; 18], ordered: [
 
 /// One way of getting from a terminal, or by road, to a town.
 @derive(Copy)
-priv struct Link { terminal: u32, town: u32, freight: bool, mode: Mode, room: f32, craft: u32 }
+priv struct Link {
+    terminal: u32
+    town: u32
+    freight: bool
+    mode: Mode
+    /// What a day's departures carry each way, and one of them.
+    room: f32
+    craft: u32
+    /// Freight it has taken on today, to the city and away from it.
+    into: u32 = 0
+    out: u32 = 0
+}
+
+/// Units of freight that can set out today, towards the city and away from it, by `Mode.index`.
+@derive(Copy)
+pub struct Room { into: [i64; 4], out: [i64; 4] }
 
 pub struct Region {
     seed: u64
@@ -168,6 +199,8 @@ pub struct Region {
     carriage: i64 = 0
     /// Cents paid for (below zero) and earned by contracts yesterday.
     bill: i64 = 0
+    /// Travellers as of the last day.
+    guests: Guests = Guests {}
 }
 
 const NAMES: [str; 14] = [
@@ -282,7 +315,7 @@ pub fn Region.new(w: millionfold.world.World, seed: u64) -> Region {
 
 priv fn Region.add_terminal(mut r: Region, mode: Mode, id: u32, at: millionfold.roads.Point, freight: bool) -> u32 {
     r.terminals.push(Terminal {
-        mode, id, at, freight, alive: true, queue: Vec.filled<u32>(r.towns.len() * CLASSES, 0), today: Handover { at }
+        mode, id, at, freight, alive: true, queue: Vec.filled<u32>(r.towns.len() * CLASSES, 0), today: Handover { at }, last: Handover { at }
     })
     (r.terminals.len() - 1).to_u32()
 }
@@ -409,6 +442,7 @@ priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) {
         if mode != .Road { r.carriage += n.to_i64() * (30 + (km * 0.1).to_i64()) / 1000 }
         return
     }
+    if p.to >= TERMINALS { if k == RESIDENTS { r.guests.back += n } else { r.guests.came += n } }
     if (k == RESIDENTS) == (p.to >= TERMINALS) { r.books.back[k] += n.to_u64() }
     else if k == RESIDENTS { r.towns[p.town].away += n } else { r.towns[p.town].here += n }
     let fare = match mode { .Road => 0.0, .Rail => 2.0 + km * 0.05, .Sea => 1.5 + km * 0.04, .Air => 12.0 + km * 0.06 }
@@ -632,9 +666,60 @@ priv fn liking(mode: Mode, km: f32) -> f32 {
     }
 }
 
-/// People and lorry loads a road gate lets through in a day.
+/// People and units of goods a road gate lets through in a day, until somebody has counted its lanes.
 pub const ROAD_PEOPLE: u32 = 24_000
 pub const ROAD_GOODS: u32 = 90_000
+
+/// How much more fits on a link today, or how many more people.
+priv fn Region.free_on(r: Region, link: u64, to_city: bool) -> u32 {
+    let l = r.links[link]
+    let (lo, hi) = if l.freight { (0u64, GOODS) } else { (GOODS, CLASSES) }
+    let waits: u64 = 0
+    // Enough waits for a full load and what comes in until the next one; travellers wait for a few departures.
+    let most: u64 = 0
+    if to_city {
+        // All links of one mode load from the same queue in the town.
+        for k in lo..hi { waits += r.towns[l.town].queue[l.mode.index() * CLASSES + k].to_u64() }
+        for x in r.links { if x.town == l.town && x.mode == l.mode && x.freight == l.freight { most += x.queue_most() } }
+    } else {
+        for k in lo..hi { waits += r.terminals[l.terminal].queue[l.town.to_u64() * CLASSES + k].to_u64() }
+        most = l.queue_most()
+    }
+    let free = most - std.num.min(waits, most)
+    if l.freight {
+        // Goods come in evenly, however seldom something departs.
+        let pace = (l.room * 1.25).to_u64()
+        free = std.num.min(free, pace - std.num.min((if to_city { l.into } else { l.out }).to_u64(), pace))
+    }
+    std.num.min(free, millionfold.siting.HEAP.to_u64()).to_u32()
+}
+
+priv fn Link.queue_most(l: Link) -> u64 { if l.freight { l.craft.to_u64() + (l.room * 1.5).to_u64() } else { std.num.max(l.craft.to_u64() * 3, (l.room * 1.5).to_u64()) } }
+
+/// What can set out today. `day` takes at least this much, whatever the goods and wherever they go.
+pub fn Region.room(mut r: Region) -> Room {
+    r.find_links()
+    r.break_up()
+    let a = Room { into: [0i64; 4], out: [0i64; 4] }
+    for t in r.towns { if t.road_open { a.into[0] += t.road_goods.to_i64() } }
+    a.out[0] = a.into[0]
+    for i in 0..r.links.len() {
+        let l = r.links[i]
+        if !l.freight { continue }
+        let m = l.mode.index()
+        a.out[m] += r.free_on(i, false).to_i64()
+        // Links that share a queue share what is free in it.
+        let kin = [k for k in 0..r.links.len() if r.links[k].freight && r.links[k].town == l.town && r.links[k].mode == l.mode]
+        if kin[0] != i { continue }
+        let pace: i64 = 0
+        for k in kin { pace += (r.links[k].room * 1.25).to_i64() }
+        let free: i64 = 0
+        for k in kin { free += r.links[k].queue_most().to_i64() }
+        for k in 0..GOODS { free -= r.towns[l.town].queue[m * CLASSES + k].to_i64() }
+        a.into[m] += std.num.clamp(free, 0, pace)
+    }
+    a
+}
 
 /// Sends up to `total` of one class between the city and a town, over every way there is, and
 /// answers how many set out. The rest found every queue full.
@@ -654,15 +739,16 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
     let by_road = r.towns[town].road_open
     if by_road {
         ways.push(18446744073709551615)
-        let most = if freight { ROAD_GOODS } else { ROAD_PEOPLE }
+        let most = if freight { r.towns[town].road_goods } else { r.towns[town].road_people }
         weights.push((if freight { 0.6 } else { liking(.Road, km) }) * std.f32.sqrt(most.to_f32()))
     }
     let sent: u32 = 0
     let shares = millionfold.siting.share_out(total.to_u64(), weights)
-    // What one way has no room for tries the next, and the road last.
+    // What one way has no room for tries the next, and the road last; the second round is for what is left even then.
     let over: u32 = 0
-    for i in 0..ways.len() {
-        let want = shares[i].to_u32() + over
+    for turn in 0..ways.len() * 2 {
+        let i = turn % ways.len()
+        let want = (if turn == i { shares[i].to_u32() } else { 0 }) + over
         if want == 0 { continue }
         let n: u32 = 0
         if by_road && i + 1 == ways.len() {
@@ -670,7 +756,7 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
             let used = match (freight, to_city) {
                 (true, true) => d.goods_in, (true, false) => d.goods_out, (false, true) => d.people_in, (false, false) => d.people_out
             }
-            let most = if freight { ROAD_GOODS } else { ROAD_PEOPLE }
+            let most = if freight { r.towns[town].road_goods } else { r.towns[town].road_people }
             n = std.num.min(want, most - std.num.min(used, most))
             match (freight, to_city) {
                 (true, true) => roads[town].goods_in += n
@@ -681,21 +767,16 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
             if n > 0 { r.deliver(Party { to: if to_city { TERMINALS } else { town }, town, kind: class.to_u8(), amount: n }, .Road) }
         } else {
             let l = r.links[ways[i]]
-            // A queue is as long as a few departures or a day can clear.
-            let most = std.num.max(l.craft * 3, (l.room * 1.5).to_u32())
+            n = std.num.min(want, r.free_on(ways[i], to_city))
             if to_city {
-                let slot = l.mode.index() * CLASSES
-                let waits: u32 = 0
-                for k in slot + (if freight { 0u64 } else { GOODS })..slot + (if freight { GOODS } else { CLASSES }) { waits += r.towns[town].queue[k] }
-                n = std.num.min(want, most - std.num.min(waits, most))
-                r.towns[town].queue[slot + class] += n
+                r.towns[town].queue[l.mode.index() * CLASSES + class] += n
+                if freight { r.links[ways[i]].into += n }
             } else {
-                let slot = town.to_u64() * CLASSES
-                let waits: u32 = 0
-                for k in slot + (if freight { 0u64 } else { GOODS })..slot + (if freight { GOODS } else { CLASSES }) { waits += r.terminals[l.terminal].queue[k] }
-                n = std.num.min(want, most - std.num.min(waits, most))
-                r.terminals[l.terminal].queue[slot + class] += n
-                if freight { r.terminals[l.terminal].today.goods_out += n } else { r.terminals[l.terminal].today.people_out += n }
+                r.terminals[l.terminal].queue[town.to_u64() * CLASSES + class] += n
+                if freight {
+                    r.links[ways[i]].out += n
+                    r.terminals[l.terminal].today.goods_out += n
+                } else { r.terminals[l.terminal].today.people_out += n }
             }
         }
         sent += n
@@ -743,32 +824,28 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
         let leave = (people * 0.0022 * near * std.f32.sqrt(size / (size + 200_000.0))).to_u32()
         let left = r.send(town, RESIDENTS, false, leave, mut roads)
         r.books.out[RESIDENTS] += left.to_u64()
+        r.guests.left += left
         let come = (std.f32.sqrt(size * 40.0) * near * pull * (0.2 + 1.8 * std.f32.clamp(c.appeal, 0.0, 1.0))).to_u32()
         let came = r.send(town, VISITORS, true, come, mut roads)
         r.books.out[VISITORS] += came.to_u64()
     }
     for g in 0..GOODS {
-        let wants = [t.wants[g].to_f32() for t in r.towns]
-        let offers = [t.offers[g].to_f32() for t in r.towns]
         let left = c.sell[g]
-        let split = millionfold.siting.share_out(left.to_u64(), wants)
+        let split = millionfold.siting.share_out(left.to_u64(), [t.keenness(t.wants[g]) for t in r.towns])
         for pass in 0u64..2 {
             for i in 0..r.towns.len() {
                 // First what each town should get, then the rest wherever there is a way.
-                let ask = if pass == 0 { std.num.min(split[i].to_u32(), r.towns[i].wants[g]) } else if wants[i] > 0.0 { std.num.min(left, r.towns[i].wants[g] / 2) } else { 0 }
-                let n = r.send(i.to_u32(), g, false, std.num.min(ask, left), mut roads)
+                let n = r.send(i.to_u32(), g, false, if pass == 0 { std.num.min(split[i].to_u32(), left) } else { left }, mut roads)
                 left -= n
                 taken[g] += n
             }
         }
         r.books.out[g] += taken[g].to_u64()
         let lack = c.buy[g]
-        let split = millionfold.siting.share_out(lack.to_u64(), offers)
+        let split = millionfold.siting.share_out(lack.to_u64(), [t.keenness(t.offers[g]) for t in r.towns])
         for pass in 0u64..2 {
             for i in 0..r.towns.len() {
-                let ask = if pass == 0 { std.num.min(split[i].to_u32(), r.towns[i].offers[g]) } else if offers[i] > 0.0 { std.num.min(lack, r.towns[i].offers[g] / 2) } else { 0 }
-                // Booked before it is sent: what comes by road lands at once.
-                let n = r.send(i.to_u32(), g, true, std.num.min(ask, lack), mut roads)
+                let n = r.send(i.to_u32(), g, true, if pass == 0 { std.num.min(split[i].to_u32(), lack) } else { lack }, mut roads)
                 lack -= n
                 ordered[g] += n
             }
@@ -776,18 +853,22 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
         r.books.ordered[g] += ordered[g].to_u64()
     }
     r.today += 1
-    let noise = r.noises()
     let out = Outcome {
         taken, ordered, landed: r.landed, returned: r.returned, fares: r.fares, carriage: r.carriage
         upkeep: r.rail.upkeep() + r.sea.upkeep() + r.air.upkeep()
-        terminals: [t.today for t in r.terminals if t.alive], noise: move noise
-        residents_away: 0, visitors_here: 0, roads: move roads
+        terminals: [t.today for t in r.terminals if t.alive], roads: move roads, guests: r.guests
     }
+    out.guests.here = 0
+    out.guests.away = 0
     for t in r.towns {
-        out.residents_away += t.away
-        out.visitors_here += t.here
+        out.guests.away += t.away
+        out.guests.here += t.here
     }
-    for t in mut r.terminals { t.today = Handover { at: t.at } }
+    r.guests = Guests { here: out.guests.here, away: out.guests.away }
+    for t in mut r.terminals {
+        t.last = t.today
+        t.today = Handover { at: t.at }
+    }
     r.landed = [0u32; 16]
     r.returned = [0u32; 16]
     r.fares = 0
@@ -795,8 +876,11 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
     out
 }
 
-/// Noise of a day of trains, ships and planes. Tunnels are silent.
-priv fn Region.noises(mut r: Region) -> Vec<(millionfold.roads.Point, f32)> {
+/// How keenly the town deals in a good, never quite zero.
+priv fn Town.keenness(t: Town, own: u32) -> f32 { own.to_f32() + 400.0 + std.f32.min(t.people.to_f32(), 500_000.0) * 0.004 }
+
+/// Noise since it was last asked, of trains, ships and planes, as (place, amount). Tunnels are silent.
+pub fn Region.noises(mut r: Region) -> Vec<(millionfold.roads.Point, f32)> {
     let out: Vec<(millionfold.roads.Point, f32)> = []
     let runs = r.rail.take_runs()
     for (id, n) in runs {
