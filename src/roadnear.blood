@@ -1,0 +1,234 @@
+/// What lies beside a road: other roads and building land that its cuttings and banks must leave alone.
+namespace millionfold.roadmesh
+
+/// How far to either side of a road its cutting may shape the land, in metres.
+const REACH: f32 = RIM + 5.0
+
+/// Building land with the height it is levelled to.
+@derive(Copy)
+struct Plot { segment: u32, x: f32, z: f32, sin: f32, cos: f32, half: f32, deep: f32, y: f32 }
+
+@derive(Copy)
+struct Beside { segment: u32, t: Track, low: f32 }
+
+/// The roads on the ground near one chunk, and the plots, which are only looked up where a cutting asks for them.
+struct Around { roads: Vec<Beside>, plots: Vec<Plot>, plotted: bool }
+
+/// The lowest a road runs. Its height is a cubic, so its four weights bound it.
+priv fn lowest(sp: Span) -> f32 {
+    let third = (sp.j1 - sp.j0) / 3.0
+    let b = sp.j0 + third + sp.road.rise_b
+    let c = sp.j1 - third + sp.road.rise_c
+    std.f32.min(std.f32.min(std.f32.min(sp.y0, sp.y1), std.f32.min(sp.j0, sp.j1)), std.f32.min(b, c))
+}
+
+fn Works.around(w: Works, chunk: u32) -> Around {
+    let b = w.blocks[chunk]
+    let roads: Vec<Beside> = []
+    let x0: f32 = 1.0e9
+    let z0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let z1: f32 = -1.0e9
+    for i in b.segments {
+        let sp = w.spans[i]
+        x0 = std.f32.min(x0, sp.lox - REACH)
+        z0 = std.f32.min(z0, sp.loz - REACH)
+        x1 = std.f32.max(x1, sp.hix + REACH)
+        z1 = std.f32.max(z1, sp.hiz + REACH)
+    }
+    for i in 0..w.spans.len() {
+        let sp = w.spans[i]
+        if !sp.alive || sp.form != .Ground || sp.hix < x0 || sp.lox > x1 || sp.hiz < z0 || sp.loz > z1 { continue }
+        roads.push(Beside { segment: i.to_u32(), t: Track.new(sp.road.curve), low: lowest(sp) })
+    }
+    Around { roads: move roads, plots: [], plotted: false }
+}
+
+/// A segment and those that carry it on without a junction for some way, which are no neighbours but the same road.
+fn Works.same_road(w: Works, i: u32) -> Vec<u32> {
+    let list: Vec<u32> = [i]
+    for far in [false, true] {
+        let at = i
+        let out = far
+        let gone: f32 = 0.0
+        while gone < 80.0 {
+            let sp = w.spans[at]
+            let node = w.nodes[if out { sp.to } else { sp.from }]
+            if node.shape != .Through { break }
+            let end = at * 2 + if out { 1u32 } else { 0u32 }
+            let next = if node.first == end { node.second } else { node.first }
+            at = next / 2
+            if list.contains(at) { break }
+            list.push(at)
+            out = next % 2 == 0
+            gone += w.spans[at].len
+        }
+    }
+    list
+}
+
+/// Looks up the plots along the roads nearby.
+fn Around.find_plots(mut a: Around, w: Works, r: millionfold.roads.Roads) {
+    if a.plotted { return }
+    a.plotted = true
+    if r.lots.len() == 0 { return }
+    let which = Vec.filled<bool>(w.spans.len(), false)
+    for b in a.roads { which[b.segment] = true }
+    for l in r.lots {
+        if !l.alive || l.segment.to_u64() >= which.len() || !which[l.segment] { continue }
+        let sp = w.spans[l.segment]
+        let t = Track.new(sp.road.curve)
+        let s = std.f32.clamp(l.along * TILE, 0.0, sp.len)
+        let (sin, cos) = std.f32.sin_cos(l.turn)
+        a.plots.push(Plot {
+            segment: l.segment, x: l.at.x * TILE, z: l.at.z * TILE, sin, cos
+            half: l.width * TILE * 0.5, deep: l.depth * TILE, y: sp.height(s, along(t, s))
+        })
+    }
+}
+
+/// Metres from a point to a plot, zero on it.
+fn Plot.gap(p: Plot, x: f32, z: f32) -> f32 {
+    let dx = x - p.x
+    let dz = z - p.z
+    // The front faces the road along (sin, cos).
+    let back = - (dx * p.sin + dz * p.cos)
+    let side = std.f32.abs(dx * p.cos - dz * p.sin)
+    std.f32.hypot(std.f32.max(side - p.half, 0.0), std.f32.max(std.f32.max(- back, back - p.deep), 0.0))
+}
+
+/// Metres from a point to the outer edge of a road, less than zero on it, and how far along that is.
+fn Beside.gap(b: Beside, sp: Span, x: f32, z: f32) -> (f32, f32) {
+    let (s, _) = nearest(b.t, x, z)
+    let p = b.t.c.at(along(b.t, s))
+    (std.f32.hypot(x - p.x, z - p.z) - sp.p.w, s)
+}
+
+/// Metres at least from a point to a road.
+priv fn far_off(sp: Span, x: f32, z: f32) -> f32 {
+    std.f32.max(std.f32.max(sp.lox - x, x - sp.hix), std.f32.max(sp.loz - z, z - sp.hiz))
+}
+
+/// The highest the land put back behind a wall of a road may rise at a point `d` metres from that wall. Beside other roads
+/// and plots it follows the shape that `strip` gives the land there, so that both fit together; only a road that has a
+/// wall of its own on that side holds back the natural land. `but` lists the segments of the road itself.
+fn Around.cap(a: Around, w: Works, land: [f32], n: u64, but: Vec<u32>, x: f32, z: f32, d: f32) -> f32 {
+    let natural = ground(land, n, x, z)
+    let cap = natural
+    for b in a.roads {
+        if but.contains(b.segment) || b.low - BED >= cap { continue }
+        let sp = w.spans[b.segment]
+        if (far_off(sp, x, z) - CORE) * 0.7 > cap - b.low + BED { continue }
+        let (gap, s) = b.gap(sp, x, z)
+        let y = sp.height(s, along(b.t, s))
+        let own = y - BED + std.f32.max(gap - CORE, 0.0) * 0.7
+        if own >= cap { continue }
+        if gap > 0.0 {
+            // Between two walls close to each other no ridge is left standing.
+            let deep = deepness((natural - y) * calm(sp, s)) * std.f32.smoothstep(2.0, 5.0, d + gap)
+            own += (natural - own) * deep
+        }
+        cap = std.f32.min(cap, own)
+    }
+    for p in a.plots {
+        if p.y - BED < cap { cap = std.f32.min(cap, p.y - BED + std.f32.max(p.gap(x, z) - TILE, 0.0)) }
+    }
+    cap
+}
+
+/// How far straight out from an edge of the road `but` the next road or plot lies that is dug into the land, up to `most`
+/// metres. What lies at the height of the land is no obstacle.
+fn Around.room(a: Around, w: Works, land: [f32], n: u64, but: Vec<u32>, e: Edge, most: f32) -> f32 {
+    let d: f32 = 0.0
+    for _ in 0..24 {
+        let p = e.out(d, 0.0)
+        let least = most
+        for b in a.roads {
+            if but.contains(b.segment) { continue }
+            let sp = w.spans[b.segment]
+            if far_off(sp, p.x, p.z) > least { continue }
+            let (gap, s) = b.gap(sp, p.x, p.z)
+            if gap >= least { continue }
+            let q = station(b.t, sp, s)
+            let high = ground(land, n, q.x, q.z)
+            for side in [- sp.p.w, sp.p.w] {
+                let c = q.at(side, 0.0)
+                high = std.f32.max(high, ground(land, n, c.x, c.z))
+            }
+            if q.y < high - 0.2 { least = gap }
+        }
+        for q in a.plots {
+            let gap = q.gap(p.x, p.z)
+            if gap < least && q.y < ground(land, n, q.x - q.sin * q.deep * 0.5, q.z - q.cos * q.deep * 0.5) - 0.6 { least = gap }
+        }
+        if least < 0.3 { return d }
+        d += least
+        if d >= most { return most }
+    }
+    d
+}
+
+/// The height to which lower roads close by pull down the land at a point, or something very high. Land comes in tiles, so
+/// they reach some way further than `strip` says.
+fn Around.pull(a: Around, w: Works, but: Vec<u32>, x: f32, z: f32, y: f32) -> f32 {
+    let low: f32 = 1.0e9
+    for b in a.roads {
+        if but.contains(b.segment) || b.low > y - 1.0 { continue }
+        let sp = w.spans[b.segment]
+        if far_off(sp, x, z) > CORE + 24.0 { continue }
+        let (gap, s) = b.gap(sp, x, z)
+        if gap < CORE + 24.0 { low = std.f32.min(low, sp.height(s, along(b.t, s)) - BED) }
+    }
+    low
+}
+
+/// Whether a tile whose middle is at (`x`, `z`) belongs to a higher road or plot more than to the road `but`, which runs
+/// `d` metres away at height `y` and would lower it.
+fn Around.taken(a: Around, w: Works, but: Vec<u32>, x: f32, z: f32, d: f32, y: f32) -> bool {
+    // Closer than this the land would show through the lower road.
+    if d < CORE { return false }
+    for b in a.roads {
+        if but.contains(b.segment) { continue }
+        let sp = w.spans[b.segment]
+        if far_off(sp, x, z) >= d { continue }
+        let (gap, s) = b.gap(sp, x, z)
+        if gap < d && sp.height(s, along(b.t, s)) > y + 0.5 { return true }
+    }
+    for p in a.plots { if !but.contains(p.segment) && p.y > y + 0.5 && p.gap(x, z) < 8.0 { return true } }
+    false
+}
+
+/// Adds a station on both sides of every end of a row of plots along a road in a cutting, for there its wall begins or
+/// ends. `marks` stays in order.
+fn Pen.mark_plots(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], i: u32, t: Track, mut marks: Vec<f32>) {
+    let sp = w.spans[i]
+    if sp.form != .Ground || r.lots.len() == 0 { return }
+    let deep = for k in 0u64..=8 {
+        let q = station(t, sp, sp.len * k.to_f32() / 8.0)
+        let a = q.at(sp.p.w + 8.0, 0.0)
+        let b = q.at(- sp.p.w - 8.0, 0.0)
+        if std.f32.max(ground(land, w.n, a.x, a.z), ground(land, w.n, b.x, b.z)) > q.y + 1.2 { break true }
+    } else { false }
+    if !deep { return }
+    o.around.find_plots(w, r)
+    for p in o.around.plots {
+        if p.segment != i { continue }
+        // The front runs along (cos, -sin).
+        for half in [- p.half, p.half] {
+            let x = p.x + p.cos * half
+            let z = p.z - p.sin * half
+            // Within a row the plots touch.
+            if o.around.plots.any({ q => q.segment == i && (q.x != p.x || q.z != p.z) && q.gap(x, z) < 0.5 }) { continue }
+            let (s, _) = nearest(t, x, z)
+            for at in [s - 0.4, s + 0.4] {
+                if at <= sp.s0 + 0.05 || at >= sp.s1 - 0.05 { continue }
+                let k = marks.len()
+                marks.push(at)
+                while k > 0 && marks[k - 1] > marks[k] {
+                    marks.swap(k - 1, k)
+                    k -= 1
+                }
+            }
+        }
+    }
+}

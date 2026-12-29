@@ -33,7 +33,7 @@ pub struct Piece {
 pub fn Piece.triangles(p: Piece) -> u64 { p.mesh.vertices() / 3 }
 
 /// Collects a chunk's triangles; places are given in metres and stored in tiles.
-struct Pen { m: millionfold.mesh.Mesh, lamps: Vec<Lamp>, signals: Vec<Signal>, shelters: Vec<Shelter> }
+struct Pen { m: millionfold.mesh.Mesh, lamps: Vec<Lamp>, signals: Vec<Signal>, shelters: Vec<Shelter>, around: Around }
 
 /// What a triangle is made of.
 @derive(Copy)
@@ -288,9 +288,10 @@ struct Edge { p: Spot, nx: f32, nz: f32, calm: f32 }
 
 fn Edge.out(e: Edge, d: f32, y: f32) -> Spot { Spot { x: e.p.x + e.nx * d, y, z: e.p.z + e.nz * d } }
 
-/// What the land beside an edge asks for: a slope down to `toe`, or a wall `wall` high holding back a cutting.
+/// What the land beside an edge asks for: a slope down to `toe`, or a wall `wall` high holding back a cutting. `cover`
+/// says that a lower road has pulled down land here that ought to lie as high as this road.
 @derive(Copy)
-struct Bank { ext: f32, toe: f32, wall: f32, deep: f32 }
+struct Bank { ext: f32, toe: f32, wall: f32, deep: f32, cover: bool }
 
 /// How far out the ground is pulled to the road's own height; past this the land is left to rise or fall.
 const CORE: f32 = 34.0
@@ -303,23 +304,57 @@ const RAISE: f32 = 1.65
 
 priv fn deepness(cut: f32) -> f32 { std.f32.smoothstep(1.8, 3.4, cut) }
 
-priv fn bank(e: Edge, reach: f32, land: [f32], n: u64) -> Bank {
+/// `pull` is the height to which roads close by lower the land here.
+priv fn bank(e: Edge, reach: f32, land: [f32], n: u64, pull: f32) -> Bank {
     let g0 = ground(land, n, e.p.x, e.p.z)
     let g1 = ground(land, n, e.p.x + e.nx * 8.0, e.p.z + e.nz * 8.0)
     let g2 = ground(land, n, e.p.x + e.nx * 16.0, e.p.z + e.nz * 16.0)
     let cut = (std.f32.max(g0, g1) - e.p.y) * e.calm
     let deep = deepness(cut)
-    let base = std.f32.min(g0, std.f32.min(g1, g2))
+    let base = std.f32.min(std.f32.min(g0, pull), std.f32.min(g1, g2))
     let toe = std.f32.min(e.p.y - 0.9, std.f32.min(e.p.y - BED, base + RAISE) - 0.6)
     let h = e.p.y - toe
     let slope = std.f32.min(h, 4.0) * 1.4 + 1.1
     let ext = slope + (0.35 - slope) * std.f32.smoothstep(3.6, 7.0, h)
-    Bank { ext: std.f32.min(ext, reach), toe, wall: deep * (cut + 0.4), deep }
+    Bank { ext: std.f32.min(ext, reach), toe, wall: deep * (cut + 0.4), deep, cover: pull < e.p.y - 1.0 && std.f32.max(g0, g1) > e.p.y - 0.5 }
 }
 
-/// Slopes, retaining walls and cuttings along an outer edge. The land lies to the right of the direction of the list.
-fn Pen.banks(mut o: Pen, edges: Vec<Edge>, land: [f32], n: u64) {
-    if edges.len() < 2 { return }
+/// The same edge with more points where it lies in a cutting and the way out to the next road or plot changes, so that
+/// the land behind its wall follows their outlines.
+fn Pen.finer(mut o: Pen, w: Works, r: millionfold.roads.Roads, same: Vec<u32>, edges: Vec<Edge>, land: [f32]) -> Vec<Edge> {
+    let walled: Vec<bool> = [bank(e, 200.0, land, w.n, 1.0e9).wall > 0.02 for e in edges]
+    if !walled.any({ q => q }) { return edges.clone() }
+    o.around.find_plots(w, r)
+    let list: Vec<Edge> = [edges[0]]
+    let last = o.around.room(w, land, w.n, same, edges[0], RIM + 3.0)
+    for k in 1..edges.len() {
+        let a = edges[k - 1]
+        let b = edges[k]
+        let long = size(less(b.p, a.p))
+        let next = o.around.room(w, land, w.n, same, b, RIM + 3.0)
+        if (walled[k - 1] || walled[k]) && std.f32.abs(next - last) > 2.0 && long > 3.0 {
+            let n = std.f32.ceil(long / 2.0).to_u64()
+            for i in 1..n {
+                let f = i.to_f32() / n.to_f32()
+                let nx = a.nx + (b.nx - a.nx) * f
+                let nz = a.nz + (b.nz - a.nz) * f
+                let l = std.f32.max(std.f32.hypot(nx, nz), 0.001)
+                list.push(Edge { p: mix_spot(a.p, b.p, f), nx: nx / l, nz: nz / l, calm: a.calm + (b.calm - a.calm) * f })
+            }
+        }
+        list.push(b)
+        last = next
+    }
+    list
+}
+
+/// Slopes, retaining walls and cuttings along an outer edge of segment `but`, or of a joint, which is `NONE`. The land
+/// lies to the right of the direction of the list. Other roads and plots limit how far cuttings reach.
+fn Pen.banks(mut o: Pen, w: Works, r: millionfold.roads.Roads, but: u32, along: Vec<Edge>, land: [f32]) {
+    let n = w.n
+    if along.len() < 2 { return }
+    let same: Vec<u32> = if but == NONE { [] } else { w.same_road(but) }
+    let edges = o.finer(w, r, same, along, land)
     let reach = Vec.filled<f32>(edges.len(), 200.0)
     for k in 0..(edges.len() - 1) {
         let a = edges[k]
@@ -336,7 +371,30 @@ fn Pen.banks(mut o: Pen, edges: Vec<Edge>, land: [f32], n: u64) {
         }
     }
     let asked: Vec<Bank> = []
-    for k in 0..edges.len() { asked.push(bank(edges[k], reach[k], land, n)) }
+    for k in 0..edges.len() {
+        let e = edges[k]
+        asked.push(bank(e, reach[k], land, n, o.around.pull(w, same, e.p.x, e.p.z, e.p.y)))
+    }
+    if asked.any({ q => q.wall > 0.02 || q.cover }) {
+        o.around.find_plots(w, r)
+        let walled: Vec<bool> = [q.wall > 0.02 || q.cover for q in asked]
+        for k in 0..edges.len() {
+            // The land behind a wall is drawn as far as the next edge, which needs its limits too.
+            if !walled[k] && !(k > 0 && walled[k - 1]) && !(k + 1 < edges.len() && walled[k + 1]) { continue }
+            let e = edges[k]
+            let room = o.around.room(w, land, w.n, same, e, RIM + 3.0)
+            reach[k] = std.f32.min(reach[k], std.f32.max(room - 0.3, 0.7))
+            // Behind the wall the land must not bury what lies there.
+            let high = o.around.cap(w, land, n, same, e.p.x, e.p.z, 0.0)
+            if room > 8.0 {
+                let next = e.out(8.0, 0.0)
+                high = std.f32.max(high, o.around.cap(w, land, n, same, next.x, next.z, 8.0))
+            }
+            let cut = (high - e.p.y) * e.calm
+            asked[k].deep = deepness(cut)
+            asked[k].wall = asked[k].deep * (cut + 0.4)
+        }
+    }
     // Slopes in tight corners draw in until they no longer fold over. Both ends stay, for the next road fits to them.
     for pass in 0u64..8 {
         let folded = false
@@ -357,13 +415,20 @@ fn Pen.banks(mut o: Pen, edges: Vec<Edge>, land: [f32], n: u64) {
         let a = edges[k - 1]
         let b = edges[k]
         let q = asked[k]
-        if last.wall > 0.02 || q.wall > 0.02 {
+        if last.wall > 0.02 || q.wall > 0.02 || last.cover || q.cover {
             let ta = a.out(0.12, a.p.y + last.wall)
             let tb = b.out(0.12, b.p.y + q.wall)
             let ca = a.out(0.6, a.p.y + last.wall)
             let cb = b.out(0.6, b.p.y + q.wall)
-            o.quad(a.p, ta, tb, b.p, stone(0.35))
-            o.quad(ta, ca, cb, tb, stone(0.75))
+            if last.wall > 0.02 || q.wall > 0.02 {
+                o.quad(a.p, ta, tb, b.p, stone(0.35))
+                o.quad(ta, ca, cb, tb, stone(0.75))
+            } else {
+                ca = a.p
+                cb = b.p
+            }
+            // Where the land ends at another road it does not dip under the natural ground.
+            let whole = reach[k - 1] >= RIM + 3.0 && reach[k] >= RIM + 3.0
             let fa = std.f32.min(1.0, reach[k - 1] / (RIM + 3.0))
             let fb = std.f32.min(1.0, reach[k] / (RIM + 3.0))
             let pa = ca
@@ -371,8 +436,8 @@ fn Pen.banks(mut o: Pen, edges: Vec<Edge>, land: [f32], n: u64) {
             for d in [9.0f32, 21.0f32, CORE, CORE + 16.0, RIM, RIM + 3.0] {
                 let xa = a.out(d * fa, 0.0)
                 let xb = b.out(d * fb, 0.0)
-                xa.y = shelf(ground(land, n, xa.x, xa.z), a.p.y, last.deep, d * fa, d > RIM)
-                xb.y = shelf(ground(land, n, xb.x, xb.z), b.p.y, q.deep, d * fb, d > RIM)
+                xa.y = shelf(o.around.cap(w, land, n, same, xa.x, xa.z, d * fa), a.p.y, last.deep, d * fa, whole && d > RIM)
+                xb.y = shelf(o.around.cap(w, land, n, same, xb.x, xb.z, d * fb), b.p.y, q.deep, d * fb, whole && d > RIM)
                 o.turf(pa, xa, xb, pb, land, n)
                 pa = xa
                 pb = xb
@@ -418,7 +483,7 @@ priv fn shelf(natural: f32, road: f32, deep: f32, d: f32, rim: bool) -> f32 {
 
 /// Closes the open end of a bank where a bridge begins. `way` looks out over the drop.
 fn Pen.bank_end(mut o: Pen, e: Edge, land: [f32], n: u64, way: Spot) {
-    let q = bank(e, 200.0, land, n)
+    let q = bank(e, 200.0, land, n, 1.0e9)
     if q.wall > 0.02 { return }
     let skin = if q.ext < 1.0 { stone(0.35) } else { lawn(0.5) }
     o.facing(e.p, e.out(q.ext, q.toe), Spot { y: q.toe, ..e.p }, way, skin)
@@ -825,6 +890,7 @@ fn Pen.segment(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], i:
     let a = if split && !sp.on0 { std.f32.min(sp.s0 + green, sp.s1) } else { sp.s0 }
     let b = if split && !sp.on1 { std.f32.max(sp.s1 - green, a) } else { sp.s1 }
     let marks: Vec<f32> = [sp.s0, a, b, sp.s1]
+    o.mark_plots(w, r, land, i.to_u32(), t, mut marks)
     let st = stations(t, sp, marks, level)
     if st.len() < 2 { return }
     let slab = Skin { of: .Paving }
@@ -858,8 +924,8 @@ fn Pen.segment(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], i:
             let q = st[st.len() - 1 - k]
             left.push(Edge { p: q.at(- p.w, p.edge), nx: q.hz, nz: - q.hx, calm: calm(sp, q.s) })
         }
-        o.banks(right, land, w.n)
-        o.banks(left, land, w.n)
+        o.banks(w, r, i.to_u32(), right, land)
+        o.banks(w, r, i.to_u32(), left, land)
         if sp.on0 && sp.past0 == .Bridge {
             let way = spot(- sp.h0x, 0.0, - sp.h0z)
             o.bank_end(right[0], land, w.n, way)
@@ -939,6 +1005,10 @@ priv fn fillet(mut out: Vec<Spot>, p: Spot, ax: f32, az: f32, q: Spot, bx: f32, 
     let s = (dx * bz - dz * bx) / (if std.f32.abs(turn) < 0.05 { 1.0 } else { turn })
     let u = (dx * az - dz * ax) / (if std.f32.abs(turn) < 0.05 { 1.0 } else { - turn })
     out.push(p)
+    if n == 1 {
+        out.push(q)
+        return
+    }
     if std.f32.abs(turn) < 0.05 || s < 0.05 || u < 0.05 || s > d * 6.0 {
         for k in 1..n { out.push(swoop(p, ax, az, q, bx, bz, d * 0.38, d * 0.38, k.to_f32() / n.to_f32())) }
     } else {
@@ -961,6 +1031,11 @@ priv fn corner(node: Node, a: Profile, pa: Station, b: Profile, pb: Station, lev
     let rows: Vec<Spot> = []
     let ring = node.shape == .Ring
     if node.shape == .Meet {
+        // Along a straight edge there is nothing to round.
+        let ends = less(pb.at(- b.l.c, 0.0), pa.at(a.r.c, 0.0))
+        let wide = less(pb.at(- b.w, 0.0), pa.at(a.w, 0.0))
+        if std.f32.abs(ends.x * pa.hz - ends.z * pa.hx) < 0.01 && std.f32.abs(wide.x * pa.hz - wide.z * pa.hx) < 0.01
+            && pa.hx * pb.hx + pa.hz * pb.hz < -0.99999 && level_with(a.r, b.l) { n = 1 }
         for k in 0u64..5 {
             let (oa, ua) = step(a, a.r, k)
             let (ob, ub) = step(b, b.l, k)
@@ -1120,7 +1195,8 @@ fn Pen.fill(mut o: Pen, mid: Spot, line: Vec<Spot>, skin: Skin, down: bool) {
             let b = left[k]
             let c = left[(k + 1) % m]
             let area = (c.z - a.z) * (b.x - a.x) - (c.x - a.x) * (b.z - a.z)
-            if area <= 0.0 { continue }
+            // Nor may an ear be flat, or points along a straight edge would be left over.
+            if area <= 0.0005 * (size(less(b, a)) + size(less(c, b))) { continue }
             let free = true
             for i in 0..m {
                 let p = left[i]
@@ -1227,7 +1303,13 @@ fn Pen.joint(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], j: u
             }
             for row in 0u64..4 {
                 let skin = match row { 0 | 1 => kerb, 2 => if plate { path } else { kerb }, _ => path }
-                o.quad(c.at(row, q), c.at(row, q + 1), c.at(row + 1, q + 1), c.at(row + 1, q), skin)
+                let (a, b, d, e) = (c.at(row, q), c.at(row, q + 1), c.at(row + 1, q + 1), c.at(row + 1, q))
+                if skin.of == .Grass {
+                    // Verges fold a little in sharp corners, but always face the sky.
+                    let up = spot(0.0, 1.0, 0.0)
+                    o.facing(a, b, d, up, skin)
+                    o.facing(a, d, e, up, skin)
+                } else { o.quad(a, b, d, e, skin) }
             }
         }
         // The land lies on the left going round, so the edge is walked backwards.
@@ -1257,7 +1339,7 @@ fn Pen.joint(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], j: u
             }
             o.rail(edges, level)
         } else {
-            o.banks(edges, land, w.n)
+            o.banks(w, r, NONE, edges, land)
             if i < n && arms[i].form == .Bridge { o.bank_end(edges[edges.len() - 1], land, w.n, spot(mouths[i].hx, 0.0, mouths[i].hz)) }
             if k < n && arms[k].form == .Bridge { o.bank_end(edges[0], land, w.n, spot(mouths[k].hx, 0.0, mouths[k].hz)) }
         }
@@ -1373,7 +1455,7 @@ fn Pen.roundel(mut o: Pen, node: Node, level: u64) {
 
 /// Models one chunk. The result depends only on the network and the natural land, never on what was built before.
 pub fn Works.build(w: Works, r: millionfold.roads.Roads, land: [f32], chunk: u32, level: u64) -> Piece {
-    let o = Pen { m: millionfold.mesh.Mesh.new(), lamps: [], signals: [], shelters: [] }
+    let o = Pen { m: millionfold.mesh.Mesh.new(), lamps: [], signals: [], shelters: [], around: w.around(chunk) }
     let b = w.blocks[chunk]
     for i in b.segments { o.segment(w, r, land, i.to_u64(), level) }
     for j in b.joints { o.joint(w, r, land, j.to_u64(), level) }
@@ -1387,7 +1469,7 @@ pub fn Works.build(w: Works, r: millionfold.roads.Roads, land: [f32], chunk: u32
         }
         i += millionfold.mesh.FLOATS
     }
-    let Pen { m, lamps, signals, shelters } = move o
+    let Pen { m, lamps, signals, shelters, around: _ } = move o
     Piece { chunk, level, rev: b.rev, mesh: move m, lamps: move lamps, signals: move signals, shelters: move shelters, lo, hi }
 }
 

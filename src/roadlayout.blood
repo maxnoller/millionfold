@@ -484,6 +484,8 @@ pub struct Works {
     base: Vec<f32>
     gaps: Vec<Gap>
     blocks: Vec<Block>
+    /// What the plots along each segment look like.
+    plots: Vec<u64>
     rev: u64 = 1
 }
 
@@ -491,7 +493,7 @@ pub fn Works.new(n: u64) -> Works {
     let side = std.num.max((n + CHUNK - 1) / CHUNK, 1)
     let blocks: Vec<Block> = []
     for i in 0..(side * side) { blocks.push(Block { segments: [], joints: [] }) }
-    Works { n, side, spans: [], nodes: [], head: [], next: [], want: [], base: [], gaps: [], blocks: move blocks }
+    Works { n, side, spans: [], nodes: [], head: [], next: [], want: [], base: [], gaps: [], blocks: move blocks, plots: [] }
 }
 
 fn Works.chunk_at(w: Works, x: f32, z: f32) -> u32 {
@@ -1149,12 +1151,15 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     let dirty = Vec.filled<bool>(w.blocks.len(), false)
     let flag = Vec.filled<u8>(std.num.max(nj, w.nodes.len()), 0)
     let changed: Vec<u32> = []
+    // Everything that looks different from before, as it was and as it is.
+    let moved: Vec<Span> = []
     // Joints of one junction are looked at together, also when one of them is taken away.
     let near = Vec.filled<bool>(std.num.max(nj, w.nodes.len()), false)
     for j in nj..std.num.max(nj, w.nodes.len()) { if w.nodes[j].lead != NONE { near[w.nodes[j].lead] = true } }
     // Anything past the new ends is gone.
     for i in ns..std.num.max(ns, w.spans.len()) {
         if w.spans[i].alive {
+            moved.push(w.spans[i])
             dirty[w.spans[i].chunk] = true
             flag[w.spans[i].from] = 1
             flag[w.spans[i].to] = 1
@@ -1214,7 +1219,12 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     if !stirred {
         for f in flag { if f != 0 { stirred = true } }
     }
+    let fresh = plot_keys(r, ns)
+    w.plots.truncate(ns)
+    if w.plots.len() < ns { w.plots.append_move(Vec.filled<u64>(ns - w.plots.len(), 0)) }
+    if !stirred { for i in 0..ns { if fresh[i] != w.plots[i] { stirred = true } } }
     if !stirred { return [] }
+    for o in olds { if o.alive { moved.push(o) } }
     // Threads every segment end onto its joint's list.
     w.head.clear()
     w.next.clear()
@@ -1252,6 +1262,7 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
         if !sp.alive || (flag[sp.from] == 0 && flag[sp.to] == 0) { continue }
         let now = w.layout(r, i)
         if now.mark != sp.mark {
+            moved.push(now)
             if sp.mark != 0 { dirty[sp.chunk] = true }
             dirty[now.chunk] = true
             dirty[w.nodes[sp.from].chunk] = true
@@ -1260,6 +1271,10 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
         w.spans[i] = now
     }
     w.clear_gaps(r, olds, changed, mut dirty)
+    // Cuttings stop at other roads and at plots, so what lies near a change may look different too.
+    for i in 0..ns { if w.spans[i].alive && fresh[i] != w.plots[i] { moved.push(w.spans[i]) } }
+    w.plots = move fresh
+    w.stir(moved, mut dirty)
     for i in 0..w.blocks.len() {
         w.blocks[i].segments.clear()
         w.blocks[i].joints.clear()
@@ -1297,6 +1312,43 @@ pub fn Works.touch(mut w: Works, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<u32>
         }
     }
     list
+}
+
+/// What the shape of all plots along each segment comes to.
+priv fn plot_keys(r: millionfold.roads.Roads, ns: u64) -> Vec<u64> {
+    let keys = Vec.filled<u64>(ns, 0)
+    for l in r.lots {
+        if !l.alive || l.segment.to_u64() >= ns { continue }
+        let at = std.f32.to_bits(l.at.x).to_u64() << 32 | std.f32.to_bits(l.at.z).to_u64()
+        let size = std.f32.to_bits(l.width).to_u64() << 32 | std.f32.to_bits(l.depth).to_u64()
+        keys[l.segment] = fold(fold(keys[l.segment] + 1, at), size)
+    }
+    keys
+}
+
+/// Marks the chunks of all roads whose cuttings could reach something that moved.
+fn Works.stir(w: Works, moved: Vec<Span>, mut dirty: Vec<bool>) {
+    let pad = REACH
+    if moved.len() < 200 {
+        for sp in w.spans {
+            if !sp.alive || dirty[sp.chunk] || sp.form != .Ground { continue }
+            for m in moved { if sp.lox - pad <= m.hix && m.lox <= sp.hix + pad && sp.loz - pad <= m.hiz && m.loz <= sp.hiz + pad { dirty[sp.chunk] = true } }
+        }
+        return
+    }
+    // Many changes at once: go by squares of the map instead.
+    let hot = Vec.filled<bool>(dirty.len(), false)
+    for m in moved {
+        let a = w.chunk_at(m.lox - pad, m.loz - pad).to_u64()
+        let b = w.chunk_at(m.hix + pad, m.hiz + pad).to_u64()
+        for z in (a / w.side)..(b / w.side + 1) { for x in (a % w.side)..(b % w.side + 1) { hot[z * w.side + x] = true } }
+    }
+    for sp in w.spans {
+        if !sp.alive || dirty[sp.chunk] || sp.form != .Ground { continue }
+        let a = w.chunk_at(sp.lox, sp.loz).to_u64()
+        let b = w.chunk_at(sp.hix, sp.hiz).to_u64()
+        for z in (a / w.side)..(b / w.side + 1) { for x in (a % w.side)..(b % w.side + 1) { if hot[z * w.side + x] { dirty[sp.chunk] = true } } }
+    }
 }
 
 priv fn overlaps(a: Span, b: Span) -> bool { a.lox <= b.hix && b.lox <= a.hix && a.loz <= b.hiz && b.loz <= a.hiz }
