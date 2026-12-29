@@ -1,0 +1,654 @@
+/// Proof of scale: how long a day takes in a big city, whether it fits into frames, and whether it stays right.
+/// Run it without arguments for the list of commands.
+namespace millionfold.stress
+
+const NAMES: [str; 6] = ["utilities", "live", "society", "traffic", "environment", "growth"]
+
+// ---- Text ----
+
+/// Prints a line. Nobody reading is no reason to stop.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out: str = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// Nanoseconds as milliseconds with two decimals.
+priv fn ms(ns: u64) -> str {
+    let c = ns / 10_000
+    let tail = c % 100
+    if tail < 10 { "${c / 100}.0$tail" } else { "${c / 100}.$tail" }
+}
+
+priv fn mb(bytes: u64) -> str { "${bytes / 1_048_576} MB" }
+
+priv fn number(args: [str], i: u64, usual: u64) -> u64 {
+    if i < args.len { std.num.parse_u64(args[i]) ?? usual } else { usual }
+}
+
+/// The value of an option written as `name=value`.
+priv fn option(args: [str], name: str) -> Option<str> {
+    for a in args {
+        let parts = a.split("=")
+        if parts.len() == 2 && parts[0] == name { return .Some(parts[1].clone()) }
+    }
+    .None
+}
+
+// ---- Benchmark ----
+
+/// The value below which `share` percent of the sorted times lie.
+pub fn percentile(sorted: [u64], share: u64) -> u64 {
+    if sorted.len == 0 { 0 } else { sorted[(sorted.len - 1) * share / 100] }
+}
+
+/// One timing in a baseline file: the map, the people, the threads, the phase and its fastest day in microseconds.
+/// The fastest day says most about the code and least about whatever else the machine was doing.
+priv fn key(people: u64, name: str) -> str needs { std.tasks.Tasks } {
+    "${millionfold.world.N} $people ${std.tasks.Tasks.width()} $name"
+}
+
+priv fn look_up(baseline: str, key: str) -> Option<u64> {
+    for line in baseline.lines() {
+        if line.starts_with("$key ") {
+            let words = line.split(" ")
+            return (try std.num.parse_u64(words[words.len() - 1])).ok()
+        }
+    }
+    .None
+}
+
+priv fn bench(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { millionfold.world.Refusal, std.sys.IoError, std.Malformed } {
+    let people = number(args, 1, 1_000_000)
+    let days = number(args, 2, 20)
+    let t0 = std.perf.now_ns()
+    let c = millionfold.synth.build(7, people)?
+    let made = std.perf.now_ns() - t0
+    let times: Vec<Vec<u64>> = [[] for _ in 0..(millionfold.city.PHASES + 1)]
+    // The first day warms the caches and is not counted.
+    for day in 0..(days + 1) {
+        let sum: u64 = 0
+        for k in 0..millionfold.city.PHASES {
+            let t = std.perf.now_ns()
+            c.phase(k)
+            let took = std.perf.now_ns() - t
+            sum += took
+            if day > 0 { times[k].push(took) }
+        }
+        if day > 0 { times[millionfold.city.PHASES].push(sum) }
+    }
+    let s = c.stats
+    say("map ${millionfold.world.N}  people ${s.people} of $people  jobs ${s.employed}/${s.jobs}  buildings ${c.w.buildings.len()}  junctions ${c.net.nodes.len()}  edges ${c.net.edges.len()}  commute ${s.commute} min  lost ${s.stranded}  mood ${s.mood}")
+    say("built in ${ms(made)} ms, $days days on ${std.tasks.Tasks.width()} threads, times in ms")
+    let old: Option<str> = match option(args, "against") {
+        .Some(path) => if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+        .None => .None
+    }
+    let limit = std.num.parse_u64(option(args, "limit") ?? "50") ?? 50
+    say("${pad("phase", 12)}${pad("min", 9)}${pad("p50", 9)}${pad("p90", 9)}${pad("p99", 9)}${pad("max", 9)}  against baseline")
+    let slower: u64 = 0
+    let lines: str = ""
+    for k in 0..times.len() {
+        let name: str = if k < 6 { NAMES[k].clone() } else { "day" }
+        times[k].sort_u64()
+        let t = times[k].view_of()
+        let low = percentile(t, 0)
+        let note: str = ""
+        if old is .Some(text) {
+            match look_up(text, key(people, name)) {
+                .Some(us) => {
+                    let was = std.num.max(us, 1) * 1000
+                    let change = low.to_i64() * 100 / was.to_i64() - 100
+                    note = "$change %"
+                    // Below two milliseconds the clock and the neighbours decide, not the code.
+                    if low > was + was * limit / 100 && low > was + 2_000_000 {
+                        slower += 1
+                        note.push("  SLOWER")
+                    }
+                }
+                .None => note = "new"
+            }
+        }
+        say("${pad(name, 12)}${pad(ms(low), 9)}${pad(ms(percentile(t, 50)), 9)}${pad(ms(percentile(t, 90)), 9)}${pad(ms(percentile(t, 99)), 9)}${pad(ms(percentile(t, 100)), 9)}  $note")
+        lines.push("${key(people, name)} ${low / 1000}\n")
+    }
+    say(memory(c))
+    if option(args, "save") is .Some(path) { save(path, lines)? }
+    if slower > 0 { 1 } else { 0 }
+}
+
+/// Replaces the lines of a baseline that were measured again and keeps the rest.
+priv fn save(path: str, fresh: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    if std.sys.Fs.exists(path)? {
+        for line in std.sys.Fs.read_text(path)?.lines() {
+            let words = line.split(" ")
+            if words.len() < 5 { continue }
+            let same = "${words[0]} ${words[1]} ${words[2]} ${words[3]}"
+            if look_up(fresh, same).is_none() {
+                out.push(line)
+                out.push("\n")
+            }
+        }
+    }
+    out.push(fresh)
+    std.sys.write_text(path, out)?
+}
+
+priv fn memory(c: millionfold.city.City) -> str {
+    let t = millionfold.world.TILES
+    let land = t * (4 + 1 + 1 + 1 + 4)
+    let fields = (c.f.cover.len() + c.f.smoke.len() + c.f.noise.len() + c.f.value.len() + c.f.spare.len()) * 4
+    let folk = c.w.residents.len() * std.mem.size_of<millionfold.world.Resident>()
+    let homes = c.w.buildings.len() * std.mem.size_of<millionfold.world.Building>()
+    let net = c.net.edges.len() * (std.mem.size_of<millionfold.traffic.Edge>() + 4) + c.net.nodes.len() * 12 + c.net.node_of.len() * 8
+    "memory: land ${mb(land)}, fields ${mb(fields)}, residents ${mb(folk)}, buildings ${mb(homes)}, network ${mb(net)}; process ${mb(std.perf.rss_bytes() ?? 0)}, at most ${mb(std.perf.peak_rss_bytes() ?? 0)}"
+}
+
+// ---- Frame budget ----
+
+/// Packs units of work into frames. A unit starts in the current frame if its last duration says it will fit.
+pub struct Frames { budget: u64, used: u64 = 0, count: u64 = 1, over: u64 = 0, worst: u64 = 0, worst_unit: str = "" }
+
+pub fn Frames.add(mut f: Frames, name: str, guess: u64, took: u64) {
+    if f.used > 0 && f.used + guess > f.budget {
+        f.count += 1
+        f.used = 0
+    }
+    let was = f.used
+    f.used += took
+    if was <= f.budget && f.used > f.budget { f.over += 1 }
+    if f.used > f.worst {
+        f.worst = f.used
+        f.worst_unit = name.clone()
+    }
+}
+
+priv fn budget(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.world.Refusal } {
+    let people = number(args, 1, 1_000_000)
+    let days = number(args, 2, 10)
+    let limit = number(args, 3, 4) * 1_000_000
+    let c = millionfold.synth.build(7, people)?
+    let last: [u64; 6] = [0; 6]
+    let worst: [u64; 6] = [0; 6]
+    let sum: u64 = 0
+    let f = Frames { budget: limit }
+    for day in 0..(days + 1) {
+        for k in 0..millionfold.city.PHASES {
+            let t = std.perf.now_ns()
+            c.phase(k)
+            let took = std.perf.now_ns() - t
+            if day > 0 {
+                f.add(NAMES[k], last[k], took)
+                worst[k] = std.num.max(worst[k], took)
+                sum += took
+            }
+            last[k] = took
+        }
+    }
+    say("map ${millionfold.world.N}  people ${c.stats.people}  budget ${ms(limit)} ms a frame  $days days on ${std.tasks.Tasks.width()} threads")
+    say("${f.count} frames, ${f.over} over budget, worst ${ms(f.worst)} ms (${f.worst_unit})")
+    for k in 0u64..6 {
+        let cuts = (worst[k] + limit - 1) / limit
+        say("${pad(NAMES[k], 12)} worst ${pad(ms(worst[k]), 8)} ms, must be cut into $cuts")
+    }
+    let least = (sum / days + limit - 1) / limit
+    say("cut finely, a day would take $least frames, or ${ms(least * 16_666_667)} ms at 60 frames a second")
+    0
+}
+
+// ---- Pieces for large maps ----
+
+priv fn timed(name: str, mut times: Vec<u64>) needs { std.sys.Stdio } {
+    times.sort_u64()
+    say("${pad(name, 44)} min ${pad(ms(times[0]), 7)} ms, p50 ${pad(ms(percentile(times, 50)), 7)} ms")
+}
+
+/// Times the pieces of `millionfold.region` on the fields of a real city, and checks the covers they press.
+priv fn pieces(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    let t = millionfold.world.TILES
+    let c = millionfold.synth.build(7, number(args, 1, 1_000_000))?
+    let rounds = 15u64
+    let old: Vec<u64> = []
+    let blur: Vec<u64> = []
+    let coarse: Vec<u64> = []
+    let press: Vec<u64> = []
+    let slice: Vec<u64> = []
+    let stamps: Vec<Vec<millionfold.region.Stamp>> = [[] for _ in 0..millionfold.city.LAYERS]
+    for b in c.w.buildings {
+        let (layer, radius, strength) = millionfold.city.reach(b.kind)
+        if !b.alive || layer == millionfold.city.LAYERS { continue }
+        let half = (b.size / 2).to_i64()
+        stamps[layer].push(millionfold.region.Stamp { x: b.x.to_i64() + half, y: b.y.to_i64() + half, radius, strength })
+    }
+    let cover = Vec.filled<f32>(t * millionfold.city.LAYERS, 0.0)
+    let small = millionfold.region.Coarse.new(n, 4, 0.1)
+    let field = c.f.smoke.clone()
+    let spare = Vec.filled<f32>(t, 0.0)
+    for round in 0..rounds {
+        // Phase 0 with and without the covers to redo; the difference is what they cost.
+        c.w.build_rev += 1
+        let a = std.perf.now_ns()
+        c.phase(0)
+        let b = std.perf.now_ns()
+        c.phase(0)
+        let d = std.perf.now_ns()
+        old.push((b - a) - std.num.min(d - b, b - a))
+        for l in 0..millionfold.city.LAYERS {
+            millionfold.region.press(mut cover.items.slice_mut(l * t, (l + 1) * t), n, stamps[l])
+        }
+        let e = std.perf.now_ns()
+        press.push(e - d)
+        millionfold.region.blur(mut field, mut spare, n, 0.95)
+        let g = std.perf.now_ns()
+        blur.push(g - e)
+        small.blur(0.95)
+        let h = std.perf.now_ns()
+        coarse.push(h - g)
+        let sweep = millionfold.region.Sweep { end: n, step: 64 }
+        while sweep.next() is .Some(rows) {
+            let q = std.perf.now_ns()
+            millionfold.region.blur_rows(field, mut spare.items.slice_mut(rows.0 * n, rows.1 * n), n, rows.0, 0.95)
+            slice.push(std.perf.now_ns() - q)
+        }
+    }
+    timed("covers as city.blood does them", mut old)
+    timed("covers pressed in parallel bands", mut press)
+    timed("blur, one pass, every tile", mut blur)
+    timed("blur, one pass, a cell for 4 by 4 tiles", mut coarse)
+    timed("blur, 64 rows on one thread", mut slice)
+    let wrong: u64 = 0
+    for i in 0..cover.len() { if cover[i] != c.f.cover[i] { wrong += 1 } }
+    say("covers that differ from those of city.blood: $wrong of ${cover.len()}")
+    if wrong > 0 { 1 } else { 0 }
+}
+
+// ---- Same city on any number of threads ----
+
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 {
+    let m = (h ^ x) * 11400714819323198485
+    m ^ (m >> 29)
+}
+
+/// A number that changes when anything the simulation carries from day to day changes.
+pub fn digest(c: millionfold.city.City) -> u64 {
+    let h = stir(c.rng.state, c.w.money.to_u64())
+    for p in c.w.residents {
+        let bits = p.age_days.to_u64() | p.mood.to_u64() << 16 | p.health.to_u64() << 24 | p.learned.to_u64() << 32
+            | p.commute.to_u64() << 40 | (if p.alive { 1u64 << 48 } else { 0 }) | (if p.ill { 1u64 << 49 } else { 0 })
+        h = stir(stir(stir(h, p.home.to_u64() | p.work.to_u64() << 32), bits), p.cash.to_u32().to_u64())
+    }
+    for b in c.w.buildings {
+        h = stir(h, b.x.to_u64() | b.y.to_u64() << 16 | b.used.to_u64() << 32 | b.cap.to_u64() << 48)
+        h = stir(h, b.seed.to_u64() | b.flags.to_u64() << 32 | b.level.to_u64() << 40 | b.wear.to_u64() << 48)
+    }
+    for f in [c.f.smoke.view_of(), c.f.noise.view_of(), c.f.value.view_of(), c.f.cover.view_of()] {
+        for v in f { h = stir(h, std.f32.to_bits(v).to_u64()) }
+    }
+    for e in c.net.edges { h = stir(h, std.f32.to_bits(e.flow).to_u64() | std.f32.to_bits(e.cost).to_u64() << 32) }
+    h
+}
+
+priv fn hashes(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.world.Refusal } {
+    let c = millionfold.synth.build(number(args, 3, 7), number(args, 1, 200_000))?
+    say("build ${digest(c)}")
+    for day in 0..number(args, 2, 3) {
+        for k in 0..millionfold.city.PHASES {
+            c.phase(k)
+            say("day $day ${NAMES[k]} ${digest(c)}")
+        }
+    }
+    0
+}
+
+priv fn child(args: [str], threads: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["BLOOD_THREADS=$threads"])
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn same(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let people = "${number(args, 1, 200_000)}"
+    let days = "${number(args, 2, 3)}"
+    let seed = "${number(args, 3, 7)}"
+    let ask: Vec<str> = ["hash", people.clone(), days.clone(), seed.clone()]
+    let one = child(ask, 1)?
+    let lines = one.stdout.lines()
+    let bad: u64 = 0
+    for threads in [4u64, 12] {
+        let other = child(ask, threads)?
+        let theirs = other.stdout.lines()
+        let differs = lines.len() < 2 || theirs.len() != lines.len()
+        let first: str = "the number of lines"
+        for i in 0..std.num.min(lines.len(), theirs.len()) {
+            if lines[i] != theirs[i] {
+                differs = true
+                first = lines[i].clone()
+                break
+            }
+        }
+        if differs {
+            bad += 1
+            say("1 and $threads threads differ, first at: $first ${other.stderr}")
+        }
+    }
+    if bad == 0 { say("same city on 1, 4 and 12 threads: $people people, $days days, ${lines.len()} digests, seed $seed") }
+    if bad == 0 { 0 } else { 1 }
+}
+
+// ---- What must always hold ----
+
+/// Checks that plots, buildings, residents and network agree. Answers the first thing that does not.
+pub fn broken(c: millionfold.city.City) -> Option<str> {
+    let w = c.w
+    let area: u64 = 0
+    for i in 0..w.buildings.len() {
+        let b = w.buildings[i]
+        if !b.alive { continue }
+        if b.used > b.cap { return .Some("overfull: building $i (${b.kind}) holds ${b.used} of ${b.cap}") }
+        let size = b.size.to_u64()
+        if b.x.to_u64() + size > millionfold.world.N || b.y.to_u64() + size > millionfold.world.N {
+            return .Some("off the map: building $i")
+        }
+        for y in b.y.to_u64()..(b.y.to_u64() + size) {
+            for x in b.x.to_u64()..(b.x.to_u64() + size) {
+                let t = millionfold.world.at(x, y)
+                if w.plot[t].to_u64() != i + 1 { return .Some("plot: tile $x,$y of building $i says ${w.plot[t]}") }
+                if w.road[t] != .None { return .Some("plot: a road runs through building $i at $x,$y") }
+            }
+        }
+        area += size * size
+    }
+    let taken: u64 = 0
+    for p in w.plot { if p != 0 { taken += 1 } }
+    if taken != area { return .Some("plot: $taken tiles are taken but buildings cover $area") }
+    for i in 0..w.residents.len() {
+        let p = w.residents[i]
+        if !p.alive { continue }
+        if p.home.to_u64() > w.buildings.len() || p.work.to_u64() > w.buildings.len() {
+            return .Some("address: resident $i lives in ${p.home} and works in ${p.work}")
+        }
+        if p.home != 0 && w.buildings[p.home - 1].kind != .Homes { return .Some("address: resident $i lives in no home") }
+        if p.work != 0 && w.buildings[p.work - 1].kind == .Homes { return .Some("address: resident $i works in a home") }
+    }
+    .None
+}
+
+/// Right after the daily sweep everyone's home and job stand, and every count is true.
+pub fn miscounted(c: millionfold.city.City) -> Option<str> {
+    for i in 0..c.w.residents.len() {
+        let p = c.w.residents[i]
+        if !p.alive { continue }
+        if p.home != 0 && !c.w.buildings[p.home - 1].alive { return .Some("home gone: resident $i in building ${p.home - 1}") }
+        if p.work != 0 && !c.w.buildings[p.work - 1].alive { return .Some("job gone: resident $i in building ${p.work - 1}") }
+    }
+    let n = millionfold.synth.census(c)
+    for i in 0..n.used.len() {
+        let b = c.w.buildings[i]
+        if b.alive && b.used.to_u32() != n.used[i] {
+            return .Some("used: building $i (${b.kind}) counts ${b.used} but ${n.used[i]} belong to it")
+        }
+    }
+    let s = c.stats
+    if s.people != n.people { return .Some("people: counted ${s.people}, there are ${n.people}") }
+    if s.employed != n.employed { return .Some("employed: counted ${s.employed}, there are ${n.employed}") }
+    if s.beds != n.beds || s.jobs != n.jobs { return .Some("room: counted ${s.beds} and ${s.jobs}, there are ${n.beds} and ${n.jobs}") }
+    if c.vacant.len() + n.people != c.w.residents.len() {
+        return .Some("vacant: ${c.vacant.len()} free slots and ${n.people} people in ${c.w.residents.len()} slots")
+    }
+    .None
+}
+
+/// A trip may be stranded only when a building has no road or the roads between two buildings do not meet.
+pub fn astray(c: millionfold.city.City) -> Option<str> {
+    if c.net.nodes.len() == 0 { return .None }
+    let door = [if b.alive { c.door(b) } else { millionfold.traffic.NONE } for b in c.w.buildings]
+    let fair: u64 = 0
+    for p in c.w.residents {
+        if !p.alive || p.home == 0 || p.work == 0 { continue }
+        let a = door[p.home - 1]
+        let b = door[p.work - 1]
+        if a == millionfold.traffic.NONE || b == millionfold.traffic.NONE { fair += 1 }
+        else if c.net.piece[a] != c.net.piece[b] { fair += 1 }
+    }
+    if c.stats.stranded != fair { return .Some("lost trips: ${c.stats.stranded} stranded, but only $fair have no way") }
+    .None
+}
+
+priv fn out_of_range(name: str, f: [f32], most: f32) -> Option<str> {
+    for i in 0..f.len {
+        // Written so that a value that is not a number fails too.
+        if !(f[i] >= 0.0 && f[i] <= most) { return .Some("$name: ${f[i]} at $i") }
+    }
+    .None
+}
+
+// ---- Soak ----
+
+/// One thing a player does, or time passing. Places are given from a building, so that they hit the city.
+@derive(Copy, Show)
+pub struct Act { what: u8, who: u32, dx: i64, dy: i64, reach: i64, pick: u64 }
+
+/// Every `Act` depends only on the seed and its own number, so that leaving some out does not change the others.
+pub fn act(seed: u64, i: u64) -> Act {
+    let r = std.rand.seeded(std.rand.splitmix_mix(seed * 1_000_003 + i))
+    Act {
+        what: r.below(100).to_u8(), who: r.next().to_u32(), dx: r.below(25).to_i64() - 12, dy: r.below(25).to_i64() - 12
+        reach: r.below(30).to_i64() - 15, pick: r.below(1000)
+    }
+}
+
+pub struct Run { c: millionfold.city.City, next: u64 = 0, touched: bool = false }
+
+priv fn Run.phase(mut r: Run) -> Option<str> needs { std.tasks.Tasks } {
+    let k = r.next
+    if k == 1 { r.touched = false }
+    r.c.phase(k)
+    r.next = (k + 1) % millionfold.city.PHASES
+    // Commands given between the sweep and the count leave gaps that the next day closes.
+    if k == 2 && !r.touched { if miscounted(r.c) is .Some(e) { return .Some(e.clone()) } }
+    if k == 3 { if astray(r.c) is .Some(e) { return .Some(e.clone()) } }
+    if k == 0 { return out_of_range("cover", r.c.f.cover, 1.0) }
+    if k == 4 {
+        let checks = [
+            out_of_range("smoke", r.c.f.smoke, 1.0e6), out_of_range("noise", r.c.f.noise, 1.0e6)
+            out_of_range("value", r.c.f.value, 1.0)
+        ]
+        for e in move checks { if e.is_some() { return e } }
+    }
+    .None
+}
+
+/// Carries out one act and answers what it broke.
+pub fn Run.step(mut r: Run, a: Act) -> Option<str> needs { std.tasks.Tasks } {
+    let n = millionfold.world.N
+    let top = n.to_i64() + 2
+    let fault: Option<str> = .None
+    if a.what < 35 {
+        // The rest of this day, and sometimes more days.
+        let phases = millionfold.city.PHASES - r.next + (if a.what < 5 { millionfold.city.PHASES * (a.pick % 6) } else { 0 })
+        for _ in 0..phases {
+            fault = r.phase()
+            if fault.is_none() { fault = broken(r.c) }
+            if fault.is_some() { return fault }
+        }
+        return .None
+    }
+    if a.what < 45 { fault = r.phase() } else {
+        r.touched = true
+        let near = if r.c.w.buildings.len() == 0 { (n / 2, n / 2) } else {
+            let b = r.c.w.buildings[a.who.to_u64() % r.c.w.buildings.len()]
+            (b.x.to_u64(), b.y.to_u64())
+        }
+        // One command in fifty lands on a rim of the map or beyond it.
+        let rim = a.pick >= 980
+        let x = if rim { (a.pick % 5) * (n / 4) } else { std.num.clamp(near.0.to_i64() + a.dx, 0, top).to_u64() }
+        let y = if rim { (a.pick % 3) * (n / 2) } else { std.num.clamp(near.1.to_i64() + a.dy, 0, top).to_u64() }
+        let far = std.num.clamp(x.to_i64() + a.reach, 0, top).to_u64()
+        let low = std.num.clamp(y.to_i64() + a.dx, 0, top).to_u64()
+        // Refusals are part of the game; only the state they leave behind matters.
+        if a.what < 57 {
+            let kind: millionfold.world.Road = match a.pick % 5 { 0 => .Lane, 1 | 2 => .Street, 3 => .Avenue, _ => .Highway }
+            let _ = try r.c.w.lay_line(x, y, far, low, kind)
+        } else if a.what < 65 {
+            let zones: [millionfold.world.Zone; 8] = [.None, .HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+            let _ = r.c.w.paint_zone(x, y, far, low, zones[a.pick % 8])
+        } else if a.what < 75 {
+            let kinds: [millionfold.world.Kind; 20] = [
+                .WindFarm, .GasPlant, .SolarField, .Pump, .Treatment, .Clinic, .Hospital, .FireHouse, .Police, .School
+                .College, .University, .Park, .Plaza, .Landfill, .Recycler, .Cemetery, .BusDepot, .MetroStop, .TownHall
+            ]
+            let _ = try r.c.w.place(x, y, kinds[a.pick % 20], 20)
+        } else if a.what < 85 {
+            let _ = try r.c.w.bulldoze(near.0, near.1)
+        } else if a.what < 93 {
+            for ty in std.num.min(y, low)..=std.num.max(y, low) {
+                for tx in std.num.min(x, far)..=std.num.max(x, far) { let _ = try r.c.w.bulldoze(tx, ty) }
+            }
+        } else if a.what < 96 {
+            r.c.w.unlimited = !r.c.w.unlimited
+            r.c.w.money = a.pick.to_i64() * 100 - 20_000
+        } else {
+            let rate = (a.pick % 30).to_f32() / 100.0
+            r.c.taxes = millionfold.city.Taxes { homes: rate, shops: 0.2 - rate / 2.0, works: rate, offices: 0.3 - rate }
+        }
+    }
+    if fault.is_none() { fault = broken(r.c) }
+    fault
+}
+
+/// Runs one seed, or only the listed acts of it, and prints what broke.
+priv fn one(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.world.Refusal } {
+    let seed = number(args, 1, 0)
+    let steps = number(args, 2, 200)
+    let r = Run { c: millionfold.synth.build(seed, number(args, 3, 20_000))? }
+    let keep: Vec<u64> = [i for i in 0..steps]
+    if args.len > 4 { keep = [std.num.parse_u64(p) ?? 0 for p in args[4].split(",")] }
+    let fault = broken(r.c)
+    if fault is .Some(e) {
+        say("-1 $e")
+        return 3
+    }
+    for i in keep {
+        let a = act(seed, i)
+        // Said beforehand on the error stream, so that a trap can be traced to its act.
+        if args.len > 4 { std.sys.Stdio.eprintln("act $i before phase ${r.next}: $a") }
+        if r.step(a) is .Some(e) {
+            say("$i $e")
+            return 3
+        }
+    }
+    say("ok, day ${r.c.w.day}, people ${r.c.stats.people}, buildings ${r.c.w.buildings.len()}")
+    0
+}
+
+/// What went wrong, without the numbers, so that shrinking does not slide from one fault to another.
+priv fn fault_of(o: std.sys.Output) -> Option<str> {
+    if o.status is .Code { code: 0 } { return .None }
+    let words = if o.stdout.contains(":") { o.stdout.split(":")[0].split(" ") } else { [] }
+    if words.len() > 1 { return .Some(words[1].clone()) }
+    for line in o.stderr.lines() { if line.contains("trap") { return .Some(line.clone()) } }
+    .Some("stopped with ${o.status}")
+}
+
+priv fn listed(keep: [u64]) -> str { std.text.join(["$i" for i in keep], ",") }
+
+/// Leaves out every act the fault does not need, in halves, then quarters, down to single acts.
+priv fn shrink(args: [str], fault: str, steps: u64) -> Vec<u64> needs { std.sys.Process } fails { std.sys.IoError } {
+    let keep: Vec<u64> = [i for i in 0..steps]
+    let size = steps
+    let until = std.perf.now_ns() + 40_000_000_000
+    while size > 0 {
+        let at: u64 = 0
+        while at < keep.len() && std.perf.now_ns() < until {
+            let fewer: Vec<u64> = [keep[i] for i in 0..keep.len() if i < at || i >= at + size]
+            let again = child(["one", args[0].clone(), args[1].clone(), args[2].clone(), listed(fewer)], 2)?
+            if fewer.len() > 0 && fault_of(again) is .Some(f) && f == fault { keep = move fewer } else { at += size }
+        }
+        size /= 2
+    }
+    keep
+}
+
+priv fn soak(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let first = number(args, 1, 0)
+    let count = number(args, 2, 8)
+    let steps = "${number(args, 3, 200)}"
+    let people = "${number(args, 4, 20_000)}"
+    let jobs = std.num.max(std.num.parse_u64(option(args, "jobs") ?? "2") ?? 2, 1)
+    let outs = std.tasks.for_n_bounded(count, jobs) { i => try child(["one", "${first + i}", steps.clone(), people.clone()], 1) }
+    let bad: u64 = 0
+    let told: Vec<str> = []
+    for i in 0..count {
+        let seed = "${first + i}"
+        match outs[i] {
+            .Ok(o) => if fault_of(o) is .Some(f) {
+                bad += 1
+                say("seed $seed FAILED: ${o.stdout.trim()} ${o.stderr.trim()}")
+                // Each kind of fault is shrunk once.
+                if told.contains(f) { continue }
+                told.push(f.clone())
+                let last = std.num.parse_u64(o.stdout.split(" ")[0]) ?? (std.num.parse_u64(steps) ?? 200)
+                let keep = shrink([seed.clone(), steps.clone(), people.clone()], f, last + 1)?
+                say("  shrunk to ${keep.len()} acts; repeat with: stress one $seed $steps $people ${listed(keep)}")
+            } else { say("seed $seed ${o.stdout.trim()}") }
+            .Err(e) => {
+                bad += 1
+                say("seed $seed did not start: $e")
+            }
+        }
+    }
+    say("soak: $count seeds, $bad failed")
+    if bad > 0 { 1 } else { 0 }
+}
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(r#"usage: stress COMMAND
+  bench [PEOPLE] [DAYS] [save=FILE] [against=FILE] [limit=PERCENT]   time of each phase; fails when slower than the baseline
+  budget [PEOPLE] [DAYS] [MS]                 packs the phases into frames and reports the worst one
+  pieces [PEOPLE]                             times the parts of region.blood on a real city
+  soak [SEED] [SEEDS] [STEPS] [PEOPLE] [jobs=N]   random players against the rules of the city
+  one SEED STEPS PEOPLE [ACT,ACT,..]          one seed of the soak, or only some of its acts
+  same [PEOPLE] [DAYS] [SEED]                 compares runs on 1, 4 and 12 threads"#)
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let args = std.os.args()
+        let word: str = if args.len() > 0 { args[0].clone() } else { "" }
+        try {
+            if word == "bench" { bench(args)? }
+            else if word == "budget" { budget(args)? }
+            else if word == "pieces" { pieces(args)? }
+            else if word == "hash" { hashes(args)? }
+            else if word == "same" { same(args)? }
+            else if word == "one" { one(args)? }
+            else if word == "soak" { soak(args)? }
+            else {
+                usage()
+                2
+            }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("cannot use $path: $kind")
+                2
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("the baseline is not text")
+                2
+            }
+            _ => {
+                std.sys.Stdio.eprintln("the map refused the city")
+                2
+            }
+        }
+    }
+}
