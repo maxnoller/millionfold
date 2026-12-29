@@ -1,0 +1,164 @@
+/// A camera flight: stops the player has chosen, the way between them on a `Path`, and what lifts it over hills and
+/// roofs. `Tour` is what is kept with the city; `Ride` is worked out when the flight begins.
+namespace millionfold.camera
+
+/// Where the camera passes, and how many seconds it takes to get there from the stop before.
+@derive(Copy, Eq)
+pub struct Stop { pose: Pose, leg: f32 = 0.0 }
+
+@derive(Eq)
+pub struct Tour { stops: Vec<Stop> = [] }
+
+/// Enough for ten minutes, and as many as can be told apart in the strip.
+pub const STOPS: u64 = 60
+pub const SHORTEST: f32 = 1.0
+pub const LONGEST: f32 = 30.0
+
+/// Seconds that feel right between two stops: longer for longer ways, but the higher up, the faster.
+pub fn leg(a: Pose, b: Pose) -> f32 {
+    let swing = std.f32.abs(nearest_turn(a.turn, b.turn) - a.turn) + std.f32.abs(b.tilt - a.tilt)
+    let scale = std.f32.sqrt(std.f32.max(a.reach, 0.5) * std.f32.max(b.reach, 0.5))
+    std.f32.round(std.f32.clamp(1.5 + between(a.spot(), b.spot()) / scale * 2.5 + swing * 1.8, 2.0, 15.0))
+}
+
+/// Puts a stop behind stop `after`, or at the end, and answers its number. A stop in the middle of a leg shares its time.
+pub fn Tour.add(mut t: Tour, pose: Pose, after: u64) -> Option<u64> {
+    let n = t.stops.len()
+    if n >= STOPS { return .None }
+    let at = std.num.min(after + 1, n)
+    let new = Stop { pose, leg: if at == 0 { 0.0 } else { leg(t.stops[at - 1].pose, pose) } }
+    let next: Vec<Stop> = []
+    for i in 0..n {
+        if i == at { next.push(new) }
+        next.push(if i == at { Stop { leg: leg(pose, t.stops[i].pose), ..t.stops[i] } } else { t.stops[i] })
+    }
+    if at == n { next.push(new) }
+    t.stops = move next
+    .Some(at)
+}
+
+pub fn Tour.drop(mut t: Tour, k: u64) {
+    t.stops = [t.stops[i] for i in 0..t.stops.len() if i != k]
+    if t.stops.len() > 0 { t.stops[0].leg = 0.0 }
+}
+
+/// The second at which the camera passes a stop.
+pub fn Tour.time(t: Tour, k: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..std.num.min(k + 1, t.stops.len()) { sum += t.stops[i].leg }
+    sum
+}
+
+pub fn Tour.length(t: Tour) -> f32 { if t.stops.is_empty() { 0.0 } else { t.time(t.stops.len() - 1) } }
+
+pub fn Tour.path(t: Tour) -> Path { Path.new([Key { pose: t.stops[i].pose, seconds: t.time(i) } for i in 0..t.stops.len()]) }
+
+/// The same without what a damaged file may hold.
+pub fn Tour.sound(t: Tour) -> Tour {
+    let side = millionfold.world.N.to_f32()
+    let out: Vec<Stop> = []
+    for s in t.stops {
+        let p = s.pose
+        let fine = true
+        for v in [p.x, p.y, p.z, p.turn, p.tilt, p.roll, p.fov, p.reach, s.leg] { if !std.f32.is_finite(v) || std.f32.abs(v) > 100000.0 { fine = false } }
+        if !fine || out.len() >= STOPS { continue }
+        let pose = Pose {
+            x: std.f32.clamp(p.x, 0.0, side), z: std.f32.clamp(p.z, 0.0, side), y: std.f32.clamp(p.y, -50.0, 1000.0), tilt: std.f32.clamp(p.tilt, -1.55, 1.55)
+            fov: std.f32.clamp(p.fov, 0.05, 2.5), reach: std.f32.clamp(p.reach, 0.1, 2000.0), ..p
+        }
+        out.push(Stop { pose, leg: if out.is_empty() { 0.0 } else { std.f32.clamp(s.leg, SHORTEST, LONGEST) } })
+    }
+    Tour { stops: move out }
+}
+
+// ---- On the way ----
+
+/// Looks at the way this many times a second.
+const LOOKS: f32 = 20.0
+/// How many looks ahead of a hill the camera begins to rise; twice as many smooth its way.
+const RISE: u64 = 14
+/// Seconds before and behind a stop in which the lift goes back to nothing, for the camera passes exactly there.
+const SETTLE: f32 = 0.7
+
+/// A flight that is ready to go: the path, and how far each moment of it is lifted.
+pub struct Ride { path: Path, lift: Vec<f32> }
+
+/// The lowest a camera may be over a place: clear of the ground, and of the house that it would otherwise be inside.
+pub fn Obstacles.over(o: Obstacles, s: Spot) -> f32 {
+    let low = std.f32.max(s.y, o.ground(s.x, s.z) + CLEAR)
+    if o.blocks.is_empty() { return low }
+    // One roof may lead into the wall of the next house.
+    for pass in 0u64..4 {
+        let was = low
+        let c = o.cell(s.z) * o.cells + o.cell(s.x)
+        for k in o.first[c]..o.first[c + 1] {
+            let b = o.blocks[o.items[k]]
+            if low >= b.top + CLEAR || low <= b.base - CLEAR { continue }
+            let (sn, cs) = std.f32.sin_cos(b.turn)
+            let dx = s.x - b.x
+            let dz = s.z - b.z
+            if std.f32.abs(cs * dx - sn * dz) < b.half_w + CLEAR && std.f32.abs(sn * dx + cs * dz) < b.half_d + CLEAR { low = b.top + CLEAR }
+        }
+        if low == was { break }
+    }
+    low
+}
+
+/// The largest of the values around each one, up to `RISE` away.
+priv fn widened(v: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..v.len() {
+        let most: f32 = 0.0
+        for k in std.num.max(i, RISE) - RISE..std.num.min(i + RISE + 1, v.len()) { most = std.f32.max(most, v[k]) }
+        out.push(most)
+    }
+    out
+}
+
+/// The mean of the values around each one, up to half of `RISE` away.
+priv fn softened(v: Vec<f32>) -> Vec<f32> {
+    let half = RISE / 2
+    let out: Vec<f32> = []
+    for i in 0..v.len() {
+        let sum: f32 = 0.0
+        // Beyond the ends it goes on as it ends, so nothing is lost there.
+        for k in 0..2 * half + 1 { sum += v[std.num.min(std.num.max(i + k, half) - half, v.len() - 1)] }
+        out.push(sum / (2 * half + 1).to_f32())
+    }
+    out
+}
+
+/// Works a flight out. Stops that are no longer clear, because a house or a hill has come up there, move out of the way.
+pub fn Ride.new(t: Tour, o: Obstacles) -> Ride {
+    let clear = Tour { stops: [] }
+    for s in t.stops {
+        let p = o.push(s.pose.spot(), CLEAR, true)
+        clear.stops.push(Stop { pose: Pose { x: p.x, y: p.y, z: p.z, ..s.pose }, leg: s.leg })
+    }
+    let path = clear.path()
+    let need: Vec<f32> = []
+    for i in 0..=(path.length() * LOOKS).to_u64() + 1 {
+        let q = path.at(i.to_f32() / LOOKS)
+        need.push(o.over(q.spot()) - q.y)
+    }
+    // Widened by as much as it is smoothed afterwards, the lift is never less than what is needed.
+    Ride { path: move path, lift: softened(softened(widened(need))) }
+}
+
+pub fn Ride.length(r: Ride) -> f32 { r.path.length() }
+
+/// The camera at a moment of the flight: exactly at each stop in its second, never in the ground, and in between
+/// gently over whatever stands in the way.
+pub fn Ride.at(r: Ride, seconds: f32, o: Obstacles) -> Pose {
+    let q = r.path.at(seconds)
+    if r.lift.is_empty() { return q }
+    let s = std.f32.clamp(seconds, 0.0, r.length())
+    let i = (s * LOOKS).to_u64()
+    let t = s * LOOKS - i.to_f32()
+    let up = std.f32.lerp(r.lift[std.num.min(i, r.lift.len() - 1)], r.lift[std.num.min(i + 1, r.lift.len() - 1)], t)
+    let near: f32 = 1000.0
+    for k in r.path.keys { near = std.f32.min(near, std.f32.abs(k.seconds - s)) }
+    q.y += up * std.f32.smoothstep(0.0, SETTLE, near)
+    q.y = std.f32.max(q.y, o.ground(q.x, q.z) + CLEAR)
+    q
+}
