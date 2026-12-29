@@ -1,0 +1,421 @@
+/// Lines in the landscape and what is laid along them: track, platforms, quays, runways, power lines.
+/// Everything ends up as a list of `Item`s, which the renderer draws.
+namespace millionfold.regionview
+
+/// One shape in the world. Places are in tiles. For single things `a` to `d` are pitch, roll, scale and
+/// stretch; for panels and wires the rise per tile, the sideways slope at both ends, and the length.
+@derive(Copy)
+pub struct Item {
+    shape: Shape
+    x: f32
+    y: f32
+    z: f32
+    yaw: f32 = 0.0
+    a: f32 = 0.0
+    b: f32 = 0.0
+    c: f32 = 1.0
+    d: f32 = 1.0
+    main: u32 = 0xB8BEC2
+    trim: u32 = 0x2C4A6E
+    /// How many of its windows are lit, 0..1.
+    lit: f32 = 1.0
+    /// Sag of a wire in tiles; 1 on the last car of a train, whose white lamps then turn red.
+    more: f32 = 0.0
+}
+
+/// The surface of the land: `n + 1` heights in metres along each side, one for every corner of a tile.
+pub struct Land { n: u64, corner: Vec<f32> }
+
+/// Corner heights from one height per tile.
+pub fn Land.from_tiles(n: u64, tile: [f32]) -> Land {
+    let corner = Vec.with_capacity<f32>((n + 1) * (n + 1))
+    for z in 0..=n {
+        for x in 0..=n {
+            let x0 = std.num.max(x, 1) - 1
+            let z0 = std.num.max(z, 1) - 1
+            let x1 = std.num.min(x, n - 1)
+            let z1 = std.num.min(z, n - 1)
+            corner.push((tile[z0 * n + x0] + tile[z0 * n + x1] + tile[z1 * n + x0] + tile[z1 * n + x1]) / 4.0)
+        }
+    }
+    Land { n, corner: move corner }
+}
+
+/// The height at a point, in metres.
+pub fn Land.at(l: Land, x: f32, z: f32) -> f32 {
+    let top = l.n.to_f32() - 0.001
+    let cx = std.f32.clamp(x, 0.0, top)
+    let cz = std.f32.clamp(z, 0.0, top)
+    let i = cx.to_u64()
+    let j = cz.to_u64()
+    let fx = cx - i.to_f32()
+    let fz = cz - j.to_f32()
+    let w = l.n + 1
+    let a = l.corner[j * w + i] * (1.0 - fx) + l.corner[j * w + i + 1] * fx
+    let b = l.corner[(j + 1) * w + i] * (1.0 - fx) + l.corner[(j + 1) * w + i + 1] * fx
+    a * (1.0 - fz) + b * fz
+}
+
+/// A curve with a height in metres at each end.
+@derive(Copy)
+pub struct Stretch { curve: millionfold.roads.Curve, y0: f32, y1: f32 }
+
+@derive(Copy)
+struct Mark { s: f32, piece: u32, t: f32 }
+
+/// Curves joined end to end, measured in tiles from the start.
+pub struct Way { pieces: Vec<Stretch>, priv marks: Vec<Mark> }
+
+/// A place on a way: position in tiles, unit direction, and rise per tile.
+@derive(Copy)
+pub struct Place { x: f32, y: f32, z: f32, hx: f32, hz: f32, rise: f32 = 0.0 }
+
+const MARKS: u64 = 48
+
+pub fn Way.new(move pieces: Vec<Stretch>) -> Way {
+    let marks: Vec<Mark> = [Mark { s: 0.0, piece: 0, t: 0.0 }]
+    let s: f32 = 0.0
+    for i in 0..pieces.len() {
+        let c = pieces[i].curve
+        let last = c.a
+        for k in 1..=MARKS {
+            let t = k.to_f32() / MARKS.to_f32()
+            let p = c.at(t)
+            s += std.f32.hypot(p.x - last.x, p.z - last.z)
+            marks.push(Mark { s, piece: i.to_u32(), t })
+            last = p
+        }
+    }
+    Way { pieces: move pieces, marks: move marks }
+}
+
+/// A smooth way through points, each with a height in metres.
+pub fn Way.through(points: [(f32, f32, f32)]) -> Way {
+    let n = points.len()
+    let pieces: Vec<Stretch> = []
+    for i in 0..n - 1 {
+        let p0 = points[if i == 0 { 0 } else { i - 1 }]
+        let p1 = points[i]
+        let p2 = points[i + 1]
+        let p3 = points[std.num.min(i + 2, n - 1)]
+        let l = std.f32.hypot(p2.0 - p1.0, p2.1 - p1.1)
+        // Tangents along the neighbours, as long as this piece needs.
+        let a = tangent(p0, p2, l)
+        let b = tangent(p1, p3, l)
+        pieces.push(Stretch {
+            curve: millionfold.roads.Curve {
+                a: millionfold.roads.Point { x: p1.0, z: p1.1 }, b: millionfold.roads.Point { x: p1.0 + a.0, z: p1.1 + a.1 }
+                c: millionfold.roads.Point { x: p2.0 - b.0, z: p2.1 - b.1 }, d: millionfold.roads.Point { x: p2.0, z: p2.1 }
+            }, y0: p1.2, y1: p2.2
+        })
+    }
+    Way.new(move pieces)
+}
+
+priv fn tangent(a: (f32, f32, f32), b: (f32, f32, f32), l: f32) -> (f32, f32) {
+    let d = std.f32.max(std.f32.hypot(b.0 - a.0, b.1 - a.1), 0.0001)
+    ((b.0 - a.0) / d * l / 3.0, (b.1 - a.1) / d * l / 3.0)
+}
+
+pub fn Way.length(w: Way) -> f32 { w.marks[w.marks.len() - 1].s }
+
+/// The place `s` tiles from the start. Beyond the ends the way goes on straight.
+pub fn Way.at(w: Way, s: f32) -> Place {
+    let n = w.marks.len()
+    let whole = w.marks[n - 1].s
+    let inside = std.f32.clamp(s, 0.0, whole)
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if w.marks[mid].s <= inside { lo = mid } else { hi = mid }
+    }
+    let a = w.marks[lo]
+    let b = w.marks[hi]
+    let k = if b.s > a.s { (inside - a.s) / (b.s - a.s) } else { 0.0 }
+    let t0 = if a.piece == b.piece { a.t } else { 0.0 }
+    let t = t0 + (b.t - t0) * k
+    let p = w.pieces[b.piece]
+    let at = p.curve.at(t)
+    let h = direction(p.curve, t)
+    let from = w.marks[b.piece.to_u64() * MARKS].s
+    let to = w.marks[(b.piece.to_u64() + 1) * MARKS].s
+    let rise = (p.y1 - p.y0) * METRE / std.f32.max(to - from, 0.0001)
+    let over = s - inside
+    Place {
+        x: at.x + h.x * over, z: at.z + h.z * over, hx: h.x, hz: h.z, rise
+        y: p.y0 * METRE + rise * (inside - from + over)
+    }
+}
+
+/// The exact unit direction of a curve. A handle of no length falls back to the chord.
+priv fn direction(c: millionfold.roads.Curve, t: f32) -> millionfold.roads.Point {
+    let u = 1.0 - t
+    let ka = u * u
+    let kb = 2.0 * u * t
+    let kc = t * t
+    let x = (c.b.x - c.a.x) * ka + (c.c.x - c.b.x) * kb + (c.d.x - c.c.x) * kc
+    let z = (c.b.z - c.a.z) * ka + (c.c.z - c.b.z) * kb + (c.d.z - c.c.z) * kc
+    let l = std.f32.hypot(x, z)
+    if l > 0.00001 { return millionfold.roads.Point { x: x / l, z: z / l } }
+    let dx = c.d.x - c.a.x
+    let dz = c.d.z - c.a.z
+    let d = std.f32.hypot(dx, dz)
+    if d > 0.00001 { millionfold.roads.Point { x: dx / d, z: dz / d } } else { millionfold.roads.Point { x: 0.0, z: 1.0 } }
+}
+
+/// The same way from its other end.
+pub fn Way.reversed(w: Way) -> Way {
+    let out: Vec<Stretch> = []
+    for i in 0..w.pieces.len() {
+        let p = w.pieces[w.pieces.len() - 1 - i]
+        out.push(Stretch {
+            curve: millionfold.roads.Curve { a: p.curve.d, b: p.curve.c, c: p.curve.b, d: p.curve.a }, y0: p.y1, y1: p.y0
+        })
+    }
+    Way.new(move out)
+}
+
+/// A way beside another, `off` tiles to its left; the pieces follow the first one closely.
+pub fn Way.beside(w: Way, off: f32) -> Way {
+    let whole = w.length()
+    let n = std.num.max(std.f32.ceil(whole / 2.0).to_u64(), 1)
+    let out: Vec<Stretch> = []
+    for i in 0..n {
+        let a = w.at(whole * i.to_f32() / n.to_f32())
+        let b = w.at(whole * (i + 1).to_f32() / n.to_f32())
+        let p = millionfold.roads.Point { x: a.x + a.hz * off, z: a.z - a.hx * off }
+        let q = millionfold.roads.Point { x: b.x + b.hz * off, z: b.z - b.hx * off }
+        let l = std.f32.hypot(q.x - p.x, q.z - p.z) / 3.0
+        out.push(Stretch {
+            curve: millionfold.roads.Curve {
+                a: p, b: millionfold.roads.Point { x: p.x + a.hx * l, z: p.z + a.hz * l }
+                c: millionfold.roads.Point { x: q.x - b.hx * l, z: q.z - b.hz * l }, d: q
+            }, y0: a.y / METRE, y1: b.y / METRE
+        })
+    }
+    Way.new(move out)
+}
+
+/// How many panels of `pitch` tiles fit best.
+pub fn Way.panels(w: Way, pitch: f32) -> u64 { std.num.max(std.f32.round(w.length() / pitch).to_u64(), 1) }
+
+/// A panel between two places, `off` tiles to the left of them and `lift` tiles above.
+pub fn panel(shape: Shape, a: Place, b: Place, off: f32, lift: f32) -> Item {
+    let x = a.x + a.hz * off
+    let z = a.z - a.hx * off
+    let dx = b.x + b.hz * off - x
+    let dz = b.z - b.hx * off - z
+    let l = std.f32.max(std.f32.hypot(dx, dz), 0.0001)
+    let ux = dx / l
+    let uz = dz / l
+    Item {
+        shape, x, y: a.y + lift, z, yaw: std.f32.atan2(ux, uz), a: (b.y - a.y) / l
+        b: lean(a, ux, uz), c: lean(b, ux, uz), d: l
+    }
+}
+
+/// How far a place's direction leaves a chord to the left, per tile along it.
+priv fn lean(p: Place, ux: f32, uz: f32) -> f32 {
+    let along = p.hx * ux + p.hz * uz
+    if along < 0.2 { return 0.0 }
+    std.f32.clamp((p.hx * uz - p.hz * ux) / along, -2.0, 2.0)
+}
+
+/// Fills the stretch `from..to` of a way with panels.
+pub fn lay(mut out: Vec<Item>, w: Way, shape: Shape, from: f32, to: f32, off: f32, lift: f32, main: u32, trim: u32) {
+    let n = std.num.max(std.f32.round((to - from) / shape.pitch()).to_u64(), 1)
+    let last = w.at(from)
+    for i in 0..n {
+        let next = w.at(from + (to - from) * (i + 1).to_f32() / n.to_f32())
+        out.push(Item { main, trim, ..panel(shape, last, next, off, lift) })
+        last = next
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bed { Rail, Metro, Tram }
+
+/// How a track is laid. The heights of its way are those of the top of the rail.
+@derive(Copy)
+pub struct Track {
+    bed: Bed = .Rail
+    /// With overhead line.
+    wired: bool = true
+    form: millionfold.roads.Form = .Ground
+    /// Masts and wires on the left instead of the right.
+    masts_left: bool = false
+    /// Panels at the start whose sleepers are left to `lay_turnout`.
+    bare: u64 = 0
+}
+
+/// Lays one track. A track above the land gets an embankment, and a viaduct when it is higher than 8 m or a bridge.
+/// A tunnel shows only its two mouths.
+pub fn lay_track(mut out: Vec<Item>, w: Way, land: Land, how: Track) {
+    if how.form == .Tunnel {
+        let a = w.at(0.0)
+        let b = w.at(w.length())
+        out.push(Item { shape: .Portal, x: a.x, y: a.y - 0.7 * METRE, z: a.z, yaw: std.f32.atan2(- a.hx, - a.hz) })
+        out.push(Item { shape: .Portal, x: b.x, y: b.y - 0.7 * METRE, z: b.z, yaw: std.f32.atan2(b.hx, b.hz) })
+        return
+    }
+    let n = w.panels(1.0)
+    let step = w.length() / n.to_f32()
+    let last = w.at(0.0)
+    for i in 0..n {
+        let next = w.at(step * (i + 1).to_f32())
+        let x = (last.x + next.x) / 2.0
+        let z = (last.z + next.z) / 2.0
+        let over = (last.y + next.y) / 2.0 / METRE - land.at(x, z)
+        if how.bed == .Tram {
+            out.push(panel(.TramBed, last, next, 0.0, 0.0))
+        } else {
+            if how.form == .Bridge || over > 8.0 {
+                out.push(panel(.Deck, last, next, 0.0, 0.0))
+                if i % 2 == 0 && over > 3.0 {
+                    out.push(Item { shape: .Pier, x: last.x, y: last.y - (over + 3.0) * METRE, z: last.z, yaw: std.f32.atan2(last.hx, last.hz), d: over + 0.3 })
+                }
+            } else {
+                out.push(panel(.Bed, last, next, 0.0, 0.0))
+                if over > 1.1 { out.push(panel(.Dam, last, next, 0.0, 0.0)) }
+            }
+            out.push(panel(.Rails, last, next, 0.0, 0.0))
+            if i >= how.bare { out.push(panel(.Ties, last, next, 0.0, 0.0)) }
+        }
+        last = next
+    }
+    if how.wired { lay_wire(mut out, w, how.masts_left) }
+}
+
+/// Masts every 48 m, or closer in bends, and the wire between them.
+pub fn lay_wire(mut out: Vec<Item>, w: Way, left: bool) {
+    let whole = w.length()
+    let s: f32 = 0.0
+    let last = w.at(0.0)
+    while true {
+        out.push(Item { shape: .Mast, x: last.x, y: last.y, z: last.z, yaw: std.f32.atan2(last.hx, last.hz) + (if left { 0.0 } else { std.f32.PI }) })
+        if s >= whole - 0.01 { break }
+        let gap: f32 = 3.0
+        while gap > 1.1 {
+            let b = w.at(s + gap)
+            if last.hx * b.hx + last.hz * b.hz > 0.9945 { break }
+            gap -= 0.5
+        }
+        let to = if whole - s < gap * 1.3 { whole } else { s + gap }
+        let next = w.at(to)
+        let l = std.f32.hypot(next.x - last.x, next.z - last.z)
+        out.push(Item { more: 0.85 * METRE * (l / 3.0) * (l / 3.0), ..straight_panel(.Catenary, last, next) })
+        s = to
+        last = next
+    }
+}
+
+/// A wire or panel that ignores the directions at its ends.
+priv fn straight_panel(shape: Shape, a: Place, b: Place) -> Item { Item { b: 0.0, c: 0.0, ..panel(shape, a, b, 0.0, 0.0) } }
+
+/// The sleepers, blades and drive of a turnout where two ways leave the same place in the same direction.
+/// Both ways must be laid with `bare` set to `turnout_length`.
+pub fn lay_turnout(mut out: Vec<Item>, a: Way, b: Way) {
+    let count = turnout_length(a, b)
+    let sa = a.length() / a.panels(1.0).to_f32()
+    let sb = b.length() / b.panels(1.0).to_f32()
+    let n = count * 25
+    for i in 0..n {
+        let t = (i.to_f32() + 0.5) / 25.0
+        let p = a.at(t * sa)
+        let q = b.at(t * sb)
+        // Where the other track stands, seen from the first one.
+        let side = (q.x - p.x) * p.hz - (q.z - p.z) * p.hx
+        if std.f32.abs(side) * 16.0 < 2.75 {
+            let mid = Item { shape: .LongTie, x: p.x + p.hz * side / 2.0, y: p.y, z: p.z - p.hx * side / 2.0, yaw: std.f32.atan2(p.hx + q.hx, p.hz + q.hz) }
+            out.push(Item { d: 2.6 + std.f32.abs(side) * 16.0, ..mid })
+        } else {
+            for r in [p, q] { out.push(Item { shape: .LongTie, x: r.x, y: r.y, z: r.z, yaw: std.f32.atan2(r.hx, r.hz), d: 2.6 }) }
+        }
+    }
+    let toe = a.at(0.12)
+    out.push(Item { shape: .Blades, x: toe.x, y: toe.y, z: toe.z, yaw: std.f32.atan2(toe.hx, toe.hz) })
+}
+
+/// Panels until two tracks that start together have sleepers of their own.
+pub fn turnout_length(a: Way, b: Way) -> u64 {
+    let limit = std.num.min(a.panels(1.0), b.panels(1.0))
+    for i in 1..=limit {
+        let p = a.at(i.to_f32())
+        let q = b.at(i.to_f32())
+        if std.f32.hypot(q.x - p.x, q.z - p.z) * 16.0 > 3.0 { return i }
+    }
+    limit
+}
+
+/// Which side of a line something stands on, seen along it.
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Right }
+
+/// A platform along `from..to` of a track, with a roof over the middle if wanted.
+pub fn lay_platform(mut out: Vec<Item>, w: Way, from: f32, to: f32, side: Side, roof: bool) {
+    // Panels look to their left, so for the right side the way is walked backwards.
+    let back = w.reversed()
+    let whole = w.length()
+    let (way, a, b): (view Way, f32, f32) = if side == .Left { (w, from, to) } else { (back, whole - to, whole - from) }
+    let edge = 1.62 * METRE
+    lay(mut out, way, .Platform, a, b, edge, 0.0, 0, 0)
+    if roof {
+        let trim = (b - a) * 0.15
+        lay(mut out, way, .Canopy, a + trim, b - trim, edge, 0.0, 0, 0)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shore { Quay, Jetty, Embankment, Promenade }
+
+/// Lines a shore. The water lies to the right of the way, whose heights are those of the top of the wall.
+pub fn lay_shore(mut out: Vec<Item>, w: Way, kind: Shore) {
+    let shape: Shape = match kind { .Quay => .Quay, .Jetty => .Jetty, .Embankment => .Embankment, .Promenade => .Promenade }
+    lay(mut out, w, shape, 0.0, w.length(), 0.0, 0.0, 0, 0)
+}
+
+/// A runway between two ends, with thresholds and approach lights.
+pub fn lay_runway(mut out: Vec<Item>, a: millionfold.roads.Point, b: millionfold.roads.Point, y: f32) {
+    let w = Way.new([Stretch { curve: millionfold.roads.straight(a, b), y0: y, y1: y }])
+    lay(mut out, w, .Runway, 0.0, w.length(), 0.0, 0.0, 0, 0)
+    let yaw = std.f32.atan2(b.x - a.x, b.z - a.z)
+    out.push(Item { shape: .RunwayEnd, x: a.x, y: y * METRE + 0.002, z: a.z, yaw })
+    out.push(Item { shape: .RunwayEnd, x: b.x, y: y * METRE + 0.002, z: b.z, yaw: yaw + std.f32.PI })
+}
+
+/// A terminal along a way: the field on its right, the road on its left. It may bend.
+pub fn lay_terminal(mut out: Vec<Item>, w: Way, main: u32) {
+    lay(mut out, w, .Terminal, 0.0, w.length(), 0.0, 0.0, main, 0)
+    for s in [0.0f32, 1.0] {
+        let p = w.at(w.length() * s)
+        let in_ = if s == 0.0 { 0.0 } else { 0.0 }
+        out.push(Item { shape: .TerminalEnd, x: p.x, y: p.y + in_, z: p.z, yaw: std.f32.atan2(p.hx, p.hz), main })
+    }
+}
+
+/// Where a power line is held up, in tiles, with the height of the land in metres.
+@derive(Copy)
+pub struct Support { x: f32, z: f32, y: f32 }
+
+/// Pylons or poles at the supports and the wires between them.
+pub fn lay_power(mut out: Vec<Item>, at: [Support], large: bool) {
+    let n = at.len()
+    let places: Vec<Place> = []
+    for i in 0..n {
+        let a = at[if i == 0 { 0 } else { i - 1 }]
+        let b = at[std.num.min(i + 1, n - 1)]
+        let l = std.f32.max(std.f32.hypot(b.x - a.x, b.z - a.z), 0.0001)
+        places.push(Place { x: at[i].x, y: at[i].y * METRE, z: at[i].z, hx: (b.x - a.x) / l, hz: (b.z - a.z) / l })
+    }
+    for i in 0..n {
+        let p = places[i]
+        out.push(Item { shape: if large { .Pylon } else { .Pole }, x: p.x, y: p.y, z: p.z, yaw: std.f32.atan2(p.hx, p.hz) })
+        if i + 1 < n {
+            let q = places[i + 1]
+            let l = std.f32.hypot(q.x - p.x, q.z - p.z)
+            // About three percent of the span, which is what the eye expects.
+            out.push(Item { more: l * 0.033, ..panel(if large { .Span } else { .PoleSpan }, p, q, 0.0, 0.0) })
+        }
+    }
+}
