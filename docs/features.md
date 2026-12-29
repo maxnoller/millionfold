@@ -6,8 +6,8 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 35 | 56 | 16 | 107 |
-| ☐ Partly built: something is missing | 1 | 3 | 0 | 4 |
+| ☑ Built and proven | 35 | 57 | 16 | 108 |
+| ☐ Partly built: something is missing | 1 | 2 | 0 | 3 |
 | ☐ Partly built: there, but the Test is not fully shown | 8 | 10 | 1 | 19 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
 | ☐ Missing | 0 | 7 | 4 | 11 |
@@ -25,16 +25,15 @@ The order is my judgement of how much a player would miss each one, core first. 
 | 2 | G45 | important | No key takes in hand what stands under the pointer. | App and interface: from the building, segment or zone under the pointer to its tool, options included. | small |
 | 3 | G49 | important | Time runs on through a disaster. | App and interface: a setting per kind of notice that sets the pace to zero. | small |
 | 4 | G46 | important | A building cannot be turned to the road one wants. | App and interface with services: a side kept with the plan and with the building, asked by `models.facing`. | small |
-| 5 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 6 | G47 | important | A finished road cannot be bent, moved or raised. | Curved roads and lots: an order that replaces the segments at one joint, with preview, price and undo. | large |
-| 7 | G51 | important | Houses hide the road one works on. | App and interface with graphics: fade what stands near the tool, and let the pointer pass through. | medium |
-| 8 | G48 | important | Roads have no speed limits. | Traffic and city transit: a limit per segment, read by routing, noise and street life, and saved. | medium |
-| 9 | G50 | important | Nothing in the city can be found by its name. | App and interface with names: search the given names first, then streets, firms and residents. | medium |
-| 10 | G16 | important | Bicycle stands do nothing. | Traffic and city transit: count the stands near a destination in the choice of the bicycle. | small |
-| 11 | G53 | extra | Places of the camera cannot be kept. | App and interface: a short list of cameras, saved with the city. | small |
-| 12 | G54 | extra | A part of the city cannot be copied. | Curved roads and lots: an order of paths, options, zones and buildings, turned and moved as one. | large |
-| 13 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 14 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 5 | G47 | important | A finished road cannot be bent, moved or raised. | Curved roads and lots: an order that replaces the segments at one joint, with preview, price and undo. | large |
+| 6 | G51 | important | Houses hide the road one works on. | App and interface with graphics: fade what stands near the tool, and let the pointer pass through. | medium |
+| 7 | G48 | important | Roads have no speed limits. | Traffic and city transit: a limit per segment, read by routing, noise and street life, and saved. | medium |
+| 8 | G50 | important | Nothing in the city can be found by its name. | App and interface with names: search the given names first, then streets, firms and residents. | medium |
+| 9 | G16 | important | Bicycle stands do nothing. | Traffic and city transit: count the stands near a destination in the choice of the bicycle. | small |
+| 10 | G53 | extra | Places of the camera cannot be kept. | App and interface: a short list of cameras, saved with the city. | small |
+| 11 | G54 | extra | A part of the city cannot be copied. | Curved roads and lots: an order of paths, options, zones and buildings, turned and moved as one. | large |
+| 12 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 13 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Waits for a branch
 
@@ -266,7 +265,7 @@ Written before the work began. For what is open now, see [What is still missing]
 |---|---|---|---|---|---|---|---|
 | ☐ F46 | set taxes by sector and by group, and watch people and firms react | Taxes are free money. | Raising one tax lowers demand of that group only, within a season. | **Partly, proof short.** `ledger` "tax by schooling falls on that group alone, in money and in mood"; `decree` "budgets, fees, taxes by schooling and loans are ordered in the budget". The tax is a term of demand, but no test raises one and watches demand. | core | economy, districts, progression | [S10](#s10) |
 | ☑ F47 | see every income and cost in a budget that adds up, with history | Money comes and goes without explanation. | For 1,000 days, the sum of ledger lines equals the change in the balance, to the last unit. | **Proven.** `stress year 8000 1000` lived through 1,000 days in a row and compared every page with the change in the balance ([scale.md](scale.md)); `stress_year` does the same for five towns of 200 days each, three of them while somebody builds and changes taxes; `ledger` "every page's lines add up to the change in the balance, and pages follow on". | core | economy, districts, progression; app and interface | [S10](#s10) |
-| ☐ F48 | set the budget of each service and see quality follow | Saving has no price. | At half budget, capacity and response fall by the amount shown beforehand. | **Partly, gap.** `ledger` "a smaller budget costs less and serves worse". The budget sheet shows percent and cost, not what the cut will do. | important | economy, districts, progression | [S6](#s6), [S10](#s10) |
+| ☑ F48 | set the budget of each service and see quality follow | Saving has no price. | At half budget, capacity and response fall by the amount shown beforehand. | **Proven.** `ledger` "what the sheet foretells of a cut or a raise is what comes of it: reach, capacity, engines and cost", "a whole day after a cut the reach is still what was foretold"; `decree` "while a budget is pulled the sheet names the work, the reach and the cost it would have". | important | economy, districts, progression | [S6](#s6), [S10](#s10) |
 | ☑ F49 | set fees for power, water, transit and parking | Use cannot be steered. | A higher water fee lowers use and mood, and raises income up to a point. | **Proven.** `ledger` "dear power is used less, and each fee brings its own line in"; `ledger` "a dearer water fee brings in more, but only up to a point, and people mind"; `decree` "budgets, fees, taxes by schooling and loans are ordered in the budget". | important | economy, districts, progression | [S6](#s6) |
 | ☑ F50 | borrow, repay early, and face real trouble when broke | Debt has no meaning. | Interest follows the shown rate, and a city that stays in debt reaches the warning and then the rescue. | **Proven.** `ledger` "a loan is paid back in full with interest, and no further"; `ledger` "an overdrawn city is warned, rescued twice, and then bankrupt"; `decree` "loans are only taken back with money, and given again within the credit". | core | economy, districts, progression | [S10](#s10), [S17](#s17) |
 | ☑ F51 | build production chains from raw material to shop, with imports for what is missing | Industry is one grey box. | Closing the only farm empties local food stocks and raises imports. Goods balance every day. | **Proven.** `economy` "goods are neither made from nothing nor lost, for every good on every day"; `economy` "closing the farms brings more harvest in from outside"; `economy` "closing a supplier shows at its buyers within days, by name, and they recover". | important | economy, districts, progression | [S10](#s10) |
