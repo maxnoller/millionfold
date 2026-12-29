@@ -36,6 +36,13 @@ pub const RADIUS: f32 = 11.0
 pub const CLIMB: f32 = 0.04
 
 pub const TRACK_PRICE: i64 = 160
+/// Metres from a road, or from a track with its wires, up to the rails of a bridge above, whose beam is 2.8 m deep.
+pub const OVER_ROAD: f32 = 7.5
+pub const OVER_RAIL: f32 = 9.6
+/// Room for trains and their wires below a road, in metres.
+const BELOW_ROAD: f32 = 7.0
+/// Sine of the flattest angle at which a track may cross a street on the level, about 35 degrees.
+const SQUARE: f32 = 0.57
 
 @derive(Copy)
 pub struct Joint {
@@ -46,6 +53,8 @@ pub struct Joint {
     station: u32 = 4294967295
     /// Tiles from here within which tracks that part are still too close for two trains.
     clear: f32 = 0.0
+    /// Between two parts of one bridge that rises, runs level and comes down again.
+    deck: bool = false
     alive: bool = true
 }
 
@@ -211,11 +220,26 @@ priv fn measure(c: millionfold.roads.Curve) -> [f32; 17] {
 }
 
 /// Parameter of the point `s` tiles along.
-priv fn Track.param(t: Track, s: f32) -> f32 {
+priv fn Track.param(t: Track, s: f32) -> f32 { param(t.arc, s) }
+
+priv fn param(arc: [f32; 17], s: f32) -> f32 {
     let i: u64 = 0
-    while i < 15 && t.arc[i + 1] < s { i += 1 }
-    let span = std.f32.max(t.arc[i + 1] - t.arc[i], 0.0001)
-    std.f32.clamp((i.to_f32() + (s - t.arc[i]) / span) / 16.0, 0.0, 1.0)
+    while i < 15 && arc[i + 1] < s { i += 1 }
+    let span = std.f32.max(arc[i + 1] - arc[i], 0.0001)
+    std.f32.clamp((i.to_f32() + (s - arc[i]) / span) / 16.0, 0.0, 1.0)
+}
+
+/// How far along a parameter lies.
+priv fn reach_of(arc: [f32; 17], t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0) * 16.0
+    let n = std.num.min(x.to_u64(), 15)
+    std.f32.lerp(arc[n], arc[n + 1], x - n.to_f32())
+}
+
+/// Height of the rails at a parameter of a track's curve.
+pub fn Rail.height_at(r: Rail, track: u32, t: f32) -> f32 {
+    let k = r.tracks[track]
+    std.f32.lerp(r.joints[k.from].y, r.joints[k.to].y, reach_of(k.arc, t) / k.length)
 }
 
 /// The tightest radius along a curve, in tiles.
@@ -337,11 +361,12 @@ priv fn side(a: millionfold.roads.Point, b: millionfold.roads.Point, p: millionf
     (b.x - a.x) * (p.z - a.z) - (b.z - a.z) * (p.x - a.x)
 }
 
-/// Where along `u` it crosses `v`, both as parameters, ignoring touches at common ends.
-pub fn cross(u: millionfold.roads.Curve, v: millionfold.roads.Curve) -> Option<(f32, f32)> {
+/// Where along `u` it crosses `v`, both as parameters and in order along `u`, ignoring touches at common ends.
+pub fn crossings(u: millionfold.roads.Curve, v: millionfold.roads.Curve) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
     let (l0, t0, r0, b0) = bounds(u)
     let (l1, t1, r1, b1) = bounds(v)
-    if l0 > r1 || l1 > r0 || t0 > b1 || t1 > b0 { return .None }
+    if l0 > r1 || l1 > r0 || t0 > b1 || t1 > b0 { return out }
     let n: u64 = 32
     let pv = [v.at(k.to_f32() / 32.0) for k in 0u64..33]
     let a = u.a
@@ -355,23 +380,34 @@ pub fn cross(u: millionfold.roads.Curve, v: millionfold.roads.Curve) -> Option<(
             let s2 = side(c, d, a)
             let s3 = side(c, d, b)
             if (s0 >= 0.0) != (s1 >= 0.0) && (s2 >= 0.0) != (s3 >= 0.0) {
-                let p = u.at((i.to_f32() - 0.5) / n.to_f32())
+                // The two pieces are straight, so the shares of their lengths are exact.
+                let along = s2 / (s2 - s3)
+                let across = s0 / (s0 - s1)
+                let p = millionfold.siting.point(std.f32.lerp(a.x, b.x, along), std.f32.lerp(a.z, b.z, along))
                 let shared = false
                 for e in [u.a, u.d] {
                     for f in [v.a, v.d] {
                         if millionfold.siting.distance(e, f) < 0.05 && millionfold.siting.distance(e, p) < 1.0 + millionfold.siting.distance(a, b) { shared = true }
                     }
                 }
-                if !shared { return .Some(((i.to_f32() - 0.5) / n.to_f32(), (k.to_f32() + 0.5) / n.to_f32())) }
+                if !shared { out.push(((i.to_f32() - 1.0 + along) / n.to_f32(), (k.to_f32() + across) / n.to_f32())) }
             }
         }
         a = b
     }
-    .None
+    out
 }
 
+/// Something above the even way of a bridge: its place in tiles along it, and the height the rails need there.
+@derive(Copy)
+priv struct Hurdle { s: f32, y: f32 }
+
 /// A track ready to be built: what `lay` checks before it pays.
-priv struct Draft { curve: millionfold.roads.Curve, tiles: Vec<u32>, y0: f32, y1: f32, price: i64, from: u32, to: u32, ground: millionfold.earthwork.Plan }
+priv struct Draft {
+    curve: millionfold.roads.Curve, tiles: Vec<u32>, y0: f32, y1: f32, price: i64, from: u32, to: u32, ground: millionfold.earthwork.Plan
+    /// Where a bridge ends its rise and begins to come down, as parameter and height; empty when it runs evenly.
+    knots: Vec<(f32, f32)>
+}
 
 priv fn Rail.draft(
     r: Rail, w: millionfold.world.World
@@ -399,8 +435,10 @@ priv fn Rail.draft(
     let y0 = if from != NONE { r.joints[from].y } else { std.f32.max(millionfold.siting.ground(w, c.a), 1.0) }
     let y1 = if to != NONE { r.joints[to].y } else { std.f32.max(millionfold.siting.ground(w, c.d), 1.0) }
     if std.f32.abs(y1 - y0) > length * 16.0 * CLIMB { fail millionfold.siting.Refusal.Steep }
+    let arc = measure(c)
+    let hurdles: Vec<Hurdle> = []
+    if form != .Tunnel { r.mind_roads(w, c, form, (y0, y1), arc, mut hurdles)? }
     let tiles: Vec<u32> = []
-    let run: u64 = 0
     let steps = (length * 2.0).to_u64() + 1
     for i in 0..=steps {
         let t = i.to_f32() / steps.to_f32()
@@ -412,31 +450,37 @@ priv fn Rail.draft(
         if w.plot[tile] != 0 { fail millionfold.siting.Refusal.Occupied }
         let near_end = millionfold.siting.distance(p, c.a) < 2.0 || millionfold.siting.distance(p, c.d) < 2.0
         match w.land.claim[tile] {
-            .Free | .Rail => {}
+            .Free | .Rail | .Ramp | .Viaduct => {}
             .Station => if !near_end { fail millionfold.siting.Refusal.Occupied }
             _ => fail millionfold.siting.Refusal.Occupied
         }
-        if form == .Bridge { continue }
-        if w.wet(tile) { fail millionfold.siting.Refusal.Water }
-        if std.f32.abs(w.height[tile] - std.f32.lerp(y0, y1, t)) > 8.0 { fail millionfold.siting.Refusal.Steep }
-        match w.road[tile] {
-            .None => run = 0
-            .Lane | .Street => {
-                // Straight over a small road is a level crossing; along it is not.
-                run += 1
-                if run > 3 { fail millionfold.siting.Refusal.Occupied }
-            }
-            _ => fail millionfold.siting.Refusal.Crossing
+        let (s, y) = (reach_of(arc, t), std.f32.lerp(y0, y1, reach_of(arc, t) / arc[16]))
+        if form == .Bridge {
+            if w.height[tile] > y + 1.0 { hurdles.push(Hurdle { s, y: w.height[tile] + 0.5 }) }
+            continue
         }
+        if w.wet(tile) { fail millionfold.siting.Refusal.Water }
+        if std.f32.abs(w.height[tile] - y) > 8.0 { fail millionfold.siting.Refusal.Steep }
     }
     // Where the new track will part from the middle of another, the two touch.
     let cut = 1.5 / length
-    let free = c.part(if from == NONE && r.track_near(c.a, SNAP).0 != NONE { cut } else { 0.0 }, if to == NONE && r.track_near(c.d, SNAP).0 != NONE { 1.0 - cut } else { 1.0 })
-    for t in r.tracks {
-        if t.alive && (t.form == .Ground) == (form == .Ground) && cross(free, t.curve).is_some() {
-            fail millionfold.siting.Refusal.Crossing
+    let first = if from == NONE && r.track_near(c.a, SNAP).0 != NONE { cut } else { 0.0 }
+    let last = if to == NONE && r.track_near(c.d, SNAP).0 != NONE { 1.0 - cut } else { 1.0 }
+    let free = c.part(first, last)
+    for i in 0..r.tracks.len() {
+        let t = r.tracks[i]
+        // What runs below ground is in nobody's way but its own kind's.
+        if !t.alive || (t.form == .Tunnel) != (form == .Tunnel) { continue }
+        for k in crossings(free, t.curve) {
+            if form == .Tunnel || (form == .Ground && t.form == .Ground) { fail millionfold.siting.Refusal.Crossing }
+            let s = reach_of(arc, first + (last - first) * k.0)
+            let (mine, other) = (std.f32.lerp(y0, y1, s / arc[16]), r.height_at(i.to_u32(), k.1))
+            if other - mine >= OVER_RAIL { continue }
+            if form == .Ground { fail millionfold.siting.Refusal.Crossing }
+            for by in [-1.0f32, 1.0] { hurdles.push(Hurdle { s: s + by, y: other + OVER_RAIL }) }
         }
     }
+    let knots = climb(hurdles, arc, y0, y1)?
     let middle = c.at(0.5)
     for t in r.tracks {
         if !t.alive || t.form != form || !close(t.curve, middle, 0.4) { continue }
@@ -450,7 +494,74 @@ priv fn Rail.draft(
     let own = [i for i in tiles if w.land.claim[i] != .Station]
     let ground = millionfold.earthwork.survey(w, legs, own, 1.65)
     let price = (length * rate * TRACK_PRICE.to_f32()).to_i64() + ground.price()
-    Draft { curve: c, tiles: move tiles, y0, y1, from, to, price, ground: move ground }
+    Draft { curve: c, tiles: move tiles, y0, y1, from, to, price, ground: move ground, knots: move knots }
+}
+
+/// Holds a new way against the roads it meets. On the level it may cross lanes and streets only, between junctions
+/// and not too flat; a bridge has to rise over whatever it cannot pass below.
+priv fn Rail.mind_roads(
+    r: Rail, w: millionfold.world.World, c: millionfold.roads.Curve, form: millionfold.roads.Form, ends: (f32, f32), arc: [f32; 17]
+    mut hurdles: Vec<Hurdle>
+) fails { millionfold.siting.Refusal } {
+    let k = millionfold.roads.Track.new(c)
+    let steps = (arc[16] * 4.0).to_u64() + 1
+    if !w.roads.live {
+        // Roads that are still tiles lie on the ground.
+        let run: u64 = 0
+        for i in 0..=steps {
+            let t = i.to_f32() / steps.to_f32()
+            let .Some(tile) = millionfold.siting.tile(c.at(t)) else { continue }
+            if w.road[tile] == .None { run = 0; continue }
+            let s = reach_of(arc, t)
+            if form == .Bridge {
+                if std.f32.lerp(ends.0, ends.1, s / arc[16]) < w.height[tile] + OVER_ROAD { hurdles.push(Hurdle { s, y: w.height[tile] + OVER_ROAD }) }
+                continue
+            }
+            run += 1
+            if w.road[tile] != .Lane && w.road[tile] != .Street { fail millionfold.siting.Refusal.Crossing }
+            if run > 8 { fail millionfold.siting.Refusal.Occupied }
+        }
+        return
+    }
+    for id in w.roads.index.segments.find(k.bounds().grown(3.0)) {
+        let q = w.roads.segments[id]
+        let reach = q.half() + 0.3
+        for i in 0..=steps {
+            let t = i.to_f32() / steps.to_f32()
+            let p = c.at(t)
+            let (u, gap) = w.roads.index.tracks[id].near(p)
+            if gap >= reach { continue }
+            let s = reach_of(arc, t)
+            let (mine, road) = (std.f32.lerp(ends.0, ends.1, s / arc[16]), w.roads.height_at(id, u))
+            if road - mine >= BELOW_ROAD || (q.form == .Tunnel && mine - road >= BELOW_ROAD) { continue }
+            if form == .Bridge {
+                if mine < road + OVER_ROAD && q.form != .Tunnel { hurdles.push(Hurdle { s, y: road + OVER_ROAD }) }
+                continue
+            }
+            if (q.kind != .Lane && q.kind != .Street) || q.form != .Ground || std.f32.abs(road - mine) > 3.0 { fail millionfold.siting.Refusal.Crossing }
+            let (a, b) = (c.heading(t), q.curve.heading(u))
+            if std.f32.abs(a.cross(b)) < SQUARE { fail millionfold.siting.Refusal.Crossing }
+            for j in [q.from, q.to] {
+                if w.roads.index.links[j].len() != 2 && w.roads.joints[j].at.gap(p) < q.half() + 0.4 { fail millionfold.siting.Refusal.Crossing }
+            }
+        }
+    }
+}
+
+/// Where a bridge has to be level to clear its hurdles: after a steady rise from one end, before a steady fall to the other.
+priv fn climb(hurdles: [Hurdle], arc: [f32; 17], y0: f32, y1: f32) -> Vec<(f32, f32)> fails { millionfold.siting.Refusal } {
+    let (first, last, top) = (arc[16], 0.0f32, std.f32.min(y0, y1))
+    for h in hurdles {
+        if h.y <= std.f32.lerp(y0, y1, h.s / arc[16]) + 0.02 { continue }
+        first = std.f32.min(first, h.s)
+        last = std.f32.max(last, h.s)
+        top = std.f32.max(top, h.y)
+    }
+    if last == 0.0 { return [] }
+    let (up, down) = (std.f32.max(first - 0.5, 3.0), std.f32.min(last + 0.5, arc[16] - 3.0))
+    if up > first || down < last { fail millionfold.siting.Refusal.Steep }
+    if std.f32.abs(top - y0) > up * 16.0 * CLIMB || std.f32.abs(top - y1) > (arc[16] - down) * 16.0 * CLIMB { fail millionfold.siting.Refusal.Steep }
+    [(param(arc, up), top), (param(arc, down), top)]
 }
 
 /// True when a track leaving `joint` along `h` runs on smoothly from some track there, or it is free.
@@ -493,9 +604,40 @@ pub fn Rail.lay(
     millionfold.siting.pay(mut w, d.price)?
     let from = if d.from != NONE { d.from } else { r.add_joint(d.curve.a, d.y0, NONE, NONE) }
     let to = if d.to != NONE { d.to } else { r.add_joint(d.curve.d, d.y1, NONE, NONE) }
-    let free = [i for i in d.tiles if w.land.claim[i] != .Station]
-    if form == .Ground { millionfold.siting.take(mut w, free, .Rail) }
-    r.add_track(from, to, d.curve, form, one_way, NONE, false)
+    let id = r.tracks.len().to_u32()
+    let (at, joint) = (0.0f32, from)
+    for k in d.knots {
+        let next = r.add_joint(d.curve.at(k.0), k.1, NONE, NONE)
+        r.joints[next].deck = true
+        let _ = r.add_track(joint, next, d.curve.part(at, k.0).pinned(r.joints[joint].at, r.joints[next].at), form, one_way, NONE, false)
+        at = k.0
+        joint = next
+    }
+    let _ = r.add_track(joint, to, if at == 0.0 { d.curve } else { d.curve.part(at, 1.0).pinned(r.joints[joint].at, d.curve.d) }, form, one_way, NONE, false)
+    for t in id..r.tracks.len().to_u32() { r.claim_under(mut w, t) }
+    id
+}
+
+/// Takes the land a track lies on, or passes over: houses keep away from below a bridge, streets do where it is low.
+priv fn Rail.claim_under(r: Rail, mut w: millionfold.world.World, track: u32) {
+    let t = r.tracks[track]
+    if t.form == .Tunnel || t.station != NONE { return }
+    let sorts: [millionfold.siting.Claim; 3] = [.Rail, .Ramp, .Viaduct]
+    let tiles: [Vec<u32>; 3] = [[], [], []]
+    let steps = (t.length * 2.0).to_u64() + 1
+    for k in 0..=steps {
+        let u = k.to_f32() / steps.to_f32()
+        let .Some(i) = millionfold.siting.tile(t.curve.at(u)) else { continue }
+        let now = w.land.claim[i]
+        if now == .Rail || !(now is .Free | .Ramp | .Viaduct) { continue }
+        let sort: u64 = if t.form == .Ground { 0 } else if r.height_at(track, u) - w.height[i] < OVER_ROAD - 0.6 { 1 } else { 2 }
+        // Ships and quays below a bridge are not our business, and a street there keeps its ground.
+        if sort > 0 && (w.wet(i) || now == .Ramp || (sort == 1 && w.road[i] != .None)) { continue }
+        w.land.claim[i] = sorts[sort]
+        w.land.uses[i] = 1
+        tiles[sort].push(i.to_u32())
+    }
+    for v in tiles { millionfold.siting.clear(mut w, v) }
 }
 
 priv fn mid(a: millionfold.roads.Point, b: millionfold.roads.Point, k: f32) -> millionfold.roads.Point {
@@ -538,14 +680,17 @@ priv fn Rail.is_planned(r: Rail, track: u32) -> bool {
     false
 }
 
+/// True when a train is on a track or means to run over it.
+pub fn Rail.is_needed(r: Rail, track: u32) -> bool { r.is_busy(track) || r.is_planned(track) }
+
 pub fn Rail.remove_track(mut r: Rail, mut w: millionfold.world.World, track: u32) fails { millionfold.siting.Refusal } {
     if track.to_u64() >= r.tracks.len() || !r.tracks[track].alive { fail millionfold.siting.Refusal.NothingThere }
     let t = r.tracks[track]
     if t.station != NONE { fail millionfold.siting.Refusal.Occupied }
-    if r.is_busy(track) || r.is_planned(track) { fail millionfold.siting.Refusal.InUse }
+    if r.is_needed(track) { fail millionfold.siting.Refusal.InUse }
     r.tracks[track].alive = false
     r.rev += 1
-    if t.form == .Ground { r.reclaim(mut w) }
+    if t.form != .Tunnel { r.reclaim(mut w) }
     for j in [t.from, t.to] {
         let used = r.joints[j].town != NONE || r.joints[j].station != NONE
         for o in r.tracks { if o.alive && (o.from == j || o.to == j) { used = true } }
@@ -553,26 +698,68 @@ pub fn Rail.remove_track(mut r: Rail, mut w: millionfold.world.World, track: u32
     }
 }
 
-/// Works out afresh which tiles tracks lie on.
+/// Works out afresh which tiles tracks lie on, and gives back the others.
 priv fn Rail.reclaim(r: Rail, mut w: millionfold.world.World) {
-    let n = w.land.claim.len()
-    for i in 0..n {
-        if w.land.claim[i] == .Rail {
+    let was: Vec<u32> = []
+    for i in 0..w.land.claim.len() {
+        if w.land.claim[i] is .Rail | .Ramp | .Viaduct {
             w.land.claim[i] = .Free
             w.land.uses[i] = 0
+            was.push(i.to_u32())
         }
     }
-    for t in r.tracks {
-        if !t.alive || t.form != .Ground || t.station != NONE { continue }
-        let steps = (t.length * 2.0).to_u64() + 1
-        for k in 0..=steps {
-            if millionfold.siting.tile(t.curve.at(k.to_f32() / steps.to_f32())) is .Some(i) {
-                if w.land.claim[i] == .Free {
-                    w.land.claim[i] = .Rail
-                    w.land.uses[i] = 1
-                }
-            }
+    for form in [millionfold.roads.Form.Ground, .Bridge] {
+        for t in 0..r.tracks.len() { if r.tracks[t].alive && r.tracks[t].form == form { r.claim_under(mut w, t.to_u32()) } }
+    }
+    let free = [i for i in was if w.land.claim[i] == .Free]
+    if free.len() > 0 { millionfold.roadcity.renew(mut w, free) }
+}
+
+/// The parts of a bridge that were built in one piece with a track, itself among them, in order from end to end.
+pub fn Rail.whole(r: Rail, track: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ahead in [false, true] {
+        let now = track
+        if ahead {
+            out.reverse()
+            out.push(track)
         }
+        loop {
+            let j = if ahead { r.tracks[now].to } else { r.tracks[now].from }
+            if !r.joints[j].deck { break }
+            let next = NONE
+            let arms: u64 = 0
+            for i in 0..r.tracks.len() {
+                let t = r.tracks[i]
+                if !t.alive || (t.from != j && t.to != j) { continue }
+                arms += 1
+                if i.to_u32() != now && (if ahead { t.from } else { t.to }) == j { next = i.to_u32() }
+            }
+            if arms != 2 || next == NONE || out.contains(next) { break }
+            out.push(next)
+            now = next
+        }
+    }
+    out
+}
+
+/// The curve that some parts, one after the other, were cut from.
+pub fn Rail.joined(r: Rail, parts: [u32]) -> millionfold.roads.Curve {
+    if parts.len() == 1 { return r.tracks[parts[0]].curve }
+    // Where two parts meet, both handles lie on one line, as far away as the parts' shares of the whole.
+    let share: Vec<f32> = [1.0]
+    for k in 1..parts.len() {
+        let (a, b) = (r.tracks[parts[k - 1]].curve, r.tracks[parts[k]].curve)
+        share.push(share[k - 1] * millionfold.siting.distance(b.a, b.b) / std.f32.max(millionfold.siting.distance(a.c, a.d), 0.0001))
+    }
+    let sum: f32 = 0.0
+    for x in share { sum += x }
+    let (a, d) = (r.tracks[parts[0]].curve, r.tracks[parts[parts.len() - 1]].curve)
+    let (u, v) = (sum / share[0], sum / share[share.len() - 1])
+    millionfold.roads.Curve {
+        a: a.a, d: d.d
+        b: millionfold.siting.point(a.a.x + (a.b.x - a.a.x) * u, a.a.z + (a.b.z - a.a.z) * u)
+        c: millionfold.siting.point(d.d.x + (d.c.x - d.d.x) * v, d.d.z + (d.c.z - d.d.z) * v)
     }
 }
 
@@ -1778,14 +1965,7 @@ pub fn Rail.level_crossings(r: Rail, road: millionfold.roads.Curve) -> Vec<Gate>
     for i in 0..r.tracks.len() {
         let t = r.tracks[i]
         if !t.alive || t.form != .Ground { continue }
-        if cross(road, t.curve) is .Some(k) {
-            let x = k.1 * 16.0
-            let n = std.num.min(x.to_u64(), 15)
-            out.push(Gate {
-                track: i.to_u32(), at: t.curve.at(k.1)
-                along: std.f32.lerp(t.arc[n], t.arc[n + 1], x - n.to_f32())
-            })
-        }
+        for k in crossings(road, t.curve) { out.push(Gate { track: i.to_u32(), at: t.curve.at(k.1), along: reach_of(t.arc, k.1) }) }
     }
     out
 }
