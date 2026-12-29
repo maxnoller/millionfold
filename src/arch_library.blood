@@ -1,8 +1,9 @@
-/// A stock of finished meshes, the rule that picks one for a building, and the numbers each building on the map needs.
+/// A stock of finished designs, the rule that picks one for a building, and the numbers each building on the map needs.
 ///
-/// Drawing it: put `Library.vertices` (12 floats each, as in `millionfold.mesh`) into one buffer, and one record of
-/// twelve floats per building into another that advances per instance. Sort records by model and level of detail, and
-/// draw each group with its `Span`. In the vertex stage, with the record as `ia`, `ib`, `ic`:
+/// The middle and far meshes of every design are small and stay loaded, in `Library.vertices` (12 floats each, as in
+/// `millionfold.mesh`). Close-ups are a hundred times larger, and only the few buildings around the eye need them, so
+/// `Library.mesh` builds one in a few milliseconds when it is wanted and `Shelf` keeps count of those that are loaded.
+/// Each building on the map is one `Instance`. In the vertex stage, with its record as `ia`, `ib`, `ic`:
 /// position = `ia.xyz + R * (p * ib.xyz)`, normal = `R * (n / ib.xyz)`, where `R` turns by `ia.w` about y:
 /// x' = cos x + sin z, z' = cos z - sin x. `surface_glsl` colours the fragment.
 namespace millionfold.architecture
@@ -11,39 +12,24 @@ namespace millionfold.architecture
 @derive(Copy)
 pub struct Span { first: u32 = 0, count: u32 = 0 }
 
-/// One design at its three levels of detail; `height` is in tiles.
+/// One design; `height` is in tiles.
 @derive(Copy)
-pub struct Model {
-    plan: Plan
-    near: Span
-    mid: Span
-    far: Span
-    /// Close-up ruins, empty unless the stock was built with `ruins`.
-    derelict: Span = Span { first: 0 }
-    burnt: Span = Span { first: 0 }
-    height: f32
-}
-
-pub fn Model.span(m: Model, d: Detail) -> Span { match d { .Near => m.near, .Mid => m.mid, .Far => m.far } }
-
-/// The vertices to draw for a building in `state`. Without close-up ruins the sound mesh serves, and the shader
-/// ages it by the `wear` of the instance.
-pub fn Model.span_in(m: Model, d: Detail, state: State) -> Span {
-    let own = match state { .Derelict => m.derelict, .Burnt => m.burnt, _ => Span { first: 0 } }
-    if d == .Near && own.count > 0 { own } else { m.span(d) }
-}
+pub struct Model { plan: Plan, mid: Span, far: Span, height: f32 }
 
 /// How many designs to keep for each zone, level and lot size: `common` for the sizes a growing city uses most,
-/// `rare` for the others, `public` for each kind the player places. `ruins` adds a derelict and a burnt-out close-up
-/// of every design.
+/// `rare` for the others, `public` for each kind the player places. `ruins` adds every design as a derelict and as a
+/// burnt-out building; without them the shader ages the sound ones by the `wear` of the instance.
 @derive(Copy)
-pub struct Stock { common: u8 = 12, rare: u8 = 4, public: u8 = 4, ruins: bool = false }
+pub struct Stock { common: u8 = 12, rare: u8 = 4, public: u8 = 4, ruins: bool = true }
 
 pub struct Library {
     vertices: Vec<f32>
     models: Vec<Model>
     /// First model and number of models for each case, by `case_of`.
     cases: Vec<Span>
+    /// How many designs come before the building sites, and where their ruins begin; 0 when there are none.
+    sound: u32
+    ruins: u32 = 0
 }
 
 /// What the map knows about a building.
@@ -132,45 +118,98 @@ pub fn plans(s: Stock) -> (Vec<Plan>, Vec<Span>) {
     (move list, move cases)
 }
 
-struct Built { plan: Plan, near: Vec<f32>, mid: Vec<f32>, far: Vec<f32>, derelict: Vec<f32>, burnt: Vec<f32> }
-
 /// Builds the whole stock on all threads. The result does not depend on how many there are.
 pub fn Library.new(s: Stock) -> Library needs { std.tasks.Tasks } {
     let (list, cases) = plans(s)
-    let parts = std.tasks.par_map_dynamic(list.view_of(), 4) { p =>
-        let near = build(p, .Near)
-        let mid = build(p, .Mid)
-        let far = build(p, .Far)
-        let ruins = s.ruins && p.state == .Standing
-        let derelict = if ruins { build(Plan { state: .Derelict, ..p }, .Near) } else { millionfold.mesh.Mesh.new() }
-        let burnt = if ruins { build(Plan { state: .Burnt, ..p }, .Near) } else { millionfold.mesh.Mesh.new() }
-        Built { plan: p, near: move near.data, mid: move mid.data, far: move far.data, derelict: move derelict.data, burnt: move burnt.data }
+    let sound = cases[ZONES * 20 + KINDS].first
+    let ruins: u32 = if s.ruins { list.len().to_u32() } else { 0 }
+    if s.ruins {
+        for state in [State.Derelict, State.Burnt] {
+            for i in 0..sound.to_u64() { list.push(Plan { state, ..list[i] }) }
+        }
     }
+    let parts = std.tasks.par_map_dynamic(list.view_of(), 16) { p => (build(p, .Mid), build(p, .Far)) }
     let total: u64 = 0
-    for b in parts { total += b.near.len() + b.mid.len() + b.far.len() + b.derelict.len() + b.burnt.len() }
+    for b in parts { total += b.0.data.len() + b.1.data.len() }
     let vertices = Vec.with_capacity<f32>(total)
     let models = Vec.with_capacity<Model>(parts.len())
-    for b in parts {
+    for k in 0..parts.len() {
         let height: f32 = 0.0
         let i: u64 = 1
-        while i < b.far.len() {
-            height = std.f32.max(height, b.far[i])
+        while i < parts[k].1.data.len() {
+            height = std.f32.max(height, parts[k].1.data[i])
             i += millionfold.mesh.FLOATS
         }
-        let near = stow(mut vertices, b.near)
-        let mid = stow(mut vertices, b.mid)
-        let far = stow(mut vertices, b.far)
-        let derelict = stow(mut vertices, b.derelict)
-        let burnt = stow(mut vertices, b.burnt)
-        models.push(Model { plan: b.plan, near, mid, far, derelict, burnt, height })
+        let mid = stow(mut vertices, parts[k].0.data)
+        let far = stow(mut vertices, parts[k].1.data)
+        models.push(Model { plan: list[k], mid, far, height })
     }
-    Library { vertices: move vertices, models: move models, cases: move cases }
+    Library { vertices: move vertices, models: move models, cases: move cases, sound, ruins }
 }
 
 priv fn stow(mut all: Vec<f32>, part: Vec<f32>) -> Span {
     let first = (all.len() / millionfold.mesh.FLOATS).to_u32()
     all.append_copy(part)
     Span { first, count: (part.len() / millionfold.mesh.FLOATS).to_u32() }
+}
+
+/// The mesh of a model at a level of detail. `Near` is built afresh, the others are copies.
+pub fn Library.mesh(l: Library, model: u32, d: Detail) -> millionfold.mesh.Mesh {
+    let m = l.models[model]
+    let s = match d { .Near => { return build(m.plan, .Near) }, .Mid => m.mid, .Far => m.far }
+    let n = millionfold.mesh.FLOATS
+    let out = Vec.with_capacity<f32>(s.count.to_u64() * n)
+    for i in (s.first.to_u64() * n)..((s.first + s.count).to_u64() * n) { out.push(l.vertices[i]) }
+    millionfold.mesh.Mesh { data: move out }
+}
+
+/// Keeps count of the close-ups that are loaded. Each frame, `want` the models near the eye, build those it answers
+/// with `Library.mesh` (a few a frame, or on other threads), `put` them, and unload what `put` answers.
+pub struct Shelf {
+    /// Vertices there is room for, and vertices loaded.
+    room: u64
+    full: u64 = 0
+    /// Vertices of each loaded close-up, 0 for the others, and when it was last wanted.
+    held: Vec<u32>
+    used: Vec<u64>
+}
+
+pub fn Shelf.new(l: Library, room: u64) -> Shelf {
+    Shelf { room, held: Vec.filled<u32>(l.models.len(), 0), used: Vec.filled<u64>(l.models.len(), 0) }
+}
+
+/// The wanted models whose close-ups are missing, each once, in the order they were asked for.
+pub fn Shelf.want(mut s: Shelf, models: Vec<u32>, frame: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in models {
+        if s.held[m] == 0 && s.used[m] != frame { out.push(m) }
+        s.used[m] = frame
+    }
+    out
+}
+
+/// Notes a close-up as loaded. Answers which ones to unload to stay within the room, longest unused first; never one
+/// that is wanted in this frame.
+pub fn Shelf.put(mut s: Shelf, model: u32, vertices: u32, frame: u64) -> Vec<u32> {
+    s.full = s.full + vertices.to_u64() - s.held[model].to_u64()
+    s.held[model] = vertices
+    s.used[model] = frame
+    let out: Vec<u32> = []
+    while s.full > s.room {
+        let oldest = frame
+        let at: u64 = 0
+        for i in 0..s.held.len() {
+            if s.held[i] > 0 && s.used[i] < oldest {
+                oldest = s.used[i]
+                at = i
+            }
+        }
+        if oldest == frame { break }
+        s.full -= s.held[at].to_u64()
+        s.held[at] = 0
+        out.push(at.to_u32())
+    }
+    out
 }
 
 /// The row of `Library.cases` for a building.
@@ -199,7 +238,12 @@ pub fn Library.choose(l: Library, s: Site) -> u32 {
             i = (i / FAMILIES % rows) * FAMILIES + f.index()
         }
     }
-    c.first + i.to_u32()
+    let model = c.first + i.to_u32()
+    match s.state {
+        .Derelict => if l.ruins > 0 { model + l.ruins } else { model }
+        .Burnt => if l.ruins > 0 { model + l.ruins + l.sound } else { model }
+        _ => model
+    }
 }
 
 /// The model and instance record of a building.
