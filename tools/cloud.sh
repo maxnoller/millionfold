@@ -46,7 +46,7 @@ for l in open(sys.argv[1], errors="replace"):
     except Exception: sys.stdout.write(l)' "$1"
 }
 ids() { grep -oE '"(id|sandboxId|sandbox_id)" *: *"[^"]+"' "$1" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u; }
-ready() { n=0; until "$boat" exec "$1" --timeout 20 -- true > /dev/null 2>&1; do n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 2; done; }
+ready() { tries=0; until "$boat" exec "$1" --timeout 20 -- true > /dev/null 2>&1; do tries=$((tries + 1)); [ $tries -gt 60 ] && return 1; sleep 2; done; }
 
 case "$1" in
 base)
