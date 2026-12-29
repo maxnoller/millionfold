@@ -22,7 +22,23 @@ pub struct Trouble {
 pub struct Count { kind: millionfold.world.Kind, all: u64, linked: u64 }
 
 @derive(Copy)
-pub struct Jam { load: f32 = 0.0, capacity: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0, roads: u64 = 0 }
+pub struct Jam {
+    load: f32 = 0.0, capacity: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0, roads: u64 = 0
+    /// The segment of the fullest road plus one, or 0.
+    segment: u32 = 0
+}
+
+/// Where a part of the roads that is cut off comes nearest to the rest: a place on each side.
+@derive(Copy)
+pub struct Gap {
+    known: bool = false, x: f32 = 0.0, y: f32 = 0.0, to_x: f32 = 0.0, to_y: f32 = 0.0
+    /// Houses stand between, and have to go for a street.
+    blocked: bool = false
+}
+
+pub fn Gap.here(g: Gap) -> millionfold.roads.Point { millionfold.roads.Point { x: g.x, z: g.y } }
+pub fn Gap.there(g: Gap) -> millionfold.roads.Point { millionfold.roads.Point { x: g.to_x, z: g.to_y } }
+pub fn Gap.wide(g: Gap) -> f32 { std.f32.sqrt((g.to_x - g.x) * (g.to_x - g.x) + (g.to_y - g.y) * (g.to_y - g.y)) }
 
 @derive(Copy, Eq, Show)
 pub enum Source { Industry, Power, Landfill, Traffic }
@@ -73,6 +89,9 @@ pub struct Facts {
     dry: Trouble = Trouble {}
     /// What the wells lift of what they could, were the groundwater not shared.
     wells: f32 = 1.0
+    /// What pumps and contracts will bring together once the wells of an older city share the groundwater, and the days until then.
+    later: Option<f32> = .None
+    leave: u16 = 0
     burning: Trouble = Trouble {}
     /// Burning out of reach of any fire station.
     unanswered: Trouble = Trouble {}
@@ -81,9 +100,13 @@ pub struct Facts {
     loud: Trouble = Trouble {}
     /// Homes on roads that do not join the ones most people live on.
     apart: Trouble = Trouble {}
+    /// Places of work on such roads; `buildings` tells how many.
+    away: Trouble = Trouble {}
     /// Schools and colleges on such roads, and the pupils and students of the city who found no way yesterday.
     remote: Trouble = Trouble {}
     unreached: u64 = 0
+    /// The gap to close for people who are cut off, for buildings without power, and for those without water.
+    gaps: [Gap; 3]
     /// Homes out of reach of a service, by the layers of `millionfold.city`.
     bare: [Trouble; 8]
     jam: Jam = Jam {}
@@ -105,7 +128,7 @@ pub const BARE: f32 = 0.1
 pub const SMOKY: f32 = 0.5
 pub const LOUD: f32 = 0.6
 
-pub fn Facts.blank() -> Facts { Facts { placed: [], zones: [0u64; 10], sellers: [0u32; 2], bare: [Trouble {}; 8] } }
+pub fn Facts.blank() -> Facts { Facts { placed: [], zones: [0u64; 10], sellers: [0u32; 2], bare: [Trouble {}; 8], gaps: [Gap {}; 3] } }
 
 priv fn Trouble.add(mut t: Trouble, id: u64, b: millionfold.world.Building, weight: u32) {
     t.buildings += 1
@@ -236,7 +259,7 @@ pub fn Facts.look(c: millionfold.city.City) -> Facts {
 /// Looks at the land; the buildings follow in `go_on`.
 pub fn Look.begin(c: millionfold.city.City) -> Look {
     let f = Facts {
-        wells: c.wells_yield(), day: c.w.day, money: c.w.money, unlimited: c.w.unlimited, gifted: millionfold.difficulty.has_been_gifted(c), stats: c.stats, taxes: c.taxes, demand: c.demand
+        wells: c.wells_yield(), later: c.water_later(), leave: c.grid.leave, day: c.w.day, money: c.w.money, unlimited: c.w.unlimited, gifted: millionfold.difficulty.has_been_gifted(c), stats: c.stats, taxes: c.taxes, demand: c.demand
         ..Facts.blank()
     }
     f.land(c.w)
@@ -313,6 +336,7 @@ priv fn Look.see(mut l: Look, c: millionfold.city.City, from: u64, to: u64) {
         let road = (b.flags & 4) != 0
         let home = b.kind == .Homes
         let far = fresh && l.on[i] != none && l.on[i].to_u64() != l.main
+        if far && !home && b.cap > 0 && b.kind != .Hotel { l.f.away.add(i, b, b.cap.to_u32()) }
         if far && b.kind is .School | .College | .University { l.f.remote.add(i, b, b.guests.to_u32()) }
         if b.zone == .None { l.f.tally(b.kind, road) } else { l.f.tallest = std.num.max(l.f.tallest, b.level) }
         if b.zone == .None { l.base[millionfold.ledger.service_of(b.kind)] += c.bureau.facilities.cost_of(i, b) }
@@ -361,6 +385,92 @@ priv fn Look.sum_up(mut l: Look, c: millionfold.city.City) {
     }
     if l.f.smoky.worst != 0 { l.f.smoke_from = source(c, l.f.smoky) }
     l.f.jam = jam(c.net)
+    l.find_gaps(c)
+}
+
+/// Finds what separates those who are cut off from the rest, if roads do not meet.
+priv fn Look.find_gaps(mut l: Look, c: millionfold.city.City) {
+    if !l.fresh || c.net.pieces < 2 { return }
+    let cut = if l.f.apart.worst != 0 { l.f.apart.worst } else if l.f.away.worst != 0 { l.f.away.worst } else { l.f.remote.worst }
+    let ends = [cut, l.f.dark.worst, l.f.dry.worst]
+    for k in 0..3 {
+        if ends[k] == 0 || l.on[ends[k] - 1] == millionfold.traffic.NONE { continue }
+        let here = l.on[ends[k] - 1].to_u64()
+        let there = l.main
+        // The mains may stand on another piece than most people: then the way leads there.
+        let feeds: Vec<bool> = [if k == 1 { p.power } else if k == 2 { p.water } else { false } for p in l.pieces]
+        if k > 0 && !feeds[there] || there == here { for p in 0..feeds.len() { if p != here && feeds[p] { there = p; break } } }
+        if there != here { l.f.gaps[k] = gap(c.w, c.net, here.to_u32(), there.to_u32()) }
+    }
+}
+
+/// How far apart roads may lie for a way around buildings to be looked for.
+priv const LEAP: f32 = 60.0
+
+/// Whether a street fits between two places: dry land without buildings. The first steps lie on the roads themselves.
+priv fn is_clear(w: millionfold.world.World, p: millionfold.roads.Point, q: millionfold.roads.Point) -> bool {
+    let steps = std.num.max((p.gap(q) * 2.0).to_u64(), 1)
+    for k in 1..steps {
+        let at = p.mix(q, k.to_f32() / steps.to_f32())
+        for off in [0.0f32 - 0.5, 0.5] {
+            for side in [at.x + off, at.x] {
+                let z = if side == at.x { at.z + off } else { at.z }
+                if side < 0.0 || z < 0.0 || side >= millionfold.world.N.to_f32() || z >= millionfold.world.N.to_f32() { return false }
+                let i = millionfold.world.at(side.to_u64(), z.to_u64())
+                if w.plot[i] != 0 || w.wet(i) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The shortest way between two pieces of the network, around buildings if there is one.
+priv fn gap(w: millionfold.world.World, net: millionfold.traffic.Net, here: u32, there: u32) -> Gap {
+    let near: Vec<millionfold.roads.Point> = []
+    for e in 0..net.edges.len() {
+        // One of each pair is enough. Of a large piece every road still counts, only with fewer places on it.
+        if net.piece[net.edges[e].to] != here || net.edges[e].key % 2 != 0 { continue }
+        let steps: u64 = if near.len() > 2_000 { 1 } else { std.num.clamp(net.edges[e].tiles.to_u64(), 1, 24) }
+        for k in 0..=steps { near.push(net.curves[e].at(k.to_f32() / steps.to_f32())) }
+    }
+    if near.len() == 0 { return Gap {} }
+    let (lo, hi) = (near[0], near[0])
+    for p in near {
+        lo = millionfold.roads.Point { x: std.f32.min(lo.x, p.x), z: std.f32.min(lo.z, p.z) }
+        hi = millionfold.roads.Point { x: std.f32.max(hi.x, p.x), z: std.f32.max(hi.z, p.z) }
+    }
+    let best = Gap {}
+    let least: f32 = 1.0e9
+    // The nearest of all, whatever stands between, for when no way is clear.
+    let blocked = Gap {}
+    let near_all: f32 = 1.0e9
+    for e in 0..net.edges.len() {
+        if net.piece[net.edges[e].to] != there || net.edges[e].key % 2 != 0 { continue }
+        let c = net.curves[e]
+        // A road that ends far from all of them cannot come nearer than its length.
+        let dx = std.f32.max(std.f32.max(lo.x - c.a.x, c.a.x - hi.x), 0.0)
+        let dz = std.f32.max(std.f32.max(lo.z - c.a.z, c.a.z - hi.z), 0.0)
+        if std.f32.max(dx, dz) - net.edges[e].tiles - 1.0 > least { continue }
+        let steps = std.num.clamp(net.edges[e].tiles.to_u64(), 1, 24)
+        for k in 0..=steps {
+            let q = c.at(k.to_f32() / steps.to_f32())
+            for p in near {
+                let far = p.gap(q)
+                if far >= least { continue }
+                let g = Gap { known: true, x: p.x, y: p.z, to_x: q.x, to_y: q.z }
+                if far < near_all {
+                    near_all = far
+                    blocked = Gap { blocked: true, ..g }
+                }
+                if far < LEAP && is_clear(w, p, q) {
+                    least = far
+                    best = g
+                }
+            }
+        }
+    }
+    // Whoever plans the road has the last word.
+    if best.known && millionfold.roadcity.quoted(w, millionfold.roads.Order { paths: [millionfold.roads.Path { curve: millionfold.roads.straight(best.here(), best.there()) }], kind: .Street }).refusal is .None { best } else { blocked }
 }
 
 /// The town that could sell most of something and has no contract for it yet, plus one, or zero.
@@ -431,7 +541,7 @@ priv fn jam(net: millionfold.traffic.Net) -> Jam {
         if load > 1.0 { j.roads += 1 }
         if load > j.load {
             let tile = net.nodes[e.to].to_u64()
-            j = Jam { load, capacity: e.capacity, x: (tile % n).to_f32() + 0.5, y: (tile / n).to_f32() + 0.5, roads: j.roads }
+            j = Jam { load, capacity: e.capacity, x: (tile % n).to_f32() + 0.5, y: (tile / n).to_f32() + 0.5, roads: j.roads, segment: e.key / 2 + 1 }
         }
     }
     j
