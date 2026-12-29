@@ -56,8 +56,17 @@ test)
       for p in "$a" "$b"; do
         [ -f "$p" ] || continue
         (
-          "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "mkdir -p /tmp/$(basename "$p"); BLOOD_THREADS=4 BLOOD_JOBS=4 ~/.blood/bin/blood test --db /tmp/$(basename "$p")/db --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
-          echo $? > "$p.code"
+          # A fresh machine fetches its disk late, and then the compiler cannot read its own library: read it once, and try
+          # again while not a single test was run. A test that failed is never repeated.
+          t=0
+          while :; do
+            "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "find ~/.blood/toolchains/ -type f -exec cat {} + > /dev/null; rm -rf /tmp/$(basename "$p"); mkdir -p /tmp/$(basename "$p"); BLOOD_THREADS=4 BLOOD_JOBS=4 ~/.blood/bin/blood test --db /tmp/$(basename "$p")/db --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
+            echo $? > "$p.code"
+            t=$((t + 1))
+            [ $t -lt 4 ] && grep -q "compiler store could not be read" "$p.log" && grep -q "executed=0 " "$p.log" || break
+            echo "$(basename "$p") on $id: the compiler could not start, once more"
+            sleep 5
+          done
           echo "$(basename "$p") on $id: exit $(cat "$p.code") after $(($(date +%s) - s)) s, $(grep -aoE 'listed=[^\\]*' "$p.log" | head -1)"
         ) &
       done
