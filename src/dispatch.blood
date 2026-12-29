@@ -1,0 +1,218 @@
+/// Who answers a call for help: the nearest free crew that serves the district, or a neighbouring town for a fee.
+namespace millionfold.dispatch
+
+@derive(Copy, Eq, Show)
+pub enum Crew { Ambulance, FireEngine, Patrol, RefuseLorry }
+
+pub const CREWS: u64 = 4
+
+pub fn Crew.index(c: Crew) -> u64 { match c { .Ambulance => 0, .FireEngine => 1, .Patrol => 2, .RefuseLorry => 3 } }
+
+/// Somebody needs help.
+@derive(Copy)
+pub struct Call {
+    crew: Crew
+    at: millionfold.roads.Point
+    /// Number of the district, 0 outside them all.
+    district: u8 = 0
+    /// Connected piece of the road network.
+    piece: u32 = 0
+    /// Higher is answered first.
+    urgent: u8 = 0
+}
+
+/// `Answer.by` when a neighbouring town came, and when nobody did. Anything else is a building.
+pub const NEIGHBOURS: u32 = 4294967294
+pub const NOBODY: u32 = 4294967295
+
+@derive(Copy)
+pub struct Answer {
+    by: u32 = 4294967295
+    minutes: f32 = 0.0
+    skill: f32 = 1.0
+}
+
+/// A house with crews to send.
+@derive(Copy)
+pub struct Station {
+    building: u32
+    crew: Crew
+    at: millionfold.roads.Point
+    piece: u32
+    /// Tiles its crews go.
+    reach: f32
+    skill: f32
+    /// Minutes of work its crews have left today.
+    left: f32
+    facility: millionfold.facilities.Facility
+}
+
+/// The contract with neighbouring towns, one switch for each sort of crew.
+@derive(Copy)
+pub struct Aid {
+    on: [bool; 4] = [false; 4]
+    /// Crews they have sent today.
+    sent: [u32; 4] = [0; 4]
+}
+
+/// Coins for each call the neighbours answer, and for each day the contract runs.
+pub const AID_FEE: [i64; 4] = [260, 480, 170, 95]
+pub const AID_STANDING: [i64; 4] = [45, 70, 40, 25]
+/// Calls they answer in a day. They have towns of their own to look after.
+pub const AID_MOST: [u32; 4] = [40, 15, 40, 60]
+/// Refuse one hired lorry takes away: what this many people throw out in a day.
+pub const LORRY_LOAD: u64 = 900
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// No road leads out of the city.
+    NoWayOut
+    NoChange
+}
+
+@derive(Copy)
+pub struct Tally {
+    calls: [u32; 4] = [0; 4]
+    own: [u32; 4] = [0; 4]
+    aid: [u32; 4] = [0; 4]
+    /// Minutes until help came, added up over all calls that were answered.
+    minutes: [f32; 4] = [0.0; 4]
+    fees: i64 = 0
+}
+
+pub struct Dispatch {
+    stations: Vec<Station>
+    aid: Aid = Aid {}
+    /// Where roads leave the map; neighbours come in here.
+    gates: Vec<millionfold.roads.Point>
+    /// In the order of the calls.
+    answers: Vec<Answer>
+    tally: Tally = Tally {}
+}
+
+pub fn Dispatch.new() -> Dispatch { Dispatch { stations: [], gates: [], answers: [] } }
+
+/// Tiles a second with a clear road, and how much longer the road is than a bird's way.
+priv const HURRY: f32 = 1.15
+priv const DETOUR: f32 = 1.35
+/// Minutes until a crew is on its way, at home and in the next town.
+priv const TURNOUT: f32 = 1.5
+priv const FROM_AFAR: f32 = 24.0
+/// Minutes a crew works in a day.
+priv const SHIFT: f32 = 600.0
+
+priv fn on_scene(c: Crew) -> f32 { match c { .Ambulance => 40.0, .FireEngine => 110.0, .Patrol => 35.0, .RefuseLorry => 70.0 } }
+
+/// The crew a building sends out, and how far it goes.
+priv fn duty(s: millionfold.catalogue.Sort) -> Option<(Crew, f32)> {
+    match s {
+        .Clinic => .Some((.Ambulance, 70.0))
+        .Hospital => .Some((.Ambulance, 160.0))
+        .FireHouse => .Some((.FireEngine, 110.0))
+        .Police => .Some((.Patrol, 120.0))
+        .Landfill => .Some((.RefuseLorry, 170.0))
+        .Recycler => .Some((.RefuseLorry, 210.0))
+        _ => .None
+    }
+}
+
+/// Switches help from the neighbours on or off for one sort of crew.
+pub fn Dispatch.agree(mut d: Dispatch, crew: Crew, on: bool) fails { Refusal } {
+    let k = crew.index()
+    if d.aid.on[k] == on { fail .NoChange }
+    if on && d.gates.len() == 0 { fail .NoWayOut }
+    d.aid.on[k] = on
+}
+
+/// Lists the houses with crews on duty. `piece` has the connected piece of road each building stands on.
+pub fn Dispatch.muster(mut d: Dispatch, w: millionfold.world.World, fs: millionfold.facilities.Facilities, piece: [u32]) {
+    d.stations.clear()
+    for id in fs.list {
+        let f = fs.items[id]
+        let .Some((crew, reach)) = duty(f.sort) else { continue }
+        let b = w.buildings[id]
+        let does = f.working()
+        let crews = f.crews(b)
+        if crews == 0 || does.share <= 0.0 { continue }
+        d.stations.push(Station {
+            building: id, crew, at: millionfold.depots.middle(b), piece: if id.to_u64() < piece.len() { piece[id] } else { 0 }
+            reach: reach * does.reach, skill: does.skill, left: crews.to_f32() * SHIFT * std.f32.min(does.share, 1.2), facility: f
+        })
+    }
+}
+
+/// Answers every call of the day, the most urgent first. `pace` is how fast traffic runs, 1 on dry free roads.
+/// Neighbours want their money at once: a call the city cannot pay for goes unanswered.
+pub fn Dispatch.answer(mut d: Dispatch, calls: [Call], pace: f32, mut purse: millionfold.purse.Purse) {
+    d.tally = Tally {}
+    d.aid.sent = [0; 4]
+    d.answers = Vec.filled<Answer>(calls.len(), Answer {})
+    for k in 0..CREWS {
+        if d.aid.on[k] {
+            purse.charge(.Aid, AID_STANDING[k])
+            d.tally.fees += AID_STANDING[k]
+        }
+    }
+    let speed = HURRY * std.f32.clamp(pace, 0.1, 1.0) * 60.0 / DETOUR
+    let order: Vec<u64> = []
+    for i in 0..calls.len() { order.push(((255 - calls[i].urgent).to_u64() << 32) | i) }
+    std.slice.sort_u64(mut order)
+    let index: Vec<millionfold.reach.Index> = []
+    let who: Vec<Vec<u32>> = []
+    for k in 0..CREWS {
+        let mine: Vec<u32> = [i.to_u32() for i in 0..d.stations.len() if d.stations[i].crew.index() == k]
+        index.push(millionfold.reach.Index.build([d.stations[i].at for i in mine], 32.0))
+        who.push(move mine)
+    }
+    for key in order {
+        let i = key & 4294967295
+        let c = calls[i]
+        let k = c.crew.index()
+        d.tally.calls[k] += 1
+        let best = index[k].nearest(c.at, 1000.0) { n =>
+            let s = d.stations[who[k][n]]
+            s.left > 0.0 && s.piece == c.piece && s.facility.serves(c.district) && millionfold.reach.apart(s.at, c.at) <= s.reach
+        }
+        if best != millionfold.reach.NOWHERE {
+            let n = who[k][best]
+            let s = d.stations[n]
+            let way = millionfold.reach.apart(s.at, c.at) / speed
+            d.stations[n].left -= 2.0 * way + on_scene(c.crew) / s.skill
+            d.answers[i] = Answer { by: s.building, minutes: TURNOUT + way, skill: s.skill }
+            d.tally.own[k] += 1
+            d.tally.minutes[k] += TURNOUT + way
+            continue
+        }
+        if !d.aid.on[k] || d.gates.len() == 0 || d.aid.sent[k] >= AID_MOST[k] { continue }
+        let far: f32 = 1.0e9
+        for g in d.gates { far = std.f32.min(far, millionfold.reach.apart(g, c.at)) }
+        if (try purse.pay(.Aid, AID_FEE[k])).is_err() { continue }
+        let minutes = FROM_AFAR + 1.5 * far / speed
+        d.aid.sent[k] += 1
+        d.tally.fees += AID_FEE[k]
+        d.answers[i] = Answer { by: NEIGHBOURS, minutes }
+        d.tally.aid[k] += 1
+        d.tally.minutes[k] += minutes
+    }
+}
+
+/// Has the neighbours take away refuse that no lorry of the city's own could, and answers how much went.
+pub fn Dispatch.haul(mut d: Dispatch, waiting: u64, mut purse: millionfold.purse.Purse) -> u64 {
+    let k = Crew.RefuseLorry.index()
+    if !d.aid.on[k] || d.gates.len() == 0 { return 0 }
+    let gone: u64 = 0
+    while gone < waiting && d.aid.sent[k] < AID_MOST[k] {
+        if (try purse.pay(.Aid, AID_FEE[k])).is_err() { break }
+        d.aid.sent[k] += 1
+        d.tally.fees += AID_FEE[k]
+        gone += std.num.min(waiting - gone, LORRY_LOAD)
+    }
+    gone
+}
+
+/// The chance that an answer ends well: the fire is put out, the patient lives, the thief is caught.
+pub fn Answer.odds(a: Answer, crew: Crew) -> f32 {
+    if a.by == NOBODY { return 0.05 }
+    let patience: f32 = match crew { .Ambulance => 60.0, .FireEngine => 45.0, .Patrol => 30.0, .RefuseLorry => 2000.0 }
+    std.f32.clamp(0.95 * std.f32.exp(0.0 - a.minutes / patience) * (0.8 + 0.2 * a.skill), 0.05, 0.98)
+}

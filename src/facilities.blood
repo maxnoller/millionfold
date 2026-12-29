@@ -1,0 +1,465 @@
+/// Service buildings in depth: add-ons, moving, switching off, budgets and district limits.
+///
+/// A `Facility` is a record of 28 bytes beside each `millionfold.world.Building`, under the same number.
+/// Posts are kept in `Building.cap` and staff in `Building.used`, as everywhere else.
+namespace millionfold.facilities
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    OffMap, Water, Steep, Occupied
+    /// No open water near enough.
+    TooDry
+    /// A dam needs a river's edge under it, with both water and bank.
+    NoBank
+    /// Not in open water, or too close to land.
+    NotAtSea
+    /// Homes stand too near for a reactor.
+    HomesNear
+    NoMoney
+    /// Nothing the player placed stands here.
+    NotAService
+    /// Burning, broken or abandoned: nothing can be done until it is repaired.
+    OutOfOrder
+    NoSuchAddon
+    /// The add-on belongs to another sort of building.
+    WrongBuilding
+    /// All four places for add-ons are taken.
+    Full
+    /// The building has as many of this add-on as it takes.
+    Enough
+    CityTooSmall
+    /// Another add-on has to be there first.
+    NeedsAnother
+    /// Another add-on relies on this one.
+    StillNeeded
+    /// The add-on is as good as new.
+    AsGoodAsNew
+    SamePlace
+    /// The switch or the budget is already where it should go.
+    NoChange
+    OutOfRange
+    TooManyDistricts
+    NoSuchDistrict
+    ListedTwice
+}
+
+/// Places for add-ons, and districts a building can be limited to.
+pub const SLOTS: u64 = 4
+
+// Bits of `Building.flags` that stop work: burning and abandoned, and damaged in the city's later version.
+priv const BROKEN: u8 = 152
+
+@derive(Copy)
+pub struct Facility {
+    sort: millionfold.catalogue.Sort = .None
+    on: bool = true
+    /// Percent of the usual spending, 50 to 150.
+    budget: u8 = 100
+    /// Percent of full swing: 0 after a move or a restart, and back at 100 in three days.
+    warm: u8 = 100
+    /// Numbers of add-ons in `millionfold.catalogue`, or `NIL`.
+    addons: [u8; 4] = [255, 255, 255, 255]
+    /// Condition of each add-on, 255 when new.
+    worn: [u8; 4] = [0, 0, 0, 0]
+    /// The first `limits` of these are the only districts served; with none, the whole city is.
+    districts: [u8; 4] = [0, 0, 0, 0]
+    limits: u8 = 0
+    /// Posts without add-ons.
+    posts: u16 = 0
+    /// Cents a day for a space, in car parks and garages.
+    fee: u16 = 150
+    /// The building's seed, which tells a new building in a used slot from the old one.
+    tag: u32 = 0
+}
+
+/// What a building achieves today, next to an ordinary one of its kind that is fully staffed.
+@derive(Copy)
+pub struct Working {
+    /// Multiplies all it does: 0 when switched off, higher with a larger budget.
+    share: f32 = 0.0
+    room: f32 = 1.0
+    reach: f32 = 1.0
+    skill: f32 = 1.0
+    output: f32 = 1.0
+    store: f32 = 1.0
+    smoke: f32 = 1.0
+    draw: f32 = 0.0
+    vehicles: u16 = 0
+}
+
+pub struct Facilities {
+    /// In the order of `World.buildings`.
+    items: Vec<Facility>
+    /// Numbers of the buildings that have a record of their own, in order. Made anew by `sync`.
+    list: Vec<u32>
+    /// Changes whenever the player does something here, for those who keep results.
+    rev: u64 = 1
+}
+
+pub fn Facilities.new() -> Facilities { Facilities { items: [], list: [] } }
+
+/// Brings the records in line with the buildings. Call it once a day before anything else here.
+pub fn Facilities.sync(mut fs: Facilities, w: millionfold.world.World) {
+    fs.list.clear()
+    for i in 0..w.buildings.len() {
+        let b = w.buildings[i]
+        if i >= fs.items.len() { fs.items.push(Facility {}) }
+        let f = fs.items[i]
+        if f.sort != .None && (!b.alive || f.tag != b.seed) {
+            fs.items[i] = Facility {}
+            fs.rev += 1
+        }
+        if !b.alive || b.zone != .None { continue }
+        if fs.items[i].sort == .None {
+            let sort = millionfold.catalogue.sort_of(b.kind)
+            if sort == .None { continue }
+            fs.enrol(w, i.to_u32(), sort)
+        }
+        fs.list.push(i.to_u32())
+    }
+}
+
+/// Opens a record for a building. `sync` does it for every kind that `sort_of` knows.
+pub fn Facilities.enrol(mut fs: Facilities, w: millionfold.world.World, id: u32, sort: millionfold.catalogue.Sort) {
+    while fs.items.len() <= id.to_u64() { fs.items.push(Facility {}) }
+    let b = w.buildings[id]
+    fs.items[id] = Facility { sort, posts: b.cap, tag: b.seed }
+    fs.rev += 1
+}
+
+/// The record of a building the player placed.
+pub fn Facilities.find(fs: Facilities, w: millionfold.world.World, id: u32) -> Facility fails { Refusal } {
+    let i = id.to_u64()
+    if i >= fs.items.len() || i >= w.buildings.len() || !w.buildings[i].alive { fail .NotAService }
+    let f = fs.items[i]
+    if f.sort == .None || f.tag != w.buildings[i].seed { fail .NotAService }
+    f
+}
+
+/// The same, refused while the building is in no state for changes.
+priv fn Facilities.sound(fs: Facilities, w: millionfold.world.World, id: u32) -> Facility fails { Refusal } {
+    let f = fs.find(w, id)?
+    if (w.buildings[id].flags & BROKEN) != 0 { fail .OutOfOrder }
+    f
+}
+
+/// Builds one of the player's buildings, on land or water as its sort asks. `kind` is what it is on the map.
+pub fn Facilities.build(mut fs: Facilities, mut w: millionfold.world.World, sort: millionfold.catalogue.Sort, kind: millionfold.world.Kind, x: u64, y: u64, mut purse: millionfold.purse.Purse) -> u32 fails { Refusal } {
+    let m = sort.model()
+    let size = if m.footprint > 0 { m.footprint } else { kind.footprint() }
+    check_site(w, sort, x, y, size)?
+    purse.pay(.Building, price(sort, kind)) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    let id = w.raise(millionfold.world.Building {
+        x: x.to_u16(), y: y.to_u16(), kind, zone: .None, size: size.to_u8(), level: 1, cap: m.staff
+        seed: millionfold.world.mix(millionfold.world.at(x, y).to_u32())
+    })
+    fs.enrol(w, id, sort)
+    id
+}
+
+pub fn price(sort: millionfold.catalogue.Sort, kind: millionfold.world.Kind) -> i64 {
+    let p = sort.model().price
+    if p > 0 { p } else { kind.price() }
+}
+
+/// Posts at a building when it is open.
+pub fn Facility.all_posts(f: Facility) -> u16 {
+    let n = f.posts
+    for a in f.addons { if millionfold.catalogue.addon(a) is .Some(d) { n += d.posts } }
+    n
+}
+
+/// Posts today: a building that is switched off keeps a tenth of its people to look after it.
+pub fn Facility.open_posts(f: Facility) -> u16 {
+    if f.on || f.posts == 0 { f.all_posts() } else { std.num.max(f.all_posts() / 10, 1) }
+}
+
+/// What an add-on in this condition still does: all of it until it is well worn, then less and less.
+pub fn grade(worn: u8) -> f32 { std.f32.min(worn.to_f32() / 96.0, 1.0) }
+
+/// How spending changes the work: half the money does three fifths of it, half as much again a quarter more.
+pub fn effort(budget: u8) -> f32 {
+    let b = budget.to_f32() / 100.0
+    if b < 1.0 { 0.2 + 0.8 * b } else { 1.0 + 0.5 * (b - 1.0) }
+}
+
+pub fn Facility.working(f: Facility) -> Working {
+    let t = Working { vehicles: f.sort.model().vehicles }
+    for k in 0..SLOTS {
+        let .Some(a) = millionfold.catalogue.addon(f.addons[k]) else { continue }
+        let g = grade(f.worn[k])
+        t.room += a.room * g
+        t.reach += a.reach * g
+        t.skill += a.skill * g
+        t.output += a.output * (if a.output < 0.0 { 1.0 } else { g })
+        t.store += a.store
+        // A clogged filter lets the smoke through.
+        t.smoke *= 1.0 - (1.0 - a.smoke) * g
+        t.draw += a.draw
+        if f.worn[k] > 0 { t.vehicles += a.vehicles }
+    }
+    if f.on { t.share = effort(f.budget) * f.warm.to_f32() / 100.0 } else {
+        t.vehicles = 0
+        t.draw *= 0.1
+    }
+    t
+}
+
+/// Coins a day it costs to keep the building and its add-ons.
+pub fn Facility.upkeep(f: Facility, kind: millionfold.world.Kind) -> i64 {
+    let m = f.sort.model()
+    let all = if m.upkeep > 0 { m.upkeep } else { price(f.sort, kind) / 90 }
+    for a in f.addons { if millionfold.catalogue.addon(a) is .Some(d) { all += d.upkeep } }
+    if f.on { all * f.budget.to_i64() / 100 } else { all / 5 }
+}
+
+/// How many vehicles have a full crew.
+pub fn Facility.crews(f: Facility, b: millionfold.world.Building) -> u16 {
+    if (b.flags & BROKEN) != 0 { return 0 }
+    let crew = std.num.max(f.sort.model().crew, 1)
+    std.num.min(f.working().vehicles, b.used / crew)
+}
+
+/// What an add-on would change, for the player to see before paying.
+@derive(Copy)
+pub struct Offer { price: i64, upkeep: i64, posts: u16, vehicles: u16 }
+
+/// Whether this add-on may be built here, and what it would bring.
+pub fn Facilities.offer(fs: Facilities, w: millionfold.world.World, id: u32, addon: u8, people: u64) -> Offer fails { Refusal } {
+    let f = fs.sound(w, id)?
+    let .Some(a) = millionfold.catalogue.addon(addon) else { fail .NoSuchAddon }
+    if a.sort != f.sort { fail .WrongBuilding }
+    let same: u8 = 0
+    let free = false
+    let first = a.after == millionfold.catalogue.NIL
+    for k in f.addons {
+        if k == addon { same += 1 }
+        if k == millionfold.catalogue.NIL { free = true }
+        if k == a.after { first = true }
+    }
+    if same >= a.most { fail .Enough }
+    if !first { fail .NeedsAnother }
+    if people < a.people { fail .CityTooSmall }
+    if !free { fail .Full }
+    Offer { price: a.price, upkeep: a.upkeep, posts: a.posts, vehicles: a.vehicles }
+}
+
+/// Builds an add-on and answers which of the four places it took.
+pub fn Facilities.extend(mut fs: Facilities, mut w: millionfold.world.World, id: u32, addon: u8, people: u64, mut purse: millionfold.purse.Purse) -> u64 fails { Refusal } {
+    let offer = fs.offer(w, id, addon, people)?
+    purse.pay(.Building, offer.price) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    let slot: u64 = 0
+    while fs.items[id].addons[slot] != millionfold.catalogue.NIL { slot += 1 }
+    fs.items[id].addons[slot] = addon
+    fs.items[id].worn[slot] = 255
+    fs.settle_posts(mut w, id)
+    slot
+}
+
+/// What the player gets back for an add-on: two fifths of its price when new, less as it wears.
+pub fn salvage(addon: u8, worn: u8) -> i64 {
+    match millionfold.catalogue.addon(addon) {
+        .Some(a) => a.price * 2 * worn.to_i64() / (5 * 255)
+        .None => 0
+    }
+}
+
+/// Tears an add-on down again and answers the refund. Staff beyond the posts left are for `let_go`.
+pub fn Facilities.strip(mut fs: Facilities, mut w: millionfold.world.World, id: u32, slot: u64, mut purse: millionfold.purse.Purse) -> i64 fails { Refusal } {
+    let f = fs.sound(w, id)?
+    if slot >= SLOTS || f.addons[slot] == millionfold.catalogue.NIL { fail .NoSuchAddon }
+    let gone = f.addons[slot]
+    let left: u64 = 0
+    for k in f.addons { if k == gone { left += 1 } }
+    if left == 1 {
+        for k in f.addons {
+            if millionfold.catalogue.addon(k) is .Some(a) { if a.after == gone { fail .StillNeeded } }
+        }
+    }
+    let back = salvage(gone, f.worn[slot])
+    purse.refund(.Refunds, back)
+    fs.items[id].addons[slot] = millionfold.catalogue.NIL
+    fs.items[id].worn[slot] = 0
+    fs.settle_posts(mut w, id)
+    back
+}
+
+/// What it costs to make a worn add-on new: up to three fifths of its price.
+pub fn overhaul_price(addon: u8, worn: u8) -> i64 {
+    match millionfold.catalogue.addon(addon) {
+        .Some(a) => a.price * 3 * (255 - worn.to_i64()) / (5 * 255)
+        .None => 0
+    }
+}
+
+pub fn Facilities.overhaul(mut fs: Facilities, w: millionfold.world.World, id: u32, slot: u64, mut purse: millionfold.purse.Purse) fails { Refusal } {
+    let f = fs.sound(w, id)?
+    if slot >= SLOTS || f.addons[slot] == millionfold.catalogue.NIL { fail .NoSuchAddon }
+    if f.worn[slot] == 255 { fail .AsGoodAsNew }
+    purse.pay(.Building, overhaul_price(f.addons[slot], f.worn[slot])) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    fs.items[id].worn[slot] = 255
+    fs.rev += 1
+}
+
+priv fn Facilities.settle_posts(mut fs: Facilities, mut w: millionfold.world.World, id: u32) {
+    w.buildings[id].cap = fs.items[id].open_posts()
+    w.build_rev += 1
+    fs.rev += 1
+}
+
+/// The fee for moving a building: three tenths of what it and its add-ons cost.
+pub fn Facility.move_fee(f: Facility, kind: millionfold.world.Kind) -> i64 {
+    let all = price(f.sort, kind)
+    for a in f.addons { if millionfold.catalogue.addon(a) is .Some(d) { all += d.price } }
+    all * 3 / 10
+}
+
+/// Moves a building with its add-ons and staff, and answers the fee. It takes three days to get going again.
+/// The new plot may overlap the old one. Calling it with the old corner moves the building back, for the same fee.
+pub fn Facilities.relocate(mut fs: Facilities, mut w: millionfold.world.World, id: u32, x: u64, y: u64, mut purse: millionfold.purse.Purse) -> i64 fails { Refusal } {
+    let f = fs.sound(w, id)?
+    let b = w.buildings[id]
+    if b.x.to_u64() == x && b.y.to_u64() == y { fail .SamePlace }
+    let fee = f.move_fee(b.kind)
+    mark(mut w, b, 0)
+    try {
+        check_site(w, f.sort, x, y, b.size.to_u64())?
+        purse.pay(.Moves, fee) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    } catch {
+        e => {
+            mark(mut w, b, id + 1)
+            fail e
+        }
+    }
+    let moved = millionfold.world.Building { x: x.to_u16(), y: y.to_u16(), ..b }
+    w.buildings[id] = moved
+    mark(mut w, moved, id + 1)
+    w.build_rev += 1
+    fs.items[id].warm = 0
+    fs.rev += 1
+    fee
+}
+
+/// Writes `mark` on every tile of a building's plot; a building clears the trees and the zone under it.
+priv fn mark(mut w: millionfold.world.World, b: millionfold.world.Building, mark: u32) {
+    let size = b.size.to_u64()
+    for ty in b.y.to_u64()..(b.y.to_u64() + size) {
+        for tx in b.x.to_u64()..(b.x.to_u64() + size) {
+            let i = millionfold.world.at(tx, ty)
+            w.plot[i] = mark
+            if mark != 0 { w.trees[i] = 0 }
+        }
+    }
+}
+
+/// Switches a building off or on. Off, it serves nobody, keeps a tenth of its staff and costs a fifth.
+pub fn Facilities.switch(mut fs: Facilities, mut w: millionfold.world.World, id: u32, on: bool) fails { Refusal } {
+    let f = fs.sound(w, id)?
+    if f.on == on { fail .NoChange }
+    fs.items[id].on = on
+    fs.items[id].warm = 0
+    fs.settle_posts(mut w, id)
+}
+
+pub fn Facilities.set_budget(mut fs: Facilities, w: millionfold.world.World, id: u32, percent: u64) fails { Refusal } {
+    let f = fs.find(w, id)?
+    if percent < 50 || percent > 150 { fail .OutOfRange }
+    if f.budget.to_u64() == percent { fail .NoChange }
+    fs.items[id].budget = percent.to_u8()
+    fs.rev += 1
+}
+
+/// Limits a building to one to four districts; an empty list lifts the limit. `districts_in_all` counts every
+/// district there is, with number 0 for the ground outside all the others.
+pub fn Facilities.limit(mut fs: Facilities, w: millionfold.world.World, id: u32, districts: [u8], districts_in_all: u64) fails { Refusal } {
+    let _ = fs.find(w, id)?
+    if districts.len() > SLOTS { fail .TooManyDistricts }
+    let list: [u8; 4] = [0, 0, 0, 0]
+    for k in 0..districts.len() {
+        if districts[k].to_u64() >= districts_in_all { fail .NoSuchDistrict }
+        for j in 0..k { if districts[j] == districts[k] { fail .ListedTwice } }
+        list[k] = districts[k]
+    }
+    fs.items[id].districts = list
+    fs.items[id].limits = districts.len().to_u8()
+    fs.rev += 1
+}
+
+pub fn Facility.serves(f: Facility, district: u8) -> bool {
+    if f.limits == 0 { return true }
+    for k in 0..f.limits.to_u64() { if f.districts[k] == district { return true } }
+    false
+}
+
+/// Takes a district the player has dissolved off every list. A building whose last district it was is
+/// switched to the whole city; the answer lists those, so that the player can be told.
+pub fn Facilities.forget_district(mut fs: Facilities, district: u8) -> Vec<u32> {
+    let freed: Vec<u32> = []
+    for i in fs.list {
+        let f = fs.items[i]
+        let kept: u64 = 0
+        for k in 0..f.limits.to_u64() {
+            if f.districts[k] == district { continue }
+            f.districts[kept] = f.districts[k]
+            kept += 1
+        }
+        if kept == f.limits.to_u64() { continue }
+        f.limits = kept.to_u8()
+        fs.items[i] = f
+        if kept == 0 { freed.push(i) }
+        fs.rev += 1
+    }
+    freed
+}
+
+/// A day for every building the player placed: add-ons age, restarted buildings warm up, and upkeep is paid.
+/// At the usual budget an add-on works in full for 160 days and then fades; half the budget halves that time,
+/// and half as much again doubles it.
+pub fn Facilities.pass_day(mut fs: Facilities, w: millionfold.world.World, day: u64, mut purse: millionfold.purse.Purse) -> i64 {
+    let cost: i64 = 0
+    for i in fs.list {
+        let f = fs.items[i]
+        let b = w.buildings[i]
+        cost += f.upkeep(b.kind)
+        if (b.flags & BROKEN) != 0 { f.warm = 0 } else if f.on { f.warm = std.num.min(f.warm + 34, 100) }
+        for k in 0..SLOTS {
+            if f.addons[k] == millionfold.catalogue.NIL { continue }
+            let luck = millionfold.world.mix((i * 4 + k.to_u32()) ^ day.to_u32().wrapping_mul(2654435761)) % 100
+            // In hundredths of a point.
+            let spent = f.budget.to_u32()
+            let wear: u32 = if !f.on { 30 } else if spent < 100 { 300 - 2 * spent } else { 200 - spent }
+            f.worn[k] -= std.num.min((wear + luck) / 100, f.worn[k].to_u32()).to_u8()
+        }
+        fs.items[i] = f
+    }
+    purse.charge(.Upkeep, cost)
+    cost
+}
+
+/// Lets staff go where more work than there are posts, and answers how many. The people stay in the city.
+/// Once a day is enough; it does nothing when no building is overstaffed.
+pub fn let_go(mut w: millionfold.world.World) -> u64 {
+    let over = Vec.filled<u16>(w.buildings.len(), 0)
+    let all: u64 = 0
+    for i in 0..w.buildings.len() {
+        let b = w.buildings[i]
+        if b.alive && b.kind != .Homes && b.used > b.cap {
+            over[i] = b.used - b.cap
+            all += over[i].to_u64()
+        }
+    }
+    if all == 0 { return 0 }
+    let gone: u64 = 0
+    // The last to come are the first to go.
+    let k = w.residents.len()
+    while k > 0 && gone < all {
+        k -= 1
+        let p = w.residents[k]
+        if !p.alive || p.work == 0 || over[p.work - 1] == 0 { continue }
+        over[p.work - 1] -= 1
+        w.buildings[p.work - 1].used -= 1
+        w.residents[k].work = 0
+        gone += 1
+    }
+    gone
+}

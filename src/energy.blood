@@ -1,0 +1,543 @@
+/// Power stations and what they live on: fuel by lorry, the river, the heat of the ground, refuse, wind and sun.
+///
+/// A `Plant` is a record beside the building. Each day runs `muster`, `deliver`, `feed` and `look`; what a station
+/// can make then goes to `Grids.offer`, the grid decides what it takes, and `settle` burns the fuel for that.
+/// Power is in kW through a day, as in `millionfold.power`.
+namespace millionfold.energy
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Source { Wind, Sun, SeaWind, River, Heat, Refuse, Nuclear, Wood, Gas, Oil }
+
+pub const SOURCES: u64 = 10
+
+pub fn Source.index(s: Source) -> u64 {
+    match s {
+        .Wind => 0, .Sun => 1, .SeaWind => 2, .River => 3, .Heat => 4
+        .Refuse => 5, .Nuclear => 6, .Wood => 7, .Gas => 8, .Oil => 9
+    }
+}
+
+pub fn source_of(s: millionfold.catalogue.Sort) -> Option<Source> {
+    match s {
+        .WindFarm => .Some(.Wind), .SolarField => .Some(.Sun), .SeaWind => .Some(.SeaWind), .RiverDam => .Some(.River)
+        .HeatWell => .Some(.Heat), .RefusePlant => .Some(.Refuse), .Reactor => .Some(.Nuclear)
+        .WoodPlant => .Some(.Wood), .GasPlant => .Some(.Gas), .OilPlant => .Some(.Oil)
+        _ => .None
+    }
+}
+
+/// How a source works at full power.
+@derive(Copy)
+pub struct Engine {
+    /// Power of a sound, fully staffed station. A dam's is for each metre of head, a well's for the hottest ground.
+    rating: f32
+    /// Units of fuel, water or refuse it uses in a day at full power, and what it can store.
+    burn: u32 = 0
+    tank: u32 = 0
+    /// Cents a unit costs, units a lorry brings, lorries a day, and days between order and arrival.
+    price: i64 = 0
+    load: u32 = 1
+    lorries: u32 = 0
+    wait: u64 = 1
+    smoke: f32 = 0.0
+    /// The least it can run at. What the grid does not take of that is lost.
+    floor: f32 = 0.0
+}
+
+pub fn Source.engine(s: Source) -> Engine {
+    match s {
+        .Wind => Engine { rating: 1500.0 }
+        .Sun => Engine { rating: 20000.0 }
+        .SeaWind => Engine { rating: 4200.0 }
+        .River => Engine { rating: 2200.0, burn: 1400, tank: 9000 }
+        .Heat => Engine { rating: 9000.0 }
+        .Refuse => Engine { rating: 16000.0, burn: 45000, tank: 180_000, load: 900, lorries: 80, smoke: 13.0, floor: 1.0 }
+        .Nuclear => Engine { rating: 240000.0, burn: 12, tank: 240, price: 4_000, load: 24, lorries: 2, wait: 6, floor: 0.6 }
+        .Wood => Engine { rating: 14000.0, burn: 280, tank: 1_700, price: 40, load: 30, lorries: 14, smoke: 5.0 }
+        .Gas => Engine { rating: 30000.0, burn: 300, tank: 2_400, price: 90, load: 40, lorries: 12, smoke: 9.0 }
+        .Oil => Engine { rating: 22000.0, burn: 220, tank: 3_500, price: 125, load: 40, lorries: 9, wait: 2, smoke: 16.0 }
+    }
+}
+
+/// The part of the weather that power stations feel.
+@derive(Copy)
+pub struct Air {
+    /// Metres a second.
+    wind: f32 = 6.0
+    /// The share of a solar field's rating the day allows.
+    sun: f32 = 0.5
+    /// 0 none to 1 downpour, and centimetres of snow that melted today.
+    rain: f32 = 0.0
+    thaw: f32 = 0.0
+    /// 0 soaked to 1 parched.
+    dry: f32 = 0.3
+}
+
+/// The river, where 1 is its usual flow.
+@derive(Copy)
+pub struct River { flow: f32 = 1.0 }
+
+/// Tomorrow's flow: rain and thaw swell a river for days, drought wears it down.
+pub fn River.next(r: River, a: Air) -> River {
+    let fed = 0.75 + 2.2 * a.rain + 0.05 * std.f32.min(a.thaw, 40.0) - 0.7 * a.dry
+    River { flow: std.f32.clamp(r.flow * 0.65 + 0.35 * std.f32.max(fed, 0.05) * 1.6, 0.05, 3.5) }
+}
+
+/// Why a station makes less than it could.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum State {
+    Fine, SwitchedOff, OutOfOrder, NoStaff, NoFuel, LowWater, Calm, Storm
+    /// Too little cooling water for a reactor.
+    NoCooling
+    /// No room for spent fuel.
+    PoolFull
+    /// The yearly inspection is far overdue, or going on right now.
+    NotInspected, Inspection
+    /// Shut down after an incident.
+    Tripped
+}
+
+/// Days between two inspections of a reactor, and what one costs.
+pub const INSPECTION: u64 = 24
+pub const INSPECTION_FEE: i64 = 6_000
+/// Without one for this long it may run at half power only, and after half as long again not at all.
+pub const OVERDUE: u64 = 30
+pub const POOL: u32 = 900
+/// Coins to take one unit of spent fuel to the province's store.
+pub const SPENT_FEE: i64 = 45
+
+@derive(Copy)
+pub struct Plant {
+    building: u32
+    tag: u32
+    source: Source
+    /// Head of a dam in metres, or heat of the ground from 0.25 to 1; 1 elsewhere. Found anew after a move.
+    site: f32 = 1.0
+    tile: u32 = 0
+    /// Fuel, refuse or water in store, and fuel on its way by the day it arrives, counted round in eights.
+    stock: u32 = 0
+    coming: [u32; 8] = [0; 8]
+    /// How much of the ground's heat is left around a well.
+    warmth: f32 = 1.0
+    /// 0 to 1. Sea turbines wear in storms, reactors with use.
+    sound: f32 = 1.0
+    /// Spent fuel in the pool, days since the last inspection, and days until an accident is dealt with.
+    pool: u32 = 0
+    unchecked: u16 = 0
+    down: u8 = 0
+    /// Power it could make today, and what the grid took of it.
+    can: f32 = 0.0
+    made: f32 = 0.0
+    smoke: f32 = 0.0
+    /// Lorries that came today.
+    lorries: u16 = 0
+    state: State = .Fine
+}
+
+/// Units of each fuel since the city was founded: what was bought and collected is always what was burnt and
+/// lost, and what is in stock and on its way.
+@derive(Copy)
+pub struct Books {
+    got: [u64; 10] = [0; 10]
+    burnt: [u64; 10] = [0; 10]
+    /// Gone with a demolished station, or run over a dam unused.
+    lost: [u64; 10] = [0; 10]
+}
+
+/// What the suppliers offer today. A closed market still delivers what was ordered before.
+@derive(Copy)
+pub struct Market {
+    wood: bool = true
+    gas: bool = true
+    oil: bool = true
+    rods: bool = true
+    /// Percent of the usual price.
+    price: i64 = 100
+}
+
+@derive(Copy, Eq, Show)
+pub enum Happening {
+    /// A reactor shut itself down.
+    Trip
+    /// Fallout reaches the homes around it.
+    Leak
+}
+
+@derive(Copy)
+pub struct Event { building: u32, what: Happening }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { NotAPlant, NotAReactor, NothingToShip, NoMoney, TooSoon }
+
+pub struct Energy {
+    /// In the order of the buildings.
+    plants: Vec<Plant>
+    river: River = River {}
+    books: Books = Books {}
+    /// Reactors are inspected on time without being asked.
+    inspect_on_time: bool = true
+    events: Vec<Event>
+    /// Slag from burnt refuse, for the landfill: a fifth of it. Take it out with `take_ash`.
+    ash: u64 = 0
+    /// Power each source made today.
+    made: [f32; 10] = [0.0; 10]
+}
+
+pub fn Energy.new() -> Energy { Energy { plants: [], events: [] } }
+
+/// Brings the records in line with the buildings, and measures the ground under new ones.
+pub fn Energy.muster(mut e: Energy, w: millionfold.world.World, fs: millionfold.facilities.Facilities) {
+    let old = std.mem.take(mut e.plants)
+    let k: u64 = 0
+    for id in fs.list {
+        let .Some(source) = source_of(fs.items[id].sort) else { continue }
+        while k < old.len() && old[k].building < id {
+            e.write_off(old[k])
+            k += 1
+        }
+        let b = w.buildings[id]
+        let p = Plant { building: id, tag: b.seed, source }
+        if k < old.len() && old[k].building == id {
+            if old[k].tag == b.seed && old[k].source == source { p = old[k] } else { e.write_off(old[k]) }
+            k += 1
+        }
+        let tile = millionfold.world.at(b.x.to_u64(), b.y.to_u64()).to_u32() + 1
+        if p.tile != tile {
+            p.tile = tile
+            p.warmth = 1.0
+            p.site = match source {
+                .River => millionfold.facilities.dam_head(w, b.x.to_u64(), b.y.to_u64(), b.size.to_u64())
+                .Heat => millionfold.facilities.ground_heat(w.seed, b.x.to_f32(), b.y.to_f32())
+                _ => 1.0
+            }
+            // A dam that is moved leaves its lake behind.
+            if source == .River {
+                e.books.lost[source.index()] += p.stock.to_u64()
+                p.stock = 0
+            }
+        }
+        e.plants.push(p)
+    }
+    while k < old.len() {
+        e.write_off(old[k])
+        k += 1
+    }
+}
+
+priv fn Energy.write_off(mut e: Energy, p: Plant) {
+    let all = p.stock.to_u64()
+    for x in p.coming { all += x.to_u64() }
+    e.books.lost[p.source.index()] += all
+}
+
+priv fn Market.sells(m: Market, s: Source) -> bool {
+    match s { .Wood => m.wood, .Gas => m.gas, .Oil => m.oil, .Nuclear => m.rods, _ => false }
+}
+
+priv fn tank_of(p: Plant, does: millionfold.facilities.Working) -> u32 { (p.source.engine().tank.to_f32() * does.store).to_u32() }
+
+/// Takes in what arrives today and orders enough to fill the tanks again. Orders are paid at once; a city
+/// without money gets none, and neither does a station without a road, one that is switched off, or a dry market.
+/// `linked` tells for each building whether lorries can reach it.
+pub fn Energy.deliver(mut e: Energy, w: millionfold.world.World, fs: millionfold.facilities.Facilities, linked: [bool], market: Market, day: u64, mut purse: millionfold.purse.Purse) {
+    for p in mut e.plants {
+        let g = p.source.engine()
+        p.lorries = 0
+        if g.price == 0 { continue }
+        let road = p.building.to_u64() >= linked.len() || linked[p.building]
+        let now = day % 8
+        if p.coming[now] > 0 {
+            if road {
+                p.stock += p.coming[now]
+                p.lorries = ((p.coming[now] + g.load - 1) / g.load).to_u16()
+                p.coming[now] = 0
+            } else {
+                // The lorries wait for the road to open, together with those of tomorrow.
+                p.coming[(now + 1) % 8] += p.coming[now]
+                p.coming[now] = 0
+            }
+        }
+        let f = fs.items[p.building]
+        if !road || !f.on || !market.sells(p.source) || (w.buildings[p.building].flags & 8) != 0 { continue }
+        let tank = tank_of(p, f.working())
+        let have = p.stock
+        for x in p.coming { have += x }
+        if have >= tank { continue }
+        // Whole lorries only, unless less than one is missing.
+        let want = std.num.min(tank - have, g.load * g.lorries)
+        if want < g.load && have > g.burn { continue }
+        let cents = want.to_i64() * g.price * market.price / 100
+        if (try purse.pay(.Fuel, (cents + 99) / 100)).is_err() { continue }
+        p.coming[(day + g.wait) % 8] += want
+        e.books.got[p.source.index()] += want.to_u64()
+    }
+}
+
+/// Brings refuse to the stations that burn it, and answers how much of `waiting` they took.
+pub fn Energy.feed(mut e: Energy, fs: millionfold.facilities.Facilities, linked: [bool], waiting: u64) -> u64 {
+    let gone: u64 = 0
+    for p in mut e.plants {
+        if p.source != .Refuse { continue }
+        p.lorries = 0
+        let f = fs.items[p.building]
+        if !f.on || (p.building.to_u64() < linked.len() && !linked[p.building]) { continue }
+        let g = p.source.engine()
+        let tank = tank_of(p, f.working())
+        if p.stock >= tank { continue }
+        let take = std.num.min(std.num.min(tank - p.stock, g.load * g.lorries).to_u64(), waiting - gone)
+        p.stock += take.to_u32()
+        p.lorries = ((take.to_u32() + g.load - 1) / g.load).to_u16()
+        gone += take
+    }
+    e.books.got[Source.Refuse.index()] += gone
+    gone
+}
+
+pub fn Energy.take_ash(mut e: Energy) -> u64 {
+    let a = e.ash
+    e.ash = 0
+    a
+}
+
+/// The share of its rating a turbine makes on land. It stops in a storm.
+pub fn wind_share(wind: f32) -> f32 { if wind > 21.0 { 0.0 } else { std.f32.clamp((wind - 1.5) / 8.0, 0.0, 1.0) } }
+
+/// The wind at sea is a quarter stronger, and the turbines there stand up to more of it.
+pub fn sea_share(wind: f32) -> f32 {
+    let w = wind * 1.25
+    if w > 31.0 { 0.0 } else { std.f32.clamp((w - 2.0) / 10.0, 0.0, 1.0) }
+}
+
+/// How far the staff goes: all the way with four in five posts filled.
+priv fn hands(b: millionfold.world.Building) -> f32 {
+    if b.cap == 0 { 1.0 } else { std.f32.min(b.used.to_f32() / b.cap.to_f32() / 0.8, 1.0) }
+}
+
+/// What a station could make today, and what holds it back.
+priv fn outlook(p: Plant, b: millionfold.world.Building, does: millionfold.facilities.Working, air: Air, river: River) -> (f32, State) {
+    let g = p.source.engine()
+    if (b.flags & 152) != 0 { return (0.0, .OutOfOrder) }
+    if does.share <= 0.0 { return (0.0, .SwitchedOff) }
+    let staffed = hands(b)
+    if staffed < 0.1 { return (0.0, .NoStaff) }
+    let full = g.rating * p.site * does.output * std.f32.min(does.share, 1.1) * staffed
+    match p.source {
+        .Wind => (full * wind_share(air.wind), if air.wind > 21.0 { .Storm } else if air.wind < 2.5 { .Calm } else { .Fine })
+        .Sun => (full * std.f32.clamp(air.sun, 0.0, 1.0), .Fine)
+        .SeaWind => {
+            let share = sea_share(air.wind)
+            (full * share * std.f32.min(p.sound / 0.6, 1.0), if share <= 0.0 { if air.wind > 10.0 { .Storm } else { .Calm } } else { .Fine })
+        }
+        .Heat => (full * p.warmth, .Fine)
+        .Nuclear => {
+            if p.down > 0 { return (0.0, .Tripped) }
+            if staffed < 0.75 { return (0.0, .NoStaff) }
+            if p.unchecked.to_u64() > OVERDUE + INSPECTION / 2 { return (0.0, .NotInspected) }
+            if p.pool + g.burn > (POOL.to_f32() * does.store).to_u32() { return (0.0, .PoolFull) }
+            // A second loop gets by with half the water.
+            let cool = std.f32.min(river.flow / (if does.skill > 1.2 { 0.25 } else { 0.5 }), 1.0)
+            if cool < 0.5 { return (0.0, .NoCooling) }
+            let most = full * cool * (if p.unchecked.to_u64() > OVERDUE { 0.5 } else { 1.0 })
+            fuelled(p, most)
+        }
+        .River => {
+            // A full lake presses harder than an empty one.
+            let fill = p.stock.to_f32() / std.f32.max(tank_of(p, does).to_f32(), 1.0)
+            let (can, state) = fuelled(p, full * (0.6 + 0.4 * std.f32.min(fill, 1.0)))
+            (can, if state == .NoFuel || can < full * 0.4 { .LowWater } else { .Fine })
+        }
+        _ => fuelled(p, full)
+    }
+}
+
+/// Limits power to what the stock allows for one day.
+priv fn fuelled(p: Plant, most: f32) -> (f32, State) {
+    let day = std.f32.max(burn_at(p, most), 0.001)
+    let have = p.stock.to_f32()
+    if have >= day { (most, .Fine) } else { (most * have / day, .NoFuel) }
+}
+
+/// Units used in a day at a given power.
+priv fn burn_at(p: Plant, power: f32) -> f32 {
+    let g = p.source.engine()
+    g.burn.to_f32() * power / (g.rating * p.site)
+}
+
+/// Works out what every station could make today: the river runs, reactors are inspected and watched.
+pub fn Energy.look(mut e: Energy, w: millionfold.world.World, fs: millionfold.facilities.Facilities, air: Air, day: u64, mut purse: millionfold.purse.Purse) {
+    e.river = e.river.next(air)
+    e.events.clear()
+    for i in 0..e.plants.len() {
+        let p = e.plants[i]
+        let does = fs.items[p.building].working()
+        if p.source == .River { fill_lake(mut p, does, e.river, mut e.books) }
+        if p.source == .Nuclear { e.watch(mut p, w.buildings[p.building], does, day, mut purse) }
+        let (can, state) = outlook(p, w.buildings[p.building], does, air, e.river)
+        p.can = can
+        p.state = state
+        e.plants[i] = p
+    }
+}
+
+/// What the stations offer the grid. The cheapest run first: those that burn nothing or refuse, then by the price
+/// of their fuel. Water costs nothing, but the emptier its lake, the longer a dam holds it back.
+pub fn Energy.offers(e: Energy, fs: millionfold.facilities.Facilities, market: Market) -> Vec<millionfold.grids.Offer> {
+    let out: Vec<millionfold.grids.Offer> = []
+    for p in e.plants {
+        let g = p.source.engine()
+        let price = if p.source == .River {
+            let tank = std.num.max(tank_of(p, fs.items[p.building].working()), 1)
+            DEAR_WATER - DEAR_WATER * std.num.min(p.stock, tank) / tank
+        } else {
+            (g.burn.to_f32() * (g.price * market.price).to_f32() * 10.0 / g.rating).to_u32()
+        }
+        out.push(millionfold.grids.Offer { building: p.building, make: p.can.to_u32(), price })
+    }
+    out
+}
+
+/// What a dam asks for when its lake is empty: a little more than the dearest fuel.
+priv const DEAR_WATER: u32 = 1300
+
+/// Burns what the power that the grid took from each station today needs.
+pub fn Energy.settle(mut e: Energy, fs: millionfold.facilities.Facilities, air: Air, grid: millionfold.power.Grid) {
+    e.made = [0.0; 10]
+    let took = Vec.filled<i64>(fs.items.len(), 0)
+    for b in grid.buses {
+        if b.alive && b.owner > 0 && b.owner.to_u64() <= took.len() { took[b.owner - 1] = std.num.max(b.made, 0) }
+    }
+    for i in 0..e.plants.len() {
+        let p = e.plants[i]
+        let g = p.source.engine()
+        let does = fs.items[p.building].working()
+        p.made = std.f32.min(took[p.building].to_f32(), p.can)
+        let ran = std.f32.max(p.made, p.can * g.floor)
+        let share = ran / (g.rating * p.site)
+        p.smoke = g.smoke * share * does.smoke
+        if g.tank > 0 && ran > 0.0 {
+            let used = std.num.min(std.f32.ceil(burn_at(p, ran) - 0.001).to_u32(), p.stock)
+            p.stock -= used
+            e.books.burnt[p.source.index()] += used.to_u64()
+            match p.source {
+                .Refuse => e.ash += used.to_u64() / 5
+                .Nuclear => p.pool += used
+                _ => {}
+            }
+        }
+        wear_down(mut p, share, does, air)
+        e.made[p.source.index()] += p.made
+        e.plants[i] = p
+    }
+}
+
+/// The river runs into the lake behind a dam, and over the top when it is full.
+priv fn fill_lake(mut p: Plant, does: millionfold.facilities.Working, river: River, mut books: Books) {
+    let inflow = (river.flow * 1000.0).to_u32()
+    let tank = tank_of(p, does)
+    let k = Source.River.index()
+    books.got[k] += inflow.to_u64()
+    p.stock += inflow
+    if p.stock > tank {
+        books.lost[k] += (p.stock - tank).to_u64()
+        p.stock = tank
+    }
+}
+
+/// Wells cool while they are used and warm up again; sea turbines suffer in storms and are mended on calm days.
+priv fn wear_down(mut p: Plant, share: f32, does: millionfold.facilities.Working, air: Air) {
+    match p.source {
+        .Heat => p.warmth = std.f32.clamp(p.warmth - 0.010 * share / does.store + 0.02 * (1.0 - p.warmth), 0.1, 1.0)
+        .SeaWind => {
+            let loss: f32 = if air.wind > 16.0 { 0.03 } else { 0.004 }
+            let mended: f32 = if air.wind < 9.0 && does.share > 0.0 { 0.008 * does.skill } else { 0.0 }
+            p.sound = std.f32.clamp(p.sound - loss + mended, 0.0, 1.0)
+        }
+        .Nuclear => p.sound = std.f32.max(p.sound - 0.004 * share, 0.0)
+        _ => {}
+    }
+}
+
+/// The safety rules of a reactor: a yearly inspection, enough staff, and a sound plant. With all three kept
+/// nothing happens. Each broken rule adds to the daily chance of an incident, and only a plant that breaks
+/// all three can leak.
+priv fn Energy.watch(mut e: Energy, mut p: Plant, b: millionfold.world.Building, does: millionfold.facilities.Working, day: u64, mut purse: millionfold.purse.Purse) {
+    if p.unchecked < 60000 { p.unchecked += 1 }
+    if p.down > 0 {
+        p.down -= 1
+        return
+    }
+    if e.inspect_on_time && p.unchecked.to_u64() >= INSPECTION && (try purse.pay(.Safety, INSPECTION_FEE)).is_ok() { pass_inspection(mut p) }
+    if does.share <= 0.0 || p.can <= 0.0 { return }
+    let late = p.unchecked.to_u64() > OVERDUE
+    let short = hands(b) < 0.95
+    let shabby = p.sound < 0.5
+    let broken: u32 = (if late { 1 } else { 0 }) + (if short { 1 } else { 0 }) + (if shabby { 1 } else { 0 })
+    let luck = millionfold.world.mix(p.tag ^ day.to_u32().wrapping_mul(2246822519)) % 1000
+    if luck >= broken * broken * 6 { return }
+    p.down = 9
+    p.sound = std.f32.max(p.sound - 0.2, 0.0)
+    e.events.push(Event { building: p.building, what: if broken == 3 && luck < 12 { .Leak } else { .Trip } })
+}
+
+/// An inspection sets everything right but takes the reactor off the network for a day.
+priv fn pass_inspection(mut p: Plant) {
+    p.unchecked = 0
+    p.sound = 1.0
+    p.down = 1
+}
+
+priv fn Energy.reactor(e: Energy, building: u32) -> u64 fails { Refusal } {
+    for i in 0..e.plants.len() {
+        if e.plants[i].building != building { continue }
+        if e.plants[i].source != .Nuclear { fail .NotAReactor }
+        return i
+    }
+    fail .NotAPlant
+}
+
+/// Inspects a reactor ahead of time.
+pub fn Energy.inspect(mut e: Energy, building: u32, mut purse: millionfold.purse.Purse) fails { Refusal } {
+    let i = e.reactor(building)?
+    if e.plants[i].unchecked < 6 { fail .TooSoon }
+    purse.pay(.Safety, INSPECTION_FEE) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    let p = e.plants[i]
+    pass_inspection(mut p)
+    e.plants[i] = p
+}
+
+/// Sends the spent fuel in a reactor's pool to the province's store. Answers what it cost.
+pub fn Energy.ship_spent(mut e: Energy, building: u32, mut purse: millionfold.purse.Purse) -> i64 fails { Refusal } {
+    let i = e.reactor(building)?
+    let n = e.plants[i].pool
+    if n == 0 { fail .NothingToShip }
+    let cost = n.to_i64() * SPENT_FEE
+    purse.pay(.Safety, cost) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    e.plants[i].pool = 0
+    cost
+}
+
+/// Days a station can go on at full power with what it has in store; none for those that store nothing.
+pub fn Plant.days_left(p: Plant) -> f32 {
+    let g = p.source.engine()
+    if g.burn == 0 { 0.0 } else { p.stock.to_f32() / g.burn.to_f32() }
+}
+
+/// Whether records from a file are such as a day could have left behind.
+pub fn Energy.sound(e: Energy, fs: millionfold.facilities.Facilities) -> bool {
+    let last: i64 = -1
+    for p in e.plants {
+        if p.building.to_i64() <= last || p.building.to_u64() >= fs.items.len() { return false }
+        last = p.building.to_i64()
+        if !millionfold.bureau.within(p.site, 0.25, 30.0) || !millionfold.bureau.within(p.warmth, 0.0, 1.0) || !millionfold.bureau.within(p.sound, 0.0, 1.0) { return false }
+        if !millionfold.bureau.within(p.can, 0.0, 1.0e8) || !millionfold.bureau.within(p.made, 0.0, 1.0e8) || !millionfold.bureau.within(p.smoke, 0.0, 1.0e6) { return false }
+        if p.stock > MOST_FUEL || p.pool > MOST_FUEL || p.down > 9 || p.tile.to_u64() > millionfold.world.TILES { return false }
+        for x in p.coming { if x > MOST_FUEL { return false } }
+    }
+    for k in 0..SOURCES {
+        if !millionfold.bureau.within(e.made[k], 0.0, 1.0e12) { return false }
+        for x in [e.books.got[k], e.books.burnt[k], e.books.lost[k], e.ash] { if x > 1_000_000_000_000_000 { return false } }
+    }
+    millionfold.bureau.within(e.river.flow, 0.0, 10.0)
+}
+
+priv const MOST_FUEL: u32 = 10_000_000
