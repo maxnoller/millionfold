@@ -90,7 +90,7 @@ test)
   bad=0
   for p in "$out"/part*; do
     case "$p" in *.log | *.code | *.push) continue ;; esac
-    [ "$(cat "$p.code" 2>/dev/null)" = 0 ] || { bad=1; echo "== $(basename "$p")"; grep -vE 'pass cases|^ *pass' "$p.log" | head -60; }
+    [ "$(cat "$p.code" 2>/dev/null)" = 0 ] || { bad=1; echo "== $(basename "$p")"; plain "$p.log" | grep -vE 'pass cases|^ *pass' | head -60; }
   done
   echo "logs in $out"
   exit $bad
