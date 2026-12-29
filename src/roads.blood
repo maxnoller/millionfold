@@ -1,4 +1,8 @@
 /// Free-form roads. This file fixes the data every other part builds on; lengths are in tiles (16 m).
+///
+/// The rest of `millionfold.roads` is spread over files by task: `roadindex` finds things and keeps the
+/// arrays consistent, `roadplan` lays, upgrades and removes roads, `roadsnap` helps the pointer,
+/// `lots` divides the land beside roads, `roadgraph` feeds the traffic, and `roadtiles` reads old cities.
 namespace millionfold.roads
 
 @derive(Copy, Eq)
@@ -51,8 +55,12 @@ pub const SIDE_PARKING: u16 = 32
 pub const SIDE_WIDE_WALK: u16 = 64
 /// No motor traffic but deliveries.
 pub const SIDE_WALKERS: u16 = 128
+/// No building land on this side: ramps, and the inside of a roundabout.
+pub const SIDE_BARE: u16 = 256
 
-/// Building land beside a segment. The front edge is centred on `at` and faces the road along `turn`.
+/// Building land beside a segment. The front edge is centred on `at` and faces the road along `turn`:
+/// the road lies in the direction (sin turn, cos turn) in x and z, so a model whose front looks
+/// along +z faces the road once it is rotated by `turn` as the renderer rotates its solids.
 @derive(Copy, Eq)
 pub struct Lot {
     segment: u32
@@ -69,9 +77,76 @@ pub struct Lot {
     alive: bool = true
 }
 
-pub struct Roads { joints: Vec<Joint>, segments: Vec<Segment>, lots: Vec<Lot>, rev: u64 = 1 }
+/// `index` is worked out from the arrays. Whoever writes the arrays by hand (loading, undoing) adds one
+/// to `rev` and calls `Roads.refresh`; the commands of this namespace keep everything in step.
+pub struct Roads { joints: Vec<Joint>, segments: Vec<Segment>, lots: Vec<Lot>, rev: u64 = 1, index: Index = Index {} }
 
 pub fn Roads.new() -> Roads { Roads { joints: [], segments: [], lots: [] } }
+
+pub const NONE: u32 = 4294967295
+
+/// Metres in a tile.
+pub const TILE: f32 = 16.0
+
+/// What a kind of road looks like and what it can follow.
+@derive(Copy)
+pub struct Spec {
+    /// Tiles between the outer edges of the pavements.
+    width: f32
+    /// Lanes each way; a one-way road has all of them in one direction.
+    lanes: u8
+    /// Steepest climb in metres per metre.
+    slope: f32
+    /// Tightest bend of the middle line in tiles.
+    radius: f32
+    /// Whether houses may stand beside it.
+    lots: bool
+}
+
+pub fn spec(kind: millionfold.world.Road) -> Spec {
+    match kind {
+        .None | .Lane => Spec { width: 0.6, lanes: 1, slope: 0.15, radius: 0.7, lots: true }
+        .Street => Spec { width: 0.9, lanes: 1, slope: 0.12, radius: 1.0, lots: true }
+        .Avenue => Spec { width: 1.5, lanes: 2, slope: 0.09, radius: 1.8, lots: true }
+        .Highway => Spec { width: 1.75, lanes: 3, slope: 0.06, radius: 5.0, lots: false }
+    }
+}
+
+/// A footpath: a segment without lanes, whatever its kind says.
+pub fn foot() -> Spec { Spec { width: 0.25, lanes: 0, slope: 0.2, radius: 0.25, lots: false } }
+
+pub fn Segment.is_foot(s: Segment) -> bool { s.ahead == 0 && s.back == 0 }
+
+pub fn Segment.spec(s: Segment) -> Spec { if s.is_foot() { foot() } else { spec(s.kind) } }
+
+pub fn Point.plus(p: Point, q: Point) -> Point { Point { x: p.x + q.x, z: p.z + q.z } }
+
+pub fn Point.minus(p: Point, q: Point) -> Point { Point { x: p.x - q.x, z: p.z - q.z } }
+
+pub fn Point.times(p: Point, k: f32) -> Point { Point { x: p.x * k, z: p.z * k } }
+
+/// The point `k` times `d` away from `p`.
+pub fn Point.beyond(p: Point, d: Point, k: f32) -> Point { Point { x: p.x + d.x * k, z: p.z + d.z * k } }
+
+pub fn Point.dot(p: Point, q: Point) -> f32 { p.x * q.x + p.z * q.z }
+
+/// Positive when `q` points to the right of `p`, seen from above with z growing downwards.
+pub fn Point.cross(p: Point, q: Point) -> f32 { p.x * q.z - p.z * q.x }
+
+pub fn Point.size(p: Point) -> f32 { std.f32.sqrt(p.x * p.x + p.z * p.z) }
+
+pub fn Point.gap(p: Point, q: Point) -> f32 { p.minus(q).size() }
+
+/// A quarter turn to the right.
+pub fn Point.right(p: Point) -> Point { Point { x: 0.0 - p.z, z: p.x } }
+
+/// The same direction with length one; east for a point that has no direction.
+pub fn Point.unit(p: Point) -> Point {
+    let l = p.size()
+    if l < 0.0000001 { Point { x: 1.0, z: 0.0 } } else { Point { x: p.x / l, z: p.z / l } }
+}
+
+pub fn Point.mix(p: Point, q: Point, t: f32) -> Point { Point { x: p.x + (q.x - p.x) * t, z: p.z + (q.z - p.z) * t } }
 
 /// The point at `t` in 0..1.
 pub fn Curve.at(c: Curve, t: f32) -> Point {
@@ -117,6 +192,111 @@ pub fn straight(a: Point, d: Point) -> Curve {
     }
 }
 
+/// How fast and which way the point moves as `t` grows.
+pub fn Curve.speed(c: Curve, t: f32) -> Point {
+    let u = 1.0 - t
+    let ab = c.b.minus(c.a).times(3.0 * u * u)
+    let bc = c.c.minus(c.b).times(6.0 * u * t)
+    ab.plus(bc).plus(c.d.minus(c.c).times(3.0 * t * t))
+}
+
+/// Turn per tile at `t`, positive to the right.
+pub fn Curve.bend(c: Curve, t: f32) -> f32 {
+    let v = c.speed(t)
+    let u = 1.0 - t
+    let w = c.a.minus(c.b.times(2.0)).plus(c.c).times(6.0 * u).plus(c.b.minus(c.c.times(2.0)).plus(c.d).times(6.0 * t))
+    let l = v.size()
+    if l < 0.0001 { return if w.size() < 0.0001 { 0.0 } else { 10000.0 } }
+    v.cross(w) / (l * l * l)
+}
+
+/// The piece of the curve between two values of `t`, as a curve of its own.
+pub fn Curve.part(c: Curve, t0: f32, t1: f32) -> Curve {
+    let a = c.at(t0)
+    let d = c.at(t1)
+    let k = (t1 - t0) / 3.0
+    Curve { a, b: a.beyond(c.speed(t0), k), c: d.beyond(c.speed(t1), 0.0 - k), d }
+}
+
+pub fn Curve.flipped(c: Curve) -> Curve { Curve { a: c.d, b: c.c, c: c.b, d: c.a } }
+
+/// The same curve with its ends moved to new places, each taking its control point along.
+pub fn Curve.pinned(c: Curve, a: Point, d: Point) -> Curve {
+    Curve { a, b: c.b.plus(a.minus(c.a)), c: c.c.plus(d.minus(c.d)), d }
+}
+
+/// Whether all four points lie on one line, in order.
+pub fn Curve.is_straight(c: Curve) -> bool {
+    let u = c.d.minus(c.a)
+    let l = u.size()
+    if l < 0.0001 { return false }
+    let h = u.times(1.0 / l)
+    let b = c.b.minus(c.a)
+    let e = c.c.minus(c.a)
+    std.f32.abs(h.cross(b)) < 0.002 && std.f32.abs(h.cross(e)) < 0.002 && h.dot(b) > -0.002 && h.dot(e) > -0.002
+        && h.dot(b) < l + 0.002 && h.dot(e) < l + 0.002
+}
+
+/// Angle in radians between two unit directions, 0 to pi.
+pub fn angle(p: Point, q: Point) -> f32 { std.f32.abs(std.f32.atan2(p.cross(q), p.dot(q))) }
+
+/// The angle through which the curve turns altogether, in radians.
+pub fn Curve.turning(c: Curve) -> f32 {
+    let sum: f32 = 0.0
+    let last = c.heading(0.0)
+    for i in 1u64..=16 {
+        let h = c.heading(i.to_f32() / 16.0)
+        sum += angle(last, h)
+        last = h
+    }
+    sum
+}
+
+/// The tightest radius of the middle line, looked at in 33 places.
+pub fn Curve.tightest(c: Curve) -> f32 {
+    let most: f32 = 0.0001
+    for i in 0u64..=32 { most = std.f32.max(most, std.f32.abs(c.bend(i.to_f32() / 32.0))) }
+    1.0 / most
+}
+
+/// An arc of a circle that leaves `a` in direction `h` and ends in `d`, or nothing when `d` lies too far behind.
+pub fn arc(a: Point, h: Point, d: Point) -> Option<Curve> {
+    let chord = d.minus(a)
+    let l = chord.size()
+    if l < 0.0001 { return .None }
+    let half = std.f32.atan2(h.cross(chord), h.dot(chord))
+    if std.f32.abs(half) < 0.003 { return .Some(straight(a, d)) }
+    // Beyond three quarters of a circle one cubic no longer follows the arc.
+    if std.f32.abs(half) > 1.95 { return .None }
+    let r = l / (2.0 * std.f32.sin(std.f32.abs(half)))
+    let k = 4.0 / 3.0 * std.f32.tan(std.f32.abs(half) / 2.0) * r
+    // The direction at the end is the start's, mirrored in the chord.
+    let u = chord.unit()
+    let e = u.times(2.0 * u.dot(h)).minus(h)
+    .Some(Curve { a, b: a.beyond(h, k), c: d.beyond(e, 0.0 - k), d })
+}
+
+/// Curves `off` tiles to the right of this one (to the left when negative), cut where it bends much.
+pub fn Curve.beside(c: Curve, off: f32) -> Vec<Curve> {
+    if c.is_straight() {
+        let n = c.d.minus(c.a).unit().right().times(off)
+        return [straight(c.a.plus(n), c.d.plus(n))]
+    }
+    let n = std.f32.clamp(std.f32.ceil(c.turning() / 0.5), 1.0, 16.0).to_u64()
+    let out: Vec<Curve> = []
+    let from = c.a.plus(c.heading(0.0).right().times(off))
+    for i in 0..n {
+        let p = c.part(i.to_f32() / n.to_f32(), (i + 1).to_f32() / n.to_f32())
+        let a = from
+        let d = p.d.plus(p.heading(1.0).right().times(off))
+        // Handles shrink and grow with the radius, as the chords do.
+        let k = d.gap(a) / std.f32.max(p.d.gap(p.a), 0.0001)
+        out.push(Curve { a, b: a.beyond(p.b.minus(p.a), k), c: d.beyond(p.c.minus(p.d), k), d })
+        from = d
+    }
+    out
+}
+
 /// The height at `t` on a road between joints at `y0` and `y1`.
 pub fn Segment.height(s: Segment, y0: f32, y1: f32, t: f32) -> f32 {
     let u = 1.0 - t
@@ -127,4 +307,111 @@ pub fn Segment.height(s: Segment, y0: f32, y1: f32, t: f32) -> f32 {
 pub fn Roads.height_at(r: Roads, segment: u32, t: f32) -> f32 {
     let s = r.segments[segment]
     s.height(r.joints[s.from].y, r.joints[s.to].y, t)
+}
+
+/// Half the width of a segment.
+pub fn Segment.half(s: Segment) -> f32 { s.width / 2.0 }
+
+/// The unit direction from a lot to its road.
+pub fn Lot.facing(l: Lot) -> Point {
+    let (s, c) = std.f32.sin_cos(l.turn)
+    Point { x: s, z: c }
+}
+
+/// The middle of a lot.
+pub fn Lot.middle(l: Lot) -> Point { l.at.beyond(l.facing(), l.depth / -2.0) }
+
+/// The corners of a lot: front left, front right, back right, back left, seen from the road.
+pub fn Lot.corners(l: Lot) -> [Point; 4] {
+    let f = l.facing()
+    let e = f.right().times(l.width / 2.0)
+    let b = f.times(0.0 - l.depth)
+    let p = l.at.minus(e)
+    let q = l.at.plus(e)
+    [q, p, p.plus(b), q.plus(b)]
+}
+
+pub fn Lot.holds(l: Lot, p: Point) -> bool {
+    let f = l.facing()
+    let v = p.minus(l.at)
+    let deep = 0.0 - v.dot(f)
+    deep >= 0.0 && deep <= l.depth && std.f32.abs(v.dot(f.right())) <= l.width / 2.0
+}
+
+/// Whether two lots share more than a sliver of ground.
+pub fn Lot.overlaps(a: Lot, b: Lot) -> bool { Slab.of(a).overlaps(Slab.of(b)) }
+
+/// A lot as a middle, a direction and half sizes, which is quicker to compare many times.
+@derive(Copy)
+pub struct Slab { at: Point, face: Point, wide: f32, deep: f32 }
+
+pub fn Slab.of(l: Lot) -> Slab {
+    let face = l.facing()
+    Slab { at: l.at.beyond(face, l.depth / -2.0), face, wide: l.width / 2.0, deep: l.depth / 2.0 }
+}
+
+priv const SLIVER: f32 = 0.004
+
+pub fn Slab.overlaps(a: Slab, b: Slab) -> bool {
+    let v = b.at.minus(a.at)
+    // Along an axis of either, the middles must lie closer than both half sizes together.
+    let c = std.f32.abs(a.face.dot(b.face))
+    let s = std.f32.abs(a.face.cross(b.face))
+    std.f32.abs(v.dot(a.face)) < a.deep + b.deep * c + b.wide * s - SLIVER
+        && std.f32.abs(v.cross(a.face)) < a.wide + b.deep * s + b.wide * c - SLIVER
+        && std.f32.abs(v.dot(b.face)) < b.deep + a.deep * c + a.wide * s - SLIVER
+        && std.f32.abs(v.cross(b.face)) < b.wide + a.deep * s + a.wide * c - SLIVER
+}
+
+/// Distance from a point, zero inside.
+pub fn Slab.gap(a: Slab, p: Point) -> f32 {
+    let v = p.minus(a.at)
+    let x = std.f32.max(std.f32.abs(v.cross(a.face)) - a.wide, 0.0)
+    let z = std.f32.max(std.f32.abs(v.dot(a.face)) - a.deep, 0.0)
+    std.f32.sqrt(x * x + z * z)
+}
+
+/// The ground roads are planned on. `height` and `water` have a value for the middle of each tile, `side`
+/// tiles a row; without `water` the sea lies at `world.SEA`.
+pub struct Land {
+    side: u64
+    height: [f32]
+    water: [f32]
+    /// What may be spent.
+    purse: i64 = 9_000_000_000_000_000
+}
+
+/// Land whose only water is the sea.
+pub fn Land.of(side: u64, height: [f32]) -> Land from { height } { Land { side, height, water: height[0..0] } }
+
+priv fn Land.tile(g: Land, p: Point) -> u64 {
+    let top = (g.side - 1).to_f32()
+    std.f32.clamp(p.z, 0.0, top).to_u64() * g.side + std.f32.clamp(p.x, 0.0, top).to_u64()
+}
+
+/// Height of the ground in metres, as the renderer draws it.
+pub fn Land.at(g: Land, p: Point) -> f32 {
+    let top = (g.side - 1).to_f32()
+    let x = std.f32.clamp(p.x - 0.5, 0.0, top)
+    let z = std.f32.clamp(p.z - 0.5, 0.0, top)
+    let ix = std.num.min(x.to_u64(), g.side - 2)
+    let iz = std.num.min(z.to_u64(), g.side - 2)
+    let i = iz * g.side + ix
+    let fx = x - ix.to_f32()
+    let fz = z - iz.to_f32()
+    let up = g.height[i] + (g.height[i + 1] - g.height[i]) * fx
+    let low = g.height[i + g.side] + (g.height[i + g.side + 1] - g.height[i + g.side]) * fx
+    up + (low - up) * fz
+}
+
+/// Height of the water surface that would cover this place if the ground were low enough.
+pub fn Land.level(g: Land, p: Point) -> f32 {
+    if g.water.len() == 0 { millionfold.world.SEA } else { g.water[g.tile(p)] }
+}
+
+pub fn Land.wet(g: Land, p: Point) -> bool { g.at(p) < g.level(p) }
+
+pub fn Land.holds(g: Land, p: Point) -> bool {
+    let top = g.side.to_f32()
+    p.x >= 0.0 && p.z >= 0.0 && p.x <= top && p.z <= top
 }

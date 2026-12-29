@@ -39,21 +39,24 @@ pub fn Pool.claim(mut p: Pool, want: u64) -> u64 needs { millionfold.gl.G } {
             return at
         }
     }
-    if p.end + want > p.room {
-        let room = std.num.max(p.room * 3 / 2, p.end + want)
-        let bigger = millionfold.gl.buffer((room * p.bytes).to_i64())
-        millionfold.gl.G.bind_buffer(0x8F36, p.buffer)
-        millionfold.gl.G.bind_buffer(0x8F37, bigger)
-        millionfold.gl.G.copy_data(0x8F36, 0x8F37, 0, 0, (p.end * p.bytes).to_i64())
-        let old: [u32; 1] = [p.buffer]
-        millionfold.gl.G.free_buffers(1, old)
-        p.buffer = bigger
-        p.room = room
-        p.moved = true
-    }
+    if p.end + want > p.room { p.grow(std.num.max(p.room * 3 / 2, p.end + want)) }
     let at = p.end
     p.end += want
     at
+}
+
+/// Moves to a buffer with room for `room` parts. This takes milliseconds, so better at the start than in a frame.
+pub fn Pool.grow(mut p: Pool, room: u64) needs { millionfold.gl.G } {
+    if room <= p.room { return }
+    let bigger = millionfold.gl.buffer((room * p.bytes).to_i64())
+    millionfold.gl.G.bind_buffer(0x8F36, p.buffer)
+    millionfold.gl.G.bind_buffer(0x8F37, bigger)
+    millionfold.gl.G.copy_data(0x8F36, 0x8F37, 0, 0, (p.end * p.bytes).to_i64())
+    let old: [u32; 1] = [p.buffer]
+    millionfold.gl.G.free_buffers(1, old)
+    p.buffer = bigger
+    p.room = room
+    p.moved = true
 }
 
 /// Gives a stretch back and joins it with the gaps on either side.
@@ -118,6 +121,8 @@ struct Layer {
     stands: Vec<Span>
     runs: Vec<Vec<(u32, u32, u32)>>
     lamps: Vec<Span>
+    /// A sum over the lamps of each chunk: the same ones again do not light the whole map anew.
+    lit: Vec<u64>
 }
 
 pub struct Stock {
@@ -135,6 +140,8 @@ pub struct Stock {
     live: Vec<Piece>, shining: Vec<Lamp>
     live_data: Vec<f32>
     lamps_rev: u64 = 1
+    /// What the last picture's plan found lying across a change of level.
+    melting: Vec<Melting>
     parts: u64 = 0, triangles: u64 = 0
 }
 
@@ -142,7 +149,7 @@ pub fn Stock.new() -> Stock needs { millionfold.gl.G } {
     let s = Stock {
         vertices: Pool.new(100_000, BYTES), pieces: Pool.new(20_000, BYTES), lamps: Pool.new(20_000, BYTES)
         live_buffer: millionfold.gl.buffer(0), models: [], tops: [], reach: [], layers: []
-        low: Vec.filled<f32>(CHUNKS, 0.0), high: Vec.filled<f32>(CHUNKS, 0.0), over: Vec.filled<f32>(CHUNKS, 0.0), live: [], shining: [], live_data: []
+        low: Vec.filled<f32>(CHUNKS, 0.0), high: Vec.filled<f32>(CHUNKS, 0.0), over: Vec.filled<f32>(CHUNKS, 0.0), live: [], shining: [], live_data: [], melting: []
     }
     // The first piece stands still at the origin: chunk meshes are drawn as one copy of themselves.
     let at = s.pieces.claim(1)
@@ -164,7 +171,7 @@ pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
     s.layers.push(Layer {
         far: far.clone(), casts
         meshes: Vec.filled<Span>(CHUNKS * far.len(), Span {}), stands: Vec.filled<Span>(CHUNKS, Span {})
-        runs: move runs, lamps: Vec.filled<Span>(CHUNKS, Span {})
+        runs: move runs, lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
     })
     s.layers.len() - 1
 }
@@ -256,13 +263,17 @@ pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) nee
 pub fn Stock.light(mut s: Stock, layer: u64, chunk: u64, lamps: Vec<Lamp>) needs { millionfold.gl.G } {
     let old = s.layers[layer].lamps[chunk]
     if lamps.len() == 0 && old.count == 0 { return }
+    let data: Vec<f32> = []
+    for l in lamps { lay_lamp(mut data, l) }
+    let sum: u64 = 7
+    for f in data { sum = sum.rotate_left(5) ^ std.f32.to_bits(f).to_u64().wrapping_mul(11400714819323198485) }
+    if s.layers[layer].lit[chunk] == sum { return }
+    s.layers[layer].lit[chunk] = sum
     if lamps.len() != old.count {
         s.lamps.release(old.at, old.count)
         old = if lamps.len() == 0 { Span {} } else { Span { at: s.lamps.claim(lamps.len()), count: lamps.len() } }
         s.layers[layer].lamps[chunk] = old
     }
-    let data: Vec<f32> = []
-    for l in lamps { lay_lamp(mut data, l) }
     s.lamps.write(old.at, data)
     s.lamps_rev += 1
 }
@@ -277,6 +288,12 @@ pub fn Stock.show(mut s: Stock, p: Piece) { s.live.push(p) }
 
 /// Lights one lamp in the next frame only.
 pub fn Stock.shine(mut s: Stock, l: Lamp) { s.shining.push(l) }
+
+/// Makes room for this many more vertices and library copies in one go, so that no frame has to.
+pub fn Stock.reserve(mut s: Stock, vertices: u64, pieces: u64) needs { millionfold.gl.G } {
+    s.vertices.grow(s.vertices.end + vertices)
+    s.pieces.grow(s.pieces.end + pieces)
+}
 
 /// Vertex arrays follow their buffers when those move to a larger place.
 pub fn Stock.settle(mut s: Stock) needs { millionfold.gl.G } {
@@ -333,36 +350,74 @@ pub fn order(mut o: Vec<u32>, count: u64, many: u64, first: u64, from: u64) {
     o.push(from.to_u32())
 }
 
+/// Levels of detail melt into each other over this share of the distance at which they change.
+pub const MELT: f32 = 0.12
+/// How much farther than its nearest point a chunk's farthest may be, in tiles.
+const DEEP: f32 = 36.0
+
+/// Orders whose things show between two distances and melt away at both ends. `mesh` tells chunk meshes, whose
+/// distance counts for each corner, from library copies, which melt as a whole.
+pub struct Melting { near: f32, far: f32, mesh: bool, orders: Vec<u32> }
+
+priv fn Stock.melt(mut s: Stock, near: f32, far: f32, mesh: bool, count: u64, many: u64, first: u64, from: u64) {
+    for i in 0..s.melting.len() {
+        if s.melting[i].near == near && s.melting[i].far == far && s.melting[i].mesh == mesh {
+            order(mut s.melting[i].orders, count, many, first, from)
+            return
+        }
+    }
+    s.melting.push(Melting { near, far, mesh, orders: [] })
+    order(mut s.melting[s.melting.len() - 1].orders, count, many, first, from)
+}
+
 /// Orders for the chunks whose boxes show. `visible` lists chunk and distance; `coarse` stretches distances.
-pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, casting: bool, mut orders: Vec<u32>) {
+/// Shadows take one level for each chunk. In the picture, chunks that lie across a change of level go to
+/// `melting` with all the levels they need, where the shader picks by the distance of each thing; `stretch` is
+/// what the distances in `visible` were multiplied by.
+pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: f32, casting: bool, mut orders: Vec<u32>) {
     s.parts = 0
     s.triangles = 0
-    for l in s.layers {
+    if !casting { for i in 0..s.melting.len() { s.melting[i].orders.clear() } }
+    let layers = std.mem.take(mut s.layers)
+    let models = std.mem.take(mut s.models)
+    for l in layers {
         if casting && !l.casts { continue }
         let levels = l.far.len()
         for v in visible {
             let id = v.0.to_u64()
             let d = v.1 * coarse
+            let deep = if casting { d } else { d + DEEP * stretch * coarse }
+            let near: f32 = 0.0
             for k in 0..levels {
                 let m = l.meshes[id * levels + k]
-                // While a level is empty, the next one shows in its place.
-                if d >= l.far[k] || m.count == 0 { continue }
-                order(mut orders, m.count, 1, m.at, 0)
-                s.parts += 1
-                s.triangles += m.count / 3
-                break
+                if m.count == 0 || d >= l.far[k] * (if casting { 1.0 } else { 1.0 + MELT }) { continue }
+                if near > 0.0 && deep <= near { break }
+                s.give(near, l.far[k], d, deep, true, m.count, 1, m.at, 0, mut orders)
+                if casting { break }
+                near = l.far[k]
             }
             for r in l.runs[id] {
-                for q in s.models[r.0] {
-                    if d >= q.far || q.count == 0 { continue }
-                    order(mut orders, q.count, r.2.to_u64(), q.at, r.1.to_u64())
-                    s.parts += r.2.to_u64()
-                    s.triangles += r.2.to_u64() * q.count / 3
-                    break
+                near = 0.0
+                for q in models[r.0] {
+                    if q.count == 0 || d >= q.far * (if casting { 1.0 } else { 1.0 + MELT }) { continue }
+                    if near > 0.0 && deep <= near { break }
+                    s.give(near, q.far, d, deep, false, q.count, r.2.to_u64(), q.at, r.1.to_u64(), mut orders)
+                    if casting { break }
+                    near = q.far
                 }
             }
         }
     }
+    s.layers = move layers
+    s.models = move models
+}
+
+/// Orders one level for things from `d` to `deep` away.
+priv fn Stock.give(mut s: Stock, near: f32, far: f32, d: f32, deep: f32, mesh: bool, count: u64, many: u64, first: u64, from: u64, mut orders: Vec<u32>) {
+    if d >= near * (1.0 + MELT) && deep <= far { order(mut orders, count, many, first, from) }
+    else { s.melt(near, far, mesh, count, many, first, from) }
+    s.parts += many
+    s.triangles += many * count / 3
 }
 
 /// Sorts the copies of this frame by model and level, sends them to the card and orders them drawn.
