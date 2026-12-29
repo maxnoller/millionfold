@@ -141,8 +141,6 @@ pub struct Stock {
     tops: Vec<f32>, reach: Vec<f32>
     /// Models whose coarsest level may still change.
     loose: Vec<bool> = []
-    /// Models whose finest level has just arrived, and how far it will show.
-    ripening: Vec<(u32, f32)> = []
     layers: Vec<Layer>
     low: Vec<f32>, high: Vec<f32>
     /// How far the meshes of a chunk reach past its sides, and the furthest of all: a long bridge belongs to one chunk.
@@ -153,6 +151,8 @@ pub struct Stock {
     lamps_rev: u64 = 1
     /// What the last picture's plan found lying across a change of level.
     melting: Vec<Melting>
+    /// The same of the last plan for shadows.
+    fading: Vec<Melting> = []
     parts: u64 = 0, triangles: u64 = 0
 }
 
@@ -247,29 +247,6 @@ pub fn Stock.refine(mut s: Stock, model: u32, level: u64, m: millionfold.mesh.Me
     let at = if count == 0 { 0 } else { s.vertices.claim(count) }
     s.vertices.write(at, m.data)
     s.models[model][level] = Level { at, count, far: old.far }
-}
-
-/// Lets the finest level of a model, which has just arrived, show from the eye outwards, for it may be late: houses in
-/// sight then melt into it instead of changing all at once. `Stock.ripen` takes it on in each frame.
-pub fn Stock.greet(mut s: Stock, model: u32) {
-    for r in s.ripening { if r.0 == model { return } }
-    s.ripening.push((model, s.models[model][0].far))
-    s.models[model][0].far = std.f32.min(EARLY, s.models[model][0].far)
-}
-
-/// How far new levels show at first, and by how much farther in each frame. One melts away over `MELT`, so it takes
-/// each house six frames.
-const EARLY: f32 = 5.0
-const RIPER: f32 = 1.02
-
-pub fn Stock.ripen(mut s: Stock) {
-    let left: Vec<(u32, f32)> = []
-    for r in s.ripening {
-        let far = std.f32.min(s.models[r.0][0].far * RIPER, r.1)
-        s.models[r.0][0].far = far
-        if far < r.1 { left.push(r) }
-    }
-    s.ripening = move left
 }
 
 /// Replaces the library copies standing in a chunk.
@@ -425,8 +402,13 @@ pub fn order(mut o: Vec<u32>, count: u64, many: u64, first: u64, from: u64) {
 
 /// Levels of detail melt into each other over this share of the distance at which they change.
 pub const MELT: f32 = 0.12
-/// How much farther than its nearest point a chunk's farthest may be, in tiles.
+/// How much farther than its nearest point a chunk's farthest may be, in tiles, if nothing reaches out of it.
 pub const DEEP: f32 = 36.0
+/// What lies in `DEEP` already of the way that things reach past a chunk's sides.
+const RIM: f32 = 4.0
+
+/// The same for one chunk: a long street belongs to one, however far it goes.
+pub fn Stock.deep(s: Stock, chunk: u64) -> f32 { DEEP + std.f32.max(s.over[chunk] - RIM, 0.0) * 2.83 }
 
 /// Orders whose things show between two distances and melt away at both ends. `mesh` tells chunk meshes, whose
 /// distance counts for each corner, from library copies, which melt as a whole.
@@ -444,14 +426,16 @@ priv fn Stock.melt(mut s: Stock, near: f32, far: f32, mesh: bool, count: u64, ma
 }
 
 /// Orders for the chunks whose boxes show. `visible` lists chunk and distance; `coarse` stretches distances.
-/// Shadows take one level for each chunk. In the picture, chunks that lie across a change of level go to
-/// `melting` with all the levels they need, where the shader picks by the distance of each thing; `stretch` is
-/// what the distances in `visible` were multiplied by.
+/// Chunks that lie across a change of level go to `melting` with all the levels they need, where the shader picks by
+/// the distance of each thing; `stretch` is what the distances in `visible` were multiplied by. Shadows change in the
+/// same way, or those of a whole block would jump at once: what melts in one goes to `fading`.
 pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: f32, casting: bool, mut orders: Vec<u32>) {
     s.parts = 0
     s.triangles = 0
     s.distant.clear()
-    if !casting { for i in 0..s.melting.len() { s.melting[i].orders.clear() } }
+    // While shadows are planned, `fading` takes the place of `melting`.
+    if casting { std.mem.swap(mut s.melting, mut s.fading) }
+    for i in 0..s.melting.len() { s.melting[i].orders.clear() }
     let layers = std.mem.take(mut s.layers)
     let models = std.mem.take(mut s.models)
     for l in layers {
@@ -460,18 +444,17 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
         for v in visible {
             let id = v.0.to_u64()
             let d = v.1 * coarse
-            let deep = if casting { d } else { d + DEEP * stretch * coarse }
+            let deep = d + s.deep(id) * stretch * coarse
             let near: f32 = 0.0
             for k in 0..levels {
                 let m = l.meshes[id * levels + k]
-                if m.count == 0 || d >= l.far[k] * (if casting { 1.0 } else { 1.0 + MELT }) { continue }
+                if m.count == 0 || d >= l.far[k] * (1.0 + MELT) { continue }
                 if near > 0.0 && deep <= near { break }
                 s.give(near, l.far[k], d, deep, true, m.count, 1, m.at, 0, mut orders)
-                if casting { break }
                 near = l.far[k]
             }
             let list = l.baked[id]
-            if list.count > 0 && d >= l.beyond[id] * (if casting { 1.0 } else { 1.0 + MELT }) {
+            if list.count > 0 && d >= l.beyond[id] * (1.0 + MELT) {
                 order(mut s.distant, list.count, 1, list.at, 0)
                 s.parts += 1
                 s.triangles += list.count / 3
@@ -480,10 +463,9 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
             for r in l.runs[id] {
                 near = 0.0
                 for q in models[r.0] {
-                    if q.count == 0 || d >= q.far * (if casting { 1.0 } else { 1.0 + MELT }) { continue }
+                    if q.count == 0 || d >= q.far * (1.0 + MELT) { continue }
                     if near > 0.0 && deep <= near { break }
                     s.give(near, q.far, d, deep, false, q.count, r.2.to_u64(), q.at, r.1.to_u64(), mut orders)
-                    if casting { break }
                     near = q.far
                 }
             }
@@ -491,6 +473,7 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
     }
     s.layers = move layers
     s.models = move models
+    if casting { std.mem.swap(mut s.melting, mut s.fading) }
 }
 
 /// Orders one level for things from `d` to `deep` away.
