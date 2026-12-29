@@ -5,6 +5,7 @@
 #        tools/cloud.sh test [MACHINES] [FILE...]  runs the test files spread over so many machines; without files: all
 #        tools/cloud.sh run 'COMMAND' ...          each command in a checkout on a machine of its own, side by side, for
 #                                                  long simulations: 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000'
+#        tools/cloud.sh build ENTRY PROGRAM        builds the committed state there and brings the program here, in about a minute
 # Sends the committed state of this checkout, nothing else; only this address may connect to them. The machines are erased at the end, also after Ctrl-C,
 # and by themselves after 40 minutes. They have no graphics card: pictures and timings stay here.
 cd "$(dirname "$0")/.." || exit 1
@@ -30,6 +31,13 @@ start() {
 }
 # A fresh machine fetches its disk late, and then the compiler cannot read its own library: every file is read once first.
 warm='find ~/.blood/toolchains/ -type f -exec cat {} + > /dev/null; export PATH=$HOME/.blood/bin:$PATH'
+# The answers come as lines of JSON with the text in "data".
+plain() {
+  python3 -c 'import json,sys
+for l in open(sys.argv[1], errors="replace"):
+    try: sys.stdout.write(json.loads(l).get("data", ""))
+    except Exception: sys.stdout.write(l)' "$1"
+}
 ids() { grep -oE '"(id|sandboxId|sandbox_id)" *: *"[^"]+"' "$1" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u; }
 ready() { n=0; until "$boat" exec "$1" --timeout 20 -- true > /dev/null 2>&1; do n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 2; done; }
 
@@ -88,9 +96,20 @@ test)
   echo "logs in $out"
   exit $bad
   ;;
+build)
+  [ $# = 3 ] || { sed -n 2,9p "$0"; exit 2; }
+  pack
+  start 1 2400
+  id=$(ids "$out/new" | head -1)
+  ready "$id" && "$boat" push "$id" "$out/src" --to /home/user/work > "$out/push" 2>&1 || { cat "$out/push"; exit 1; }
+  "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "$warm; blood build $2 -o /home/user/program --release" > "$out/log" 2>&1
+  code=$?
+  plain "$out/log"
+  [ $code = 0 ] && "$boat" files download "$id" /home/user/program "$3.new" > "$out/down" 2>&1 && chmod +x "$3.new" && mv "$3.new" "$3" || { cat "$out/down" 2>/dev/null; exit 1; }
+  ;;
 run)
   shift
-  [ $# -gt 0 ] || { sed -n 2,8p "$0"; exit 2; }
+  [ $# -gt 0 ] || { sed -n 2,9p "$0"; exit 2; }
   pack
   start $# 7200
   bad=0; n=0; all=""
@@ -100,19 +119,15 @@ run)
       ready "$id" && "$boat" push "$id" "$out/src" --to /home/user/work > "$out/run$n.push" 2>&1 || cat "$out/run$n.push"
       "$boat" exec "$id" --cwd /home/user/work --timeout 6600 -- sh -c "$warm; $command" > "$out/run$n.log" 2>&1
       code=$?
-      # The answer comes as lines of JSON with the text in "data".
-      echo "== $command: exit $code"
-      python3 -c 'import json,sys
-for l in open(sys.argv[1], errors="replace"):
-    try: sys.stdout.write(json.loads(l).get("data", ""))
-    except Exception: sys.stdout.write(l)' "$out/run$n.log" | tail -n 200
+      { echo "== $command: exit $code"; plain "$out/run$n.log"; } > "$out/run$n.txt"
       exit $code
     ) &
     all="$all $!"
   done
-  for p in $all; do wait "$p" || bad=1; done
+  n=0
+  for p in $all; do n=$((n + 1)); wait "$p" || bad=1; tail -n 200 "$out/run$n.txt"; done
   echo "logs in $out"
   exit $bad
   ;;
-*) sed -n 2,8p "$0" ; exit 2 ;;
+*) sed -n 2,9p "$0" ; exit 2 ;;
 esac
