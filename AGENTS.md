@@ -24,7 +24,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - 12 cores are shared by about sixteen agents: `BLOOD_THREADS=2 BLOOD_JOBS=2` for builds, tests and runs.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
-  Who needs the graphics card as well takes the bench lock first and the card's lock second, or two agents wait for each other for ever.
+- Whoever needs both locks takes the bench lock first, then the card, never the other way round:
+  `flock /tmp/millionfold-bench.lock flock /tmp/millionfold-gpu.lock ...`. Otherwise two runs wait for each other for good.
 - Never open a window on the user's display and never play sound on the user's speakers. Unset `DISPLAY` and
   `WAYLAND_DISPLAY` in your shell. Software rendering takes every core it finds, so always limit it, one run at a time:
   `flock /tmp/millionfold-render.lock env LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
@@ -34,13 +35,16 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
 - While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`.
-- The whole suite runs on rented machines, not here: `tools/cloud.sh test 3` tests the committed state in about ten minutes
-  and costs this computer nothing. Once before you report is enough. All agents share 60 machine starts an hour and 200 a
-  day, so take three machines, not more; the lead takes eleven (four minutes). Do not start machines in any other way, do
-  not change the account, and never switch on paid extra starts. Only if it says that the account is not signed in or the
-  day is used up: `tools/suite.sh` here, which queues with everybody else's.
+- The whole suite runs on rented machines, not here: `tools/cloud.sh test 2` tests the committed state in about ten minutes
+  and costs this computer nothing. Once before you report is enough. Machine starts are scarce (60 an hour and 200 a day for
+  all of us together), hours are not: two machines at a time, and one longer run rather than several short ones.
+- Long simulations and soak runs go there, too. A program is built there only when this computer is crowded (load over 14):
+  `tools/cloud.sh run 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000 jobs=2'` and
+  `tools/cloud.sh build millionfold.main PROGRAM`, which brings the program here.
+- Do not start machines in any other way, do not change the account, and never switch on paid extra starts. Only if it says
+  that the account is not signed in or the day is used up: `tools/suite.sh` here, which queues with everybody else's.
 - Rented machines have no graphics card, and their timings say nothing: pictures and measurements stay here.
-- Before finishing: `blood check`, `blood lint` on your files, `tools/cloud.sh test 3`.
+- Before finishing: `blood check`, `blood lint` on your files, `tools/cloud.sh test 2`.
 
 ## Merging
 - The lead merges into `millionfold`. Bring `millionfold` into your own branch before you report, and solve the conflicts there:
