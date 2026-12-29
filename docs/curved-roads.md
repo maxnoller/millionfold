@@ -34,7 +34,9 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
   goes stays and stands free (`Edit.stranded`, `Roads.stand_free`), and gets an address again when a road comes near. Roads keep off
   buildings that stand free unless the order says `clear`.
 - Along straight roads parallel to the grid, lots are cut on whole tiles (`to_grid` in `lots.blood`), three deep, with land behind
-  houses kept as back lots of one tile. That is for growth by squares; when growth goes by lots, it can go.
+  houses kept as back lots of one tile. A wide road takes a strip of `BITE` from the tiles beside it; their lots, and houses set
+  on them (`Lot.trimmed`), are that much smaller. That is for growth by squares; when growth goes by lots, it can go.
+- Zoning takes whole lots, so a strip one tile deep zones land three deep. `paint_zone` answers how many tiles that was.
 - Undo holds segments and lots, not tiles, and redraws the shadow. Roads that hang together come back together or not at all
   (`Roads.fits`). `index.gone` tells the traffic which numbers of segments went, so that turn rules and crossings are forgotten.
 - Loading an old save converts it. A city of a million: 0.35 s, and 2 of 60,882 buildings end up without a lot; they stay and work.
@@ -43,8 +45,9 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
 ## What remains, in order
 1. **Growth and siting** by lots, after city life: `City.grow` draws a random lot instead of a random tile, skips it unless alive, free
    and zoned, then `roadcity.raise(mut w, lot, building)`; the player's buildings by `Roads.claim`.
-2. **Tools** in the window. The pointer still meets the natural ground (`Lens.ground`), a little off in cuttings.
-3. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
+2. The pointer still meets the natural ground (`Lens.ground`), a little off in cuttings.
+3. Time-lapse marks remember tiles, not lots: houses beside curves are shown square to the map there.
+4. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
 
 ## How it is drawn
 - `World.height` stays the natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. `Land.graded.height` is the ground with
@@ -57,6 +60,14 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
   flat plate of the mesh, whose length `roadlayout` knows.
 - To look at: `millionfold shot bends PREFIX "x,z,turn,tilt,dist,hour[,overlay=1]" --hidden` (`roadstage.town`: bends, roundabout, bridges, tunnel).
 - To measure: `millionfold.roadbench.main -- edit 1000000`, and `millionfold shot mega PREFIX time 2 roads --hidden`.
+
+## The tools
+- `roadkit.blood` holds the kits: roads (straight, bend, arc, freehand, grid; height, one way, a second road beside), junctions, and
+  rebuilding. Their state is `App.pencil`. Orders leave as `Command.Net(Deed)`.
+- `roaddeed.blood`: a `Deed` is one order; `rehearse` answers the preview and `perform` carries it out, with the same price and refusal.
+- A grid leaves out stretches along which a road runs already (`Roads.missing`).
+- To look at: `millionfold ui-shot PREFIX 1280 720 road-bend|road-hand|road-grid|road-ring|road-way|road-verges en|de --hidden`.
+- Street life has numbers of its own for segments (`Town.known`), because the network gives those of roads that are gone to new ones.
 
 ### Readers of road tiles
 | Caller | Works on the shadow? |
