@@ -43,19 +43,20 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
 ## What remains, in order
 1. **Growth and siting** by lots, after city life: `City.grow` draws a random lot instead of a random tile, skips it unless alive, free
    and zoned, then `roadcity.raise(mut w, lot, building)`; the player's buildings by `Roads.claim`.
-2. **Drawing** (road meshes, `roadmesh`). `World.height` stays the natural ground; `Graded.height` is the ground with cuttings and banks.
-   - At the start: `Works.new(N)`, `Graded.new(w.height, N, chunks)`, then one update as below.
-   - After every road command, undo or loading: `let chunks = works.update(w.roads)`, `let tiles = graded.update(works, w.roads, w.height, chunks)`,
-     then `works.build_all(...)` for the chunks into the renderer's store, and the land drawn anew at `tiles`. `Works.update` finds the
-     changes by itself, so it is enough to watch `w.roads.rev`; several commands in one frame need one update.
-   - After terraforming: `works.touch(box)` first, then the same with the chunks it answers.
-   - Natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. Graded ground: everything that is drawn or stands on the
-     land, such as buildings, plants, lamps, cars beside roads, and the pointer.
-   - Heights on a road come from `Roads.height_at` only (cubic, with `rise_b` and `rise_c`; settled, do not change), and near a
-     junction from the flat plate of the mesh, whose length `roadlayout` knows.
-   - Buildings: `Lot.at` and `Lot.turn`. Until all this is in, the shadow is drawn, blocky but right.
-3. **Tools** in the window.
-4. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
+2. **Tools** in the window. The pointer still meets the natural ground (`Lens.ground`), a little off in cuttings.
+3. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
+
+## How it is drawn
+- `World.height` stays the natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. `Land.graded.height` is the ground with
+  cuttings and banks: everything that is drawn or stands on the land. Tests: `land_tests.blood`.
+- `Land.step` follows `w.roads.rev` by itself at the start of each sweep (`Land.carve`): `Works.update` finds the changed chunks, `Graded.update`
+  their ground, and `Land.follow` takes in and sends only the corners around it; all of the map only where shores have moved.
+- `Scene.roads` (`roadstock.Feed`) models chunks, the nearest first, at most `ROADS` a frame. `Scene.signal` lights the signals.
+- Buildings stand as `roadcity.stance` says: upright on their square where the lot is one, otherwise turned on a lot of its own shape.
+- Heights on a road come from `Roads.height_at` only (cubic, with `rise_b` and `rise_c`; settled, do not change), and near a junction from the
+  flat plate of the mesh, whose length `roadlayout` knows.
+- To look at: `millionfold shot bends PREFIX "x,z,turn,tilt,dist,hour[,overlay=1]" --hidden` (`roadstage.town`: bends, roundabout, bridges, tunnel).
+- To measure: `millionfold.roadbench.main -- edit 1000000`, and `millionfold shot mega PREFIX time 2 roads --hidden`.
 
 ### Readers of road tiles
 | Caller | Works on the shadow? |
