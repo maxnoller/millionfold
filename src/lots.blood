@@ -9,8 +9,15 @@ pub const DEEP: f32 = 3.0
 /// Gap between pavement and front edge, so that neighbours never touch by rounding.
 priv const VERGE: f32 = 0.01
 
+/// What a wide road that runs with the grid of the map may take of the tile beside it. The rest is land like any other.
+const BITE: f32 = 0.26
+
 /// The place `s` tiles along a road. A straight one may be followed a little past its ends.
 priv fn spot_at(c: Curve, k: Track, s: f32) -> Point { if k.n == 1 { c.a.beyond(c.d.minus(c.a).unit(), s) } else { c.at(k.t_at(s)) } }
+
+/// Which way a road runs at `t`. A straight one runs the same way all along: far out on the map the rounding of
+/// its control points would otherwise turn lots by a hair, and lines of the grid by a good part of a tile.
+priv fn way_at(c: Curve, k: Track, t: f32) -> Point { if k.n == 1 { c.d.minus(c.a).unit() } else { c.heading(t) } }
 
 /// The lot that fronts a segment from `s0` to `s1` tiles along it, or nothing where the road bends too much.
 pub fn Roads.plot(r: Roads, segment: u32, side: i8, s0: f32, s1: f32, depth: f32) -> Option<Lot> {
@@ -20,8 +27,8 @@ pub fn Roads.plot(r: Roads, segment: u32, side: i8, s0: f32, s1: f32, depth: f32
     let out = side.to_f32()
     let t0 = k.t_at(s0)
     let t1 = k.t_at(s1)
-    let h0 = s.curve.heading(t0)
-    let h1 = s.curve.heading(t1)
+    let h0 = way_at(s.curve, k, t0)
+    let h1 = way_at(s.curve, k, t1)
     let p = spot_at(s.curve, k, s0).beyond(h0.right(), away * out)
     let q = spot_at(s.curve, k, s1).beyond(h1.right(), away * out)
     let e = q.minus(p).unit()
@@ -40,7 +47,8 @@ pub fn Roads.plot(r: Roads, segment: u32, side: i8, s0: f32, s1: f32, depth: f32
         let closing = std.f32.atan2(h0.cross(h1), h0.dot(h1)) * out
         if closing > 0.0 { width -= 2.0 * (depth + push) * std.f32.tan(closing / 2.0) }
     }
-    if width < NARROW * 0.8 { return .None }
+    // Only land that was asked for that narrow may be so.
+    if width < NARROW * 0.8 && width < s1 - s0 - 0.01 { return .None }
     .Some(Lot {
         segment, side, along: std.f32.clamp((s0 + s1) / 2.0, 0.0, k.length()), at: p.mix(q, 0.5).beyond(n, push)
         turn: std.f32.atan2(0.0 - n.x, 0.0 - n.z), width, depth
@@ -121,7 +129,7 @@ priv fn open_road(r: Roads, p: Point, n: Point, most: f32, own: u32, past: bool)
         let k = r.index.tracks[id]
         // The road that goes on past a joint starts right at the edge, too.
         let x: f32 = if id == own || (past && k.near(p).1 > s.half()) { 0.6 } else { 0.0 }
-        for step in 0u64..24 {
+        for step in 0u64..40 {
             let (_, d) = k.near(p.beyond(n, x))
             d -= s.half()
             if d < 0.01 || x >= road { break }
@@ -169,15 +177,42 @@ priv fn to_grid(c: Curve, p: Point, h: Point) -> Option<f32> {
     .Some(std.f32.max(rest, 0.0))
 }
 
+priv fn strip(sides: u64, one: u64) -> f32 { if (sides & one) != 0 { BITE } else { 0.0 } }
+
+/// A lot with strips cut off: `sides` holds 1 for the front, 2 for the left as seen from the road, 4 for the right, 8 for the back.
+fn Lot.trimmed(l: Lot, sides: u64) -> Lot {
+    let f = l.facing()
+    let front = strip(sides, 1)
+    let left = strip(sides, 2)
+    let right = strip(sides, 4)
+    Lot {
+        at: l.at.beyond(f, 0.0 - front).beyond(f.right(), (right - left) / 2.0)
+        width: l.width - left - right, depth: l.depth - front - strip(sides, 8), ..l
+    }
+}
+
+/// The ways to trim a square, the least first. A single tile gives up one strip in each direction at most.
+const TRIMS: [u64; 16] = [0, 1, 2, 4, 8, 3, 5, 9, 10, 12, 6, 11, 13, 7, 14, 15]
+
+/// The lot itself, or what wide roads beside it leave of it, or nothing.
+priv fn leftover(r: Roads, l: Lot) -> Option<Lot> {
+    for t in TRIMS {
+        if (t & 1) != 0 || (t & 6) == 6 { continue }
+        let q = l.trimmed(t)
+        if r.is_clear(q, NONE) { return .Some(q) }
+    }
+    .None
+}
+
 /// The land behind a house that does not fill its three rows, as lots of one tile that stand back.
 priv fn back_rows(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, n: Point, faded: [Lot]) {
     let .Some(front) = r.plot(segment, side, s0, s0 + NARROW, SHALLOW - 0.02) else { return }
-    let free = false
     let deep = front.at.dot(n)
     let first = std.f32.ceil(deep - 0.05) - deep + 0.01
+    // Beside a wide road the row at the street is a little less than a tile.
+    let free = first > 1.0 - BITE - 0.05 && leftover(r, Lot { depth: first - 0.03, ..front }) is .None
     for row in 0u64..3 {
-        let l = Lot { at: front.at.beyond(n, first + row.to_f32()), ..front }
-        if !r.is_clear(l, NONE) {
+        let .Some(l) = leftover(r, Lot { at: front.at.beyond(n, first + row.to_f32()), ..front }) else {
             free = true
             continue
         }
@@ -210,18 +245,23 @@ priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32,
     let s = r.segments[segment]
     let k = r.index.tracks[segment]
     let t = k.t_at(s0 + NARROW / 2.0)
-    let ahead = s.curve.heading(t)
+    let ahead = way_at(s.curve, k, t)
     let n = ahead.right().times(side.to_f32())
     let p = spot_at(s.curve, k, s0 + NARROW / 2.0).beyond(n, s.half() + VERGE)
     let grid = to_grid(s.curve, spot_at(s.curve, k, s0), ahead)
     if grid is .Some(d) && d > 0.02 { return s0 + d }
     let (lot, skip) = open_lot(r, p, n, DEEP + 0.05, ahead)
     if grid is .Some(_) && lot < DEEP - 0.1 { back_rows(mut r, g, segment, side, s0, n, faded) }
-    if lot < SHALLOW { return s0 + std.f32.max(if k.n == 1 { skip } else { skip * 0.7 }, 0.125) }
+    // Up to the next line of the grid, where a wide road took a little of a tile.
+    let front = p.dot(n)
+    let give = std.f32.ceil(front - 0.02) - front
+    let bitten = grid is .Some(_) && give > 1.0 - BITE - 0.03
+    let least = if bitten { 1.0 - BITE - 0.03 } else { SHALLOW }
+    if lot < least { return s0 + std.f32.max(if k.n == 1 { skip } else { skip * 0.7 }, 0.125) }
     let road = open_road(r, p, n, DEEP * 2.0 + 0.5, segment, s0 < 0.0 || s0 + NARROW > k.length())
     // Land between two roads is shared, unless one half would be too shallow for anybody.
     let most = std.f32.min(if road >= DEEP * 2.0 { DEEP } else if road >= SHALLOW * 2.0 { road / 2.0 } else { road }, lot) - 0.01
-    if most < SHALLOW { return on }
+    if most < least { return on }
     // Chance comes from the place alone, so redrawing a street gives the same lots.
     let h = millionfold.world.mix((p.x * 8.0).to_u32() * 7919 + (p.z * 8.0).to_u32())
     let wide = liking(s.kind, (h & 1023).to_f32() / 1023.0)
@@ -233,22 +273,31 @@ priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32,
     if grid is .Some(_) {
         wide = std.f32.clamp(std.f32.round(wide), NARROW, std.f32.max(std.f32.floor(rest + 0.03), NARROW))
         // Of an odd number of rows between two roads one side gets the middle one.
-        let rows = std.f32.round(road)
+        let ahead_of: f32 = if give < 0.1 { 0.0 } else { give }
+        let own: f32 = if bitten { 1.0 } else { 0.0 }
+        let past = road - ahead_of
+        let rows = own + std.f32.floor(past + (if past - std.f32.floor(past) > 1.0 - BITE - 0.03 { 0.3 } else { 0.0 }))
         let half = if n.x + n.z > 0.0 { std.f32.ceil(rows / 2.0) } else { std.f32.floor(rows / 2.0) }
-        deep = std.f32.min(DEEP, std.f32.min(lot, if road >= DEEP * 2.0 { DEEP } else if rows < 2.0 { road } else { half }) - 0.01)
-        if deep < SHALLOW * 0.97 { return on }
+        let mine = std.f32.min(if road >= DEEP * 2.0 { DEEP } else if rows < 2.0 { rows } else { half }, DEEP)
+        deep = std.f32.min(std.f32.min(lot, road), mine - own + ahead_of) - 0.01
+        if deep < least * 0.97 { return on }
     }
     let sizes = [
         (wide, deep), (wide, std.f32.max(deep * 0.7, SHALLOW)), (std.f32.max(wide * 0.7, NARROW), deep)
         (NARROW, deep), (NARROW, SHALLOW)
     ]
     for q in sizes {
-        let .Some(l) = r.plot(segment, side, s0, s0 + q.0, q.1) else { continue }
-        if !r.sound(g, l) || !r.is_clear(l, NONE) { continue }
-        // The land keeps the zone it had.
-        l.zone = zone_of(l, faded)
-        let _ = r.put_lot(l)
-        return s0 + q.0
+        // At a corner of wide roads the last tile is narrower.
+        for cut in [(0.0f32, 0.0f32), (BITE, 0.0), (0.0, BITE)] {
+            if cut.0 + cut.1 > 0.0 && grid is .None { break }
+            if grid is .Some(_) && q.1 > deep + 0.001 { break }
+            let .Some(l) = r.plot(segment, side, s0 + cut.0, s0 + q.0 - cut.1, q.1) else { continue }
+            if !r.sound(g, l) || !r.is_clear(l, NONE) { continue }
+            // The land keeps the zone it had.
+            l.zone = zone_of(l, faded)
+            let _ = r.put_lot(l)
+            return s0 + q.0
+        }
     }
     on
 }
@@ -260,7 +309,7 @@ pub fn Roads.divide(mut r: Roads, g: Land, segment: u32, faded: [Lot]) {
     if !s.alive || s.form != .Ground || !s.spec().lots { return }
     let long = r.length(segment)
     let sides: [i8; 2] = [1, -1]
-    let rows = to_grid(s.curve, s.curve.a, s.curve.heading(0.0)) is .Some(_)
+    let rows = to_grid(s.curve, s.curve.a, way_at(s.curve, r.index.tracks[segment], 0.0)) is .Some(_)
     for side in sides {
         if ((if side == 1 { s.right } else { s.left }) & SIDE_BARE) != 0 { continue }
         // The stretches between the lots that are there already.
@@ -403,7 +452,7 @@ priv fn Roads.site_at(r: Roads, g: Land, segment: u32, side: i8, along: f32, wid
     if ((if side == 1 { s.right } else { s.left }) & SIDE_BARE) != 0 { fail Refused { why: .Blocked, at: s.curve.at(0.5) } }
     let k = r.index.tracks[segment]
     let t = k.t_at(along)
-    let n = s.curve.heading(t).right().times(side.to_f32())
+    let n = way_at(s.curve, k, t).right().times(side.to_f32())
     let l = Lot { segment, side, along, at: s.curve.at(t).beyond(n, s.half() + VERGE), turn: std.f32.atan2(0.0 - n.x, 0.0 - n.z), width, depth }
     // On the outside of a bend the building stands back until its corners are clear.
     for i in 0u64..20 {
