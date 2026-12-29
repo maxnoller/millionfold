@@ -1,0 +1,77 @@
+#!/bin/sh
+# Tests on rented machines (boat.dev), so that they do not wait for this one. Needs `boat login` once.
+# Twelve machines at most start in a minute, and 200 in a day.
+# usage: tools/cloud.sh base                       makes the machine image, once for each version of Blood
+#        tools/cloud.sh test [MACHINES] [FILE...]  runs the test files spread over so many machines; without files: all
+# Sends the committed state of this checkout, nothing else; only this address may connect to them. The machines are erased at the end, also after Ctrl-C,
+# and by themselves after 40 minutes. They have no graphics card: pictures and timings stay here.
+cd "$(dirname "$0")/.." || exit 1
+boat=${BOAT:-$HOME/.ascii/bin/boat}
+export BOAT_NO_UPDATE=1
+version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
+base="mf-base-$(echo "$version" | tr . -)"
+label="run=mf-$$-$(date +%s)"
+out=$(mktemp -d)
+trap '"$boat" delete --label "$label" --yes > "$out/gone" 2>&1' EXIT
+trap 'exit 130' INT TERM
+
+ids() { grep -oE '"(id|sandboxId|sandbox_id)" *: *"[^"]+"' "$1" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u; }
+ready() { n=0; until "$boat" exec "$1" --timeout 20 -- true > /dev/null 2>&1; do n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 2; done; }
+
+case "$1" in
+base)
+  "$boat" new --no-env --inbound boat-only --ttl 2400 --label "$label" --json > "$out/new" || { cat "$out/new"; exit 1; }
+  id=$(ids "$out/new" | head -1)
+  ready "$id" || { echo "the machine does not answer"; exit 1; }
+  "$boat" exec "$id" --timeout 600 -- sh -c "sudo apt-get update -qq && sudo apt-get install -y -qq curl gcc libgl-dev libegl-dev libx11-dev libasound2-dev >/dev/null && curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version $version && ~/.blood/bin/blood --version" || exit 1
+  "$boat" snapshot "$id" "$base"
+  ;;
+test)
+  shift
+  machines=${1:-12}
+  [ $# -gt 0 ] && shift
+  [ -z "$(git status --porcelain)" ] || echo "note: only what is committed is tested"
+  # The pictures of the documents are large and no test reads them.
+  git archive --format=tar HEAD | (mkdir "$out/src" && tar -x -C "$out/src" --exclude="docs/*.png" --exclude="docs/*.jpg")
+  files=${*:-$(grep -rlE '^[[:space:]]*test ' src --include='*.blood' | xargs ls -S)}
+  parts=$((machines * 2))
+  i=0
+  for f in $files; do echo "$f" >> "$out/part$((i % parts))"; i=$((i + 1)); done
+  # The limit of a minute passes by itself; paid extra starts stay off.
+  n=0
+  until "$boat" new --from "$base" --type large --no-env --allow-from me --ttl 2400 --count "$machines" --label "$label" --json > "$out/new"; do
+    n=$((n + 1))
+    if [ $n -gt 12 ] || ! grep -q rate_limited "$out/new"; then cat "$out/new"; exit 1; fi
+    sleep 10
+  done
+  n=0
+  for id in $(ids "$out/new"); do
+    a="$out/part$n"; b="$out/part$((n + 1))"; n=$((n + 2))
+    [ -f "$a" ] || continue
+    (
+      s=$(date +%s)
+      ready "$id" && "$boat" push "$id" "$out/src" --to /home/user/work > "$a.push" 2>&1 || cat "$a.push"
+      cp "$a.push" "$b.push"
+      # Two groups of tests on each machine, with four of its eight cores each.
+      for p in "$a" "$b"; do
+        [ -f "$p" ] || continue
+        (
+          "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "mkdir -p /tmp/$(basename "$p"); BLOOD_THREADS=4 BLOOD_JOBS=4 ~/.blood/bin/blood test --db /tmp/$(basename "$p")/db --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
+          echo $? > "$p.code"
+          echo "$(basename "$p") on $id: exit $(cat "$p.code") after $(($(date +%s) - s)) s, $(grep -aoE 'listed=[^\\]*' "$p.log" | head -1)"
+        ) &
+      done
+      wait
+    ) &
+  done
+  wait
+  bad=0
+  for p in "$out"/part*; do
+    case "$p" in *.log | *.code | *.push) continue ;; esac
+    [ "$(cat "$p.code" 2>/dev/null)" = 0 ] || { bad=1; echo "== $(basename "$p")"; grep -vE 'pass cases|^ *pass' "$p.log" | head -60; }
+  done
+  echo "logs in $out"
+  exit $bad
+  ;;
+*) sed -n 2,6p "$0" ; exit 2 ;;
+esac

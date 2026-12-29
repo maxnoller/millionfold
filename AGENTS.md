@@ -32,10 +32,14 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
-- While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`. The whole suite runs through
-  `tools/suite.sh` alone, once before you report: it splits the files into parts and queues with everybody else's, because
-  sixteen suites at once make each of them ten times slower.
-- Before finishing: `blood check`, `blood lint` on your files, `tools/suite.sh`.
+- While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`.
+- The whole suite runs on rented machines, not here: `tools/cloud.sh test 3` tests the committed state in about ten minutes
+  and costs this computer nothing. Once before you report is enough. All agents share 60 machine starts an hour and 200 a
+  day, so take three machines, not more; the lead takes eleven (four minutes). Do not start machines in any other way, do
+  not change the account, and never switch on paid extra starts. Only if it says that the account is not signed in or the
+  day is used up: `tools/suite.sh` here, which queues with everybody else's.
+- Rented machines have no graphics card, and their timings say nothing: pictures and measurements stay here.
+- Before finishing: `blood check`, `blood lint` on your files, `tools/cloud.sh test 3`.
 
 ## Merging
 - The lead merges into `millionfold`. Bring `millionfold` into your own branch before you report, and solve the conflicts there:
