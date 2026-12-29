@@ -38,6 +38,8 @@ pub enum Command {
     Policy { which: u64, on: bool }
     Undo
     Redo
+    /// Everything about roads, see `roadkit.blood`.
+    Net(millionfold.roadtool.Deed)
     /// To a building the player placed, see `service_panel.blood`.
     Service(Order)
     /// Decoration, painted ground, names and colours, and the things it is meant for, see `decor_panel.blood`.
@@ -73,7 +75,7 @@ pub struct Sample {
 
 /// What the last plan answered, so it is worked out again only when something changed.
 @derive(Copy, Eq)
-struct Question { from: u64 = 0, to: u64 = 0, fine: u64 = 0, hand: u64 = 0, down_first: bool = false, tool: Tool = .Inspect, state: u64 = 0, money: i64 = 0 }
+struct Question { from: u64 = 0, to: u64 = 0, hand: u64 = 0, tool: Tool = .Inspect, state: u64 = 0, money: i64 = 0 }
 
 /// Sums the sheets show, taken once a day and after each change.
 @derive(Copy)
@@ -115,9 +117,9 @@ pub struct Run { x: f32, y: f32, w: f32, ink: millionfold.ui.Ink }
 @derive(Copy)
 struct Held { left: bool = false, right: bool = false, up: bool = false, down: bool = false, turn_l: bool = false, turn_r: bool = false, shift: bool = false, control: bool = false }
 
-/// A press on the map: where it began and which way it went first.
+/// A press on the map, and where it began.
 @derive(Copy)
-struct Drag { from: (u64, u64), start: millionfold.roads.Point, down_first: bool = false, decided: bool = false }
+struct Drag { from: (u64, u64), start: millionfold.roads.Point }
 
 /// A camera drag with the middle or right button.
 @derive(Copy)
@@ -138,6 +140,8 @@ pub struct App {
     /// The tool the map last saw, to notice when another is taken.
     in_hand: Tool = .Inspect
     tape: Option<Tape> = .None
+    /// What the road tools remember.
+    pencil: Pencil = Pencil {}
     /// What the tools for decoration remember.
     easel: Easel = Easel {}
     /// Where upright names stand on the screen, from the last picture.
@@ -461,16 +465,6 @@ pub fn draw_up(w: millionfold.world.World, r: millionfold.rules.Rules, tool: Too
     p
 }
 
-priv fn draw_road(w: millionfold.world.World, s: millionfold.roadtool.Stroke) -> Plan {
-    let k = millionfold.roadtool.preview(w, s)
-    let p = Plan { tiles: [], patches: std.mem.take(mut k.patches), count: k.metres, cost: k.cost }
-    if k.refusal is .Some(r) {
-        p.refusal = .Some(r.0)
-        if r.0 != .NoMoney { p.at = .Some(r.1) }
-    }
-    p
-}
-
 /// What an action is called when it is taken back.
 priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
     match k {
@@ -479,6 +473,7 @@ priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
         .Build { tool, .. } => tool.name()
         .Dab { brush, .. } => Tool.Shape(brush.tool).name()
         .Ramp { .. } => Tool.Ramp.name()
+        .Net(d) => d.name()
         .Service(o) => o.name()
         .Style { order, .. } => order.label()
         _ => ""
@@ -489,6 +484,7 @@ priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
 priv fn carry_out(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, k: Command) fails { millionfold.world.Refusal } {
     match k {
         .Road(stroke) => millionfold.roadtool.commit(mut c.w, stroke)?
+        .Net(d) => millionfold.roadtool.perform(mut c.w, d) catch { e => fail millionfold.roadcity.refusal(e) }
         .Build { tool, from, to } => {
             let p = draw_up(c.w, r, tool, from, to)
             if p.refusal is .Some(why) { fail why }
@@ -1168,8 +1164,8 @@ pub fn App.perform(mut a: App, act: Act) {
         .Redo => { let _ = a.order(.Redo) }
         .Save => a.save_quickly()
         .Load => a.show_cities(0)
-        .Wider => if !a.easel_step(true) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius * 1.25 + 0.5), 1.0, 40.0) }
-        .Narrower => if !a.easel_step(false) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius / 1.25 - 0.5), 1.0, 40.0) }
+        .Wider => if !a.easel_step(true) && !a.draft_step(true) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius * 1.25 + 0.5), 1.0, 40.0) }
+        .Narrower => if !a.easel_step(false) && !a.draft_step(false) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius / 1.25 - 0.5), 1.0, 40.0) }
         .FullScreen => a.settings.full = !a.settings.full
         .Start => {
             let at = heart(a.city.w)
@@ -1261,36 +1257,18 @@ priv fn App.work(mut a: App, dt: f32) {
         return
     }
     let from = to
-    let start = a.hover_at
-    let down_first = false
-    if a.drag is .Some(d) {
-        // The first step away from the start decides which leg of a bend comes first.
-        from = d.from
-        start = d.start
-        down_first = d.down_first
-        if !d.decided && to != from {
-            down_first = (to.1.to_i64() - from.1.to_i64()).abs() > (to.0.to_i64() - from.0.to_i64()).abs()
-        }
-        a.drag = .Some(Drag { from, start, down_first, decided: to != from })
-    }
-    let end = a.hover_at
-    let stroke: Option<millionfold.roadtool.Stroke> = .None
+    if a.drag is .Some(d) { from = d.from }
     if a.shift(to) { return }
-    if a.tool is .Road(kind) {
-        // Shift keeps a road straight.
-        if a.held.shift { end = if down_first { millionfold.roadtool.point(start.x, end.z) } else { millionfold.roadtool.point(end.x, start.z) } }
-        stroke = .Some(millionfold.roadtool.Stroke { kind, from: start, to: end, down_first })
-    }
     if a.tool is .Place(_) | .Design(_) { from = to }
     let state = a.city.w.build_rev * 1000 + a.city.w.road_rev + a.city.w.day
     let ask = Question {
-        from: millionfold.world.at(from.0, from.1), to: millionfold.world.at(to.0, to.1), down_first, tool: a.tool
+        from: millionfold.world.at(from.0, from.1), to: millionfold.world.at(to.0, to.1), tool: a.tool
         hand: (a.brush.radius * 4.0).to_u64() * 1000 + (a.brush.strength * 100.0).to_u64()
-        fine: if stroke is .Some(_) { (end.x * 8.0).to_u64() * 1000003 + (end.z * 8.0).to_u64() } else { 0 }, state, money: a.city.w.money
+        state, money: a.city.w.money
     }
     if ask != a.plan_for || a.fresh {
         a.plan_for = ask
-        a.plan = match stroke { .Some(s) => draw_road(a.city.w, s), .None => if a.tool is .Shape(_) | .Ramp { a.draw_shape(from, to) } else { draw_up(a.city.w, a.rules, a.tool, from, to) } }
+        a.plan = if a.tool is .Shape(_) | .Ramp { a.draw_shape(from, to) } else { draw_up(a.city.w, a.rules, a.tool, from, to) }
         a.foresee(to)
     }
     if a.tool is .Shape(_) && a.drag is .Some(_) { a.brush_over(to, dt) }
@@ -1309,7 +1287,7 @@ priv fn App.work(mut a: App, dt: f32) {
         }
         return
     }
-    let _ = a.order(match stroke { .Some(s) => .Road(s), .None => .Build { tool: a.tool, from, to } })
+    let _ = a.order(.Build { tool: a.tool, from, to })
 }
 
 pub fn App.open_building(mut a: App, id: u32) {
