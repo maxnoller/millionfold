@@ -34,11 +34,11 @@ const STEPS: u64 = 200
 /// Changed items kept over all steps; a tile takes about 24 bytes.
 const KEPT: u64 = 1000000
 
-@derive(Copy)
+@derive(Copy, Eq)
 struct Ground { height: f32, trees: u8 }
 
 /// One item of a list that an action changed: a tile, joint, segment or lot.
-@derive(Copy)
+@derive(Copy, Eq)
 struct Change<T: std.Copy> { slot: u32, old: T, new: T }
 
 /// A building with the slot it stood in.
@@ -102,6 +102,8 @@ pub struct History {
     priv money: i64 = 0
     priv logged: u64 = 0
     priv open: bool = false
+    /// The world was not copied: the roads write down what changes.
+    priv brief: bool = false
 }
 
 /// What an undo or redo did.
@@ -176,6 +178,76 @@ pub fn History.begin(mut h: History, w: millionfold.world.World) {
     h.money = w.money
     h.logged = w.style.logged
     h.open = true
+    h.brief = false
+}
+
+/// The same as `begin_city` for an order that changes the world only through the commands of `roadcity`: roads, zones and
+/// pulling down. Nothing is copied, for the roads write down what they change, so it takes no longer in a large city.
+pub fn History.begin_roads(mut h: History, mut c: millionfold.city.City) {
+    millionfold.roadcity.ensure(mut c.w)
+    if !c.w.roads.keep_trail() {
+        h.begin_city(c)
+        return
+    }
+    h.desks.clear()
+    h.plan.note(c.w.roads, c.travel.plan)
+    h.deeds.clear()
+    h.quarters.clear()
+    h.ground = .None
+    h.crafts.clear()
+    h.money = c.w.money
+    h.logged = c.w.style.logged
+    h.open = true
+    h.brief = true
+}
+
+/// Ends what `begin_roads` or `begin_city` has begun.
+pub fn History.finish_roads(mut h: History, mut c: millionfold.city.City, label: str, stroke: u64) -> bool {
+    if !h.brief { return h.finish_city(c, label, stroke) }
+    let t = c.w.roads.end_trail()
+    h.brief = false
+    h.open = false
+    t.trees.sort_by_key { q => q.0 }
+    t.felled.sort_by_key { q => q.id }
+    let tiles: Vec<Change<Ground>> = []
+    for q in t.trees {
+        let i = q.0.to_u64()
+        if (tiles.len() > 0 && tiles[tiles.len() - 1].slot == q.0) || c.w.trees[i] == q.1 { continue }
+        tiles.push(Change<Ground> { slot: q.0, old: Ground { height: c.w.height[i], trees: q.1 }, new: Ground { height: c.w.height[i], trees: c.w.trees[i] } })
+    }
+    let s = Step {
+        plan: h.plan.compare(c.w.roads, c.travel.plan), label: label.clone(), stroke, cost: h.money - c.w.money, tiles: move tiles
+        joints: noted(std.mem.take(mut t.joints), c.w.roads.joints, t.old_joints) { (mut j: millionfold.roads.Joint) -> () => j.alive = false }
+        segments: noted(std.mem.take(mut t.segments), c.w.roads.segments, t.old_segments) { (mut g: millionfold.roads.Segment) -> () => g.alive = false }
+        lots: noted(std.mem.take(mut t.lots), c.w.roads.lots, t.old_lots) { (mut l: millionfold.roads.Lot) -> () => l.alive = false }
+        built: [], razed: [], style: c.w.style.since(h.logged), moved: [], desks: [], quarters: [], deeds: [], lodes: [], crafts: []
+    }
+    for q in t.felled {
+        // Orders like these leave the books of service buildings alone; they are closed with the next day.
+        let desks: view Vec<millionfold.facilities.Facility> = c.bureau.facilities.items
+        let known = q.id.to_u64() < desks.len() && desks[q.id].sort != .None && desks[q.id].tag == q.was.seed
+        s.razed.push(Site { slot: q.id, b: q.was, tiled: q.tiled, desk: if known { desks[q.id] } else { millionfold.facilities.Facility {} } })
+    }
+    h.keep(move s, stroke)
+}
+
+/// What differs from a list's items as they were first written down. Items from `many` on did not exist yet and count as dead.
+priv fn noted<T: std.Copy + std.Eq + std.Storable>(move was: Vec<(u32, T)>, now: Vec<T>, many: u64, bury: (mut T) -> () from { bury }) -> Vec<Change<T>> {
+    was.sort_by_key { q => q.0 }
+    let out: Vec<Change<T>> = []
+    let last = millionfold.roads.NONE
+    for (id, old) in was {
+        // Of several notes the first says what was there before the order.
+        if id == last { continue }
+        last = id
+        if old != now[id] { out.push(Change<T> { slot: id, old: old.clone(), new: now[id].clone() }) }
+    }
+    for k in many..now.len() {
+        let dead = now[k].clone()
+        bury(mut dead)
+        out.push(Change<T> { slot: k.to_u32(), old: move dead, new: now[k].clone() })
+    }
+    out
 }
 
 pub fn History.begin_city(mut h: History, c: millionfold.city.City) {
@@ -290,6 +362,11 @@ priv fn History.record(mut h: History, w: millionfold.world.World, desks: Vec<mi
         let (old, new) = (h.desks[k], desks[k])
         if old != new && old.sort != .None && old.sort == new.sort && old.tag == new.tag { s.desks.push(Change<millionfold.facilities.Facility> { slot: k.to_u32(), old, new }) }
     }
+    h.keep(move s, stroke)
+}
+
+/// Puts a step on the pile, or adds it to the one its stroke has begun. False if it holds nothing.
+priv fn History.keep(mut h: History, move s: Step, stroke: u64) -> bool {
     if s.size() == 0 { return false }
     h.future.clear()
     let top = h.past.len()
@@ -336,10 +413,13 @@ priv fn corner(b: millionfold.world.Building) -> u64 { millionfold.world.at(b.x.
 
 priv fn site(plot: Vec<u32>, slot: u64, b: millionfold.world.Building, desks: Vec<millionfold.facilities.Facility>) -> Site {
     let known = slot < desks.len() && desks[slot].sort != .None && desks[slot].tag == b.seed
-    let tiled = true
-    for i in millionfold.facilities.plot_of(b) { if plot[i] != slot.to_u32() + 1 { tiled = false } }
-    if tiled && overhangs(plot, slot.to_u32() + 1, b) { tiled = false }
-    Site { slot: slot.to_u32(), b, tiled, desk: if known { desks[slot] } else { millionfold.facilities.Facility {} } }
+    Site { slot: slot.to_u32(), b, tiled: is_tiled(plot, slot.to_u32(), b), desk: if known { desks[slot] } else { millionfold.facilities.Facility {} } }
+}
+
+/// Whether a building covers a square of tiles, all of it and nothing else.
+pub fn is_tiled(plot: Vec<u32>, id: u32, b: millionfold.world.Building) -> bool {
+    for i in millionfold.facilities.plot_of(b) { if plot[i] != id + 1 { return false } }
+    !overhangs(plot, id + 1, b)
 }
 
 /// Whether a building covers tiles beside its square, as one on a lot of its own shape does.
