@@ -1,0 +1,121 @@
+/// Lost time on the map and in the list, and what rules at a junction do to it. Uses the long town of `travel_tests`.
+namespace millionfold.travel
+
+/// What every road loses, worked out here once more from the bare numbers: (hours, number of the road).
+priv fn losses(net: millionfold.traffic.Net) -> Vec<(f32, u32)> {
+    let sums: Map<u32, f32> = Map.new()
+    for e in net.edges {
+        let hours = if e.barred { 0.0 } else { std.f32.max(e.cost - e.tiles / e.speed - 1.0, 0.0) * e.flow / 3600.0 }
+        sums.insert(e.key / 2, (sums.get_cloned(e.key / 2) ?? 0.0) + hours)
+    }
+    let out: Vec<(f32, u32)> = [(sums.get_cloned(k) ?? 0.0, k) for k in sums.keys()]
+    out.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { x.1.cmp(y.1) } }
+    out
+}
+
+test "the darkest roads of the map of lost time are the worst of the list, and those with the highest delay in the data" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(24000)
+        for day in 0u64..4 { c.commute() }
+        let data = losses(c.net)
+        let list = millionfold.delay.worst(c.net, 10)
+        assert list.len() == 10 && data[0].0 > 1.0
+        for k in 0u64..10 {
+            assert list[k].key / 2 == data[k].1 && std.f32.abs(list[k].hours - data[k].0) < 0.001 * data[k].0
+            // The list leads to the road.
+            assert c.net.edges[c.net.nearest_road(list[k].at, 1.0).edge].key / 2 == data[k].1
+        }
+        // The map tile by tile: the darkest places are those roads, in the same order, and lie where the list leads.
+        assert c.w.roads.live
+        let map = millionfold.land.along_roads(c.net, .Delay)
+        let shades: Vec<f32> = []
+        for x in map {
+            assert x >= 0.0 && x < 1.0
+            if x > 0.0 && !shades.contains(x) { shades.push(x) }
+        }
+        shades.sort_by { x, y => if x > y { .Less } else if x < y { .Greater } else { .Equal } }
+        let rank: u64 = 0
+        for k in 0u64..5 {
+            let dark = millionfold.delay.dark(c.net, list[k].edge)
+            // Two roads may lose exactly the same.
+            if k > 0 && dark != millionfold.delay.dark(c.net, list[k - 1].edge) { rank += 1 }
+            assert shades[rank] == dark
+            assert map[millionfold.world.at(list[k].at.x.to_u64(), list[k].at.z.to_u64())] == dark
+        }
+    }
+}
+
+/// Four roads that meet in one place, homes at two ends and work at the others: nobody has another way.
+priv fn crossing(people: u64) -> millionfold.city.City {
+    let c = millionfold.city.City.new(1)
+    std.slice.fill(mut c.w.height, 3.0)
+    c.w.unlimited = true
+    let _ = try c.w.lay_line(60, 100, 140, 100, .Avenue)
+    let _ = try c.w.lay_line(100, 60, 100, 140, .Street)
+    let homes: Vec<u32> = []
+    let jobs: Vec<u32> = []
+    for k in 0u64..3 {
+        homes.push(put(mut c, 62 + k * 10, 101, .Homes, 6000, 100))
+        homes.push(put(mut c, 101, 62 + k * 10, .Homes, 6000, 100))
+        jobs.push(put(mut c, 118 + k * 10, 101, .Offices, 6000, 40))
+        jobs.push(put(mut c, 101, 118 + k * 10, .Offices, 6000, 40))
+    }
+    for i in 0..people { c.w.residents.push(person(homes[i % 6], jobs[(i / 6) % 6] + 1, 400)) }
+    c
+}
+
+/// What cars at a junction wait on average over some days.
+priv fn waited(mut c: millionfold.city.City, spot: (u64, u64), days: u64) -> (f32, f32) needs { std.tasks.Tasks } {
+    let sum: f32 = 0.0
+    let cars: f32 = 0.0
+    for day in 0..days {
+        c.commute()
+        c.w.day += 1
+        let n = c.net.corner(c.net.nearest(at(spot.0, spot.1), 2.0))
+        let here: f32 = 0.0
+        for e in c.net.edges { if e.to == n { here += e.flow } }
+        sum += c.net.delay_under(n, c.net.control[n]) * here
+        cars += here
+    }
+    (sum / cars, cars / days.to_f32())
+}
+
+priv const RULES: [millionfold.roads.Control; 4] = [.Signals, .AllStop, .GiveWay, .Roundabout]
+
+test "where nobody can drive round it, a junction does under each rule what was foretold for it" {
+    provide { std.tasks.PoolTasks } {
+        for people in [1500u64, 2200, 3500] {
+            let c = crossing(people)
+            for day in 0u64..12 { c.commute() }
+            let n = c.net.corner(c.net.nearest(at(100, 100), 2.0))
+            let now = c.net.delay_under(n, c.net.control[n])
+            let told = [c.net.delay_under(n, r) for r in RULES]
+            // Left to the city, it is what rules there now.
+            assert c.net.delay_under(n, .Auto) == now
+            for k in 0u64..4 {
+                let d = c.clone()
+                millionfold.app.arrange(mut d, .Junction { at: at(100, 100), control: RULES[k] })?
+                let _ = waited(mut d, (100, 100), 5)
+                let then = waited(mut d, (100, 100), 3).0
+                // Where the junction would choke, some leave the car at home, and it comes less bad than foretold.
+                if people < 3000 { assert std.f32.abs(then - told[k]) < 0.05 * told[k] } else { assert then < told[k] * 1.05 }
+                if std.f32.abs(told[k] - now) > 0.05 * now { assert (then > now) == (told[k] > now) }
+            }
+        }
+    }
+}
+
+test "in a town with other ways a rule foretold to be twice as slow does make its junction slower" {
+    provide { std.tasks.PoolTasks } {
+        for spot in [(110u64, 60u64), (120, 50)] {
+            let c = town(12000)
+            for day in 0u64..8 { c.commute() }
+            let n = c.net.corner(c.net.nearest(at(spot.0, spot.1), 2.0))
+            assert c.net.delay_under(n, .AllStop) > 2.0 * c.net.delay_under(n, c.net.control[n])
+            // Traffic there never stands still, so the junction is held against the same one left alone, over some days.
+            let d = c.clone()
+            millionfold.app.arrange(mut d, .Junction { at: at(spot.0, spot.1), control: .AllStop })?
+            assert waited(mut d, spot, 8).0 > waited(mut c, spot, 8).0 * 1.2
+        }
+    }
+}
