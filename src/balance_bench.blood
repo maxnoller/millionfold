@@ -1,5 +1,6 @@
 /// How long money stays a question: the scripted builder starts from an empty map at each difficulty and buys its land.
-/// `balance_bench [LEVEL] [DAYS] [SEED] [UPKEEP] [TAXES]`: level 0 to 2 or 9 for all; the last two, in percent, try other rules.
+/// `balance_bench [LEVEL] [DAYS] [SEED] [UPKEEP] [TAXES] [WATCH]`: level 0 to 2 or 9 for all; upkeep and
+/// taxes, in percent, try other rules; from day WATCH on every day is told with what moves people's mood.
 namespace millionfold.balance_bench
 
 const N: u64 = millionfold.world.N
@@ -39,7 +40,85 @@ priv fn treasurer(mut c: millionfold.city.City, day: u64, keep: i64) {
     if c.w.money < keep && c.books.loans.len() < 3 { let _ = try millionfold.ledger.borrow(mut c, std.num.min(60_000, millionfold.ledger.credit_limit(c) - millionfold.ledger.debt(c)), 180) }
 }
 
-priv fn play(level: millionfold.difficulty.Level, days: u64, seed: u64, upkeep: f32, taxes: f32) needs { std.tasks.Tasks, std.sys.Stdio } {
+/// What households find in the shops: their money, and for each good what they ask for, the part they get, the price against
+/// its usual one, and the posts and staff of those who make it.
+priv fn shelves(c: millionfold.city.City) needs { std.sys.Stdio } {
+    let people = std.num.max(c.stats.people, 1).to_f32()
+    let line = "  shelves ${c.eco.larder} purse ${c.eco.purse.to_f32() / people / 100.0} a head:"
+    for g in 0..c.eco.goods.len() {
+        if c.eco.goods[g].basket <= 0.0 { continue }
+        let m = c.eco.market
+        line.push(" good $g asked ${m.others_want[g].to_f32() / people} got ${m.others_got[g].to_f32() / std.num.max(m.others_want[g], 1).to_f32()} price ${m.price[g] / c.eco.goods[g].base.to_f32()}")
+        for t in 0..c.eco.trades.len() { if c.eco.trades[t].out.to_u64() == g { line.push(" posts ${c.eco.sum.room[t]}") } }
+        line.push(";")
+    }
+    // What holds the shops back, by posts, and how the goods they sell get into the city.
+    let held = [0u64; 5]
+    let empty: u64 = 0
+    for f in c.eco.firms {
+        if f.trade == millionfold.economy.NIL || c.eco.trades[f.trade].sector != millionfold.economy.SHOPS { continue }
+        held[match f.lack { .Nothing => 0, .FirstGood => 1, .SecondGood => 2, .Room => 3, _ => 4 }] += f.staff.to_u64()
+        empty += (f.jobs - std.num.min(f.staff, f.jobs)).to_u64()
+    }
+    line.push(" shop staff held by nothing/first/second good/room/ground ${held[0]}/${held[1]}/${held[2]}/${held[3]}/${held[4]}, empty posts $empty;")
+    let b = c.eco.border
+    for g in 0u64..16 { line.push(" $g: wish ${b.wish_in[g]} in ${b.moved_in[g]} wish out ${b.wish_out[g]} out ${b.moved_out[g]} short ${c.eco.market.short[g]};") }
+    std.sys.Stdio.eprintln("$line roads ${b.roads} grip ${millionfold.economy.handling(c)} linked ${b.linked} staff ${c.eco.sum.staff[0]}/${c.eco.sum.staff[1]}/${c.eco.sum.staff[2]} pay ${c.eco.pay}")
+}
+
+/// The staff of the city's own services against their posts, by what they do, and what waits for collection.
+priv fn crews(c: millionfold.city.City) -> str {
+    let have = [0u64; 24]
+    let posts = [0u64; 24]
+    let refuse: u64 = 0
+    for b in c.w.buildings {
+        if !b.alive { continue }
+        if (b.flags & millionfold.world.REFUSE) != 0 { refuse += 1 }
+        if b.zone != .None || b.cap == 0 { continue }
+        let k = millionfold.ledger.service_of(b.kind)
+        have[k] += b.used.to_u64()
+        posts[k] += b.cap.to_u64()
+    }
+    let line = "refuse at $refuse doors, crews"
+    for k in 0u64..24 { if posts[k] > 0 { line.push(" $k: ${have[k]}/${posts[k]}") } }
+    line
+}
+
+/// One day in one line: who left, how the pumps did, and the mean mood of a sample of people by its causes.
+priv fn watch(c: millionfold.city.City, day: u64) needs { std.sys.Stdio } {
+    let s = c.stats
+    let low = [0u64; 3]
+    let n: u64 = 0
+    let sums = millionfold.causes.Terms.new()
+    for i in 0..c.w.residents.len() {
+        let p = c.w.residents[i]
+        if !p.alive || i % 37 != 0 { continue }
+        n += 1
+        if p.mood < 30 { low[0] += 1 }
+        if p.mood < 40 { low[1] += 1 }
+        if p.mood < 46 { low[2] += 1 }
+        for t in c.why_mood(i.to_u32()).list { sums.add(t.cause, t.amount) }
+    }
+    let all = std.num.max(n, 1).to_f32()
+    let why = ""
+    for t in sums.list { if std.f32.abs(t.amount / all) >= 0.15 { why.push(" ${t.cause} ${(t.amount / all * 10.0).to_i64()}") } }
+    let pumps: u64 = 0
+    let staff: f32 = 0.0
+    let lit: u64 = 0
+    let bank: f32 = 0.0
+    let wells: f32 = 0.0
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || b.kind != .Pump { continue }
+        pumps += 1
+        staff += b.used.to_f32() / std.num.max(b.cap, 1).to_f32()
+        if (b.flags & millionfold.world.POWER) != 0 { lit += 1 }
+        if c.w.shore(millionfold.ground.centre(b), 5) != millionfold.world.TILES { bank += c.effort(i).0 } else { wells += c.effort(i).0 }
+    }
+    std.sys.Stdio.eprintln("day $day money ${c.w.money} net ${millionfold.ledger.result(c)} people ${s.people} came ${s.arrivals} left ${s.departures} dead ${s.deaths} homeless ${s.homeless} mood ${s.mood} below 30/40/46: ${low[0] * 100 / std.num.max(n, 1)}/${low[1] * 100 / std.num.max(n, 1)}/${low[2] * 100 / std.num.max(n, 1)}% ill ${s.ill} strained ${s.strained} evicted ${s.evictions} jobs ${s.employed}/${s.workers} open ${s.jobs} commute ${s.commute} | water ${s.water_made}/${s.water_need} got ${s.watered} drained ${s.drained} pumps $pumps lit $lit staff ${staff / std.num.max(pumps, 1).to_f32()} river $bank wells $wells taint ${s.taint} power ${s.power_made}/${s.power_need} got ${s.lit} ${c.weather.temperature} C |$why | ${crews(c)}")
+}
+
+priv fn play(level: millionfold.difficulty.Level, days: u64, seed: u64, upkeep: f32, taxes: f32, from: u64) needs { std.tasks.Tasks, std.sys.Stdio } {
     let t = std.perf.now_ns()
     let c = millionfold.city.City.new(seed)
     let rules = millionfold.difficulty.Rules.of(level)
@@ -87,6 +166,7 @@ priv fn play(level: millionfold.difficulty.Level, days: u64, seed: u64, upkeep: 
         if !work { std.mem.swap(mut b.right, mut right) }
         let was = c.stats.people
         c.pass_day()
+        if d + 1 >= from { watch(c, d + 1); if d % 10 == 9 { shelves(c) } }
         // Days on which one in fifty leaves are no matter of money; say what else was wrong.
         if was > 2_000 && c.stats.people * 50 < was * 49 {
             let s = c.stats
@@ -115,7 +195,7 @@ pub fn main() -> u8 {
         for l in 0u64..3 {
             if level != 9 && level != l { continue }
             let which: millionfold.difficulty.Level = match l { 0 => .Gentle, 1 => .Fair, _ => .Harsh }
-            play(which, number(args, 1, 400), number(args, 2, 7), number(args, 3, 0).to_f32() / 100.0, number(args, 4, 0).to_f32() / 100.0)
+            play(which, number(args, 1, 400), number(args, 2, 7), number(args, 3, 0).to_f32() / 100.0, number(args, 4, 0).to_f32() / 100.0, number(args, 5, 1_000_000))
         }
     }
     0
