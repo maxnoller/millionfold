@@ -198,6 +198,7 @@ pub struct Tally {
     health: u64 = 0
     idle: [u64; 4] = [0, 0, 0, 0]
     kinds: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    /// The cell of the services each of them lives in.
     sick: Vec<u32>
     dead: Vec<u32>
     done: Vec<u32>
@@ -208,7 +209,7 @@ pub struct Tally {
 }
 
 pub fn Todo.new() -> Todo {
-    Todo { homeless: [], movers: [], nursery: [], evicted: [], grown: [], pairs: [], seekers: [], climbers: [], pupils: [] }
+    Todo { homeless: [], movers: [], nursery: [], evicted: [], grown: [], pairs: [], seekers: [], climbers: [], pupils: [], scholars: [] }
 }
 
 /// Whether a firm that has more staff than posts lets this person go. A share of them leaves each day; the city's own
@@ -238,13 +239,14 @@ priv fn City.count(c: City, from: u64) -> Tally {
         t.people += 1
         t.mood += p.mood.to_u64()
         t.health += p.health.to_u64()
-        if p.ill && p.home != 0 { t.sick.push(p.home - 1) }
+        if p.ill && p.home != 0 { t.sick.push(millionfold.services.cell_of(millionfold.ground.centre(c.w.buildings[p.home - 1])).to_u32()) }
         if p.home == 0 { t.homeless += 1 }
         if p.age_days < millionfold.world.ADULT {
             t.kids += 1
             if p.studies { t.students += 1 } else if p.age_days >= millionfold.world.SCHOOL_AGE {
                 t.unschooled += 1
-                if p.idle % 4 == 1 && p.home != 0 { t.todo.pupils.push(who) }
+                // On the first day, then every fourth; not everybody on the same.
+                if (p.idle == 1 || (p.idle.to_u32() + who) % 4 == 1) && p.home != 0 { t.todo.pupils.push(who) }
             }
         } else if p.age_days >= millionfold.world.PENSION {
             t.seniors += 1
@@ -262,7 +264,11 @@ priv fn City.count(c: City, from: u64) -> Tally {
                 if (who + day) % 24 == 0 && (p.commute > 70 || p.learned > c.places[p.work - 1].schooling) { t.todo.climbers.push(who) }
             } else {
                 t.idle[p.learned] += 1
-                if p.idle % 2 == 1 && p.home != 0 && !let_go { t.todo.seekers.push(who) }
+                if (p.idle == 1 || (p.idle.to_u32() + who) % 2 == 1) && p.home != 0 && !let_go {
+                    t.todo.seekers.push(who)
+                    // Two in five young people study on if there is a place.
+                    if p.age_days < 340 && (p.learned == 1 || p.learned == 2) && millionfold.world.mix(who) % 5 < 2 { t.todo.scholars.push(who) }
+                }
             }
         }
         if p.home == 0 {
@@ -466,9 +472,7 @@ pub fn City.census(mut c: City) {
         health += p.health
         for k in 0u64..4 { s.idle_by[k] += p.idle[k] }
         for k in 0u64..7 { c.folk[slot + k] += p.kinds[k] }
-        for home in p.sick {
-            c.grid.sick[millionfold.services.cell_of(millionfold.ground.centre(c.w.buildings[home]))] += 1.0
-        }
+        for cell in p.sick { c.grid.sick[cell] += 1.0 }
         for i in p.done { c.quit(i) }
         for i in p.dead {
             let home = c.w.residents[i].home
@@ -484,6 +488,7 @@ pub fn City.census(mut c: City) {
         todo.seekers.append_copy(p.todo.seekers)
         todo.climbers.append_copy(p.todo.climbers)
         todo.pupils.append_copy(p.todo.pupils)
+        todo.scholars.append_copy(p.todo.scholars)
     }
     for p in parts {
         for i in p.leavers {
@@ -593,57 +598,132 @@ priv fn City.find_room(mut c: City, mut rooms: Vec<u32>, n: u64, purse: i32, str
     best
 }
 
+/// Why a household looks for a home.
+@derive(Copy, Eq)
+enum Move { Homeless, Change, Nursery, Grown }
+
+/// A number that gives everybody other luck for every reason.
+priv fn Move.turn(m: Move) -> u64 { match m { .Homeless => 0, .Change => 1, .Nursery => 2, .Grown => 3 } }
+
+/// The home someone looks for, and the best of a few that were free when they looked.
+@derive(Copy)
+struct Search { who: u32, n: u64 = 0, purse: i32 = 0, strict: bool = false, looks: u64 = 5, to: u32 = 4294967295 }
+
+/// What resident `who` needs, with `n` zero if they no longer look.
+priv fn City.search(c: City, who: u32, why: Move) -> Search {
+    let none = Search { who }
+    let p = c.w.residents[who]
+    if !p.alive || (p.home == 0) != (why == .Homeless) { return none }
+    if why == .Grown { return if p.age_days < millionfold.world.ADULT { none } else { Search { who, n: 1, purse: 9, strict: p.cash < 0, looks: 4 } } }
+    if why == .Change && !c.w.buildings[p.home - 1].alive { return none }
+    let h = c.household(who, false)
+    let grown = std.num.max(if why == .Nursery { h.adults } else { h.adults + h.seniors }, 1).to_i32()
+    let purse = h.income / grown / 2
+    match why {
+        .Homeless => Search { who, n: h.size.to_u64(), purse, strict: h.cash < 100, looks: 6 }
+        .Nursery => Search { who, n: h.size.to_u64() + 1, purse, strict: true }
+        _ => Search { who, n: h.size.to_u64(), purse, strict: h.cash < 0 }
+    }
+}
+
+/// How much better building `to` would be for someone who lives in building `from`.
+priv fn City.gain(c: City, from: u32, to: u32, purse: i32) -> f32 {
+    let now = c.places[from]
+    let next = c.places[to]
+    next.want - now.want + (std.num.max(now.rent.to_i32() - purse, 0) - std.num.max(next.rent.to_i32() - purse, 0)).to_f32() * 4.0
+}
+
+/// How many people one task sends searching at a time.
+const SEARCHERS: u64 = 256
+
+/// Everybody on the list looks around at the same time, each with luck of their own.
+priv fn City.look_around(c: City, list: Vec<u32>, rooms: Vec<u32>, why: Move) -> Vec<Vec<Search>> needs { std.tasks.Tasks } {
+    if rooms.len() == 0 { return [] }
+    let starts: Vec<u64> = [k * SEARCHERS for k in 0..(list.len() + SEARCHERS - 1) / SEARCHERS]
+    std.tasks.par_map_dynamic(starts, 1) { from =>
+        let out = Vec.with_capacity<Search>(SEARCHERS)
+        for k in from..std.num.min(from + SEARCHERS, list.len()) {
+            let s = c.search(list[k], why)
+            if s.n == 0 { continue }
+            let rng = std.rand.seeded(std.rand.splitmix_mix(c.w.seed ^ (c.w.day << 34 | why.turn() << 32 | s.who.to_u64())))
+            let top: f32 = -1000.0
+            for look in 0..s.looks {
+                let j = rooms[rng.below(rooms.len())]
+                let b = c.w.buildings[j]
+                if !b.alive || b.used.to_u64() + s.n > b.cap.to_u64() { continue }
+                let h = c.places[j]
+                if s.strict && h.rent.to_i32() > s.purse { continue }
+                let score = h.want - std.num.max(h.rent.to_i32() - s.purse, 0).to_f32() * 4.0
+                if score > top {
+                    top = score
+                    s.to = j
+                }
+            }
+            // Whoever saw nothing better stays.
+            if why == .Change && s.to != NOWHERE && !(c.gain(c.w.residents[s.who].home - 1, s.to, s.purse) > 5.0) { continue }
+            if s.to != NOWHERE || why == .Homeless { out.push(s) }
+        }
+        out
+    }
+}
+
+/// The home a search ends in. When others were quicker, or a homeless household saw nothing, there is a second look.
+priv fn City.claim(mut c: City, mut rooms: Vec<u32>, s: Search) -> u32 {
+    if s.to != NOWHERE {
+        let b = c.w.buildings[s.to]
+        if b.alive && b.used.to_u64() + s.n <= b.cap.to_u64() { return s.to }
+    }
+    c.find_room(mut rooms, s.n, s.purse, s.strict, s.looks)
+}
+
 /// Finds homes for the homeless, for those who want a change, for grown children and for new couples.
-pub fn City.rehouse(mut c: City) {
+///
+/// Looking around takes most of the time and changes nothing, so all of a kind do it at once; then they move one after
+/// the other, so that the city is the same on any number of threads.
+pub fn City.rehouse(mut c: City) needs { std.tasks.Tasks } {
     let todo = std.mem.replace(mut c.todo, Todo.new())
     let rooms = c.rooms()
-    for who in todo.homeless {
-        if rooms.len() == 0 { break }
-        let p = c.w.residents[who]
-        if !p.alive || p.home != 0 { continue }
-        let h = c.household(who, false)
-        let to = c.find_room(mut rooms, h.size.to_u64(), h.income / std.num.max(h.adults + h.seniors, 1).to_i32() / 2, h.cash < 100, 6)
-        if to != NOWHERE {
-            c.move_house(who, to)
-            c.stats.homeless -= std.num.min(h.size.to_u64(), c.stats.homeless)
+    for part in c.look_around(todo.homeless, rooms, .Homeless) {
+        for s in part {
+            if rooms.len() == 0 { break }
+            let to = c.claim(mut rooms, s)
+            if to == NOWHERE { continue }
+            c.move_house(s.who, to)
+            c.stats.homeless -= std.num.min(s.n, c.stats.homeless)
         }
     }
-    for who in todo.movers {
-        if rooms.len() == 0 { break }
-        let p = c.w.residents[who]
-        if !p.alive || p.home == 0 || !c.w.buildings[p.home - 1].alive { continue }
-        let h = c.household(who, false)
-        let purse = h.income / std.num.max(h.adults + h.seniors, 1).to_i32() / 2
-        let to = c.find_room(mut rooms, h.size.to_u64(), purse, h.cash < 0, 5)
-        if to == NOWHERE || to == p.home - 1 { continue }
-        let now = c.places[p.home - 1]
-        let next = c.places[to]
-        let gain = next.want - now.want + (std.num.max(now.rent.to_i32() - purse, 0) - std.num.max(next.rent.to_i32() - purse, 0)).to_f32() * 4.0
-        if gain > 5.0 { c.move_house(who, to) }
+    for part in c.look_around(todo.movers, rooms, .Change) {
+        for s in part {
+            if rooms.len() == 0 { break }
+            let to = c.claim(mut rooms, s)
+            let home = c.w.residents[s.who].home - 1
+            if to == NOWHERE || to == home { continue }
+            if to == s.to || c.gain(home, to, s.purse) > 5.0 { c.move_house(s.who, to) }
+        }
     }
-    for who in todo.nursery {
-        if rooms.len() == 0 { break }
-        let p = c.w.residents[who]
-        if !p.alive || p.home == 0 { continue }
-        let h = c.household(who, false)
-        let to = c.find_room(mut rooms, h.size.to_u64() + 1, h.income / std.num.max(h.adults, 1).to_i32() / 2, true, 5)
-        if to == NOWHERE || to == p.home - 1 { continue }
-        c.move_house(who, to)
-        let baby = c.settle(to, 0, 0)
-        c.w.residents[baby].cash = 0
-        c.unite(who, baby)
-        c.stats.births += 1
-        c.stats.people += 1
-        c.stats.kids += 1
+    for part in c.look_around(todo.nursery, rooms, .Nursery) {
+        for first in part {
+            if rooms.len() == 0 { break }
+            // They may have had a child already.
+            let s = Search { n: c.kin_of(first.who).len() + 1, ..first }
+            let to = c.claim(mut rooms, s)
+            if to == NOWHERE || to == c.w.residents[s.who].home - 1 { continue }
+            c.move_house(s.who, to)
+            let baby = c.settle(to, 0, 0)
+            c.w.residents[baby].cash = 0
+            c.unite(s.who, baby)
+            c.stats.births += 1
+            c.stats.people += 1
+            c.stats.kids += 1
+        }
     }
-    for who in todo.grown {
-        if rooms.len() == 0 { break }
-        let p = c.w.residents[who]
-        if !p.alive || p.home == 0 || p.age_days < millionfold.world.ADULT { continue }
-        let to = c.find_room(mut rooms, 1, 9, p.cash < 0, 4)
-        if to != NOWHERE {
-            c.part(who)
-            c.move_house(who, to)
+    for part in c.look_around(todo.grown, rooms, .Grown) {
+        for s in part {
+            if rooms.len() == 0 { break }
+            let to = c.claim(mut rooms, s)
+            if to == NOWHERE { continue }
+            c.part(s.who)
+            c.move_house(s.who, to)
         }
     }
     let k: u64 = 0
@@ -713,83 +793,110 @@ pub fn City.classrooms(c: City, i: u64) -> u16 {
     }
 }
 
-/// Finds the nearest of a few schools with a free place. `free` runs along with `schools`.
-priv fn City.enrol(mut c: City, who: u32, schools: Vec<u32>, mut free: Vec<u16>, reach: i64) -> bool {
-    let h = c.w.buildings[c.w.residents[who].home - 1]
+/// A school, college or university with free places.
+@derive(Copy)
+struct School { id: u32, x: i64, y: i64, free: u16, college: bool, limited: bool }
+
+/// Finds the nearest of a few schools with a free place, as a position in the list; its length when there is none.
+priv fn City.school_for(c: City, who: u32, schools: Vec<School>, reach: i64, mut luck: std.rand.Rng) -> u64 {
+    let p = c.w.residents[who]
     let best = schools.len()
+    // The slot may have passed to somebody else since the count.
+    if !p.alive || p.home == 0 || p.work != 0 { return best }
+    let h = c.w.buildings[p.home - 1]
     let near = reach
     for look in 0..std.num.min(schools.len(), 10) {
-        let k = if schools.len() <= 10 { look } else { c.rng.below(schools.len()) }
-        if free[k] == 0 { continue }
-        let b = c.w.buildings[schools[k]]
-        if !b.alive || c.w.residents[who].learned == 2 && b.kind == .College { continue }
-        if !c.bureau.facilities.covers(schools[k].to_u64(), c.dist.of[millionfold.ground.centre(h)]) { continue }
-        let d = millionfold.ground.apart(b, h)
-        if d < near {
-            near = d
-            best = k
+        let k = if schools.len() <= 10 { look } else { luck.below(schools.len()) }
+        let s = schools[k]
+        if s.free == 0 || p.learned == 2 && s.college { continue }
+        let d = (s.x - h.x.to_i64()).abs() + (s.y - h.y.to_i64()).abs()
+        if d >= near || s.limited && !c.bureau.facilities.covers(s.id.to_u64(), c.dist.of[millionfold.ground.centre(h)]) { continue }
+        near = d
+        best = k
+    }
+    best
+}
+
+/// Sends those on the list to schools, as long as there are places, and answers who went. They look side by side
+/// and are taken in one after the other.
+priv fn City.enrol(mut c: City, list: Vec<u32>, mut schools: Vec<School>, mut places: u64, reach: i64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let gone: Vec<u32> = []
+    if places == 0 { return gone }
+    let starts: Vec<u64> = [k * SEARCHERS for k in 0..(list.len() + SEARCHERS - 1) / SEARCHERS]
+    let found: Vec<Vec<(u32, u32)>> = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let out: Vec<(u32, u32)> = []
+        for i in from..std.num.min(from + SEARCHERS, list.len()) {
+            let luck = std.rand.seeded(std.rand.splitmix_mix(c.w.seed ^ (c.w.day << 34 | 1u64 << 33 | list[i].to_u64())))
+            let k = c.school_for(list[i], schools, reach, mut luck)
+            if k < schools.len() { out.push((list[i], k.to_u32())) }
+        }
+        out
+    }
+    for part in found {
+        for f in part {
+            if places == 0 { return gone }
+            let k = f.1.to_u64()
+            // Others may have taken the last place there.
+            if schools[k].free == 0 {
+                let luck = std.rand.seeded(c.rng.next())
+                k = c.school_for(f.0, schools, reach, mut luck)
+                if k == schools.len() { continue }
+            }
+            let id = schools[k].id
+            schools[k].free -= 1
+            places -= 1
+            c.w.buildings[id].guests += 1
+            c.w.residents[f.0].work = id + 1
+            c.w.residents[f.0].studies = true
+            c.w.residents[f.0].idle = 0
+            gone.push(f.0)
         }
     }
-    if best == schools.len() { return false }
-    free[best] -= 1
-    c.w.buildings[schools[best]].guests += 1
-    c.w.residents[who].work = schools[best] + 1
-    c.w.residents[who].studies = true
-    c.w.residents[who].idle = 0
-    true
+    gone
 }
 
 /// Fills the places at schools, colleges and universities.
-pub fn City.teach(mut c: City) {
-    let schools: Vec<u32> = []
-    let desks: Vec<u16> = []
-    let colleges: Vec<u32> = []
-    let seats: Vec<u16> = []
-    let desk_sum: u64 = 0
-    let seat_sum: u64 = 0
+pub fn City.teach(mut c: City) needs { std.tasks.Tasks } {
+    let schools: Vec<School> = []
+    let colleges: Vec<School> = []
+    let desks: u64 = 0
+    let seats: u64 = 0
     for i in 0..std.num.min(c.w.buildings.len(), c.places.len()) {
         let b = c.w.buildings[i]
         if !b.alive || (b.flags & millionfold.world.ROAD) == 0 { continue }
         let rooms = c.classrooms(i)
         if rooms <= b.guests { continue }
-        let free = rooms - b.guests
+        let s = School {
+            id: i.to_u32(), x: b.x.to_i64(), y: b.y.to_i64(), free: rooms - b.guests, college: b.kind == .College, limited: c.bureau.facilities.limited(i)
+        }
         if b.kind == .School {
-            schools.push(i.to_u32())
-            desks.push(free)
-            desk_sum += free.to_u64()
+            schools.push(s)
+            desks += s.free.to_u64()
         } else {
-            colleges.push(i.to_u32())
-            seats.push(free)
-            seat_sum += free.to_u64()
+            colleges.push(s)
+            seats += s.free.to_u64()
         }
     }
-    for who in c.todo.pupils.clone() {
-        if desk_sum == 0 { break }
+    let pupils = std.mem.take(mut c.todo.pupils)
+    // Whoever has come of age since the count goes to work or to college.
+    pupils.retain({ who => c.w.residents[who].age_days >= millionfold.world.SCHOOL_AGE && c.w.residents[who].age_days < millionfold.world.ADULT })
+    let went = c.enrol(pupils, mut schools, mut desks, 90).len()
+    c.stats.students += went
+    c.stats.unschooled -= std.num.min(c.stats.unschooled, went)
+    let scholars = std.mem.take(mut c.todo.scholars)
+    scholars.retain({ who =>
         let p = c.w.residents[who]
-        // The slot may have passed to somebody else since the count.
-        if !p.alive || p.home == 0 || p.work != 0 || p.age_days < 72 || p.age_days >= millionfold.world.ADULT { continue }
-        if c.enrol(who, schools, mut desks, 90) {
-            desk_sum -= 1
-            c.stats.students += 1
-            c.stats.unschooled -= std.num.min(c.stats.unschooled, 1)
-        }
+        p.age_days >= millionfold.world.ADULT && p.age_days < 340 && (p.learned == 1 || p.learned == 2)
+    })
+    let studying = c.enrol(scholars, mut colleges, mut seats, 400)
+    c.stats.students += studying.len()
+    c.stats.workers -= std.num.min(c.stats.workers, studying.len())
+    for who in studying {
+        let k = c.w.residents[who].learned
+        c.stats.idle_by[k] -= std.num.min(c.stats.idle_by[k], 1)
     }
-    let seekers = std.mem.take(mut c.todo.seekers)
-    for who in seekers {
-        if seat_sum == 0 { break }
-        let p = c.w.residents[who]
-        // Two in five young people study on if there is a place.
-        if !p.alive || p.home == 0 || p.work != 0 || p.age_days < millionfold.world.ADULT || p.age_days >= 340 || (p.learned != 1 && p.learned != 2) { continue }
-        if millionfold.world.mix(who) % 5 < 2 && c.enrol(who, colleges, mut seats, 400) {
-            seat_sum -= 1
-            c.stats.students += 1
-            c.stats.workers -= std.num.min(c.stats.workers, 1)
-            c.stats.idle_by[p.learned] -= std.num.min(c.stats.idle_by[p.learned], 1)
-        }
-    }
-    c.todo.seekers = move seekers
-    c.stats.school_room = desk_sum
-    c.stats.college_room = seat_sum
+    c.stats.school_room = desks
+    c.stats.college_room = seats
 }
 
 /// Fills jobs, half of the seekers in each slice. Each job goes to the nearest of a few that match
@@ -824,8 +931,13 @@ pub fn City.employ(mut c: City, slice: u64) {
     }
     let half = todo.seekers.len() / 2
     for k in (if slice == 0 { 0 } else { half })..(if slice == 0 { half } else { todo.seekers.len() }) {
+        // The least that any open job asks for.
+        let least: u8 = 0
+        while least < 4 && posts[least].len() == 0 { least += 1 }
+        if least == 4 { break }
         let who = todo.seekers[k]
         let p = c.w.residents[who]
+        if p.learned < least { continue }
         if !p.alive || p.home == 0 || p.work != 0 || p.age_days < millionfold.world.ADULT || p.age_days >= millionfold.world.PENSION { continue }
         let to = c.vacancy(mut posts, who, 0)
         if to == NOWHERE { continue }
