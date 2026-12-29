@@ -337,13 +337,18 @@ pub fn Roads.divide(mut r: Roads, g: Land, segment: u32, faded: [Lot]) {
     }
 }
 
-/// Zones the free lots whose middle lies within `reach` of a point; answers how many changed.
-pub fn Roads.paint(mut r: Roads, p: Point, reach: f32, zone: millionfold.world.Zone) -> u64 {
-    let n: u64 = 0
-    for id in r.index.lots.find(Bounds.around(p, reach)) {
-        if r.lots[id].middle().gap(p) <= reach && r.zone_lot(id, zone) { n += 1 }
+/// The lots a brush of this reach touches on its way from `a` to `b`: those under its middle, and those whose own middle it covers.
+pub fn Roads.lots_along(r: Roads, a: Point, b: Point, reach: f32) -> Vec<u32> {
+    let way = b.minus(a)
+    let long = way.dot(way)
+    let box = Bounds { x0: std.f32.min(a.x, b.x) - reach, z0: std.f32.min(a.z, b.z) - reach, x1: std.f32.max(a.x, b.x) + reach, z1: std.f32.max(a.z, b.z) + reach }
+    let out: Vec<u32> = []
+    for id in r.index.lots.find(box) {
+        let m = r.lots[id].middle()
+        let t = if long > 0.0 { std.f32.clamp(m.minus(a).dot(way) / long, 0.0, 1.0) } else { 0.0 }
+        if m.gap(a.beyond(way, t)) <= reach || r.lots[id].holds(b) { out.push(id) }
     }
-    n
+    out
 }
 
 /// Zones the free lots whose middle lies in a box.
@@ -410,16 +415,28 @@ pub fn Roads.block(r: Roads, segment: u32, side: i8) -> Vec<(u32, i8)> {
     [(segment, side)]
 }
 
-/// Zones every free lot of the block around a point, up to the roads; `None` clears it.
+/// All lots of the block around a point, up to the roads.
+pub fn Roads.block_lots(r: Roads, p: Point) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(lot) = r.nearest_lot(p, 3.0, false) else { return out }
+    for q in r.block(r.lots[lot].segment, r.lots[lot].side) {
+        for id in r.index.fronts[q.0] { if r.lots[id].side == q.1 { out.push(id) } }
+    }
+    // A dead end inside the block has both its sides in the ring.
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Zones every free lot of the block around a point; `None` clears it.
 pub fn Roads.fill_block(mut r: Roads, p: Point, zone: millionfold.world.Zone) -> u64 {
-    let .Some(lot) = r.nearest_lot(p, 3.0, false) else { return 0 }
     let n: u64 = 0
-    for q in r.block(r.lots[lot].segment, r.lots[lot].side) { n += r.paint_side(q.0, q.1, zone) }
+    for id in r.block_lots(p) { if r.zone_lot(id, zone) { n += 1 } }
     n
 }
 
 /// Ground for a building of the player's choice.
-pub struct Site { lot: Lot, cleared: Vec<u32>, displaced: Vec<u32> }
+pub struct Site { lot: Lot, cleared: Vec<u32>, displaced: Vec<u32>, shortened: Vec<u32> = [] }
 
 /// Finds ground of exactly `width` by `depth` tiles at the road nearest to `p`, moving a little along the
 /// road where something stands in the way. Free lots give way; built ones only if `clear`.
@@ -469,6 +486,10 @@ priv fn Roads.site_at(r: Roads, g: Land, segment: u32, side: i8, along: f32, wid
     for id in r.index.lots.find(b) {
         if !r.lots[id].overlaps(l) { continue }
         if r.lots[id].building != 0 {
+            if !r.lots[id].footprint().overlaps(l) {
+                out.shortened.push(id)
+                continue
+            }
             if !clear { fail Refused { why: .Blocked, at: r.lots[id].middle() } }
             out.displaced.push(r.lots[id].building - 1)
         }
@@ -483,9 +504,15 @@ pub struct Claim { lot: u32, edit: Edit }
 pub fn Roads.claim(mut r: Roads, g: Land, p: Point, width: f32, depth: f32, building: u32, clear: bool) -> Claim fails { Refused } {
     r.refresh()
     let s = r.plan_site(g, p, width, depth, clear)?
+    r.take_site(g, move s, building)
+}
+
+/// The same for a site that has been found on these very roads.
+pub fn Roads.take_site(mut r: Roads, g: Land, move s: Site, building: u32) -> Claim {
     let faded: Vec<Lot> = []
     let near: Vec<Bounds> = [r.lots[id].bounds().grown(0.3) for id in s.cleared]
     r.fell(s.cleared, mut faded)
+    r.shorten(s.shortened, mut near)
     let lot = r.put_lot(Lot { building, ..s.lot })
     r.regrow(g, [], near, faded)
     Claim { lot, edit: r.finish(std.mem.take(mut s.displaced), 0) }
@@ -521,4 +548,126 @@ pub fn Roads.vacate(mut r: Roads, g: Land, lot: u32) -> Edit {
     r.drop_lot(lot)
     r.regrow(g, [], [l.bounds().grown(0.3)], [])
     r.finish([], 0)
+}
+
+/// Ground for a building that grows by itself: the lot it will have, the lots that go into it, and what is left of them.
+/// `corner`: its garden would lie along another street, where that land is worth more.
+pub struct Parcel { lot: Lot, from: Vec<u32>, rest: Vec<Lot>, corner: bool = false }
+
+/// Whether the lots of a parcel may stay as they are.
+pub fn Parcel.is_whole(p: Parcel) -> bool { p.from.len() == 1 && p.rest.len() == 0 && !p.corner }
+
+/// Whether the garden of a lot lies along another road than its own.
+priv fn Roads.at_corner(r: Roads, l: Lot) -> bool {
+    let f = l.footprint()
+    if f.depth == l.depth { return false }
+    let garden = Lot { at: l.at.beyond(l.facing(), 0.0 - f.depth), depth: l.depth - f.depth, ..l }
+    for id in r.index.segments.find(garden.bounds().grown(0.4)) {
+        let s = r.segments[id]
+        if id != l.segment && s.form == .Ground && s.spec().lots && r.index.tracks[id].lot_gap(garden) < s.half() + 0.35 { return true }
+    }
+    false
+}
+
+/// Where along its road the front of a lot begins and ends.
+priv fn Roads.reach_of(r: Roads, l: Lot) -> (f32, f32) {
+    let s = r.segments[l.segment]
+    let k = r.index.tracks[l.segment]
+    if k.n == 1 { return (l.along_line(s.curve) - l.width / 2.0, l.along_line(s.curve) + l.width / 2.0) }
+    let e = l.facing().right()
+    let a = k.along_at(k.near(l.at.beyond(e, l.width / 2.0)).0)
+    let b = k.along_at(k.near(l.at.beyond(e, 0.0 - l.width / 2.0)).0)
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// How far along a straight road a lot lies; beyond its ends too, where the last tile of a road is land like any other.
+priv fn Lot.along_line(l: Lot, c: Curve) -> f32 { l.at.minus(c.a).dot(c.d.minus(c.a).unit()) }
+
+/// Whether a lot lies right at its road, not behind another.
+pub fn Roads.fronts_road(r: Roads, l: Lot) -> bool {
+    r.index.tracks[l.segment].near(l.at).1 - r.segments[l.segment].half() < BITE + 0.35
+}
+
+/// The ground for a building of up to `most` tiles a side on a lot: with land of the neighbours along the road that `may`
+/// be taken, or with only a part of the lot when that is far too wide.
+pub fn Roads.parcel(r: Roads, g: Land, lot: u32, most: f32, may: (u32) -> bool) -> Option<Parcel> {
+    let l = r.lots[lot]
+    let (s0, s1) = r.reach_of(l)
+    let from: Vec<u32> = [lot]
+    let deep = l.depth
+    let rest: Vec<Lot> = []
+    let row: Vec<(u32, f32, f32)> = []
+    if s1 - s0 < most - 0.05 {
+        for id in r.index.fronts[l.segment] {
+            let o = r.lots[id]
+            if id == lot || o.side != l.side || !may(id) || !r.fronts_road(o) { continue }
+            let (a, b) = r.reach_of(o)
+            row.push((id, a, b))
+        }
+    }
+    let whole = to_grid(r.segments[l.segment].curve, l.at, way_at(r.segments[l.segment].curve, r.index.tracks[l.segment], 0.0)) is .Some(_)
+    let looking = true
+    while looking {
+        looking = false
+        for q in row {
+            if from.contains(q.0) { continue }
+            let after = std.f32.abs(q.1 - s1) < 0.3
+            if !after && std.f32.abs(q.2 - s0) >= 0.3 { continue }
+            // Not at the price of most of the depth.
+            if r.lots[q.0].depth < deep * 0.6 || deep < r.lots[q.0].depth * 0.6 { continue }
+            let room = most - (s1 - s0)
+            let long = q.2 - q.1
+            if long > room + 0.05 {
+                if whole { room = std.f32.floor(room + 0.05) }
+                if room < NARROW - 0.01 || long - room < NARROW - 0.01 { continue }
+                if after {
+                    if r.plot(l.segment, l.side, q.1 + room, q.2, r.lots[q.0].depth) is .Some(k) { rest.push(Lot { zone: r.lots[q.0].zone, ..k }) }
+                    s1 = q.1 + room
+                } else {
+                    if r.plot(l.segment, l.side, q.1, q.2 - room, r.lots[q.0].depth) is .Some(k) { rest.push(Lot { zone: r.lots[q.0].zone, ..k }) }
+                    s0 = q.2 - room
+                }
+            } else if after { s1 = q.2 } else { s0 = q.1 }
+            deep = std.f32.min(deep, r.lots[q.0].depth)
+            from.push(q.0)
+            looking = true
+        }
+    }
+    if from.len() == 1 {
+        let more = s1 - s0 - most
+        // Two houses rather than one with a wide garden beside it.
+        if more < NARROW - 0.01 && !r.sound(g, l.footprint()) { return .None }
+        if more < NARROW - 0.01 { return .Some(Parcel { lot: l, from: move from, rest: [], corner: r.at_corner(l) }) }
+        if r.plot(l.segment, l.side, s0 + most, s1, l.depth) is .Some(k) { rest.push(Lot { zone: l.zone, ..k }) }
+        s1 = s0 + most
+    }
+    let .Some(new) = r.plot(l.segment, l.side, s0, s1, deep) else { return .None }
+    let fine = r.sound(g, new) && r.is_free_of_roads(new)
+    for id in r.index.lots.find(new.bounds()) { if !from.contains(id) && r.lots[id].overlaps(new) { fine = false } }
+    if fine { .Some(Parcel { lot: Lot { zone: l.zone, ..new }, from: move from, rest: move rest, corner: r.at_corner(new) }) } else { .None }
+}
+
+fn Roads.is_free_of_roads(r: Roads, l: Lot) -> bool {
+    for id in r.index.segments.find(l.bounds()) {
+        let s = r.segments[id]
+        if s.form != .Tunnel && r.index.tracks[id].lot_gap(l) < s.half() - 0.004 { return false }
+    }
+    true
+}
+
+/// Turns lots into the one of a parcel and answers its number. Nothing may stand on them any more.
+pub fn Roads.merge(mut r: Roads, g: Land, p: Parcel) -> u32 {
+    if p.is_whole() { return p.from[0] }
+    for id in p.from { r.drop_lot(id) }
+    let id = r.put_lot(if p.corner { p.lot.footprint() } else { p.lot })
+    for l in p.rest { if r.is_clear(l, NONE) { let _ = r.put_lot(l) } }
+    if p.corner { r.regrow(g, [], [p.lot.bounds().grown(0.3)], [p.lot]) }
+    id
+}
+
+/// The part of a lot at the road where a building stands, about as deep as it is wide. Behind it lies the garden, which gives
+/// way when somebody wants to build there.
+pub fn Lot.footprint(l: Lot) -> Lot {
+    let deep = std.f32.max(l.width, NARROW)
+    if l.depth - deep < 0.3 { l } else { Lot { depth: deep, ..l } }
 }
