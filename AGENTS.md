@@ -33,6 +33,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
   a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
+- In `docs/features.md` change only the line of an entry (its box, its State and the tests that prove it), then run
+  `python3 tools/features.py`: it counts the totals, the list of short proofs and the ranked gaps.
 - Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
 - While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`.
 - The whole suite runs on rented machines, not here: `tools/cloud.sh test 2` tests the committed state in about ten minutes
