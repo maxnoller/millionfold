@@ -6,9 +6,9 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 35 | 57 | 16 | 108 |
+| ☑ Built and proven | 36 | 59 | 16 | 111 |
 | ☐ Partly built: something is missing | 1 | 2 | 0 | 3 |
-| ☐ Partly built: there, but the Test is not fully shown | 8 | 10 | 1 | 19 |
+| ☐ Partly built: there, but the Test is not fully shown | 7 | 8 | 1 | 16 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
 | ☐ Missing | 0 | 7 | 4 | 11 |
 | All | 44 | 76 | 21 | 141 |
@@ -41,7 +41,7 @@ The switch to curved roads has landed. Of the twelve entries that waited for it,
 
 ### Built, but the Test is not fully shown
 
-19 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F3, F7, F15, F25, F46, F56, F63, F66. Important: G26, F12, F26, F27, F45, F52, F53, F57, F67, F68. Extra: G34.
+16 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F3, F7, F15, F46, F56, F63, F66. Important: G26, F12, F45, F52, F53, F57, F67, F68. Extra: G34.
 
 ### What nobody has measured
 
@@ -222,9 +222,9 @@ Written before the work began. For what is open now, see [What is still missing]
 
 | | The player can … | It is missing when … | Test | State at `092c7fe` | Priority | Covered by | Basis |
 |---|---|---|---|---|---|---|---|
-| ☐ F25 | connect to neighbouring towns by road, rail, water and air | The city is alone in the world. | Each connection type carries people and goods in both directions, up to its capacity. | **Partly, proof short.** `regional` "nobody and nothing goes missing on the way, by any mode, even when lines close"; `region_day` "what trade moves over the edge is what the region carries, to the unit"; `region_day` "travellers pay on lines of their own and are counted"; `region_day` "trains and harbours let more through than the roads alone, and cheaper". No test shows each kind of connection carrying both, both ways. | core | rail, harbours, airports, grids; traffic and city transit | [S3](#s3), [S8](#s8) |
-| ☐ F26 | lay railways with stations and freight yards, and run trains safely | Trains pass through each other. | With 50 trains for 30 days, no two are in one block and every train arrives. | **Partly, proof short.** `rail` "trains share single and double track for hours and never two in one block"; `rail` "trains of many lines never lock each other in, whatever the stations, first part"; `region_panel` "a railway from nothing to a running line, by hand". The runs are shorter and smaller than 50 trains for 30 days. | important | rail, harbours, airports, grids | [S3](#s3) |
-| ☐ F27 | build harbours and airports with their own space, noise and traffic | Large cities have no large projects. | An airport raises tourist arrivals and noise along its runway, and creates road traffic to it. | **Partly, proof short.** `regional` "ships stay on the water and apart, and one plane at a time has the runway"; `region_day` "travellers pay on lines of their own and are counted". Noise along the runway and the road traffic to an airport are in the code, not in a test. | important | rail, harbours, airports, grids | [S3](#s3) |
+| ☑ F25 | connect to neighbouring towns by road, rail, water and air | The city is alone in the world. | Each connection type carries people and goods in both directions, up to its capacity. | **Proven.** `regional` "each kind of way carries people and goods both ways, as much as it has room for and no more"; `regional` "nobody and nothing goes missing on the way, by any mode, even when lines close"; `region_day` "what trade moves over the edge is what the region carries, to the unit". | core | rail, harbours, airports, grids; traffic and city transit | [S3](#s3), [S8](#s8) |
+| ☑ F26 | lay railways with stations and freight yards, and run trains safely | Trains pass through each other. | With 50 trains for 30 days, no two are in one block and every train arrives. | **Proven.** `rail` "fifty trains run for thirty days, no two are ever in one block, and every one arrives again and again"; `rail` "trains of many lines never lock each other in, whatever the stations, first part"; `region_panel` "a railway from nothing to a running line, by hand". | important | rail, harbours, airports, grids | [S3](#s3) |
+| ☑ F27 | build harbours and airports with their own space, noise and traffic | Large cities have no large projects. | An airport raises tourist arrivals and noise along its runway, and creates road traffic to it. | **Proven.** `region_day` "an airport brings tourists, noise along its runway, and traffic on the road to it"; `regional` "ships stay on the water and apart, and one plane at a time has the runway". The harbour and the airport are placed with the tools under Region. | important | rail, harbours, airports, grids | [S3](#s3) |
 | ☑ F28 | buy and sell power, water and waste treatment with neighbours | A shortage at night cannot be bridged. | During a shortage, imports cover the difference up to line capacity, and the ledger shows the price. | **Proven.** `regional` "contracts move power, water and waste over the border, are billed, and run out"; `grids` "batteries carry a windless day and imports fill what is left"; `region_panel` "a contract is signed and ended in its drawer". The budget has a line for neighbours. | important | rail, harbours, airports, grids; economy, districts, progression | [S6](#s6), [S7](#s7) |
 
 ### Power, water and waste
