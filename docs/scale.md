@@ -21,9 +21,9 @@ to the cent, every good by the piece, the page of the books, and all rules of th
 
 | City | People | Money | A day, fastest / usual | Memory at start / end / most | Load |
 |---|---|---|---|---|---|
-| grown | 1,006,038 to 1,056,467 | 148.4 to 176.6 million | 214 / 325 ms | 298 / 338 / 356 MB | 34 |
+| grown | 1,006,038 to 1,056,467 | 148.4 to 176.6 million | 187 / 246 ms | 314 / 352 / 371 MB | 29 |
 | generated 1M | 1,015,718 to 995,380 | 6.1 to -7.8 million | 711 / 851 ms | 275 / 295 / 295 MB | 34 |
-| generated 3M | 3,021,447 to 2,914,204 | -7.6 to -52.6 million | 1,286 / 1,669 ms | 620 / 650 / 650 MB | 29 |
+| generated 3M | 3,021,447 to 2,914,204 | -7.6 to -52.6 million | 1,286 / 1,658 ms | 609 / 647 / 647 MB | 28 to 31 |
 
 Nothing was lost in any of them. The grown city went on for ten more years (120 days) without a single order: up to 1,243,929 people, then
 1,187,595, memory 342 to 359 MB, nothing lost (load 27).
@@ -43,9 +43,9 @@ of a day, and at the end in every byte that would be saved.
 
 | City | File | Saving, fastest / usual | Loading, fastest / usual | Compared | Load |
 |---|---|---|---|---|---|
-| grown | 18 MB | 1.05 / 1.16 s | 1.11 / 1.15 s | 3 days | 34 |
-| generated 1M | 22 MB | 1.16 / 1.39 s | 1.44 / 1.57 s | 3 days | 33 |
-| generated 3M | 50 MB | 2.62 / 3.10 s | 2.33 / 2.36 s | 2 days | 28 |
+| grown | 18 MB | 0.84 / 1.03 s | 1.33 / 1.39 s | 3 days | 22 |
+| generated 1M | 22 MB | 1.26 / 1.26 s | 1.29 / 1.39 s | 3 days | 25 to 27 |
+| generated 3M | 50 MB | 2.19 / 2.24 s | 1.84 / 1.84 s | 2 days | 27 |
 
 **While playing** (`pace saves=DIR`, a save every few seconds, 1600x900, "high"). Saving goes on behind the frames and does not make them longer:
 
@@ -100,8 +100,44 @@ Each step down spares the card work, but for "high" to "middle" from far away at
 not always get shorter: in the generated city, near by day, "low" (8.1 ms) was no faster than "middle" (7.7 ms). All four qualities can
 be changed while the game runs (`tour=3210` in one go).
 
-**With the day taken back.** The same views in the grown city, 60 to 76 frames each, with everything between two frames counted: no frame over
-16.7 ms in any of the 24 views, longest 16.1 ms (load 20 to 26). 37 days passed in 38 s, as they should at the fastest speed.
+**With everything counted.** Here the work between two frames is in as well, that is, sending a day off and taking it back, and so is every
+frame, also those in which other programs held the processor. Work of the processor for a frame, all six views together:
+
+| City | Quality | Median | p99 | Longest | Over 16.7 ms | Over 16.7 ms by view | Load |
+|---|---|---|---|---|---|---|---|
+| grown, all four qualities, 24 views | low to best | | | 16.1 ms | none of 1,497 | none | 20 to 26 |
+| grown | high | 5.6 ms | 13.7 ms | 231.7 ms | 4 of 1,644 (0.2 %) | one view | 28 to 31 |
+| generated 1M | high | 11.3 ms | 34.1 ms | 658.9 ms | 206 of 1,668 (12 %) | all | 27 to 28 |
+| generated 1M | best | 12.0 ms | 31.2 ms | 43.1 ms | 252 of 1,645 (15 %) | all | 27 to 29 |
+
+So the grown city keeps 60 frames a second also on a crowded machine, but the generated one does not at that load. On a quieter machine (load 7 to 13,
+the table above) its p99 is 16 to 24 ms, which is still more than 16.7. **Open:** single frames of 230 to 660 ms, about one in a thousand, in which giving
+the orders to the card stood still. Whether the driver, a shader used for the first time or the other programs on the card cause them is not known.
+
+Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26).
+
+**Starting.** From the start of the program to the city of a million on the screen, with 90 frames drawn: 4 to 5 s. The first start of a new version, when the card's
+driver has to translate all shaders, took 11 s (load 10).
+
+**One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
+spent their time on, and compares everything with the report that FILE held before.
+
+## The slow frames at three million
+`pace`, "high", load 25 to 28: 235 of 528 frames worked longer than 16.7 ms. Mean time by part, slow frames against all frames, in ms:
+
+| Part | Slow | All |
+|---|---|---|
+| a step of the city | 3.5 | 2.4 |
+| street life | 4.7 | 4.1 |
+| drawing | 14.9 | 10.6 |
+| of it, choosing what is seen | 1.7 | 1.4 |
+| of it, orders to the card | 6.6 | 5.3 |
+| news of the city for the picture | 17.8 | 11.2 |
+| of it, roads | 8.5 | 5.5 |
+| player's orders | 1.2 | 0.5 |
+| taking a day back | 0.9 | 0.4 |
+
+Taking a day back comes once a day and takes 48 ms (longest 55), sending it off 15 ms.
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
