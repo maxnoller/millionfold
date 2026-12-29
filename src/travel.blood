@@ -85,7 +85,7 @@ priv struct Fresh { goal: u32, trip: Trip, ends: (u32, u32) }
 /// The trips of one block of residents, sorted by goal: those for rank `g` are `trips[first[g]..first[g + 1]]`.
 pub struct Chunk { first: Vec<u32>, trips: Vec<Trip>, ends: Vec<(u32, u32)>, made: [u64; 8], lost: [u64; 8] }
 
-/// A car park or garage. Whoever runs them puts them in `Travel.garages`; `used` is filled in here.
+/// A car park or garage. Those the city runs come from `City.bureau` each day; `used` is filled in here.
 @derive(Copy)
 pub struct Garage {
     at: millionfold.roads.Point
@@ -94,6 +94,8 @@ pub struct Garage {
     price: u32
     /// Cars yesterday.
     used: u32 = 0
+    /// The building it is, or `NONE` for one that was put here by hand.
+    building: u32 = NONE
 }
 
 /// The last full day as it was, for asking where trips came from (see `millionfold.trace`).
@@ -145,6 +147,9 @@ pub struct Stats {
     taxi_wait: f32 = 0.0
     /// Cars left at a meter.
     metered: u64 = 0
+    /// Cars in garages, and the cents they paid there.
+    garaged: u64 = 0
+    garage_cents: u64 = 0
     /// People who took a bus on call, over those they have room for, and the share of those asked who said yes. Both
     /// settle over days.
     calls: f32 = 0.0
@@ -246,7 +251,9 @@ priv struct Job {
     spaces: Vec<f32>
     /// By rank: the share of drivers who park at a meter. And the rank each garage is at.
     meters: Vec<f32>
-    garages: Vec<u32>
+    /// Which garage has how many spaces for those bound for a junction, and what junctions have apart from garages.
+    grants: Vec<Grant>
+    own: Vec<f32>
     /// By rank: `NEAR` where buses on call go, and `FREE` where nobody pays a fare.
     marks: Vec<u8>
     /// In each chunk, people without a car and those a bus on call could take, and how many trips of each sort are to be had.
@@ -328,7 +335,7 @@ pub fn Kept.none() -> Kept {
 priv fn Job.new() -> Job {
     Job {
         doors: [], shops: [], parks: [], works: [], homes: [], gates: [], school: [], college: [], schools: [], colleges: [], school_ids: [], college_ids: []
-        park: [], spaces: [], meters: [], garages: [], marks: [], keen: [], seekers: [], buses: []
+        park: [], spaces: [], meters: [], grants: [], own: [], marks: [], keen: [], seekers: [], buses: []
         chunks: [], extra: [], extra_made: [0, 0, 0, 0, 0, 0, 0, 0], extra_lost: [0, 0, 0, 0, 0, 0, 0, 0]
         stock: [], goals: [], batches: [], builder: [], opening: [], parked: [], stats: Stats.none()
     }
@@ -409,11 +416,15 @@ priv fn adopt(mut c: millionfold.city.City, move net: millionfold.traffic.Net, k
     for e in 0..kept.len() { if kept[e] != NONE { now[kept[e]] = e.to_u32() } }
     millionfold.transit.follow(mut c.travel.plan, now)
     let pressure = Vec.filled<f32>(net.spots.len(), 0.0)
+    let known = c.travel.arrivals.len() == c.net.spots.len()
+    let arrivals = Vec.filled<u32>(if known { net.spots.len() } else { 0 }, 0)
     for e in 0..kept.len() {
         if kept[e] == NONE { continue }
         let was = c.net.edges[kept[e]].from.to_u64()
         if was < c.travel.pressure.len() { pressure[net.edges[e].from] = c.travel.pressure[was] }
+        if known { arrivals[net.edges[e].from] = c.travel.arrivals[was] }
     }
+    c.travel.arrivals = move arrivals
     c.travel.pressure = move pressure
     let old = std.mem.replace(mut c.net, move net)
     millionfold.transit.locate(mut c.travel.plan, c.net)
@@ -788,8 +799,64 @@ priv fn to_stop(c: millionfold.city.City, l: millionfold.transit.Line, stop: u32
     l.ride.entry() + (along + millionfold.traffic.apart(s.at, c.net.point(s.place))) / WALK
 }
 
+/// Spaces of a garage for those bound for the junction with this rank, `walk` tiles away.
+@derive(Copy)
+struct Grant { garage: u32, rank: u32, spaces: f32, walk: f32 }
+
+/// Takes in the car parks and garages of the city as they are this morning.
+priv fn find_garages(mut c: millionfold.city.City) {
+    let used: Map<u32, u32> = std.Map.with_capacity(c.travel.garages.len())
+    for g in c.travel.garages { if g.building != NONE { used.insert(g.building, g.used) } }
+    c.travel.garages.retain { g => g.building == NONE }
+    for id in c.bureau.facilities.list {
+        let f = c.bureau.facilities.items[id]
+        let b = c.w.buildings[id]
+        if !millionfold.parking.is_park(f.sort) || !b.alive || f.tag != b.seed { continue }
+        let does = f.working()
+        let spaces = if does.share <= 0.0 { 0 } else { (f.sort.model().places.to_f32() * does.room).to_u32() }
+        if spaces == 0 { continue }
+        c.travel.garages.push(Garage { at: millionfold.depots.middle(b), spaces, price: f.fee.to_u32(), used: used.get_cloned(id) ?? 0, building: id })
+    }
+}
+
+/// How many cars a junction takes before drivers start to look elsewhere.
+priv fn easy(own: f32) -> f32 { own * 0.8 }
+
+/// Hands the spaces of garages to the junctions within a walk that were short of them yesterday, more to the near ones.
+/// Those who find the price too high do not count. What is left over is for those bound for its own door.
+priv fn share_garages(c: millionfold.city.City, own: [f32]) -> Vec<Grant> needs { std.tasks.Tasks } {
+    let known = c.travel.arrivals.len() == c.net.spots.len()
+    let short: Vec<f32> = [if known { std.f32.max(c.travel.arrivals[id].to_f32() - easy(own[c.travel.ladder.rank[id]]), 0.0) } else { 0.0 } for id in 0..c.net.spots.len()]
+    let all = [k.to_u32() for k in 0..c.travel.garages.len()]
+    let near: Vec<Vec<(u32, f32)>> = std.tasks.par_map(all) { k =>
+        let at = c.travel.garages[k].at
+        [(id.to_u32(), millionfold.traffic.apart(c.net.spots[id].at, at)) for id in 0..short.len() if short[id] > 0.0 && millionfold.traffic.apart(c.net.spots[id].at, at) <= millionfold.parking.WALK]
+    }
+    let out: Vec<Grant> = []
+    for k in 0..all.len() {
+        let g = c.travel.garages[k]
+        let p = c.net.nearest_road(g.at, 8.0)
+        if p.edge == NONE { continue }
+        let keen = millionfold.parking.willing(std.num.min(g.price, 65535).to_u16())
+        let asked: Vec<f32> = [short[n.0] * keen * (1.0 - 0.5 * n.1 / millionfold.parking.WALK) for n in near[k]]
+        let sum: f32 = 0.0
+        for a in asked { sum += a }
+        let share = std.f32.min(g.spaces.to_f32() / std.f32.max(sum, 1.0), 1.0)
+        for i in 0..asked.len() {
+            let spaces = asked[i] * share
+            if spaces <= 0.0 { continue }
+            let (id, walk) = near[k][i]
+            short[id] -= spaces
+            out.push(Grant { garage: k.to_u32(), rank: c.travel.ladder.rank[id], spaces, walk })
+        }
+        let door = c.net.corner(p)
+        out.push(Grant { garage: k.to_u32(), rank: c.travel.ladder.rank[door], spaces: std.f32.max(g.spaces.to_f32() - sum * share, 0.0), walk: millionfold.traffic.apart(c.net.spots[door].at, g.at) })
+    }
+    out
+}
+
 /// Finds the junction in front of every building, and sorts buildings by what people go there for.
-priv fn places(mut c: millionfold.city.City, deadline: u64) {
+priv fn places(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Tasks } {
     if c.travel.job.doors.len() == 0 { c.travel.job.spaces = Vec.filled<f32>(c.travel.ladder.n, 0.0) }
     while c.travel.job.doors.len() < c.w.buildings.len() {
         let i = c.travel.job.doors.len()
@@ -810,16 +877,18 @@ priv fn places(mut c: millionfold.city.City, deadline: u64) {
         kerb[c.travel.ladder.rank[e.from]] += side * e.tiles / 2.0
     }
     for r in 0..kerb.len() { c.travel.job.spaces[r] += kerb[r] }
-    // Garages add spaces, and those who park there pay.
+    c.travel.job.own = c.travel.job.spaces.clone()
+    find_garages(mut c)
+    c.travel.job.grants = share_garages(c, c.travel.job.own)
+    // Garages add spaces. Drivers go by yesterday: who parked there paid, and walked there and back.
+    let garaged = Vec.filled<f32>(c.travel.ladder.n, 0.0)
     let dues = Vec.filled<f32>(c.travel.ladder.n, 0.0)
-    for g in c.travel.garages {
-        let p = c.net.nearest_road(g.at, 8.0)
-        let r = if p.edge == NONE { NONE } else { c.travel.ladder.rank[c.net.corner(p)] }
-        c.travel.job.garages.push(r)
-        if r == NONE { continue }
-        c.travel.job.spaces[r] += g.spaces.to_f32()
-        dues[r] += g.spaces.to_f32() * g.price.to_f32()
+    for g in c.travel.job.grants {
+        c.travel.job.spaces[g.rank] += g.spaces
+        garaged[g.rank] += g.spaces
+        dues[g.rank] += g.spaces * (c.travel.garages[g.garage].price.to_f32() * 60.0 + g.walk / WALK * 200.0)
     }
+    let known = c.travel.arrivals.len() == c.net.spots.len()
     let park: Vec<i32> = []
     let fee = c.books.fee(millionfold.ledger.FEE_PARKING)
     for r in 0..c.travel.ladder.n {
@@ -833,7 +902,10 @@ priv fn places(mut c: millionfold.city.City, deadline: u64) {
         let all = std.f32.max(c.travel.job.spaces[at], 1.0)
         let share = metered(c.travel.pressure[id]) * kerb[at] / all
         c.travel.job.meters.push(share)
-        let guess = search_time(c.travel.pressure[id]) + (dues[at] / all * 60.0).to_i32()
+        let guess = search_time(c.travel.pressure[id]) + (if !known || garaged[at] <= 0.0 { 0.0 } else {
+            let came = std.f32.max(c.travel.arrivals[id].to_f32(), 1.0)
+            dues[at] / garaged[at] * std.f32.clamp(came - easy(c.travel.job.own[at]), 0.0, garaged[at]) / came
+        }).to_i32()
         // A meter is paid once for the way there and the way back.
         let meter = (fee * 30.0 * share).to_i32()
         // An hour is as good as no space at all.
@@ -881,7 +953,8 @@ priv fn place(mut c: millionfold.city.City, i: u64) {
             c.travel.job.college_ids.push(id)
         }
         .Park | .Plaza => c.travel.job.parks.push(id)
-        _ => c.travel.job.spaces[r] += lot * 0.4 + 10.0
+        // The spaces of a garage are counted with the garage.
+        _ => if i >= c.bureau.facilities.items.len() || !millionfold.parking.is_park(c.bureau.facilities.items[i].sort) { c.travel.job.spaces[r] += lot * 0.4 + 10.0 }
     }
 }
 
@@ -1136,7 +1209,7 @@ priv fn cross(mut c: millionfold.city.City, a: u32, b: u32, n: u64, cost: i32) {
 }
 
 /// Finds out which places the buses on call go to, and where people ride free.
-priv fn mark(mut c: millionfold.city.City) {
+priv fn mark(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
     let service = millionfold.transit.service(c)
     c.travel.job.room = service.spare * millionfold.transit.CALL_TRIPS
     let yards: Vec<(u64, millionfold.roads.Point)> = []
@@ -1147,14 +1220,20 @@ priv fn mark(mut c: millionfold.city.City) {
     let free = c.dist.fx.any { x => x.free_fares }
     let marks = Vec.filled<u8>(c.travel.ladder.n, 0)
     if yards.len() > 0 {
-        for r in 0..marks.len() {
-            let id = c.travel.owner[c.travel.ladder.node[r]]
-            if id == NONE { continue }
-            let at = c.net.spots[id].at
-            for y in yards {
-                if millionfold.traffic.apart(at, y.1) <= reach && c.bureau.facilities.covers(y.0, district(c, at)) { marks[r] = NEAR }
+        std.tasks.par_for_chunks_mut(mut marks, 2048) { i, mut part =>
+            for r in 0..part.len() {
+                let id = c.travel.owner[c.travel.ladder.node[i * 2048 + r]]
+                if id == NONE { continue }
+                let at = c.net.spots[id].at
+                let home = district(c, at)
+                for y in yards {
+                    if millionfold.traffic.apart(at, y.1) <= reach && c.bureau.facilities.covers(y.0, home) {
+                        part[r] = NEAR
+                        break
+                    }
+                }
+                if free && c.dist.fx[home].free_fares { part[r] |= FREE }
             }
-            if free && rides_free(c, at) { marks[r] |= FREE }
         }
     }
     c.travel.job.marks = move marks
@@ -1726,13 +1805,20 @@ priv fn settle_prices(mut c: millionfold.city.City) {
         looking += p * n
         all += n
     }
-    for i in 0..std.num.min(c.travel.job.garages.len(), c.travel.garages.len()) {
-        let r = c.travel.job.garages[i]
-        if r == NONE { continue }
-        // Garages fill like the spaces around them, up to the last one.
-        let all = std.f32.max(c.travel.job.spaces[r], 1.0)
-        let n = c.travel.job.parked[c.travel.goal_at[r]].to_f32() * c.travel.garages[i].spaces.to_f32() / all
-        c.travel.garages[i].used = std.num.min(n.to_u32(), c.travel.garages[i].spaces)
+    // Garages fill once the street is nearly full.
+    let garaged = Vec.filled<f32>(c.travel.ladder.n, 0.0)
+    let used = Vec.filled<f32>(c.travel.garages.len(), 0.0)
+    for g in c.travel.job.grants { garaged[g.rank] += g.spaces }
+    for g in c.travel.job.grants {
+        if g.spaces <= 0.0 { continue }
+        let more = c.travel.job.parked[c.travel.goal_at[g.rank]].to_f32() - easy(c.travel.job.own[g.rank])
+        used[g.garage] += g.spaces * std.f32.clamp(more / garaged[g.rank], 0.0, 1.0)
+    }
+    for k in 0..used.len() {
+        let n = std.num.min(std.f32.round(used[k]).to_u32(), c.travel.garages[k].spaces)
+        c.travel.garages[k].used = n
+        c.travel.job.stats.garaged += n.to_u64()
+        c.travel.job.stats.garage_cents += n.to_u64() * c.travel.garages[k].price.to_u64()
     }
     c.travel.job.stats.metered = (paid + 0.5).to_u64()
     c.travel.job.stats.parking = if all > 0.0 { looking / all } else { 0.0 }
