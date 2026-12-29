@@ -321,6 +321,7 @@ pub struct Ways {
     centre: millionfold.roads.Point
     radius: f32
     rev: u64
+    laws: Vec<Law> = []
 }
 
 pub fn Ways.empty() -> Ways {
@@ -335,6 +336,7 @@ pub fn Ways.empty() -> Ways {
 pub fn Ways.memory(w: Ways) -> Ways {
     let m = Ways.empty()
     m.rev = w.rev
+    m.laws = w.laws.clone()
     m.nodes = w.nodes.clone()
     m.clear = w.clear.clone()
     m.broad = w.broad.clone()
@@ -342,7 +344,25 @@ pub fn Ways.memory(w: Ways) -> Ways {
 }
 
 /// Segments that meet at each joint. On `tiles` junctions keep to the tile they are painted on.
-pub struct Atlas { first: Vec<u32>, ends: Vec<u32>, rev: u64, tiles: bool = false }
+pub struct Atlas { first: Vec<u32>, ends: Vec<u32>, rev: u64, tiles: bool = false, laws: Vec<Law> = [] }
+
+/// The player's rule for one turn, from one direction of a road to another, both numbered like `Dir.code`: the lanes that
+/// lead there, the one nearest to the middle of the road in the lowest bit. None is a ban.
+@derive(Copy, Eq)
+pub struct Law { into: u32, out: u32, lanes: u8 }
+
+/// The laws of a direction. A list of laws is sorted by `into`.
+priv fn laws_of(all: [Law], into: u32) -> [Law] {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if all[mid].into < into { low = mid + 1 } else { high = mid }
+    }
+    let end = low
+    while end < all.len() && all[end].into == into { end += 1 }
+    all[low..end]
+}
 
 pub fn Atlas.build(r: millionfold.roads.Roads) -> Atlas {
     let first = Vec.filled<u32>(r.joints.len() + 1, 0)
@@ -555,20 +575,35 @@ pub fn ring_of(r: millionfold.roads.Roads, legs: Vec<Leg>) -> (f32, Vec<f32>) {
 
 priv fn turn_of(legs: Vec<Leg>, i: u64, j: u64) -> f32 { wrap(legs[j].angle - legs[i].angle - std.f32.PI) }
 
-/// Who may go where, lane by lane.
-priv fn moves_of(r: millionfold.roads.Roads, legs: Vec<Leg>, rule: Rule) -> Vec<Move> {
+/// The lanes that lead to a side where nobody says otherwise, from the first to the last.
+priv fn habit(turn: Turn, mine: u64, go: bool, lefts: bool, rights: bool) -> (u64, u64) {
+    match turn {
+        .Ahead => (if lefts && mine >= 3 { 1u64 } else { 0u64 }, mine - 1)
+        .Left => (0u64, if go { 0u64 } else if rights { (mine - 1) / 2 } else { mine - 1 })
+        _ => (if go { mine - 1 } else if lefts { std.num.min((mine - 1) / 2 + 1, mine - 1) } else { 0u64 }, mine - 1)
+    }
+}
+
+/// Who may go where, lane by lane, by habit and by `all` laws.
+priv fn moves_of(r: millionfold.roads.Roads, legs: Vec<Leg>, rule: Rule, all: [Law]) -> Vec<Move> {
     let out: Vec<Move> = []
     let n = legs.len()
     for i in 0..n {
         let l = legs[i]
         if l.into == 0 { continue }
         let mine = l.into.to_u64()
+        // The lanes that may go to each leg. A bus lane follows the lane for cars beside it.
+        let laws = laws_of(all, l.segment * 2 + (if l.start { 1 } else { 0 }))
+        let wide = r.segments[l.segment].car_lanes()
+        let cars = std.num.max((if l.start { wide.1 } else { wide.0 }).to_u64(), 1)
+        let open: Vec<u8> = [if q.out == 0 { 0u8 } else { 255 } for q in legs]
+        for q in laws { for j in 0..n { if q.out == legs[j].segment * 2 + (if legs[j].start { 0 } else { 1 }) && legs[j].out > 0 { open[j] = q.lanes } } }
         // The straightest way on, if there is one.
         let ahead: u64 = n
         let best: f32 = 0.9
         if n == 2 { if legs[1 - i].out > 0 { ahead = 1 - i } } else {
             for j in 0..n {
-                if j != i && legs[j].out > 0 && std.f32.abs(turn_of(legs, i, j)) < best {
+                if j != i && open[j] != 0 && std.f32.abs(turn_of(legs, i, j)) < best {
                     best = std.f32.abs(turn_of(legs, i, j))
                     ahead = j
                 }
@@ -577,14 +612,24 @@ priv fn moves_of(r: millionfold.roads.Roads, legs: Vec<Leg>, rule: Rule) -> Vec<
         let lefts = false
         let rights = false
         for j in 0..n {
-            if j == i || j == ahead || legs[j].out == 0 { continue }
+            if j == i || j == ahead || open[j] == 0 { continue }
             if turn_of(legs, i, j) < 0.0 { lefts = true } else { rights = true }
         }
         let go = ahead < n
         let bike = has_wheels(r.segments[l.segment], l.across.l)
         for a in 0..mine {
+            let bit = (1u32 << std.num.min(a, cars - 1).to_u32()).to_u8()
+            // A lane to which no law speaks and that has no way of its own by habit goes wherever it may.
+            let lost = laws.len() > 0
+            if lost {
+                for j in 0..n {
+                    if j == i || (open[j] & bit) == 0 { continue }
+                    let (lo, hi) = habit(if j == ahead { .Ahead } else if turn_of(legs, i, j) < 0.0 { .Left } else { .Right }, mine, go, lefts, rights)
+                    if open[j] != 255 || (a >= lo && a <= hi) { lost = false }
+                }
+            }
             for j in 0..n {
-                if legs[j].out == 0 { continue }
+                if legs[j].out == 0 || (j != i && (open[j] & bit) == 0) { continue }
                 let m = legs[j].out.to_u64()
                 if j == i {
                     if go || lefts || rights { continue }
@@ -593,12 +638,8 @@ priv fn moves_of(r: millionfold.roads.Roads, legs: Vec<Leg>, rule: Rule) -> Vec<
                 }
                 let t = turn_of(legs, i, j)
                 let turn: Turn = if j == ahead { .Ahead } else if t < 0.0 { .Left } else { .Right }
-                let (lo, hi) = match turn {
-                    .Ahead => (if lefts && mine >= 3 { 1u64 } else { 0u64 }, mine - 1)
-                    .Left => (0u64, if go { 0u64 } else if rights { (mine - 1) / 2 } else { mine - 1 })
-                    _ => (if go { mine - 1 } else if lefts { std.num.min((mine - 1) / 2 + 1, mine - 1) } else { 0u64 }, mine - 1)
-                }
-                if a < lo || a > hi { continue }
+                let (lo, hi) = habit(turn, mine, go, lefts, rights)
+                if (a < lo || a > hi) && open[j] == 255 && !lost { continue }
                 let lane = match turn {
                     .Ahead => if m < mine { std.num.max(a + m, mine) - mine } else { a }
                     .Left => std.num.min(a, m - 1)
@@ -752,7 +793,7 @@ priv fn draft(r: millionfold.roads.Roads, a: Atlas, joint: u32, inside: bool, fl
         }
     }
     if d.ring == 0.0 {
-        d.moves = moves_of(r, legs, d.rule)
+        d.moves = moves_of(r, legs, d.rule, a.laws)
         // Lanes that end need someone to give way even between two legs.
         if d.rule == .Open && n == 2 { for i in 0u64..2 { if legs[i].into > legs[1 - i].out && legs[1 - i].out > 0 { d.rule = .GiveWay } } }
         // Long vehicles need more than their own lane in a sharp bend.
@@ -1324,6 +1365,7 @@ pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.road
     w.centre = centre
     w.radius = radius
     w.rev = r.rev
+    w.laws = a.laws.clone()
     w.local = Vec.filled<u32>(r.segments.len(), NONE)
     let seen = Vec.filled<bool>(r.joints.len(), false)
     let reach = radius / TILE
@@ -1441,7 +1483,7 @@ pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.road
         at += SHARE
     }
     // Which turns touch each other stays as it was for joints that were in the old window too.
-    let known = Vec.filled<u32>(if old.rev == r.rev { r.joints.len() } else { 0 }, NONE)
+    let known = Vec.filled<u32>(if old.rev == r.rev && old.laws == a.laws { r.joints.len() } else { 0 }, NONE)
     if known.len() > 0 {
         let i = old.nodes.len()
         while i > 0 {
@@ -1528,6 +1570,11 @@ priv fn key_of(r: millionfold.roads.Roads, i: u32) -> u64 {
     row * 16777216 + if row % 2 == 0 { x } else { 16777215 - std.num.min(x, 16777215) }
 }
 
+priv fn banned(all: [Law], into: u32, out: u32) -> bool {
+    for q in laws_of(all, into) { if q.out == out && q.lanes == 0 { return true } }
+    false
+}
+
 /// Splits the traffic at every joint so that each way on gets the flow it should have. What arrives
 /// beyond that ends its trip, and what is missing sets out there.
 priv fn Ways.price(mut w: Ways, r: millionfold.roads.Roads, drafts: Vec<Draft>, flow: [f32]) {
@@ -1556,7 +1603,7 @@ priv fn Ways.price(mut w: Ways, r: millionfold.roads.Roads, drafts: Vec<Draft>, 
         // Turn by turn, scaled in rounds until rows and columns both fit.
         let t = Vec.filled<f32>(n * n, 0.0)
         for i in 0..n { for j in 0..n {
-            if into[i] == NONE || out[j] == NONE || (i == j && n > 1) { continue }
+            if into[i] == NONE || out[j] == NONE || (i == j && n > 1) || banned(w.laws, w.dirs[into[i]].code, w.dirs[out[j]].code) { continue }
             t[i * n + j] = std.f32.max(w.dirs[out[j]].flow, 1.0) * (if std.f32.abs(turn_of(d.legs, i, j)) < 0.9 { 1.6 } else { 1.0 })
         } }
         for pass in 0u64..8 {

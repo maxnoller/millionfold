@@ -10,6 +10,8 @@ pub enum Subject {
     None
     /// An edge, by its key.
     Road { key: u32 }
+    /// The end of an edge at its junction, by the edge's key: where the cars that arrive by it go on to.
+    Arm { key: u32 }
     /// A building, by its place in `World.buildings`.
     Building { id: u32 }
 }
@@ -33,6 +35,8 @@ pub struct Trace {
     /// The same total by `Purpose.index` and by `Mode.index`, without buses.
     purposes: [f32; 8]
     modes: [f32; 8]
+    /// For an arm: the keys of the edges that leave its junction, and vehicles an hour that turn into each at the busiest time.
+    courses: Vec<(u32, f32)>
     priv at: u64 = 0
     priv holds: Vec<(Vec<bool>, Vec<bool>)>
     priv teams: Vec<Team>
@@ -42,6 +46,9 @@ pub struct Trace {
 priv struct Team {
     sweeps: Vec<millionfold.paths.Sweep>
     passing: Vec<u32>
+    /// For an arm: who passes each edge that leaves, and how many passed both.
+    leaving: Vec<u32>
+    courses: Vec<u64>
     from: Vec<u32>
     to: Vec<u32>
     purposes: [u64; 8]
@@ -49,7 +56,7 @@ priv struct Team {
 }
 
 pub fn Trace.none() -> Trace {
-    Trace { starts: [], goals: [], purposes: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], modes: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], holds: [], teams: [] }
+    Trace { starts: [], goals: [], purposes: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], modes: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], holds: [], teams: [], courses: [] }
 }
 
 /// Whether an answer is still being worked out. The day it is about is kept until then.
@@ -66,6 +73,15 @@ pub fn road(mut c: millionfold.city.City, edge: u32) -> bool {
     if !c.travel.kept.keys.contains(key) { return false }
     c.travel.trace.subject = .Road { key }
     c.travel.trace.day = c.travel.kept.day
+    true
+}
+
+/// Asks where the cars go that arrive at a junction by an edge of the present network. False if no day has passed since
+/// the road was built.
+pub fn arm(mut c: millionfold.city.City, edge: u32) -> bool {
+    if !road(mut c, edge) { return false }
+    c.travel.trace.subject = .Arm { key: c.net.edges[edge].key }
+    c.travel.trace.courses = [(c.net.edges[k].key, 0.0) for k in millionfold.turns.exits(c.net, edge)]
     true
 }
 
@@ -87,7 +103,7 @@ pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks
     let l: view millionfold.paths.Ladder = if k.ladder.len() > 0 { k.ladder[0] } else { c.travel.ladder }
     let ties: view Vec<millionfold.travel.Tie> = if k.ties.len() > 0 { k.ties } else { c.travel.ties }
     match t.subject {
-        .Road { key } => follow(mut t, k, l, ties, key, deadline)
+        .Road { key } | .Arm { key } => follow(mut t, k, l, ties, key, deadline)
         .Building { id } => visit(mut t, k, l, id, deadline)
         .None => {}
     }
@@ -106,7 +122,7 @@ pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks
 priv fn enlist(mut t: Trace, l: millionfold.paths.Ladder) needs { std.tasks.Tasks } {
     while t.teams.len() < std.num.max(std.tasks.Tasks.width(), 1) {
         t.teams.push(Team {
-            sweeps: [], passing: [], from: Vec.filled<u32>(l.n, 0), to: Vec.filled<u32>(l.n, 0)
+            sweeps: [], passing: [], leaving: [], courses: Vec.filled<u64>(t.courses.len(), 0), from: Vec.filled<u32>(l.n, 0), to: Vec.filled<u32>(l.n, 0)
             purposes: [0, 0, 0, 0, 0, 0, 0, 0], modes: [0, 0, 0, 0, 0, 0, 0, 0]
         })
     }
@@ -119,9 +135,17 @@ priv fn follow(mut t: Trace, k: millionfold.travel.Kept, l: millionfold.paths.La
         for e in 0..k.keys.len() { if k.keys[e] == key { edge = e.to_u32() } }
         t.total = k.today[edge]
         t.buses = k.buses[edge]
-        let marked = Vec.with_capacity<bool>(ties.len())
-        for tie in ties { marked.push(match tie { .Road { edge: e, .. } => e == edge, _ => false }) }
-        t.holds.push(k.fares.holds(l, marked))
+        let wanted: Vec<u32> = [edge]
+        for q in t.courses {
+            let there = NONE
+            for e in 0..k.keys.len() { if k.keys[e] == q.0 { there = e.to_u32() } }
+            wanted.push(there)
+        }
+        for w in wanted {
+            let marked = Vec.with_capacity<bool>(ties.len())
+            for tie in ties { marked.push(match tie { .Road { edge: e, .. } => e == w, _ => false }) }
+            t.holds.push(k.fares.holds(l, marked))
+        }
         enlist(mut t, l)
         if std.perf.now_ns() > deadline { return }
     }
@@ -137,7 +161,7 @@ priv fn follow(mut t: Trace, k: millionfold.travel.Kept, l: millionfold.paths.La
             let b = next.fetch_add(1, .Relaxed)
             if b >= all { break }
             let goals: Vec<u32> = [k.goals[g] for g in (b * lanes)..std.num.min((b + 1) * lanes, k.goals.len())]
-            recount(mut team[0], k, l, t.holds[0], goals)
+            recount(mut team[0], k, l, t.holds, goals)
             let then = std.perf.now_ns()
             took = std.num.max(then - now, 1)
             now = then
@@ -148,9 +172,24 @@ priv fn follow(mut t: Trace, k: millionfold.travel.Kept, l: millionfold.paths.La
     t.done = t.at == all
 }
 
-priv fn recount(mut w: Team, k: millionfold.travel.Kept, l: millionfold.paths.Ladder, holds: (Vec<bool>, Vec<bool>), goals: [u32]) {
+priv fn recount(mut w: Team, k: millionfold.travel.Kept, l: millionfold.paths.Ladder, holds: Vec<(Vec<bool>, Vec<bool>)>, goals: [u32]) {
     w.sweeps[0].search(l, k.fares, goals)
-    w.sweeps[0].passing(l, k.fares, holds, mut w.passing)
+    w.sweeps[0].passing(l, k.fares, holds[0], mut w.passing)
+    // Nobody comes by the same junction twice, so whoever passes the arm and a road that leaves goes straight from one to the other.
+    for q in 1..holds.len() {
+        w.sweeps[0].passing(l, k.fares, holds[q], mut w.leaving)
+        for v in 0..w.passing.len() { w.leaving[v] &= w.passing[v] }
+        for c in k.chunks {
+            for lane in 0..goals.len() {
+                let g = goals[lane]
+                for i in c.first[g]..c.first[g.to_u64() + 1] {
+                    let trip = c.trips[i]
+                    if ((w.leaving[trip.start & millionfold.travel.RANK] >> lane.to_u32()) & 1) == 0 { continue }
+                    w.courses[q - 1] += millionfold.travel.weight(millionfold.travel.mode_at((trip.start >> 24) & 15), millionfold.travel.purpose_at(trip.who >> 29)).to_u64()
+                }
+            }
+        }
+    }
     for c in k.chunks {
         for lane in 0..goals.len() {
             let g = goals[lane]
@@ -204,7 +243,8 @@ priv fn larger(a: Ending, b: Ending) -> Ordering { if a.n > b.n { .Less } else i
 
 priv fn add_up(mut t: Trace, l: millionfold.paths.Ladder, xs: view Vec<u16>, ys: view Vec<u16>) {
     let teams = std.mem.take(mut t.teams)
-    let unit: f32 = if t.subject is .Road { .. } { 16.0 } else { 1.0 }
+    let unit: f32 = if t.subject is .Building { .. } { 1.0 } else { 16.0 }
+    for q in 0..t.courses.len() { for w in teams { t.courses[q].1 += w.courses[q].to_f32() / unit } }
     for r in 0..l.n {
         let from: u32 = 0
         let to: u32 = 0
@@ -237,8 +277,9 @@ priv fn fill_up(mut t: Trace) {
     let known: f32 = 0.0
     for n in t.purposes { sum += n }
     for n in t.modes { known += n }
-    if t.subject is .Road { .. } {
+    if t.subject is .Road { .. } | .Arm { .. } {
         let more = (t.total - t.buses) / std.f32.max(sum, 1.0e-3)
+        for q in mut t.courses { q.1 *= more }
         for e in mut t.starts { e.n *= more }
         for e in mut t.goals { e.n *= more }
         for i in 0u64..8 { t.purposes[i] *= more }
