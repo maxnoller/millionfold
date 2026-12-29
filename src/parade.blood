@@ -5,6 +5,9 @@
 /// screen has a copy that runs to the same timetable at the pace of the streets, stands still in a pause, and never
 /// touches the city. When the player builds, the copy takes over the new networks, and all that move and still have
 /// their way under them go on from where they are.
+///
+/// Nothing vanishes before the player's eyes: what was sold or has lost its line finishes its trip, and leaves the
+/// picture beyond the map edge or once nobody is looking.
 namespace millionfold.parade
 
 pub struct Parade {
@@ -14,6 +17,44 @@ pub struct Parade {
     /// Milliseconds not yet used up by a tick.
     priv spare: u32 = 0
     priv seen: [u64; 3]
+    /// Trains, ships and planes the city no longer has, on their way out.
+    priv trains_out: Vec<bool> = []
+    priv ships_out: Vec<bool> = []
+    priv planes_out: Vec<bool> = []
+}
+
+/// What the player has before their eyes.
+pub enum Sight { Everything, Nothing, View(Cone) }
+
+/// The part of the world within a picture: eye, directions ahead, to the right and up, and half its size at distance 1.
+@derive(Copy)
+pub struct Cone { e: [f32; 3], f: [f32; 3], s: [f32; 3], u: [f32; 3], wide: f32, high: f32 }
+
+/// The largest craft reaches this far from its middle, in tiles.
+const BODY: f32 = 8.0
+
+pub fn Sight.of(c: millionfold.scene.Camera, aspect: f32) -> Sight {
+    let f = c.forward()
+    let l = std.f32.max(std.f32.sqrt(f[0] * f[0] + f[2] * f[2]), 0.0001)
+    let s: [f32; 3] = [- f[2] / l, 0.0, f[0] / l]
+    let u: [f32; 3] = [- s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1]]
+    .View(Cone { e: c.eye(), f, s, u, wide: c.half() * aspect, high: c.half() })
+}
+
+pub fn Sight.has(s: Sight, c: millionfold.craft.Placed) -> bool {
+    match s {
+        .Everything => true
+        .Nothing => false
+        .View(v) => {
+            let d: [f32; 3] = [c.at.x - v.e[0], c.y / 16.0 - v.e[1], c.at.z - v.e[2]]
+            let deep = d[0] * v.f[0] + d[1] * v.f[1] + d[2] * v.f[2]
+            let aside = std.f32.abs(d[0] * v.s[0] + d[2] * v.s[2])
+            let up = std.f32.abs(d[0] * v.u[0] + d[1] * v.u[1] + d[2] * v.u[2])
+            // Half the size of the craft beyond each side, measured across the side.
+            deep > 0.0 - BODY && aside <= deep * v.wide + BODY * std.f32.sqrt(1.0 + v.wide * v.wide)
+                && up <= deep * v.high + BODY * std.f32.sqrt(1.0 + v.high * v.high)
+        }
+    }
 }
 
 const TICK: u32 = 500
@@ -40,6 +81,10 @@ pub fn Parade.of(r: millionfold.regional.Region) -> Parade {
     for t in mut p.rail.trains { t.hold.clear() }
     for s in mut p.sea.ships { s.hold.clear() }
     for q in mut p.air.planes { q.hold.clear() }
+    p.rail.patient = true
+    p.trains_out = Vec.filled<bool>(p.rail.trains.len(), false)
+    p.ships_out = Vec.filled<bool>(p.sea.ships.len(), false)
+    p.planes_out = Vec.filled<bool>(p.air.planes.len(), false)
     p.drop_notes()
     p
 }
@@ -52,19 +97,22 @@ priv fn Parade.drop_notes(mut p: Parade) {
     p.air.calls.clear()
 }
 
-/// Takes over what the player has built, opened or closed since the last time.
-pub fn Parade.follow(mut p: Parade, r: millionfold.regional.Region) {
+/// Takes over what the player has built, opened or closed since the last time. What the city no longer has goes on
+/// until it is out of sight.
+pub fn Parade.follow(mut p: Parade, r: millionfold.regional.Region, sight: Sight) {
     let now = marks(r)
     if now[0] != p.seen[0] { p.take_rail(r.rail) }
     if now[1] != p.seen[1] { p.take_sea(r.sea) }
     if now[2] != p.seen[2] { p.take_air(r.air) }
     p.seen = now
+    p.clear_away(r, sight)
 }
 
 /// Tracks, blocks, lines and trains keep their numbers for good, so the same number is the same thing.
 priv fn Parade.take_rail(mut p: Parade, real: millionfold.rail.Rail) {
     let old = std.mem.replace(mut p.rail, real.clone())
     p.drop_notes()
+    p.rail.patient = true
     p.rail.now = old.now
     p.rail.beat = old.beat
     p.rail.shifts = std.num.max(old.shifts, real.shifts) + 1
@@ -74,17 +122,12 @@ priv fn Parade.take_rail(mut p: Parade, real: millionfold.rail.Rail) {
         let same = i < old.lines.len() && old.lines[i].due.len() == n
         p.rail.lines[i].due = if same { old.lines[i].due.clone() } else { Vec.filled<f64>(n, old.now) }
     }
+    p.trains_out = []
     for i in 0..p.rail.trains.len() {
         let t = p.rail.trains[i].clone()
-        let stays = t.alive && i < old.trains.len() && old.trains[i].alive && old.trains[i].state != .Depot && p.rail.lines[t.line].alive
-        if stays {
-            for s in old.trains[i].route { if s.track.to_u64() >= p.rail.tracks.len() || !p.rail.tracks[s.track].alive { stays = false } }
-            for k in old.trains[i].held..old.trains[i].granted {
-                let b = old.trains[i].route[k].block
-                if b != millionfold.rail.NONE && p.rail.owner[b] != 0 { stays = false }
-            }
-        }
-        if !stays {
+        let out = i < old.trains.len() && old.trains[i].alive && old.trains[i].state != .Depot
+        p.trains_out.push(out && !t.alive)
+        if !out {
             // It comes out of the depot as soon as a platform is free.
             p.rail.trains[i] = millionfold.rail.Train { line: t.line, length: t.length, route: [], hold: [], alive: t.alive }
             continue
@@ -94,6 +137,15 @@ priv fn Parade.take_rail(mut p: Parade, real: millionfold.rail.Rail) {
             let b = old.trains[i].route[k].block
             if b != millionfold.rail.NONE { p.rail.owner[b] = i.to_u32() + 1 }
         }
+        if !p.rail.lines[t.line].alive { p.rail.keep_line(t.line, old.lines[t.line]) }
+    }
+    // Trains halt before a piece that was torn up. One that was only cut in two still lies there.
+    for i in 0..p.rail.trains.len() {
+        for k in p.rail.trains[i].granted.to_u64()..p.rail.trains[i].route.len() {
+            let track = p.rail.trains[i].route[k].track
+            let t = p.rail.tracks[track]
+            if !t.alive && real.track_near(t.curve.at(0.5), 0.4).0 == millionfold.rail.NONE { p.rail.bar(track) }
+        }
     }
 }
 
@@ -101,20 +153,23 @@ priv fn Parade.take_sea(mut p: Parade, real: millionfold.sea.Sea) {
     let old = std.mem.replace(mut p.sea, real.clone())
     p.sea.now = old.now
     p.sea.calls.clear()
-    let kept: Vec<bool> = []
+    for i in 0..p.sea.routes.len() { p.sea.routes[i].due = if i < old.routes.len() { old.routes[i].due } else { old.now } }
+    p.ships_out = []
     for i in 0..p.sea.ships.len() {
         let route = p.sea.ships[i].route
-        let stays = p.sea.ships[i].alive && i < old.ships.len() && old.ships[i].alive && p.sea.routes[route].alive
-        p.sea.ships[i] = if stays { old.ships[i].clone() } else { millionfold.sea.Ship { route, ready: old.now, hold: [], alive: p.sea.ships[i].alive } }
-        kept.push(stays)
+        let alive = p.sea.ships[i].alive
+        let out = i < old.ships.len() && old.ships[i].alive
+        p.ships_out.push(out && !alive)
+        p.sea.ships[i] = if out { old.ships[i].clone() } else { millionfold.sea.Ship { route, ready: old.now, hold: [], alive } }
+        if out && !p.sea.routes[route].alive { p.sea.routes[route] = old.routes[route].clone() }
     }
-    for i in 0..p.sea.routes.len() { p.sea.routes[i].due = if i < old.routes.len() { old.routes[i].due } else { old.now } }
     for i in 0..p.sea.harbours.len() {
-        let turning: u32 = if i < old.harbours.len() { old.harbours[i].basin } else { 0 }
-        p.sea.harbours[i].basin = if turning != 0 && kept[turning - 1] { turning } else { 0 }
+        let known = i < old.harbours.len()
+        p.sea.harbours[i].basin = if known { old.harbours[i].basin } else { 0 }
         for k in 0..p.sea.harbours[i].taken.len() {
-            let who: u32 = if i < old.harbours.len() { old.harbours[i].taken[k] } else { 0 }
-            p.sea.harbours[i].taken[k] = if who != 0 && kept[who - 1] { who } else { 0 }
+            let who: u32 = if known { old.harbours[i].taken[k] } else { 0 }
+            // At a quay that was pulled down nobody ties up any more; ships ride at anchor before it.
+            p.sea.harbours[i].taken[k] = if who == 0 && !p.sea.harbours[i].alive { millionfold.sea.NONE } else { who }
         }
     }
 }
@@ -123,21 +178,69 @@ priv fn Parade.take_air(mut p: Parade, real: millionfold.air.Air) {
     let old = std.mem.replace(mut p.air, real.clone())
     p.air.now = old.now
     p.air.calls.clear()
-    let kept: Vec<bool> = []
+    for i in 0..p.air.routes.len() { p.air.routes[i].due = if i < old.routes.len() { old.routes[i].due } else { old.now } }
+    p.planes_out = []
     for i in 0..p.air.planes.len() {
         let route = p.air.planes[i].route
-        let stays = p.air.planes[i].alive && i < old.planes.len() && old.planes[i].alive && p.air.routes[route].alive
-        p.air.planes[i] = if stays { old.planes[i].clone() } else { millionfold.air.Plane { route, ready: old.now, hold: [], alive: p.air.planes[i].alive } }
-        kept.push(stays)
+        let alive = p.air.planes[i].alive
+        let out = i < old.planes.len() && old.planes[i].alive
+        p.planes_out.push(out && !alive)
+        p.air.planes[i] = if out { old.planes[i].clone() } else { millionfold.air.Plane { route, ready: old.now, hold: [], alive } }
+        if out && !p.air.routes[route].alive { p.air.routes[route] = old.routes[route].clone() }
     }
-    for i in 0..p.air.routes.len() { p.air.routes[i].due = if i < old.routes.len() { old.routes[i].due } else { old.now } }
     for i in 0..p.air.airports.len() {
-        p.air.airports[i].slots = if i < old.airports.len() { old.airports[i].slots.clone() } else { [] }
-        for k in 0..p.air.airports[i].stands.len() {
-            let who: u32 = if i < old.airports.len() { old.airports[i].stands[k] } else { 0 }
-            p.air.airports[i].stands[k] = if who != 0 && kept[who - 1] { who } else { 0 }
+        let known = i < old.airports.len()
+        p.air.airports[i].slots = if known { old.airports[i].slots.clone() } else { [] }
+        for k in 0..p.air.airports[i].stands.len() { p.air.airports[i].stands[k] = if known { old.airports[i].stands[k] } else { 0 } }
+    }
+}
+
+/// Takes out what the city no longer has, or what is stuck for good, once nobody sees it.
+priv fn Parade.clear_away(mut p: Parade, r: millionfold.regional.Region, sight: Sight) {
+    let waits = p.trains_out.contains(true) || p.ships_out.contains(true) || p.planes_out.contains(true)
+    for i in 0..p.rail.trains.len() { if p.rail.is_lost(i) { waits = true } }
+    if !waits { return }
+    let trains = Vec.filled<bool>(p.rail.trains.len(), false)
+    let ships = Vec.filled<bool>(p.sea.ships.len(), false)
+    let planes = Vec.filled<bool>(p.air.planes.len(), false)
+    for c in p.crafts() {
+        if !sight.has(c) { continue }
+        match c.kind {
+            .Ferry | .Freighter => ships[c.id] = true
+            .Engine | .Coach | .Wagon => trains[c.id] = true
+            _ => planes[c.id] = true
         }
     }
+    for i in 0..trains.len() {
+        if trains[i] { continue }
+        if p.trains_out[i] {
+            p.rail.scrap(i)
+            p.trains_out[i] = false
+        } else if p.rail.is_lost(i) { p.rail.withdraw(i) }
+    }
+    for i in 0..p.rail.lines.len() { if !r.rail.lines[i].alive { p.rail.lines[i].alive = false } }
+    for i in 0..trains.len() { if p.trains_out[i] { p.rail.lines[p.rail.trains[i].line].alive = true } }
+    for i in 0..ships.len() {
+        if ships[i] || !p.ships_out[i] { continue }
+        p.ships_out[i] = false
+        p.sea.ships[i].alive = false
+        let me = i.to_u32() + 1
+        for h in mut p.sea.harbours {
+            if h.basin == me { h.basin = 0 }
+            for t in mut h.taken { if t == me { t = if h.alive { 0 } else { millionfold.sea.NONE } } }
+        }
+    }
+    for i in 0..p.sea.routes.len() { if !r.sea.routes[i].alive { p.sea.routes[i].alive = false } }
+    for i in 0..ships.len() { if p.ships_out[i] { p.sea.routes[p.sea.ships[i].route].alive = true } }
+    for i in 0..planes.len() {
+        if planes[i] || !p.planes_out[i] { continue }
+        p.planes_out[i] = false
+        p.air.planes[i].alive = false
+        let me = i.to_u32() + 1
+        for a in mut p.air.airports { for t in mut a.stands { if t == me { t = 0 } } }
+    }
+    for i in 0..p.air.routes.len() { if !r.air.routes[i].alive { p.air.routes[i].alive = false } }
+    for i in 0..planes.len() { if p.planes_out[i] { p.air.routes[p.air.planes[i].route].alive = true } }
 }
 
 /// Lets `seconds` pass on the streets.

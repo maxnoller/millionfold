@@ -1,0 +1,143 @@
+/// How full the ways over the map edge are, what goods they keep out, and what would make room: the roads to each town,
+/// and the stations, ports and airports.
+namespace millionfold.outways
+
+/// What would let more through.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Lack { Nothing, Lanes, Line, Trains, Track, Platforms, Ships, Berths, Planes, Runway }
+
+/// One way for goods, or for people, on the last day.
+@derive(Copy)
+pub struct Way {
+    mode: millionfold.regional.Mode
+    /// The town a road leads to, or the number of a station, port or airport in the region's list.
+    index: u32
+    goods: bool
+    at: millionfold.roads.Point
+    /// Units or people it took on, and what it had room for, in its fuller direction. Goods both ways share a road.
+    used: u32
+    room: u32
+    /// The fuller direction leads into the city.
+    into: bool
+    lack: Lack = .Nothing
+}
+
+/// A way is full from this load on: a little is always lost between goods that are asked for and goods that are not.
+pub const FULL: f32 = 0.9
+
+pub fn Way.load(w: Way) -> f32 { if w.room == 0 { 0.0 } else { std.f32.min(w.used.to_f32() / w.room.to_f32(), 1.0) } }
+pub fn Way.is_full(w: Way) -> bool { w.room > 0 && w.load() >= FULL }
+
+/// Physical goods the city wanted to bring in and to send out on the last day, and what of them moved.
+@derive(Copy, Eq, Show)
+pub struct Held { wish_in: i64 = 0, came: i64 = 0, wish_out: i64 = 0, left: i64 = 0 }
+
+pub fn held(c: millionfold.city.City) -> Held {
+    let h = Held {}
+    for g in 0..c.eco.goods.len() {
+        if !c.eco.goods[g].physical { continue }
+        h.wish_in += c.eco.border.wish_in[g]
+        h.came += c.eco.border.moved_in[g]
+        h.wish_out += c.eco.border.wish_out[g]
+        h.left += c.eco.border.moved_out[g]
+    }
+    h
+}
+
+/// Whether so much is kept out, or in, that the player should know: more than a tenth, and more than the post would carry.
+pub fn Held.is_short(h: Held, people: u64, into: bool) -> bool {
+    let (wish, moved) = if into { (h.wish_in, h.came) } else { (h.wish_out, h.left) }
+    people > 600 && (wish - moved) * 10 > wish && wish - moved > millionfold.region_day.parcels(people) / 4
+}
+
+/// The part of all room that carriers can use, a half to one.
+pub fn carried(c: millionfold.city.City) -> f32 { millionfold.economy.handling(c) / std.f32.max(c.prog.perks.crossing, 0.01) }
+
+/// Every way there is, those for goods first, and of each kind the fullest first.
+pub fn all(c: millionfold.city.City) -> Vec<Way> {
+    let out: Vec<Way> = []
+    let r = c.province
+    let grip = carried(c)
+    for goods in [true, false] {
+        let some: Vec<Way> = []
+        for i in 0..r.towns.len() {
+            let t = r.towns[i]
+            if !t.road_open { continue }
+            let f = if goods { t.goods } else { t.folk }
+            let way = if goods { shared(f, .Road, i.to_u32(), t.road) } else { one(f, .Road, i.to_u32(), false, t.road) }
+            some.push(way)
+        }
+        for i in 0..r.terminals.len() {
+            let t = r.terminals[i]
+            if !t.alive || (t.mode != .Air && t.freight != goods) { continue }
+            let f = if goods { t.goods } else { t.folk }
+            // An airport takes both, but only what it has flights for is worth a line.
+            if t.mode == .Air && goods && f.most_in + f.most_out == 0 { continue }
+            some.push(one(f, t.mode, i.to_u32(), goods, t.at))
+        }
+        for w in mut some {
+            // Carriers fill a way to the brim only while others have room to spare.
+            if goods { w.room = std.num.max((w.room.to_f32() * grip).to_u32(), std.num.min(w.used, w.room)) }
+            if w.room == 0 && w.mode != .Road { w.lack = if is_served(r, w) { lack(r, w) } else { .Line } } else if w.is_full() { w.lack = lack(r, w) }
+        }
+        some.sort_by { x, y =>
+            let (a, b) = (rank(x), rank(y))
+            if a > b { .Less } else if a < b { .Greater } else { x.index.cmp(y.index) }
+        }
+        out.append_move(some)
+    }
+    out
+}
+
+/// What no room is left on counts as full, and what nobody serves comes last.
+priv fn rank(w: Way) -> f32 { if w.room == 0 { if w.lack == .Line { -1.0 } else { 1.0 } } else { w.load() } }
+
+priv fn one(f: millionfold.regional.Flow, mode: millionfold.regional.Mode, index: u32, goods: bool, at: millionfold.roads.Point) -> Way {
+    let (used, room, into) = f.busier()
+    Way { mode, index, goods, at, used, room, into }
+}
+
+priv fn shared(f: millionfold.regional.Flow, mode: millionfold.regional.Mode, index: u32, at: millionfold.roads.Point) -> Way {
+    Way { mode, index, goods: true, at, used: f.into + f.out, room: f.most_in, into: f.into >= f.out }
+}
+
+priv fn is_served(r: millionfold.regional.Region, w: Way) -> bool {
+    let id = r.terminals[w.index].id
+    match w.mode {
+        .Road => true
+        .Rail => r.rail.lines.any { l => l.alive && l.freight == w.goods && l.trains > 0 && l.stops.contains(millionfold.rail.Stop { town: false, id }) }
+        .Sea => r.sea.routes.any { l => l.alive && l.harbour == id && l.ships > 0 }
+        .Air => r.air.routes.any { l => l.alive && l.airport == id && l.freight == w.goods && l.planes > 0 }
+    }
+}
+
+/// Flights in a day that a runway has time for, and what counts as a busy one.
+const FLIGHTS: f32 = 0.55
+
+/// What a full way needs most.
+priv fn lack(r: millionfold.regional.Region, w: Way) -> Lack {
+    if w.mode == .Road { return .Lanes }
+    let id = r.terminals[w.index].id
+    match w.mode {
+        .Rail => {
+            let free = false
+            for i in 0..r.rail.lines.len() {
+                let l = r.rail.lines[i]
+                if !l.alive || l.freight != w.goods || !l.stops.contains(millionfold.rail.Stop { town: false, id }) { continue }
+                if l.trains > 1 && l.late > std.f32.max(l.headway * 0.5, 40.0) { return .Track }
+                if l.trains < 60 && r.rail.has_room(i.to_u32()) { free = true }
+            }
+            if free { .Trains } else { .Platforms }
+        }
+        .Sea => {
+            if r.sea.waits_for_berth(id) { return .Berths }
+            for l in r.sea.routes { if l.alive && l.harbour == id && l.ships < 30 { return .Ships } }
+            .Berths
+        }
+        _ => {
+            let flights: f32 = 0.0
+            for l in r.air.routes { if l.alive && l.airport == id && l.planes > 0 { flights += millionfold.regional.DAY / l.headway } }
+            if flights > FLIGHTS { .Runway } else { .Planes }
+        }
+    }
+}
