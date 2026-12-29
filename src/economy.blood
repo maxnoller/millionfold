@@ -582,25 +582,6 @@ pub fn richness(c: millionfold.city.City, craft: Craft, i: u64) -> f32 {
 /// Ground under a road or a building cannot be worked.
 priv fn covered(c: millionfold.city.City, i: u64) -> bool { c.w.road[i] != .None || c.w.plot[i] != 0 }
 
-/// Marks a rectangle for one kind of raw work, and answers how many tiles have something to give.
-/// Beside roads it zones scattered yards of industry, leaving open ground between them to work.
-pub fn paint_area(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, craft: Craft) -> u64 {
-    let n = millionfold.world.N
-    let rich: u64 = 0
-    for y in std.num.min(y0, y1)..=std.num.min(std.num.max(y0, y1), n - 1) {
-        for x in std.num.min(x0, x1)..=std.num.min(std.num.max(x0, x1), n - 1) {
-            let i = millionfold.world.at(x, y)
-            if c.w.wet(i) { continue }
-            c.eco.ground.craft[i] = craft
-            if reserve_at(c, craft, i) > 0 { rich += 1 }
-            if craft != .None && x % 12 < 3 && y % 12 < 3 && c.w.zone[i] == .None {
-                let _ = c.w.paint_zone(x, y, x, y, .Industry)
-            }
-        }
-    }
-    rich
-}
-
 /// Tiles in reach of a yard at `at`, as (x0, x1, y0, y1), exclusive at the far ends.
 priv fn reach_of(at: u64) -> (u64, u64, u64, u64) {
     let n = millionfold.world.N
@@ -959,8 +940,15 @@ pub fn Shares.buy(mut s: Shares, g: u64, want: i64) -> (i64, i64) {
 /// No firm orders more than this of anything, whatever recipe a mod gives it.
 const MOST_ORDER: i64 = 100_000_000
 
+/// What letters and a telephone add to the work of a firm: orders reach it sooner. 1.0 where neither comes.
+pub fn contact(c: millionfold.city.City, b: millionfold.world.Building) -> f32 {
+    let cells = millionfold.services.CELLS
+    let cell = millionfold.services.cell_of(centre(b))
+    1.0 + 0.02 * c.grid.access[millionfold.city.MAIL * cells + cell] + 0.04 * c.grid.access[millionfold.city.PHONE * cells + cell]
+}
+
 /// One firm's day: goods change hands, work is done, wages and taxes are paid, orders go out.
-priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, k: Climate, fx: millionfold.districts.Effects, mut s: Shares) {
+priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, k: Climate, fx: millionfold.districts.Effects, contact: f32, mut s: Shares) {
     let raw = r.craft != .None
     f.earned = 0
     f.spent = 0
@@ -985,7 +973,7 @@ priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, k: Climate, 
     let staff = if open { b.used } else { 0u16 }
     f.staff = staff
     let hands = staff.to_f32()
-    let eff = k.skill[sector] * (0.94 + 0.06 * b.level.to_f32())
+    let eff = contact * k.skill[sector] * (0.94 + 0.06 * b.level.to_f32())
         * (if (b.flags & 1) != 0 { 1.0 } else { 0.25 }) * (if (b.flags & 2) != 0 { 1.0 } else { 0.6 })
         * (if (b.flags & 8) != 0 { 0.0 } else { 1.0 })
         * (match sector { 0 => fx.custom, 1 => fx.output, _ => 1.0 })
@@ -1170,7 +1158,7 @@ pub fn trade(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
             let b = c.w.buildings[i]
             if part[j].trade != NIL {
                 let r = recipe_of(c.eco.trades, part[j])
-                work(mut part[j], r, b, k, c.dist.fx[c.dist.building[i]], mut s)
+                work(mut part[j], r, b, k, c.dist.fx[c.dist.building[i]], contact(c, b), mut s)
                 keep_supplier(mut part[j], r, b, sellers, by_good, luck(c, i, 23))
                 decide(mut part[j], r, b, c.eco.ground.craft[centre(b)], m, (i + c.w.day) % 16 == 0)
             } else {
@@ -1554,6 +1542,64 @@ pub fn settle_in(mut c: millionfold.city.City) {
     let people: i64 = 0
     for p in c.w.residents { if p.alive { people += 1 } }
     c.eco.purse = people * SAVINGS
+}
+
+/// Units a day each trade has to make so that people, builders and the trades that work its goods up get what they ask for.
+priv fn needs_of(c: millionfold.city.City) -> [f32; 48] {
+    let out = [0.0f32; 48]
+    // No good is worked up more than five times on its way to a home.
+    for _ in 0u64..6 {
+        let wish = [0.0f32; 48]
+        for g in 0..c.eco.goods.len() { wish[g] = 400.0 + c.eco.market.others_want[g].to_f32() }
+        for t in 0..c.eco.trades.len() {
+            let r = c.eco.trades[t]
+            if r.store { continue }
+            let batches = out[t] / r.n.to_f32()
+            if r.a != NIL { wish[r.a] += batches * r.a_n.to_f32() }
+            if r.b != NIL { wish[r.b] += batches * r.b_n.to_f32() }
+            // Nobody digs yet: raw goods come over the map edge, with carriers.
+            if r.craft != .None { wish[HAULAGE] += out[t] }
+        }
+        for t in 0..c.eco.trades.len() { if !c.eco.trades[t].store { out[t] = wish[c.eco.trades[t].out] } }
+    }
+    out
+}
+
+/// Opens a firm in every shop, works and office that stands without one, with the people who work there and three days of
+/// stock. For cities that were not played but generated: otherwise all their firms would begin at once with nobody and nothing.
+pub fn open_firms(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
+    while c.eco.firms.len() < c.w.buildings.len() { c.eco.firms.push(Firm {}) }
+    while c.dist.building.len() < c.w.buildings.len() {
+        c.dist.building.push(c.dist.of[centre(c.w.buildings[c.dist.building.len()])])
+    }
+    // What people would like to buy decides which shops there are.
+    outside_orders(mut c)
+    // Premises go to the trades by what is asked of them, down to the goods that others work up; not by who comes first.
+    let asked = needs_of(c)
+    let able = prospects(c)
+    let have = [400.0f32; 48]
+    let score = [0.0f32; 48]
+    for t in 0..c.eco.trades.len() { if able[t] > 0.0 && !c.eco.trades[t].store { score[t] = asked[t] / have[t] } }
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || c.eco.firms[i].trade != NIL { continue }
+        c.eco.firms[i] = Firm { site: b.seed }
+        if !is_premises(b) { continue }
+        if !found(mut c, i, mut score, mut have) { continue }
+        let f = c.eco.firms[i]
+        let r = recipe_of(c.eco.trades, f)
+        let day = (b.used.to_f32() * PACE).to_i64()
+        f.staff = b.used
+        if r.a != NIL { f.a = (day * r.a_n * 3).to_i32() }
+        if r.b != NIL { f.b = (day * r.b_n * 3).to_i32() }
+        f.out = (day * r.n).to_i32()
+        f.offer = f.out
+        c.eco.firms[i] = f
+    }
+    // They have been there for long, which is no news.
+    c.eco.opened = 0
+    c.eco.turns.clear()
+    recount(mut c)
 }
 
 /// Every cent there is: with the city, on its way to it, with households, firms and abroad.
