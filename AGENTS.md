@@ -28,7 +28,17 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   `WAYLAND_DISPLAY` in your shell. Software rendering takes every core it finds, so always limit it, one run at a time:
   `flock /tmp/millionfold-render.lock env LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
   Take few and small pictures while you work.
-- Once `millionfold` has the off-screen option of `shot` and `ui-shot`, use that instead, under
-  `flock /tmp/millionfold-gpu.lock` and for a few seconds at a time: the card also draws the user's desktop.
+- For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
+  a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
+  millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
 - Before finishing: `blood check`, `blood lint` on your files, `blood test --release`.
+
+## Merging
+- The lead merges into `millionfold`. Bring `millionfold` into your own branch before you report, and solve the conflicts there:
+  you know your code best. After a merge run the check, your tests and everybody else's.
+- The simulation branches go in one after the other: economy, traffic, city life, scale. Then curved roads, then what draws them.
+- A module name belongs to whoever is on `millionfold` first. Settled: `land` draws the ground, `rules` runs mods. The economy
+  uses `estate` (owned land), `difficulty` and `money_causes`; `causes` is city life's. `roadplan` and `roadview` belong to the
+  curved road network; the road meshes use `roadlayout` and `roadmeshview`.
+- New state in `City` or `World` must be saved: extend `src/save.blood` and its tests, and keep older saves loading.
