@@ -45,8 +45,7 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
 ## What remains, in order
 1. **Growth and siting** by lots, after city life: `City.grow` draws a random lot instead of a random tile, skips it unless alive, free
    and zoned, then `roadcity.raise(mut w, lot, building)`; the player's buildings by `Roads.claim`.
-2. The pointer still meets the natural ground (`Lens.ground`), a little off in cuttings.
-3. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
+2. Delete what still speaks of tiles, one reader after another. `tiles.build` stays for old saves.
 
 ## How it is drawn
 - `World.height` stays the natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. `Land.graded.height` is the ground with
@@ -55,6 +54,7 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
   their ground, and `Land.follow` takes in and sends only the corners around it; all of the map only where shores have moved.
   `Works.shifted` names the chunks whose land may differ, `Works.nudged` those where only plots changed: `Land.patch` cuts a few of these a
   frame. Roads that wear get new meshes and no new land. An edit in a city of a million costs about 1 ms to find.
+- The pointer meets roads as they lie, on bridges and in cuttings (`Lens.ground`, `Roads.deck_at`).
 - The time-lapse keeps joints, segments and the lots of buildings as rows of numbers (`timelapse.blood`).
 - `Scene.roads` (`roadstock.Feed`) models chunks, the nearest first, at most `ROADS` a frame. `Scene.signal` lights the signals.
 - Buildings stand as `roadcity.stance` says: upright on their square where the lot is one, otherwise turned on a lot of its own shape.
