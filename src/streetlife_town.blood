@@ -18,6 +18,10 @@ const TROD: u64 = 12000
 @derive(Copy)
 struct Folk { trips: u64 = 0, legs: u64 = 0 }
 
+/// A resident with work: the junction they live at, and the buildings they live and work in.
+@derive(Copy)
+struct Worker { who: u32, door: u32, home: u32, work: u32 }
+
 pub struct Town {
     roads: millionfold.roads.Roads
     demand: millionfold.streetlife.Demand
@@ -43,8 +47,8 @@ pub struct Town {
     halts: u64 = 0
     /// Nanoseconds it took to put the lines on the road, if the last call did.
     lined: u64 = 0
-    /// By the junction at each workplace: residents, and the junctions they live at.
-    goals: Vec<(u32, Vec<(u32, u32)>)>
+    /// By the junction at each workplace: who works there.
+    goals: Vec<(u32, Vec<Worker>)>
     done: u64 = 0
     /// Spreads work over more frames, each of them short.
     gentle: bool = false
@@ -274,12 +278,12 @@ priv fn Town.ask(mut t: Town, c: millionfold.city.City) {
         if door == NONE { continue }
         if (try t.seat.get(door)).ok() is .Some(k) {
             if t.goals[k].1.len() < EACH {
-                t.goals[k].1.push((who.to_u32(), c.door(h)))
+                t.goals[k].1.push(Worker { who: who.to_u32(), door: c.door(h), home: p.home - 1, work: p.work - 1 })
                 t.picked += 1
             }
         } else if t.goals.len() < PLACES {
             t.seat.insert(door, t.goals.len())
-            t.goals.push((door, [(who.to_u32(), c.door(h))]))
+            t.goals.push((door, [Worker { who: who.to_u32(), door: c.door(h), home: p.home - 1, work: p.work - 1 }]))
             t.picked += 1
         }
     }
@@ -332,19 +336,31 @@ priv fn Town.seek(mut t: Town, c: millionfold.city.City) -> bool needs { std.tas
     let trees: Vec<Vec<u32>> = if t.gentle { [towards(c.net, t.goals[k].0) for k in these] }
         else { std.tasks.par_map_dynamic(these, 1) { k => towards(c.net, t.goals[k].0) } }
     let way: Vec<u32> = []
+    // Neighbours in a list often work in the same building.
+    let (known, spot) = (NONE, millionfold.traffic.Place { edge: NONE, along: 0.5 })
     for i in 0..these.len() {
         let g = t.goals[these[i]].0
-        for (who, home) in t.goals[these[i]].1 {
-            let j = home
+        for x in t.goals[these[i]].1 {
+            let who = x.who
+            let j = x.door
             if j == NONE || j == g { continue }
             way.clear()
             while j != g && way.len() < 4000 {
                 let e = trees[i][j]
                 if e == NONE || t.code[e] == NONE { break }
-                way.push(t.code[e])
+                way.push(e)
                 j = c.net.edges[e].to
             }
             if j != g || way.len() == 0 { continue }
+            if x.work != known {
+                known = x.work
+                spot = beside(c, x.work)
+            }
+            let from = leave(c.net, beside(c, x.home), mut way)
+            let to = arrive(c.net, spot, mut way)
+            if way.len() == 1 && to < from + 0.1 { continue }
+            for k in 0..way.len() { way[k] = t.code[way[k]] }
+            if leads_nowhere(way) { continue }
             let roll = millionfold.world.mix(who * 7 + 3)
             // Out in the morning on one side, home in the evening on the other.
             for back in 0u64..2 {
@@ -352,15 +368,48 @@ priv fn Town.seek(mut t: Town, c: millionfold.city.City) -> bool needs { std.tas
                 for k in 0..way.len() { t.legs.push(if back == 0 { way[k] } else { way[way.len() - 1 - k] ^ 1 }) }
                 let a = c_len(t.roads.segments[t.legs[at] / 2])
                 let b = c_len(t.roads.segments[t.legs[t.legs.len() - 1] / 2])
-                let u = 0.35 + 0.3 * (roll & 255).to_f32() / 255.0
                 t.trips.push(millionfold.streetlife.cars.Trip {
-                    who, at, count: way.len().to_u32(), from: a * u, to: b * (1.0 - u), way: if way.len() < 8 && (roll >> 8) % 7 == 0 { .Cycle } else { .Car }
+                    who, at, count: way.len().to_u32(), from: a * (if back == 0 { from } else { 1.0 - to }), to: b * (if back == 0 { to } else { 1.0 - from }), home: back == 1, way: if way.len() < 8 && (roll >> 8) % 7 == 0 { .Cycle } else { .Car }
                 })
             }
         }
     }
     t.done = to
     t.done >= t.goals.len()
+}
+
+/// The place on the road in front of a building.
+priv fn beside(c: millionfold.city.City, building: u32) -> millionfold.traffic.Place { c.net.nearest_road(millionfold.depots.middle(c.w.buildings[building]), 6.0) }
+
+/// Lets a way from junction to junction begin in front of a door at `p`. Answers the share of its first edge that is
+/// behind that door.
+priv fn leave(net: millionfold.traffic.Net, p: millionfold.traffic.Place, mut way: Vec<u32>) -> f32 {
+    if p.edge == NONE { return 0.5 }
+    let twin = net.twin[p.edge]
+    if way[0] == p.edge { return p.along }
+    if way[0] == twin { return 1.0 - p.along }
+    let start = net.edges[way[0]].from
+    for (e, along) in [(p.edge, p.along), (twin, 1.0 - p.along)] {
+        if e == NONE || net.edges[e].barred || net.edges[e].to != start { continue }
+        way.insert(0, e) ?? ()
+        return along
+    }
+    0.5
+}
+
+/// The same for its end.
+priv fn arrive(net: millionfold.traffic.Net, p: millionfold.traffic.Place, mut way: Vec<u32>) -> f32 {
+    if p.edge == NONE { return 0.5 }
+    let twin = net.twin[p.edge]
+    let last = way[way.len() - 1]
+    if last == p.edge { return p.along }
+    if last == twin { return 1.0 - p.along }
+    for (e, along) in [(p.edge, p.along), (twin, 1.0 - p.along)] {
+        if e == NONE || net.edges[e].barred || net.edges[e].from != net.edges[last].to { continue }
+        way.push(e)
+        return along
+    }
+    0.5
 }
 
 /// What the lines on the roads look like, in a number.
