@@ -1,0 +1,213 @@
+/// Measures what no test can see without a graphics card. `smooth flight [PEOPLE] [PREFIX]` flies from high above a
+/// city down to a pavement and tells how much of the picture jumps between two frames; with a PREFIX it keeps the two
+/// pictures around the largest jumps. `smooth steps [PEOPLE]` tells what a frame costs at each quality, changing it
+/// while the program runs. Both answer 1 when the city falls short of what `docs/features.md` promises (F66, G26).
+///
+/// A jump is what differs between two pictures from the same place: one with the levels of detail, shadows and
+/// buildings of the frame before (`scene.View.held`), one as the game draws it. So nothing the camera does counts.
+namespace millionfold.smooth
+
+/// A point has changed when one of its colours differs by more than this, of 255.
+pub const SEEN: u8 = 24
+/// "A few pixels": the side of the largest square in which every point has changed.
+pub const FEW: u64 = 4
+
+/// What differs between two pictures.
+@derive(Copy, Eq, Show)
+pub struct Jump { points: u64 = 0, side: u64 = 0, x: u64 = 0, y: u64 = 0 }
+
+/// Compares two pictures of `wide` points in a row, three bytes each. A thin line that moved is no jump, however long
+/// it is; a wall that changed its colour is one. So the size of a jump is that of the largest square that fits in.
+pub fn jump(a: [u8], b: [u8], wide: u64) -> Jump {
+    let out = Jump {}
+    // The largest square that ends in each point of the row above and of this one.
+    let above = Vec.filled<u16>(wide + 1, 0)
+    let row = Vec.filled<u16>(wide + 1, 0)
+    for y in 0..a.len() / 3 / wide {
+        for x in 0..wide {
+            let i = (y * wide + x) * 3
+            let most: u8 = 0
+            for k in i..i + 3 { most = std.num.max(most, if a[k] > b[k] { a[k] - b[k] } else { b[k] - a[k] }) }
+            if most <= SEEN {
+                row[x + 1] = 0
+                continue
+            }
+            let side = std.num.min(std.num.min(above[x], above[x + 1]), row[x]) + 1
+            row[x + 1] = side
+            out.points += 1
+            if side.to_u64() > out.side { out = Jump { side: side.to_u64(), x: x + 1 - side.to_u64(), y: y + 1 - side.to_u64(), ..out } }
+        }
+        std.mem.swap(mut above, mut row)
+    }
+    out
+}
+
+const WIDE: i32 = 1280
+const HIGH: i32 = 720
+
+/// Everything that draws a city as the window does.
+struct Desk { scene: millionfold.scene.Scene, life: millionfold.streetlife.town.Life, city: millionfold.city.City }
+
+priv fn Desk.view(camera: millionfold.scene.Camera, quality: u32, wide: i32, high: i32) -> millionfold.scene.View {
+    millionfold.scene.View {
+        camera, hour: 13.0, overlay: .None, zones: false, cursor: .None, width: wide, height: high, fresh: false, quality, names: false
+    }
+}
+
+/// One frame. Time stands still, so that nothing but the camera and what follows it makes a difference.
+priv fn Desk.draw(mut d: Desk, v: millionfold.scene.View) needs { std.tasks.Tasks, millionfold.gl.G } {
+    let around = millionfold.scene.View { camera: v.held ?? v.camera, held: .None, ..v.clone() }
+    d.life.play(mut d.scene, d.city, around, 0.0)
+    d.scene.draw(d.city, v, 0.0)
+}
+
+priv fn picture() -> Vec<u8> needs { millionfold.gl.G } {
+    let px = Vec.filled<u8>((WIDE * HIGH * 3).to_u64(), 0)
+    millionfold.gl.G.read(0, 0, WIDE, HIGH, 0x1907, 0x1401, mut px)
+    px
+}
+
+priv fn keep(px: [u8], path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6 $WIDE $HIGH 255\n")
+    let row = WIDE.to_u64() * 3
+    for y in 0..HIGH.to_u64() { out.push_bytes(px[(px.len() - (y + 1) * row)..(px.len() - y * row)]) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+/// From high above all of it down to a pavement, with as much time as the game gives such a flight.
+priv fn descent(d: Desk, o: millionfold.camera.Obstacles) -> millionfold.camera.Tour {
+    let street = millionfold.gallery.street_view(d.city, o)
+    let t = millionfold.camera.Tour {}
+    for k in [(620.0f32, 1.05f32, 0.7f32), (170.0f32, 0.75f32, 0.5f32), (34.0f32, 0.5f32, 0.25f32)] {
+        let _ = t.add(millionfold.camera.Pose.of(millionfold.scene.Camera { x: street.x, y: street.y, z: street.z, dist: k.0, tilt: k.1, turn: street.turn + k.2 }), 99)
+    }
+    let _ = t.add(street, 99)
+    t
+}
+
+const RATE: f32 = 60.0
+
+priv fn flight(mut d: Desk, prefix: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Threads, millionfold.gl.G } fails { std.sys.IoError } {
+    let o = millionfold.camera.Obstacles.of_world(d.city.w, d.scene.buildings.library)
+    let ride = millionfold.camera.Ride.new(descent(d, o), o)
+    let shop = millionfold.workshop.Workshop.open()
+    let streets = millionfold.surveyor.Surveyor.open()
+    let at = ride.at(0.0, o).camera()
+    for warm in 0u64..90 {
+        d.draw(millionfold.scene.View { fresh: warm == 0, whole: warm == 0, ..Desk.view(at, 2, WIDE, HIGH) })
+        shop.trade(mut d.scene.buildings)
+        streets.trade(mut d.life.post)
+    }
+    let worst = Jump {}
+    let when: u64 = 0
+    let over: u64 = 0
+    let points: u64 = 0
+    let pairs: Vec<(u64, u64, Vec<u8>, Vec<u8>)> = []
+    let frames = (ride.length() * RATE).to_u64()
+    for f in 1..=frames {
+        let to = ride.at(f.to_f32() / RATE, o).camera()
+        d.draw(millionfold.scene.View { held: .Some(at), ..Desk.view(to, 2, WIDE, HIGH) })
+        let before = picture()
+        shop.trade(mut d.scene.buildings)
+        streets.trade(mut d.life.post)
+        d.draw(Desk.view(to, 2, WIDE, HIGH))
+        let after = picture()
+        let j = jump(before, after, WIDE.to_u64())
+        points += j.points
+        if j.side > FEW {
+            over += 1
+            if over <= 40 { std.sys.Stdio.eprintln("  ${(f.to_f32() / RATE * 100.0).to_u64()} hundredths: ${j.side} pixels at ${j.x}, ${HIGH.to_u64() - j.y}, ${j.points} points, ${d.scene.cost.rebuilt} chunks rebuilt, height ${to.eye()[1].to_i64()}") }
+        }
+        // The twelve widest are kept.
+        if prefix != "" && j.side > FEW {
+            pairs.push((j.side, f, move before, move after))
+            pairs.sort_by { (a: (u64, u64, Vec<u8>, Vec<u8>), b: (u64, u64, Vec<u8>, Vec<u8>)) -> Ordering => b.0.cmp(a.0) }
+            pairs.truncate(12)
+        }
+        if j.side > worst.side {
+            worst = j
+            when = f
+        }
+        at = to
+    }
+    let _ = millionfold.workshop.Workshop.close(move shop)
+    let _ = millionfold.surveyor.Surveyor.close(move streets)
+    for q in pairs {
+        keep(q.2, "$prefix${q.1}-before.ppm")?
+        keep(q.3, "$prefix${q.1}-after.ppm")?
+    }
+    std.sys.Stdio.eprintln("flight of $frames frames over ${d.city.stats.people} people: the largest jump is ${worst.side} pixels wide (frame $when, at ${worst.x}, ${HIGH.to_u64() - worst.y}), $over frames with more than $FEW, ${points / std.num.max(frames, 1)} points change in a frame on average, of ${WIDE.to_u64() * HIGH.to_u64()}")
+    worst.side <= FEW
+}
+
+/// Nanoseconds this thread was ready to run but had to wait for a processor, so far.
+priv fn waited() -> u64 needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/thread-self/schedstat")).ok() ?? ""
+    let parts = text.trim().split(" ")
+    if parts.len() > 1 { (try std.num.parse_u64(parts[1])).ok() ?? 0 } else { 0 }
+}
+
+/// The four qualities take turns at the same place, so whatever else the machine does strikes all of them alike.
+priv fn steps(mut d: Desk) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, millionfold.gl.G } {
+    let good = true
+    let mid = millionfold.world.middle()
+    for p in [("street", 9.0f32, 0.35f32), ("quarter", 60.0f32, 0.6f32), ("city", 420.0f32, 0.95f32)] {
+        let camera = millionfold.scene.Camera { x: mid + 6.0, z: mid - 6.0, dist: p.1, tilt: p.2 }
+        for warm in 0u64..12 { d.draw(millionfold.scene.View { fresh: warm == 0, whole: warm == 0, still: true, ..Desk.view(camera, 3, 1920, 1080) }) }
+        let took: Vec<Vec<u64>> = [[], [], [], []]
+        for round in 0u64..10 {
+            for turn in 0u64..4 {
+                // Up and down in turns, so that none always follows the same one.
+                let q = if round % 2 == 0 { turn } else { 3 - turn }
+                // The first frames after a change make new pictures to draw into and fetch houses in more or less detail;
+                // they count for the promise that a change needs no restart, but not for what a frame costs.
+                for f in 0u64..24 {
+                    millionfold.gl.G.finish()
+                    let idle = waited()
+                    let from = std.perf.now_ns()
+                    d.draw(Desk.view(camera, q.to_u32(), 1920, 1080))
+                    millionfold.gl.G.finish()
+                    let spent = std.perf.now_ns() - from
+                    if d.scene.quality != millionfold.scene.Quality.chosen(q.to_u32()) { good = false }
+                    if f >= 16 { took[q].push(spent - std.num.min(waited() - idle, spent)) }
+                }
+            }
+        }
+        let line = "${p.0}:"
+        let last: u64 = 0
+        for q in 0u64..4 {
+            took[q].sort_u64()
+            // Other programs on the card and the processor only ever add to a frame, so the quicker frames tell what it costs.
+            let calm = took[q][took[q].len() / 4]
+            line = "$line ${millionfold.scene.Quality.chosen(q.to_u32())} ${calm / 1000} us (median ${took[q][took[q].len() / 2] / 1000}),"
+            if calm <= last { good = false }
+            last = calm
+        }
+        std.sys.Stdio.eprintln("$line quarter of ${took[0].len()} frames of 1920 by 1080 took no longer")
+    }
+    good
+}
+
+pub fn run(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Threads, millionfold.gl.X, millionfold.gl.G } {
+    let args = all.clone()
+    let hidden = millionfold.gl.wants_hidden(mut args)
+    try {
+        let what = args[1].clone()
+        let people = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 200_000 }
+        let (w, h): (i32, i32) = if what == "steps" { (1920, 1080) } else { (WIDE, HIGH) }
+        let window = millionfold.gl.Window.make(hidden, w, h)?
+        let scene = millionfold.scene.Scene.new(std.sys.Fs.read(millionfold.glyphs.FILE)?)?
+        scene.guests.push(millionfold.regionlink.Link.new()?)
+        let life = millionfold.streetlife.town.Life.new(mut scene, 7)
+        let d = Desk { scene: move scene, life: move life, city: millionfold.synth.build(7, people)? }
+        for _ in 0u64..2 { d.city.pass_day() }
+        let good = if what == "steps" { steps(mut d) } else { flight(mut d, if args.len() > 3 { args[3] } else { "" })? }
+        std.sys.Stdio.eprintln("${if good { "good" } else { "NOT GOOD" }}, gl error ${millionfold.gl.G.error()}, display ${!window.hidden}")
+        if good { 0 } else { 1 }
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: millionfold smooth flight|steps [PEOPLE] [PREFIX] [--hidden]"); 2 }
+    }
+}
