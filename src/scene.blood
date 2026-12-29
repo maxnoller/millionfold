@@ -43,26 +43,44 @@ pub struct Cost {
 }
 
 const SHADOW: i32 = 2048
+/// Pixels along the side of the two pictures of lamplight: around the camera, and of the whole map.
+const POOL: i32 = 1024
+const TOWN: i32 = 2048
 const GLOWS: u64 = 5
 
 /// Pictures drawn to before the result reaches the window; made anew when its size changes.
 struct Stage {
     width: i32 = 0, height: i32 = 0
-    color: u32 = 0, depth: u32 = 0, flat: u32 = 0
+    /// With four samples a pixel, and the same with one.
+    color: u32 = 0, depth: u32 = 0, flat: u32 = 0, deep: u32 = 0
     frame: u32 = 0, flat_frame: u32 = 0
     glow: Vec<u32>, glow_frame: Vec<u32>
 }
 
+/// Simple forms that stand in for what other parts of the game model in detail. Switch one off once its
+/// real meshes are in the stock.
+@derive(Copy)
+pub struct StandIns { buildings: bool = true, cars: bool = true, people: bool = true }
+
+struct Programs {
+    land: u32, water: u32, solid: u32, solid_cast: u32, mesh: u32, mesh_cast: u32, flora: u32, flora_cast: u32
+    smoke: u32, lamp: u32, sky: u32, fall: u32, down: u32, up: u32, post: u32
+}
+
 pub struct Scene {
-    land_p: u32, water_p: u32, solid_p: u32, cast_p: u32, smoke_p: u32, beam_p: u32, sky_p: u32
-    down_p: u32, up_p: u32, post_p: u32, screen: u32
+    /// Everything other parts of the game want drawn.
+    stock: millionfold.render.Stock
+    flora: millionfold.flora.Flora
+    stand_ins: StandIns = StandIns {}
+    p: Programs
+    screen: u32
     empty: u32
     meshes: millionfold.meshes.Meshes
     land: millionfold.land.Land
     streets: millionfold.streets.Streets
     /// Cars and people of this frame.
     moving: millionfold.gl.Batch
-    ground_vao: u32
+    ground: millionfold.gl.Batch
     orders: Vec<u32>, orders_buffer: u32
     frame_buffer: u32
     ui: millionfold.gl.Batch
@@ -70,6 +88,9 @@ pub struct Scene {
     /// The three shadow pictures: matrix, and centre and radius they were drawn for.
     shade: [[f32; 16]; 3]
     shade_at: [[f32; 4]; 3]
+    /// Lamplight from above: near the camera and for the whole map.
+    pool: u32, pool_frame: u32, town: u32, town_frame: u32, town_rev: u64 = 0
+    shining: millionfold.gl.Batch
     stage: Stage
     advance: Vec<f32>
     turn: u64 = 0
@@ -78,11 +99,18 @@ pub struct Scene {
 }
 
 priv fn full(define: str, light: bool, body: str) -> str {
-    let s: str = millionfold.shaders.FRAME
+    let s: str = "#version 430 core\n#define MAP ${millionfold.world.N}.0\n"
     s.push(define)
+    s.push(millionfold.shaders.FRAME)
     if light { s.push(millionfold.shaders.LIGHT) }
     s.push(body)
     s
+}
+
+/// A program that can use everything in `shaders.FRAME`, and in `shaders.LIGHT` when `lit`: the camera, the light
+/// of the hour, shadows, lamps, weather. Its surfaces then look like the rest of the city.
+pub fn program(vertex: str, fragment: str, lit: bool) -> u32 needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    millionfold.gl.program(full("", false, vertex), full("", lit, fragment))?
 }
 
 /// Noise that repeats every `period` cells of a picture 256 pixels wide.
@@ -137,43 +165,25 @@ priv fn grain() -> u32 needs { millionfold.gl.G } {
     t
 }
 
-/// Where patches of land lie: the map's own 1024 at one tile a step, then coarser ones around it.
-priv fn patches() -> Vec<f32> {
-    let v: Vec<f32> = []
-    for i in 0u64..millionfold.land.CHUNKS { patch(mut v, (i % 32 * 16).to_f32(), (i / 32 * 16).to_f32(), 1.0) }
-    for j in 0u64..16 {
-        for i in 0u64..16 {
-            if i >= 4 && i < 12 && j >= 4 && j < 12 { continue }
-            patch(mut v, i.to_f32() * 64.0 - 256.0, j.to_f32() * 64.0 - 256.0, 4.0)
-        }
-    }
-    for j in 0u64..6 {
-        for i in 0u64..6 {
-            if i >= 2 && i < 4 && j >= 2 && j < 4 { continue }
-            patch(mut v, i.to_f32() * 512.0 - 1280.0, j.to_f32() * 512.0 - 1280.0, 32.0)
-        }
-    }
-    v
-}
-
-priv fn patch(mut v: Vec<f32>, x: f32, z: f32, step: f32) {
-    v.push(x)
-    v.push(z)
-    v.push(step)
-    v.push(0.0)
-}
-
 pub fn Scene.new(font: Vec<u8>) -> Scene needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
-    let land = millionfold.gl.program(full("", false, millionfold.shaders.LAND_V), full("", true, millionfold.shaders.LAND_F))?
-    let water = millionfold.gl.program(full("", false, millionfold.shaders.WATER_V), full("", true, millionfold.shaders.WATER_F))?
-    let solid = millionfold.gl.program(full("", false, millionfold.shaders.SOLID_V), full("", true, millionfold.shaders.SOLID_F))?
-    let cast = millionfold.gl.program(full("#define CAST\n", false, millionfold.shaders.SOLID_V), full("", false, millionfold.shaders.DEPTH_F))?
-    let smoke = millionfold.gl.program(full("", false, millionfold.shaders.SMOKE_V), full("", true, millionfold.shaders.SMOKE_F))?
-    let beam = millionfold.gl.program(full("", false, millionfold.shaders.BEAM_V), full("", false, millionfold.shaders.BEAM_F))?
-    let sky = millionfold.gl.program(full("", false, millionfold.shaders.FULL_V), full("", true, millionfold.shaders.SKY_F))?
-    let down = millionfold.gl.program(full("", false, millionfold.shaders.FULL_V), full("", false, millionfold.shaders.DOWN_F))?
-    let up = millionfold.gl.program(full("", false, millionfold.shaders.FULL_V), full("", false, millionfold.shaders.UP_F))?
-    let post = millionfold.gl.program(full("", false, millionfold.shaders.FULL_V), full("", false, millionfold.shaders.POST_F))?
+    let cast = "#define CAST\n"
+    let p = Programs {
+        land: program(millionfold.shaders.LAND_V, millionfold.shaders.LAND_F, true)?
+        water: program(millionfold.shaders.WATER_V, millionfold.shaders.WATER_F, true)?
+        solid: program(millionfold.shaders.SOLID_V, millionfold.shaders.SOLID_F, true)?
+        solid_cast: millionfold.gl.program(full(cast, false, millionfold.shaders.SOLID_V), full("", false, millionfold.shaders.DEPTH_F))?
+        mesh: program(millionfold.shaders.MESH_V, millionfold.shaders.MESH_F, true)?
+        mesh_cast: millionfold.gl.program(full(cast, false, millionfold.shaders.MESH_V), full("", false, millionfold.shaders.DEPTH_F))?
+        flora: program(millionfold.shaders.FLORA_V, millionfold.shaders.FLORA_F, true)?
+        flora_cast: millionfold.gl.program(full(cast, false, millionfold.shaders.FLORA_V), full("", false, millionfold.shaders.LEAF_CAST_F))?
+        smoke: program(millionfold.shaders.SMOKE_V, millionfold.shaders.SMOKE_F, true)?
+        lamp: program(millionfold.shaders.LAMP_V, millionfold.shaders.LAMP_F, false)?
+        sky: program(millionfold.shaders.FULL_V, millionfold.shaders.SKY_F, true)?
+        fall: program(millionfold.shaders.FULL_V, millionfold.shaders.FALL_F, false)?
+        down: program(millionfold.shaders.FULL_V, millionfold.shaders.DOWN_F, false)?
+        up: program(millionfold.shaders.FULL_V, millionfold.shaders.UP_F, false)?
+        post: program(millionfold.shaders.FULL_V, millionfold.shaders.POST_F, false)?
+    }
     let screen = millionfold.gl.program(millionfold.shaders.SCREEN_V, millionfold.shaders.SCREEN_F)?
     let empty: u32 = 0
     millionfold.gl.G.gen_vaos(1, mut empty)
@@ -206,34 +216,75 @@ pub fn Scene.new(font: Vec<u8>) -> Scene needs { millionfold.gl.G } fails { mill
     let meshes = millionfold.meshes.Meshes.new()
     let shapes = millionfold.gl.buffer(0)
     millionfold.gl.G.buffer_data(0x8892, (meshes.data.len() * 4).to_i64(), meshes.data, 0x88E4)
-    // Patches of land: one vec4 for each.
+    // Patches of land: one vec4 for each, and the grid they share.
     let ground = millionfold.gl.Batch.new(1, true)
-    ground.fill(patches(), 4)
+    let grid = millionfold.gl.buffer(0)
+    let cells = millionfold.terrain.grid()
+    millionfold.gl.G.buffer_data(0x8892, (cells.len() * 4).to_i64(), cells, 0x88E4)
+    millionfold.gl.G.bind_vao(ground.vao)
+    millionfold.gl.G.bind_buffer(0x8892, grid)
+    millionfold.gl.G.attrib(1)
+    millionfold.gl.G.pointer(1, 4, 0x1406, 0, 16, 0)
     let orders: u32 = 0
     millionfold.gl.G.gen_buffers(1, mut orders)
     let frame_buffer: u32 = 0
     millionfold.gl.G.gen_buffers(1, mut frame_buffer)
     let moving = millionfold.gl.buffer(0)
+    let (pool, pool_frame) = light_picture(POOL, 1)
+    let (town, town_frame) = light_picture(TOWN, 9)
     let none: [f32; 16] = [0.0; 16]
     let nowhere: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let stock = millionfold.render.Stock.new()
+    let layer = stock.layer([], false)
     Scene {
-        land_p: land, water_p: water, solid_p: solid, cast_p: cast, smoke_p: smoke, beam_p: beam, sky_p: sky
-        down_p: down, up_p: up, post_p: post, screen, empty, meshes: move meshes
-        land: millionfold.land.Land.new(shapes), streets: millionfold.streets.Streets.new()
+        stock: move stock, flora: millionfold.flora.Flora.new(), p, screen, empty, meshes: move meshes
+        land: millionfold.land.Land.new(shapes, layer), streets: millionfold.streets.Streets.new()
         moving: millionfold.gl.Batch { vao: millionfold.gl.herd(shapes, moving), buffer: moving }
-        ground_vao: ground.vao, orders: [], orders_buffer: orders, frame_buffer
-        ui: millionfold.gl.Batch.new(2, false)
-        shadow, shadow_frame, font: glyphs, grain: grain()
+        ground, orders: [], orders_buffer: orders, frame_buffer
+        ui: millionfold.gl.Batch.new(2, false), shining: lamp_batch()
+        shadow, shadow_frame, font: glyphs, grain: grain(), pool, pool_frame, town, town_frame
         shade: [none, none, none], shade_at: [nowhere, nowhere, nowhere]
         stage: Stage { glow: [], glow_frame: [] }, advance: move advance
     }
+}
+
+/// Instances of twelve floats at attributes 3 to 5, like the lamps of the stock.
+priv fn lamp_batch() -> millionfold.gl.Batch needs { millionfold.gl.G } {
+    let vao: u32 = 0
+    millionfold.gl.G.gen_vaos(1, mut vao)
+    millionfold.gl.G.bind_vao(vao)
+    let buffer = millionfold.gl.buffer(0)
+    for i in 0u32..3 {
+        millionfold.gl.G.attrib(i + 3)
+        millionfold.gl.G.pointer(i + 3, 4, 0x1406, 0, 48, i.to_u64() * 16)
+        millionfold.gl.G.divisor(i + 3, 1)
+    }
+    millionfold.gl.Batch { vao, buffer }
+}
+
+priv fn light_picture(size: i32, levels: i32) -> (u32, u32) needs { millionfold.gl.G } {
+    let t: u32 = 0
+    millionfold.gl.G.gen_textures(1, mut t)
+    millionfold.gl.G.active(0x84C0)
+    millionfold.gl.G.bind_texture(0x0DE1, t)
+    millionfold.gl.G.storage(0x0DE1, levels, 0x881A, size, size)
+    millionfold.gl.G.tex_i(0x0DE1, 0x2801, if levels > 1 { 0x2703 } else { 0x2601 })
+    millionfold.gl.G.tex_i(0x0DE1, 0x2800, 0x2601)
+    millionfold.gl.G.tex_i(0x0DE1, 0x2802, 0x812F)
+    millionfold.gl.G.tex_i(0x0DE1, 0x2803, 0x812F)
+    let f: u32 = 0
+    millionfold.gl.G.gen_frames(1, mut f)
+    millionfold.gl.G.bind_frame(0x8D40, f)
+    millionfold.gl.G.frame_texture(0x8D40, 0x8CE0, t, 0)
+    millionfold.gl.G.bind_frame(0x8D40, 0)
+    (t, f)
 }
 
 /// Makes the pictures a frame is built in, for the size of the window.
 priv fn Scene.fit(mut s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     if s.stage.width == w && s.stage.height == h { return }
     if s.stage.width > 0 {
-        let old: Vec<u32> = [s.stage.color, s.stage.depth, s.stage.flat]
+        let old: Vec<u32> = [s.stage.color, s.stage.depth, s.stage.flat, s.stage.deep]
         for t in s.stage.glow { old.push(t) }
         millionfold.gl.G.free_textures(old.len().to_i32(), old)
         let frames: Vec<u32> = [s.stage.frame, s.stage.flat_frame]
@@ -254,9 +305,11 @@ priv fn Scene.fit(mut s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     millionfold.gl.G.frame_texture(0x8D40, 0x8D00, g.depth, 0)
     millionfold.gl.G.active(0x84C0)
     g.flat = millionfold.gl.texture(0x8C3A, w, h, 0x2601)
+    g.deep = millionfold.gl.texture(0x81A6, w, h, 0x2600)
     millionfold.gl.G.gen_frames(1, mut g.flat_frame)
     millionfold.gl.G.bind_frame(0x8D40, g.flat_frame)
     millionfold.gl.G.frame_texture(0x8D40, 0x8CE0, g.flat, 0)
+    millionfold.gl.G.frame_texture(0x8D40, 0x8D00, g.deep, 0)
     let gw = w
     let gh = h
     for k in 0..GLOWS {
@@ -314,12 +367,13 @@ pub fn Camera.eye(c: Camera) -> [f32; 3] {
 }
 
 const HALF_FOV: f32 = 0.4142
+const FAR: f32 = 5200.0
 
 priv fn Camera.near(c: Camera) -> f32 { std.f32.clamp(c.dist * 0.02, 0.08, 8.0) }
 
 priv fn Camera.matrix(c: Camera, aspect: f32) -> [f32; 16] {
     let near = c.near()
-    let far: f32 = 2600.0
+    let far = FAR
     let k: f32 = 1.0 / HALF_FOV
     let p: [f32; 16] = [
         k / aspect, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0,
@@ -338,11 +392,11 @@ pub fn Camera.pick(c: Camera, w: millionfold.world.World, px: f32, py: f32, widt
     let b = (1.0 - py / height * 2.0) * HALF_FOV
     let e = c.eye()
     let t: f32 = 0.0
-    while t < 1200.0 {
+    while t < 2400.0 {
         let x = e[0] + (f[0] + s[0] * a + u[0] * b) * t
         let y = e[1] + (f[1] + s[1] * a + u[1] * b) * t
         let z = e[2] + (f[2] + s[2] * a + u[2] * b) * t
-        if x >= 0.0 && z >= 0.0 && x < 512.0 && z < 512.0 {
+        if x >= 0.0 && z >= 0.0 && x < millionfold.world.N.to_f32() && z < millionfold.world.N.to_f32() {
             let ground = std.f32.max(w.height[millionfold.world.at(x.to_u64(), z.to_u64())] / 16.0, 0.0)
             if y <= ground { return .Some((x.to_u64(), z.to_u64())) }
             t += std.f32.max((y - ground) * 0.3, 0.05)
@@ -368,17 +422,6 @@ priv fn sides(m: [f32; 16]) -> [[f32; 4]; 5] {
     out
 }
 
-/// Whether a box shows between the planes.
-priv fn shows(planes: [[f32; 4]; 5], lo: [f32; 3], hi: [f32; 3]) -> bool {
-    for p in planes {
-        let x = if p[0] > 0.0 { hi[0] } else { lo[0] }
-        let y = if p[1] > 0.0 { hi[1] } else { lo[1] }
-        let z = if p[2] > 0.0 { hi[2] } else { lo[2] }
-        if p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0 { return false }
-    }
-    true
-}
-
 /// The shape a bin is drawn with at a distance, and the share of its parts; no share, no shape.
 priv fn detail(bin: u64, d: f32) -> (u64, f32) {
     match bin {
@@ -390,9 +433,7 @@ priv fn detail(bin: u64, d: f32) -> (u64, f32) {
         5 => (millionfold.meshes.SHED, if d < 420.0 { 1.0 } else { 0.0 })
         6 => (if d < 110.0 { millionfold.meshes.ROUND } else { millionfold.meshes.ROUND_LOW }, 1.0)
         7 => (millionfold.meshes.DOME, 1.0)
-        8 => if d < 24.0 { (millionfold.meshes.LEAFY, 1.0) } else if d < 80.0 { (millionfold.meshes.LEAFY_MID, 1.0) } else { (millionfold.meshes.LEAFY_FAR, thin(d)) }
-        9 => if d < 24.0 { (millionfold.meshes.PINE, 1.0) } else if d < 80.0 { (millionfold.meshes.PINE_MID, 1.0) } else { (millionfold.meshes.PINE_FAR, thin(d)) }
-        10 => if d < 24.0 { (millionfold.meshes.LEAFY, 1.0) } else if d < 70.0 { (millionfold.meshes.LEAFY_MID, 1.0) } else { (millionfold.meshes.LEAFY_FAR, if d < 190.0 { 1.0 } else { 0.0 }) }
+        8 | 9 | 10 => (millionfold.meshes.BOX, 0.0)
         11 => (millionfold.meshes.LAMP, if d < 58.0 { 1.0 } else { 0.0 })
         12 => (millionfold.meshes.ROTOR, 1.0)
         13 => (millionfold.meshes.DECK, 1.0)
@@ -403,8 +444,6 @@ priv fn detail(bin: u64, d: f32) -> (u64, f32) {
     }
 }
 
-priv fn thin(d: f32) -> f32 { if d < 190.0 { 1.0 } else if d < 330.0 { 0.5 } else { 0.25 } }
-
 priv fn Scene.order(mut s: Scene, shape: u64, many: u32, at: u32) {
     s.orders.push(s.meshes.count[shape])
     s.orders.push(many)
@@ -412,31 +451,47 @@ priv fn Scene.order(mut s: Scene, shape: u64, many: u32, at: u32) {
     s.orders.push(at)
 }
 
-/// Orders for everything standing in chunks between `planes`. `eye` sets the detail, `coarse` lowers it for
-/// shadows. Returns parts and triangles.
-priv fn Scene.plan(mut s: Scene, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: f32, casting: bool) -> (u64, u64) {
+/// The chunks between `planes`, and how far each is from the eye.
+priv fn Scene.look_around(s: Scene, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: f32) -> Vec<(u32, f32)> {
+    let out: Vec<(u32, f32)> = []
+    let side = millionfold.render.SIDE.to_f32()
+    for j in 0..millionfold.render.ACROSS {
+        let z = j.to_f32() * side
+        // A whole row at once first.
+        if !millionfold.render.shows(planes, [-1.0, -2.0, z - 1.0], [millionfold.world.N.to_f32() + 4.0, 60.0, z + side + 4.0]) { continue }
+        for i in 0..millionfold.render.ACROSS {
+            let id = j * millionfold.render.ACROSS + i
+            let x = i.to_f32() * side
+            let top = std.f32.max(std.f32.max(s.land.top[id], s.flora.high[id]), s.stock.high[id]) + 1.0
+            // Parts reach a little beyond the chunk they belong to.
+            let lo: [f32; 3] = [x - 0.6, std.f32.min(s.land.low[id], s.stock.low[id]) - 0.5, z - 0.6]
+            let hi: [f32; 3] = [x + side + 4.0, top, z + side + 4.0]
+            if !millionfold.render.shows(planes, lo, hi) { continue }
+            let dx = std.f32.max(std.f32.max(lo[0] - eye[0], eye[0] - hi[0]), 0.0)
+            let dy = std.f32.max(eye[1] - top, 0.0)
+            let dz = std.f32.max(std.f32.max(lo[2] - eye[2], eye[2] - hi[2]), 0.0)
+            out.push((id.to_u32(), std.f32.sqrt(dx * dx + dy * dy + dz * dz) * coarse))
+        }
+    }
+    out
+}
+
+/// Orders for the stand-in city. Returns parts and triangles.
+priv fn Scene.plan(mut s: Scene, visible: Vec<(u32, f32)>, coarse: f32) -> (u64, u64) {
     let parts: u64 = 0
     let triangles: u64 = 0
-    for id in 0..millionfold.land.CHUNKS {
-        let x = (id % 32 * 16).to_f32()
-        let z = (id / 32 * 16).to_f32()
-        // Parts reach a little beyond the chunk they belong to.
-        let lo: [f32; 3] = [x - 0.5, s.land.low[id] - 0.5, z - 0.5]
-        let hi: [f32; 3] = [x + 20.0, s.land.top[id] + 1.0, z + 20.0]
-        if !shows(planes, lo, hi) { continue }
-        if !casting { s.cost.chunks += 1 }
-        let dx = std.f32.max(std.f32.max(lo[0] - eye[0], eye[0] - hi[0]), 0.0)
-        let dy = std.f32.max(eye[1] - hi[1], 0.0)
-        let dz = std.f32.max(std.f32.max(lo[2] - eye[2], eye[2] - hi[2]), 0.0)
-        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz) * coarse
+    if !s.stand_ins.buildings { return (0, 0) }
+    for v in visible {
+        let id = v.0.to_u64()
+        let d = v.1 * coarse
         let base = id * (millionfold.models.BINS + 1)
+        if s.land.starts[base + millionfold.models.BINS] == 0 { continue }
         for k in 0..millionfold.models.BINS {
             let first = s.land.starts[base + k]
             let many = s.land.starts[base + k + 1] - first
             if many == 0 { continue }
             let (shape, share) = detail(k, d)
             if share <= 0.0 { continue }
-            many = std.f32.ceil(many.to_f32() * share).to_u32()
             let at = s.land.at[id].to_u32() + first
             s.order(shape, many, at)
             parts += many.to_u64()
@@ -503,7 +558,7 @@ priv fn daylight(hour: f32, w: Weather, people: u64) -> Light {
         sun, moon, lamp, beam: if up { sunlight } else { moonlight }, zenith, rim, bounce, day
         lit: std.f32.max(1.0 - std.f32.smoothstep(0.0, 0.26, s), 0.35 * cloud * cloud * w.rain)
         homes: std.f32.clamp(0.10 + 0.56 * evening, 0.0, 0.8)
-        exposure: std.f32.lerp(1.55, 0.74, day), haze: 0.00125 + 0.0030 * w.rain + 0.0045 * w.snow, cloud
+        exposure: std.f32.lerp(1.55, 0.74, day), haze: 0.0009 + 0.0030 * w.rain + 0.0045 * w.snow, cloud
     }
 }
 
@@ -534,6 +589,34 @@ priv fn full_screen(s: Scene, target: u32, w: i32, h: i32, source: u32, p: u32, 
     millionfold.gl.G.draw(4, 0, 3)
 }
 
+/// A stretch of the order buffer.
+@derive(Copy)
+struct Run { from: u64 = 0, count: i32 = 0 }
+
+priv fn run(from: u64, to: u64) -> Run { Run { from: from * 4, count: ((to - from) / 4).to_i32() } }
+
+priv fn carry(r: Run) needs { millionfold.gl.G } {
+    if r.count > 0 { millionfold.gl.G.draw_orders(4, r.from, r.count, 0) }
+}
+
+/// Orders of one view of the city: the stand-ins, the stock and the plants.
+@derive(Copy)
+struct Sight { solids: Run = Run {}, stock: Run = Run {}, flora: Run = Run {}, parts: u64 = 0, triangles: u64 = 0 }
+
+priv fn Scene.sight(mut s: Scene, visible: Vec<(u32, f32)>, coarse: f32, casting: bool) -> Sight {
+    let a = s.orders.len()
+    let (parts, triangles) = s.plan(visible, coarse)
+    let b = s.orders.len()
+    s.stock.plan(visible, coarse, casting, mut s.orders)
+    let c = s.orders.len()
+    s.flora.plan(visible, coarse, mut s.orders)
+    let d = s.orders.len()
+    Sight {
+        solids: run(a, b), stock: run(b, c), flora: run(c, d)
+        parts: parts + s.stock.parts + s.flora.trees, triangles: triangles + s.stock.triangles + s.flora.triangles
+    }
+}
+
 /// Draws a frame into the window. Afterwards the window's own buffer is bound, depth testing is off and
 /// blending is on, ready for the interface.
 pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) needs { millionfold.gl.G } {
@@ -555,31 +638,40 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let t0 = std.perf.now_ns()
     if v.fresh || v.whole { s.land.ask() }
     let before = s.land.rebuilt
-    s.land.step(c, v.overlay, s.time, cam.x, cam.z, 1_500_000, v.whole)
+    let first = !s.land.begun || v.whole
+    s.land.step(c, mut s.stock, mut s.flora, v.overlay, s.time, cam.x, cam.z, 1_200_000, v.whole)
+    s.flora.step(c.w, s.land, cam.x, cam.z, 800_000, first)
+    s.stock.settle()
     s.cost.rebuilt = s.land.rebuilt - before
     let t1 = std.perf.now_ns()
-    s.streets.drive(c, s.land, dt, l.day, eye, planes)
-    let close: i64 = if cam.dist < 48.0 { 13 } else { 0 }
+    if s.stand_ins.cars { s.streets.drive(c, s.land, dt, l.day, eye, planes) } else { s.streets.park() }
+    let close: i64 = if cam.dist < 48.0 && s.stand_ins.people { 13 } else { 0 }
     s.streets.walk(c, s.land, s.time, l.day, cam.x, cam.z, close)
     let t2 = std.perf.now_ns()
 
     // Shadow pictures: the nearest every frame, the wider ones in turns.
-    let near = std.f32.clamp(cam.dist * 0.62, 7.0, 170.0)
+    let near = std.f32.clamp(cam.dist * 0.62, 7.0, 220.0)
     let stepped = std.f32.exp2(std.f32.ceil(std.f32.log2(near) * 2.0) / 2.0)
-    let radii: [f32; 3] = [stepped, std.f32.min(stepped * 3.0, 380.0), 380.0]
+    let widest = millionfold.world.N.to_f32() * 0.75
+    let radii: [f32; 3] = [stepped, std.f32.min(stepped * 3.0, widest), std.f32.min(stepped * 9.0, widest)]
     let mark = hour + v.sky.season * 24.0
     let due: [bool; 3] = [false; 3]
     for k in 0u64..3 {
-        let x = if k == 2 { 256.0 } else { cam.x }
-        let z = if k == 2 { 256.0 } else { cam.z }
         let was = s.shade_at[k]
-        let moved = std.f32.abs(was[0] - x) + std.f32.abs(was[1] - z) > radii[k] * 0.12 || was[2] != radii[k] || std.f32.abs(was[3] - mark) > 0.05
-        let turn = match k { 0 => true, 1 => s.turn % 3 == 0, _ => s.turn % 8 == 1 }
+        let moved = std.f32.abs(was[0] - cam.x) + std.f32.abs(was[1] - cam.z) > radii[k] * 0.10 || was[2] != radii[k] || std.f32.abs(was[3] - mark) > 0.05
+        let turn = match k { 0 => true, 1 => s.turn % 3 == 0, _ => s.turn % 7 == 1 }
         if !moved && !turn { continue }
         due[k] = true
-        s.shade_at[k] = [x, z, radii[k], mark]
-        s.shade[k] = aim(l.lamp, x, z, radii[k])
+        s.shade_at[k] = [cam.x, cam.z, radii[k], mark]
+        s.shade[k] = aim(l.lamp, cam.x, cam.z, radii[k])
     }
+
+    // The fine picture of lamplight follows the camera in whole pixels.
+    let lit = !plain && l.lit > 0.01
+    let span = std.f32.exp2(std.f32.ceil(std.f32.log2(std.f32.clamp(cam.dist * 2.6, 40.0, 256.0)) * 2.0) / 2.0)
+    let dot = span / POOL.to_f32() * 8.0
+    let px = std.f32.floor((cam.x - span / 2.0) / dot) * dot
+    let pz = std.f32.floor((cam.z - span / 2.0) / dot) * dot
 
     // Everything the programs share.
     let block: Vec<f32> = []
@@ -589,10 +681,11 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let len = std.f32.max(std.f32.sqrt(f[0] * f[0] + f[2] * f[2]), 0.0001)
     let right: [f32; 3] = [- f[2] / len, 0.0, f[0] / len]
     let up: [f32; 3] = [- right[2] * f[1], right[2] * f[0] - right[0] * f[2], right[0] * f[1]]
+    let front = cam.near()
     push3(mut block, eye, cam.dist)
     push3(mut block, times(right, HALF_FOV * aspect), 2.0 * HALF_FOV / v.height.to_f32())
-    push3(mut block, times(up, HALF_FOV), 0.0)
-    push3(mut block, f, 0.0)
+    push3(mut block, times(up, HALF_FOV), (FAR + front) / (FAR - front))
+    push3(mut block, f, -2.0 * FAR * front / (FAR - front))
     push3(mut block, l.lamp, l.day)
     push3(mut block, l.beam, if plain { 0.0 } else { l.lit })
     push3(mut block, l.zenith, s.time)
@@ -606,50 +699,55 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let cy: f32 = match v.cursor { .Some(p) => p.1.to_f32(), .None => -1.0 }
     push3(mut block, [if v.zones { 1.0 } else { 0.0 }, paint, cx], cy)
     push3(mut block, [v.width.to_f32(), v.height.to_f32(), sky.wind], if plain { 0.62 } else { l.exposure })
+    push3(mut block, [px, pz, span], 0.0)
     millionfold.gl.G.bind_buffer(0x8A11, s.frame_buffer)
     millionfold.gl.G.buffer_data(0x8A11, (block.len() * 4).to_i64(), block, 0x88E0)
     millionfold.gl.G.bind_base(0x8A11, 0, s.frame_buffer)
 
-    // Orders for every pass go into one buffer: land, solids, smoke, then the shadows that are due.
+    // Orders for every pass go into one buffer.
+    let patches: Vec<f32> = []
+    millionfold.terrain.select(planes, eye, s.land.peak + 0.5, mut patches)
+    s.ground.fill(patches, 4)
     s.orders.clear()
-    let patches: i32 = 0
-    for id in 0u64..1248 {
-        let (lo, hi) = patch_box(s.land, id)
-        if !shows(planes, lo, hi) { continue }
-        let one: [u32; 4] = [1536, 1, 0, id.to_u32()]
-        for o in one { s.orders.push(o) }
-        patches += 1
-    }
-    s.cost.triangles = patches.to_u64() * 512
-    let solid_from = s.orders.len()
-    let (parts, triangles) = s.plan(planes, eye, 900.0 / v.height.to_f32(), false)
-    s.cost.parts = parts
-    s.cost.triangles += triangles
+    let scale = 900.0 / v.height.to_f32()
+    let visible = s.look_around(planes, eye, scale)
+    s.cost.chunks = visible.len()
+    let main = s.sight(visible, 1.0, false)
     let smoke_from = s.orders.len()
-    for id in 0..millionfold.land.CHUNKS {
-        let base = id * (millionfold.models.BINS + 1) + millionfold.models.SMOKE
-        let many = s.land.starts[base + 1] - s.land.starts[base]
-        if many == 0 { continue }
-        let x = (id % 32 * 16).to_f32()
-        let z = (id / 32 * 16).to_f32()
-        if !shows(planes, [x - 4.0, 0.0, z - 4.0], [x + 28.0, 14.0, z + 24.0]) { continue }
-        s.order(millionfold.meshes.PUFFS, many, s.land.at[id].to_u32() + s.land.starts[base])
-        s.cost.triangles += many.to_u64() * millionfold.meshes.PUFF_COUNT * 2
-    }
-    let cast_from: [u64; 4] = [s.orders.len(); 4]
-    for k in 0u64..3 {
-        cast_from[k] = s.orders.len()
-        if due[k] {
-            let (p, t) = s.plan(sides(s.shade[k]), eye, match k { 0 => 1.4, 1 => 2.6, _ => 6.0 }, true)
-            s.cost.shadow_parts += p
-            s.cost.shadow_triangles += t
+    if s.stand_ins.buildings {
+        for q in visible {
+            if q.1 > 260.0 { continue }
+            let id = q.0.to_u64()
+            let base = id * (millionfold.models.BINS + 1) + millionfold.models.SMOKE
+            let many = s.land.starts[base + 1] - s.land.starts[base]
+            if many > 0 { s.order(millionfold.meshes.PUFFS, many, s.land.at[id].to_u32() + s.land.starts[base]) }
         }
-        cast_from[k + 1] = s.orders.len()
     }
+    let smoke = run(smoke_from, s.orders.len())
+    let shades: [Sight; 3] = [Sight {}; 3]
+    for k in 0u64..3 {
+        if !due[k] { continue }
+        let cast = s.look_around(sides(s.shade[k]), eye, scale)
+        shades[k] = s.sight(cast, match k { 0 => 1.6, 1 => 3.0, _ => 7.0 }, true)
+        s.cost.shadow_parts += shades[k].parts
+        s.cost.shadow_triangles += shades[k].triangles
+    }
+    let pool_from = s.orders.len()
+    if lit { s.stock.plan_lamps(px, pz, span, mut s.orders) }
+    let pool = run(pool_from, s.orders.len())
+    let town_from = s.orders.len()
+    let relight = s.town_rev != s.stock.lamps_rev && lit
+    if relight { s.stock.plan_lamps(0.0, 0.0, millionfold.world.N.to_f32(), mut s.orders) }
+    let town = run(town_from, s.orders.len())
+    let live_from = s.orders.len()
+    s.stock.muster(planes, eye, scale, mut s.orders)
+    let live = run(live_from, s.orders.len())
+    s.cost.parts = main.parts
+    s.cost.triangles = main.triangles + (s.ground.count * 640).to_u64()
     millionfold.gl.G.bind_buffer(0x8F3F, s.orders_buffer)
     millionfold.gl.G.orders(0x8F3F, (s.orders.len() * 4).to_i64(), s.orders, 0x88E0)
 
-    // Moving things: near cars, heavy ones, far ones, then people.
+    // Moving stand-ins: near cars, heavy ones, far ones, then people.
     let near_cars = (s.streets.near.len() / 12).to_i32()
     let heavy = (s.streets.heavy.len() / 12).to_i32()
     let far_cars = (s.streets.far.len() / 12).to_i32()
@@ -657,9 +755,24 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let all = std.mem.take(mut s.streets.near)
     all.append_copy(s.streets.heavy)
     all.append_copy(s.streets.far)
+    if lit {
+        for k in 0..all.len() / 12 {
+            let x = all[k * 12]
+            let z = all[k * 12 + 2]
+            if x < px || z < pz || x > px + span || z > pz + span { continue }
+            let turn = all[k * 12 + 8]
+            s.stock.shine(millionfold.render.Lamp {
+                x: x + std.f32.sin(turn) * 0.12, y: all[k * 12 + 1], z: z + std.f32.cos(turn) * 0.12
+                red: 1.0, green: 0.9, blue: 0.7, power: 0.75, reach: 1.7, turn, cone: true
+            })
+        }
+    }
     all.append_copy(s.streets.people)
     s.moving.fill(all, 12)
     s.streets.near = move all
+    if lit { s.shining.fill(s.stock.shining_data(), 12) }
+    s.stock.live.clear()
+    s.stock.shining.clear()
     s.cost.parts += s.moving.count.to_u64()
     s.cost.triangles += (near_cars.to_u64() * s.meshes.count[millionfold.meshes.CAR].to_u64() + heavy.to_u64() * s.meshes.count[millionfold.meshes.TRUCK].to_u64()
         + far_cars.to_u64() * s.meshes.count[millionfold.meshes.BOX].to_u64() + people.to_u64() * s.meshes.count[millionfold.meshes.PERSON].to_u64()) / 3
@@ -667,61 +780,97 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
 
     s.fit(v.width, v.height)
     s.bind_pictures()
+    millionfold.gl.G.disable(0x0B71)
+    millionfold.gl.G.write_depth(1)
+    if lit { s.light_up(px, pz, span, pool, relight, town) }
     millionfold.gl.G.disable(0x0BE2)
     millionfold.gl.G.enable(0x0B71)
-    millionfold.gl.G.enable(0x0B44)
     millionfold.gl.G.depth_test(0x0203)
-    millionfold.gl.G.write_depth(1)
-    // Casters behind the picture's front still throw shadows.
+
+    // Shadows. Casters behind the picture's front still throw them.
     millionfold.gl.G.enable(0x864F)
     millionfold.gl.G.bind_frame(0x8D40, s.shadow_frame)
     millionfold.gl.G.viewport(0, 0, SHADOW, SHADOW)
-    millionfold.gl.G.use_program(s.cast_p)
-    millionfold.gl.G.disable(0x0B44)
     for k in 0u64..3 {
         if !due[k] { continue }
         millionfold.gl.G.frame_layer(0x8D40, 0x8D00, s.shadow, 0, k.to_i32())
         millionfold.gl.G.clear(0x100)
-        millionfold.gl.G.set_i(millionfold.gl.G.uniform(s.cast_p, c"cascade"), k.to_i32())
+        for p in [s.p.solid_cast, s.p.mesh_cast, s.p.flora_cast] {
+            millionfold.gl.G.use_program(p)
+            millionfold.gl.G.set_i(millionfold.gl.G.uniform(p, c"cascade"), k.to_i32())
+        }
+        millionfold.gl.G.bind_vao(s.flora.vao)
+        carry(shades[k].flora)
+        millionfold.gl.G.use_program(s.p.mesh_cast)
+        millionfold.gl.G.bind_vao(s.stock.vao)
+        carry(shades[k].stock)
+        if k == 0 {
+            millionfold.gl.G.bind_vao(s.stock.live_vao)
+            carry(live)
+        }
+        millionfold.gl.G.use_program(s.p.solid_cast)
         millionfold.gl.G.bind_vao(s.land.vao)
-        millionfold.gl.G.draw_orders(4, cast_from[k] * 4, ((cast_from[k + 1] - cast_from[k]) / 4).to_i32(), 0)
+        carry(shades[k].solids)
         if k == 0 { s.movers(near_cars, heavy, far_cars, people) }
     }
     millionfold.gl.G.disable(0x864F)
-    millionfold.gl.G.enable(0x0B44)
 
+    // What hides most comes first.
     millionfold.gl.G.bind_frame(0x8D40, s.stage.frame)
     millionfold.gl.G.viewport(0, 0, v.width, v.height)
     millionfold.gl.G.clear(0x100)
-    millionfold.gl.G.use_program(s.solid_p)
+    millionfold.gl.G.enable(0x0B44)
+    millionfold.gl.G.use_program(s.p.solid)
     millionfold.gl.G.bind_vao(s.land.vao)
-    millionfold.gl.G.draw_orders(4, solid_from * 4, ((smoke_from - solid_from) / 4).to_i32(), 0)
+    carry(main.solids)
     s.movers(near_cars, heavy, far_cars, people)
-    millionfold.gl.G.use_program(s.land_p)
-    millionfold.gl.G.bind_vao(s.ground_vao)
-    millionfold.gl.G.draw_orders(4, 0, patches, 0)
+    millionfold.gl.G.use_program(s.p.mesh)
+    millionfold.gl.G.bind_vao(s.stock.vao)
+    carry(main.stock)
+    millionfold.gl.G.bind_vao(s.stock.live_vao)
+    carry(live)
     millionfold.gl.G.disable(0x0B44)
+    // Leaves fade at their rims by covering fewer samples of a pixel.
+    millionfold.gl.G.enable(0x809E)
+    millionfold.gl.G.use_program(s.p.flora)
+    millionfold.gl.G.bind_vao(s.flora.vao)
+    carry(main.flora)
+    millionfold.gl.G.disable(0x809E)
+    millionfold.gl.G.use_program(s.p.land)
+    millionfold.gl.G.bind_vao(s.ground.vao)
+    millionfold.gl.G.draw_many(4, 0, 1920, s.ground.count)
     millionfold.gl.G.write_depth(0)
-    millionfold.gl.G.use_program(s.sky_p)
+    millionfold.gl.G.use_program(s.p.sky)
     millionfold.gl.G.bind_vao(s.empty)
     millionfold.gl.G.draw(4, 0, 3)
+
+    // Water mirrors the picture so far.
+    millionfold.gl.G.bind_frame(0x8CA8, s.stage.frame)
+    millionfold.gl.G.bind_frame(0x8CA9, s.stage.flat_frame)
+    millionfold.gl.G.blit(0, 0, v.width, v.height, 0, 0, v.width, v.height, 0x4100, 0x2600)
+    millionfold.gl.G.bind_frame(0x8D40, s.stage.frame)
+    millionfold.gl.G.active(0x84CA)
+    millionfold.gl.G.bind_texture(0x0DE1, s.stage.flat)
+    millionfold.gl.G.active(0x84CB)
+    millionfold.gl.G.bind_texture(0x0DE1, s.stage.deep)
     millionfold.gl.G.enable(0x0BE2)
     millionfold.gl.G.blend(0x0302, 0x0303)
     millionfold.gl.G.write_depth(1)
-    millionfold.gl.G.use_program(s.water_p)
+    millionfold.gl.G.use_program(s.p.water)
     millionfold.gl.G.draw(4, 0, 6)
     millionfold.gl.G.write_depth(0)
-    // The last two bring their own strength: light adds, smoke covers.
+    // Smoke and rain bring their own strength.
     millionfold.gl.G.blend(1, 0x0303)
-    if !plain && l.lit > 0.02 {
-        millionfold.gl.G.use_program(s.beam_p)
-        millionfold.gl.G.bind_vao(s.moving.vao)
-        millionfold.gl.G.draw_many(4, s.meshes.first[millionfold.meshes.BEAM].to_i32(), 6, near_cars + heavy + far_cars)
-    }
-    if smoke_from < cast_from[0] && !plain {
-        millionfold.gl.G.use_program(s.smoke_p)
+    if !plain {
+        millionfold.gl.G.use_program(s.p.smoke)
         millionfold.gl.G.bind_vao(s.land.vao)
-        millionfold.gl.G.draw_orders(4, smoke_from * 4, ((cast_from[0] - smoke_from) / 4).to_i32(), 0)
+        carry(smoke)
+        if sky.rain > 0.0 || sky.snow > 0.0 {
+            millionfold.gl.G.disable(0x0B71)
+            millionfold.gl.G.use_program(s.p.fall)
+            millionfold.gl.G.bind_vao(s.empty)
+            millionfold.gl.G.draw(4, 0, 3)
+        }
     }
     millionfold.gl.G.disable(0x0BE2)
     millionfold.gl.G.disable(0x0B71)
@@ -738,32 +887,42 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     s.cost.calls = t4 - t3
 }
 
-priv fn patch_box(l: millionfold.land.Land, id: u64) -> ([f32; 3], [f32; 3]) {
-    if id < 1024 {
-        let x = (id % 32 * 16).to_f32()
-        let z = (id / 32 * 16).to_f32()
-        return ([x, l.low[id] - 0.6, z], [x + 16.0, std.f32.max(l.top[id], l.low[id] + 2.0), z + 16.0])
+/// Draws the light of all lamps from above: the surroundings in every frame, the whole map when lamps change.
+priv fn Scene.light_up(mut s: Scene, x: f32, z: f32, span: f32, pool: Run, relight: bool, town: Run) needs { millionfold.gl.G } {
+    millionfold.gl.G.enable(0x0BE2)
+    millionfold.gl.G.blend(1, 1)
+    millionfold.gl.G.use_program(s.p.lamp)
+    millionfold.gl.G.clear_color(0.0, 0.0, 0.0, 0.0)
+    let window = millionfold.gl.G.uniform(s.p.lamp, c"window")
+    if relight {
+        s.town_rev = s.stock.lamps_rev
+        millionfold.gl.G.bind_frame(0x8D40, s.town_frame)
+        millionfold.gl.G.viewport(0, 0, TOWN, TOWN)
+        millionfold.gl.G.clear(0x4000)
+        millionfold.gl.G.set_v4(window, 0.0, 0.0, millionfold.world.N.to_f32(), 1.0)
+        millionfold.gl.G.bind_vao(s.stock.lamp_vao)
+        carry(town)
+        millionfold.gl.G.active(0x84C8)
+        millionfold.gl.G.shrink(0x0DE1)
     }
-    if id < 1216 {
-        // Sixteen by sixteen less the middle eight by eight, in the order `patches` lists them.
-        let k = id - 1024
-        let (i, j) = if k < 64 { (k % 16, k / 16) } else if k < 128 { let m = k - 64; (if m % 8 < 4 { m % 8 } else { m % 8 + 8 }, 4 + m / 8) } else { let m = k - 128; (m % 16, 12 + m / 16) }
-        let x = i.to_f32() * 64.0 - 256.0
-        let z = j.to_f32() * 64.0 - 256.0
-        return ([x, -1.0, z], [x + 64.0, 34.0, z + 64.0])
+    millionfold.gl.G.bind_frame(0x8D40, s.pool_frame)
+    millionfold.gl.G.viewport(0, 0, POOL, POOL)
+    millionfold.gl.G.clear(0x4000)
+    millionfold.gl.G.set_v4(window, x, z, span, 1.0)
+    millionfold.gl.G.bind_vao(s.stock.lamp_vao)
+    carry(pool)
+    if s.shining.count > 0 {
+        millionfold.gl.G.bind_vao(s.shining.vao)
+        millionfold.gl.G.draw_many(4, 0, 6, s.shining.count)
     }
-    let k = id - 1216
-    let (i, j) = if k < 12 { (k % 6, k / 6) } else if k < 20 { let m = k - 12; (if m % 4 < 2 { m % 4 } else { m % 4 + 2 }, 2 + m / 4) } else { let m = k - 20; (m % 6, 4 + m / 6) }
-    let x = i.to_f32() * 512.0 - 1280.0
-    let z = j.to_f32() * 512.0 - 1280.0
-    ([x, -1.0, z], [x + 512.0, 34.0, z + 512.0])
 }
 
 priv fn Scene.bind_pictures(s: Scene) needs { millionfold.gl.G } {
     millionfold.gl.G.active(0x84C2)
     millionfold.gl.G.bind_texture(0x8C1A, s.shadow)
-    let units: [(u32, u32); 5] = [
+    let units: [(u32, u32); 8] = [
         (0x84C0, s.land.heights), (0x84C1, s.land.tiles), (0x84C4, s.grain), (0x84C5, s.land.lots), (0x84C6, s.land.city)
+        (0x84C7, s.pool), (0x84C8, s.town), (0x84C9, s.flora.leaves)
     ]
     for u in units {
         millionfold.gl.G.active(u.0)
@@ -783,7 +942,8 @@ priv fn Scene.movers(s: Scene, near: i32, heavy: i32, far: i32, people: i32) nee
     }
 }
 
-/// From the smooth-edged picture to the window: glow around lights, then the tone curve.
+/// From the smooth-edged picture to the window: glow around lights, then the tone curve. `stage.flat` holds the
+/// finished picture in linear colour and `stage.deep` its depth without water.
 priv fn Scene.develop(s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     millionfold.gl.G.bind_frame(0x8CA8, s.stage.frame)
     millionfold.gl.G.bind_frame(0x8CA9, s.stage.flat_frame)
@@ -794,7 +954,7 @@ priv fn Scene.develop(s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     for k in 0..GLOWS {
         let tw = std.num.max(fw / 2, 1)
         let th = std.num.max(fh / 2, 1)
-        full_screen(s, s.stage.glow_frame[k], tw, th, from, s.down_p, 0.5 / fw.to_f32(), 0.5 / fh.to_f32(), if k == 0 { 0.9 } else { 0.0 }, 1.0)
+        full_screen(s, s.stage.glow_frame[k], tw, th, from, s.p.down, 0.5 / fw.to_f32(), 0.5 / fh.to_f32(), if k == 0 { 0.9 } else { 0.0 }, 1.0)
         from = s.stage.glow[k]
         fw = tw
         fh = th
@@ -803,13 +963,13 @@ priv fn Scene.develop(s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     millionfold.gl.G.blend(1, 1)
     let k = GLOWS - 1
     while k > 0 {
-        let tw = w >> k.to_i32()
-        let th = h >> k.to_i32()
-        full_screen(s, s.stage.glow_frame[k - 1], std.num.max(tw, 1), std.num.max(th, 1), s.stage.glow[k], s.up_p, 1.0 / (tw / 2).to_f32(), 1.0 / (th / 2).to_f32(), 0.0, 1.0)
+        let tw = std.num.max(w >> k.to_i32(), 1)
+        let th = std.num.max(h >> k.to_i32(), 1)
+        full_screen(s, s.stage.glow_frame[k - 1], tw, th, s.stage.glow[k], s.p.up, 2.0 / tw.to_f32(), 2.0 / th.to_f32(), 0.0, 1.0)
         k -= 1
     }
     millionfold.gl.G.disable(0x0BE2)
     millionfold.gl.G.active(0x84C1)
     millionfold.gl.G.bind_texture(0x0DE1, s.stage.glow[0])
-    full_screen(s, 0, w, h, s.stage.flat, s.post_p, 0.0, 0.0, 0.0, 0.0)
+    full_screen(s, 0, w, h, s.stage.flat, s.p.post, 0.0, 0.0, 0.0, 0.0)
 }
