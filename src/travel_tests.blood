@@ -1,0 +1,417 @@
+namespace millionfold.travel
+
+priv fn at(x: u64, y: u64) -> millionfold.roads.Point { millionfold.tiles.middle(millionfold.world.at(x, y)) }
+
+priv fn put(mut c: millionfold.city.City, x: u64, y: u64, kind: millionfold.world.Kind, cap: u16, used: u16) -> u32 {
+    c.w.raise(millionfold.world.Building { x: x.to_u16(), y: y.to_u16(), kind, zone: .None, size: 2, level: 1, cap, used, seed: 9 })
+}
+
+priv fn person(home: u32, work: u32, age: u16) -> millionfold.world.Resident {
+    millionfold.world.Resident { home: home + 1, work, age_days: age }
+}
+
+/// A long town: streets every ten tiles, homes in the west, work in the east, no way off the map.
+priv fn town(people: u64) -> millionfold.city.City {
+    let c = millionfold.city.City.new(1)
+    std.slice.fill(mut c.w.height, 3.0)
+    c.w.unlimited = true
+    for k in 0u64..13 { let _ = try c.w.lay_line(40 + k * 10, 40, 40 + k * 10, 80, .Street) }
+    for k in 0u64..5 { let _ = try c.w.lay_line(40, 40 + k * 10, 160, 40 + k * 10, .Street) }
+    let homes: Vec<u32> = []
+    let jobs: Vec<u32> = []
+    for row in 0u64..4 {
+        for k in 0u64..4 {
+            homes.push(put(mut c, 42 + k * 10, 42 + row * 10, .Homes, 600, 100))
+            jobs.push(put(mut c, 122 + k * 10, 42 + row * 10, if k == 0 { .Shops } else { .Offices }, 600, 40))
+        }
+    }
+    let _ = put(mut c, 92, 52, .School, 40, 0)
+    let _ = put(mut c, 92, 62, .Park, 4, 0)
+    for i in 0..people {
+        let home = homes[i % homes.len()]
+        let child = i % 5 == 0
+        c.w.residents.push(person(home, if child { 0 } else { jobs[(i / 3) % jobs.len()] + 1 }, if child { 100 } else { 400 }))
+    }
+    c
+}
+
+priv fn balanced(c: millionfold.city.City) -> bool {
+    let s = c.travel.stats
+    let modes: u64 = 0
+    for m in s.modes { modes += m }
+    s.trips() == s.arrived + s.stranded() && modes == s.trips() && s.modes[5] == s.stranded() && c.travel.adrift == 0
+}
+
+priv fn digest(c: millionfold.city.City) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in c.net.edges { out.push(e.flow.to_bits()) }
+    for p in c.w.residents { out.push(p.commute.to_u32()) }
+    for l in c.travel.plan.lines { out.push(l.riders.to_u32()) }
+    for m in c.travel.stats.modes { out.push(m.to_u32()) }
+    out
+}
+
+priv fn bus_line(mut c: millionfold.city.City, fleet: u16) -> u32 fails { millionfold.traffic.Denied } {
+    let id = millionfold.transit.open_line(mut c, .Bus, 255)
+    for k in 0u64..7 { millionfold.transit.extend(mut c, id, at(45 + k * 18, 60))? }
+    millionfold.transit.set_fleet(mut c, id, fleet)?
+    id
+}
+
+test "no trip vanishes, and everyone learns how long theirs took" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(5000)
+        c.commute()
+        assert balanced(c) && c.travel.stats.stranded() == 0
+        assert c.travel.stats.made[0] == 4000 && c.travel.stats.made[1] == 1000
+        assert c.travel.stats.made[3] > 600 && c.travel.stats.made[4] > 300
+        for p in c.w.residents { assert p.commute > 0 && p.commute < 60 }
+    }
+}
+
+test "those without a way are counted as stranded" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(1000)
+        // A home by a road of its own, and one by no road at all.
+        for x in 300u64..310 { c.w.lay_road(x, 300, .Lane)? }
+        let island = put(mut c, 303, 301, .Homes, 10, 10)
+        let wild = put(mut c, 400, 400, .Homes, 10, 10)
+        let job = c.w.residents[1].work
+        for k in 0u64..10 {
+            c.w.residents.push(person(island, job, 400))
+            c.w.residents.push(person(wild, job, 400))
+        }
+        c.commute()
+        assert balanced(c)
+        assert c.travel.stats.lost[0] == 20 && c.stats.stranded == 20
+        assert c.w.residents[1000].commute == 255
+    }
+}
+
+test "a city without roads or people is no trouble" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.city.City.new(1)
+        c.commute()
+        assert c.travel.stats.trips() == 0
+        let home = put(mut c, 100, 100, .Homes, 10, 10)
+        c.w.residents.push(person(home, home + 1, 400))
+        c.commute()
+        assert balanced(c) && c.travel.stats.lost[0] == 1
+    }
+}
+
+test "threads and slices do not change the outcome" {
+    let once = town(20000)
+    let sliced = town(20000)
+    let alone = town(20000)
+    for c in [0u64, 1, 2] { let _ = c }
+    provide { std.tasks.PoolTasks } {
+        let _ = bus_line(mut once, 6)?
+        let _ = bus_line(mut sliced, 6)?
+        for day in 0u64..3 {
+            once.commute()
+            let steps: u64 = 0
+            // No time at all: every call does the least it can.
+            while !step(mut sliced, 0) { steps += 1 }
+            assert steps > 10
+            once.w.day += 1
+            sliced.w.day += 1
+        }
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        assert std.tasks.Tasks.width() == 1
+        let _ = bus_line(mut alone, 6)?
+        for day in 0u64..3 {
+            alone.commute()
+            alone.w.day += 1
+        }
+    }
+    let a = digest(once)
+    assert a == digest(sliced)
+    assert a == digest(alone)
+}
+
+test "roads that change halfway through a day start it over" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(5000)
+        for k in 0u64..12 { assert !step(mut c, 0) }
+        c.w.lay_line(85, 35, 85, 85, .Avenue)?
+        while !step(mut c, 0) { }
+        assert balanced(c)
+        assert c.net_rev == c.w.road_rev + c.travel.plan.rev
+        assert c.travel.stats.made[0] == 4000
+    }
+}
+
+test "congestion spreads traffic over parallel streets" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(20000)
+        let used: [u64; 2] = [0, 0]
+        for day in 0u64..8 {
+            c.commute()
+            c.w.day += 1
+            // Streets crossing the middle of town that carry a real share.
+            let n: u64 = 0
+            for e in c.net.edges {
+                let a = c.net.spots[e.from].at
+                if a.x < 90.0 && c.net.spots[e.to].at.x > 90.0 && e.flow > 150.0 { n += 1 }
+            }
+            used[if day == 0 { 0 } else { 1 }] = n
+        }
+        assert used[1] >= 3
+    }
+}
+
+test "a bus line takes riders off the road and earns fares" {
+    provide { std.tasks.PoolTasks } {
+        let with = town(12000)
+        let without = town(12000)
+        let id = bus_line(mut with, 8)?
+        for day in 0u64..4 {
+            with.commute()
+            without.commute()
+            with.w.day += 1
+            without.w.day += 1
+        }
+        let l: view millionfold.transit.Line = with.travel.plan.lines[id]
+        assert l.runs() && l.headway > 0.0
+        assert with.travel.stats.modes[3] > 500 && without.travel.stats.modes[3] == 0
+        assert with.travel.stats.modes[0] < without.travel.stats.modes[0]
+        assert l.riders >= with.travel.stats.modes[3] * 2
+        assert l.income == l.riders.to_i64() * 120 / 100
+        assert with.travel.stats.fares == l.income && with.travel.stats.upkeep == l.upkeep && l.upkeep >= 8 * 18
+        assert balanced(with) && balanced(without)
+    }
+}
+
+test "a dear fare drives riders away, and a small fleet leaves people behind" {
+    provide { std.tasks.PoolTasks } {
+        let cheap = town(12000)
+        let dear = town(12000)
+        let a = bus_line(mut cheap, 8)?
+        let b = bus_line(mut dear, 8)?
+        millionfold.transit.set_fare(mut dear, b, 1500)?
+        let few = town(12000)
+        let d = bus_line(mut few, 1)?
+        for day in 0u64..3 {
+            cheap.commute()
+            dear.commute()
+            few.commute()
+        }
+        assert dear.travel.plan.lines[b].riders * 2 < cheap.travel.plan.lines[a].riders
+        assert few.travel.plan.lines[d].crowd > cheap.travel.plan.lines[a].crowd
+        assert few.travel.plan.lines[d].wait() > cheap.travel.plan.lines[a].wait() * 3.0
+    }
+}
+
+test "lines refuse what cannot be, and say why" {
+    let c = town(0)
+    c.w.unlimited = false
+    c.w.money = 100_000
+    let bus = millionfold.transit.open_line(mut c, .Bus, 1)
+    assert (try millionfold.transit.extend(mut c, 77, at(45, 60))) is .Err(.NoSuchLine)
+    assert (try millionfold.transit.extend(mut c, bus, at(45, 65))) is .Err(.NoRoad)
+    assert (try millionfold.transit.extend(mut c, bus, millionfold.roads.Point { x: -4.0, z: 3.0 })) is .Err(.OffMap)
+    let before = c.w.money
+    millionfold.transit.extend(mut c, bus, at(45, 60))?
+    assert before - c.w.money == millionfold.transit.Ride.Bus.stop_price()
+    assert (try millionfold.transit.extend(mut c, bus, at(46, 60))) is .Err(.TooClose)
+    // The second stop brings the first bus.
+    millionfold.transit.extend(mut c, bus, at(75, 60))?
+    assert c.travel.plan.lines[bus].vehicles == 1
+    assert (try millionfold.transit.set_fleet(mut c, bus, 30)) is .Err(.NoDepot)
+    let _ = c.w.place(92, 72, .BusDepot, 10)?
+    millionfold.transit.set_fleet(mut c, bus, 30)?
+    // Trams need a street, trains and metros open ground near a road.
+    c.w.lay_line(40, 90, 60, 90, .Lane)?
+    c.w.lay_line(40, 81, 40, 89, .Lane)?
+    let tram = millionfold.transit.open_line(mut c, .Tram, 2)
+    assert (try millionfold.transit.extend(mut c, tram, at(55, 90))) is .Err(.WrongRoad)
+    let metro = millionfold.transit.open_line(mut c, .Metro, 3)
+    assert (try millionfold.transit.extend(mut c, metro, at(300, 300))) is .Err(.NoRoad)
+    assert (try millionfold.transit.extend(mut c, metro, at(43, 43))) is .Err(.Blocked)
+    c.w.money = 10
+    assert (try millionfold.transit.extend(mut c, metro, at(47, 47))) is .Err(.NoMoney)
+    assert c.w.plot[millionfold.world.at(47, 47)] == 0
+    // A road that does not connect.
+    for x in 200u64..210 { c.w.road[millionfold.world.at(x, 60)] = .Street }
+    c.w.road_rev += 1
+    assert (try millionfold.transit.extend(mut c, bus, at(205, 60))) is .Err(.NoWay)
+}
+
+test "lines can be reshaped, closed to a ring, recoloured and removed" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(500)
+        let id = millionfold.transit.open_line(mut c, .Bus, 1)
+        for p in [at(45, 40), at(85, 40), at(85, 80)] { millionfold.transit.extend(mut c, id, p)? }
+        assert c.travel.plan.lines[id].rounds() == 4
+        millionfold.transit.insert_stop(mut c, id, 1, at(65, 40))?
+        assert c.travel.plan.lines[id].stops.len() == 4 && c.travel.plan.lines[id].stops[1].at.x == 65.5
+        millionfold.transit.drop_stop(mut c, id, 1)?
+        assert (try millionfold.transit.drop_stop(mut c, id, 9)) is .Err(.NoSuchStop)
+        millionfold.transit.extend(mut c, id, at(45, 40))?
+        assert c.travel.plan.lines[id].ring && c.travel.plan.lines[id].rounds() == 3
+        assert (try millionfold.transit.extend(mut c, id, at(45, 80))) is .Err(.TooMany)
+        c.commute()
+        assert c.travel.plan.lines[id].runs() && c.travel.plan.lines[id].legs.len() == 3
+        assert millionfold.transit.track(c.travel.plan, c.net, id).len() > 4
+        millionfold.transit.recolour(mut c, id, 16711680)?
+        assert c.travel.plan.lines[id].colour == 16711680
+        millionfold.transit.remove_line(mut c, id)?
+        assert (try millionfold.transit.recolour(mut c, id, 1)) is .Err(.NoSuchLine)
+        c.commute()
+        assert c.travel.stats.riders == 0
+    }
+}
+
+test "a line whose road is torn up stops, and runs again once it is back" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(500)
+        let id = bus_line(mut c, 2)?
+        c.commute()
+        assert c.travel.plan.lines[id].runs()
+        // The road under the first stop.
+        for x in 41u64..50 { c.w.bulldoze(x, 60)? }
+        c.commute()
+        assert c.travel.plan.lines[id].fault == .StopLost && !c.travel.plan.lines[id].runs()
+        let seen: Vec<millionfold.transit.Vehicle> = []
+        millionfold.transit.vehicles(c.travel.plan, c.net, 5.0, mut seen)
+        assert seen.len() == 0
+        for x in 41u64..50 { c.w.lay_road(x, 60, .Street)? }
+        c.commute()
+        assert c.travel.plan.lines[id].runs()
+    }
+}
+
+test "vehicles glide along their line, evenly spaced, and call at every stop" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(500)
+        let bus = bus_line(mut c, 3)?
+        let metro = millionfold.transit.open_line(mut c, .Metro, 2)
+        for x in [47u64, 97, 147] { millionfold.transit.extend(mut c, metro, at(x, 47))? }
+        c.commute()
+        let was: Vec<millionfold.transit.Vehicle> = []
+        let stops = Vec.filled<bool>(10, false)
+        for t in 0u64..1500 {
+            let now: Vec<millionfold.transit.Vehicle> = []
+            millionfold.transit.vehicles(c.travel.plan, c.net, t.to_f64(), mut now)
+            assert now.len() == 4
+            for i in 0..now.len() {
+                let v = now[i]
+                if was.len() > 0 { assert millionfold.traffic.apart(v.at, was[i].at) < 2.2 }
+                if v.line == bus {
+                    assert millionfold.traffic.apart(c.net.point(v.place), v.at) < 0.01
+                    assert v.at.z == 60.5
+                    if v.stop != millionfold.transit.NONE { stops[v.stop] = true }
+                } else { assert v.under }
+            }
+            was = move now
+        }
+        for i in 0u64..7 { assert stops[i] }
+    }
+}
+
+test "goods come from works, else over the rim, else not at all" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(500)
+        c.commute()
+        // Sixteen shops' worth of orders, no works and no way in.
+        assert c.travel.stats.short > 0 && c.travel.stats.delivered == 0 && c.travel.stats.modes[4] == 0
+        assert welcome(c) < 1.0
+        for k in 0u64..3 { let _ = put(mut c, 82, 42 + k * 10, .Works, 200, 60) }
+        c.commute()
+        let local = c.travel.stats
+        assert local.delivered > 0 && local.imported == 0 && local.exported == 0
+        c.w.lay_line(0, 60, 39, 60, .Avenue)?
+        c.stats.arrivals = 40
+        c.commute()
+        let open = c.travel.stats
+        assert welcome(c) == 1.0
+        assert open.short == 0 && open.imported > 0 && open.exported > 0
+        assert open.made[5] == 20 && open.lost[5] == 0
+        assert open.modes[4] == open.made[6]
+        assert balanced(c)
+    }
+}
+
+test "many cars and few spaces cost time" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(20000)
+        let job = c.w.residents[1].work - 1
+        for p in mut c.w.residents { if p.work != 0 { p.work = job + 1 } }
+        c.w.buildings[job].cap = 20
+        c.commute()
+        let first = c.travel.stats.modes[0]
+        let goal = c.door(c.w.buildings[job])
+        assert c.travel.pressure[goal] > 1.0
+        for day in 0u64..4 { c.commute() }
+        assert c.travel.stats.modes[0] < first
+    }
+}
+
+test "accidents close a lane for a few days and then clear" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(1000)
+        c.commute()
+        let key = c.net.edges[3].key
+        c.travel.crashes = [Crash { key, at: c.net.curves[3].at(0.5), until: 4 }]
+        // A new road elsewhere must not clear it.
+        c.w.lay_line(30, 40, 39, 40, .Lane)?
+        for day in 1u64..6 {
+            c.w.day = day
+            c.commute()
+            let closed = false
+            for e in c.net.edges { if e.key == key { closed = e.crash } }
+            assert closed == (day < 4)
+        }
+    }
+}
+
+test "accidents happen where traffic is heavy, the same ones every time" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 0
+        let again: u64 = 0
+        for go in 0u64..2 {
+            let c = town(30000)
+            for day in 0u64..25 {
+                c.w.day = day
+                c.commute()
+                if go == 0 { n += c.travel.stats.crashes } else { again += c.travel.stats.crashes }
+            }
+        }
+        assert n == again && n > 0 && n < 200
+    }
+}
+
+test "a resident's way can be followed on the map" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(3000)
+        let id = bus_line(mut c, 8)?
+        assert !costed(c)
+        c.commute()
+        let s = scout(c)
+        let rides: u64 = 0
+        for who in 0u32..600 {
+            let .Some(j) = journey(c, mut s, who) else { assert false; return }
+            let home = c.door(c.w.buildings[c.w.residents[who].home - 1])
+            if j.mode == .Car {
+                let node = home
+                for k in j.steps {
+                    assert c.net.edges[k.edge].from == node
+                    node = c.net.edges[k.edge].to
+                }
+                assert node == c.door(c.w.buildings[c.w.residents[who].work - 1]) || c.w.residents[who].work == 0
+            }
+            assert (j.mode == .Transit) == (j.rides.len() > 0)
+            for r in j.rides {
+                assert r.0 == id && r.1 != r.2
+                rides += 1
+            }
+        }
+        assert rides > 0
+        let some = sample(c, mut s, 20, 5)
+        let same = sample(c, mut s, 20, 5)
+        assert some.len() == 20
+        for i in 0u64..20 { assert some[i].who == same[i].who && some[i].mode == same[i].mode }
+    }
+}
