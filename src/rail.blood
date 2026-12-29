@@ -194,7 +194,7 @@ pub fn Rail.new() -> Rail {
 priv fn figures(freight: bool) -> (f32, f32, f32) { if freight { (1.5, 0.018, 24.0) } else { (2.8, 0.035, 12.5) } }
 
 /// People or units of goods a train takes.
-pub fn capacity(freight: bool) -> u32 { if freight { 600_000 } else { 850 } }
+pub fn capacity(freight: bool) -> u32 { if freight { 1_500_000 } else { 850 } }
 
 pub fn train_price(freight: bool) -> i64 { if freight { 26_000 } else { 30_000 } }
 
@@ -291,7 +291,14 @@ priv fn Rail.add_joint(mut r: Rail, at: millionfold.roads.Point, y: f32, town: u
 }
 
 /// The end of a neighbour's line at the map edge; tracks laid to it lead out of the map.
+/// A town may have several, side by side, so that trains can come and go at the same time.
 pub fn Rail.add_gate(mut r: Rail, at: millionfold.roads.Point, y: f32, town: u32) -> u32 { r.add_joint(at, y, town, NONE) }
+
+/// All ends of a town's lines at the map edge, first the one where its mark stands.
+pub fn Rail.gates_of(r: Rail, town: u32) -> Vec<u32> { [i.to_u32() for i in 0..r.joints.len() if r.joints[i].alive && r.joints[i].town == town] }
+
+/// Whether a track already ends at a joint.
+pub fn Rail.is_joined(r: Rail, joint: u32) -> bool { r.tracks.any { t => t.alive && (t.from == joint || t.to == joint) } }
 
 priv fn Rail.add_track(
     mut r: Rail, from: u32, to: u32, curve: millionfold.roads.Curve, form: millionfold.roads.Form
@@ -857,7 +864,10 @@ pub fn Rail.snap(r: Rail, p: millionfold.roads.Point) -> millionfold.roads.Point
     for i in 0..r.joints.len() {
         let j = r.joints[i]
         let d = millionfold.siting.distance(j.at, p)
-        if !j.alive || d > (if j.town != NONE { 4.0 } else { 2.0 }) || d >= near || !r.is_outside(i.to_u32()) { continue }
+        if !j.alive || d > (if j.town != NONE { 4.0 } else { 2.0 }) || !r.is_outside(i.to_u32()) { continue }
+        // Of the gates of a town the next free one, so that a second track gets a gate of its own.
+        if j.town != NONE && r.is_joined(i.to_u32()) { d += 8.0 }
+        if d >= near { continue }
         near = d
         best = j.at
     }
@@ -1128,8 +1138,8 @@ priv fn Track.bearing(t: Track, back: bool, at_end: bool) -> millionfold.roads.P
     if back { millionfold.siting.point(0.0 - h.x, 0.0 - h.z) } else { h }
 }
 
-/// The cheapest way from standing on track `from` (walked `from & 1`), or out of the gate joint
-/// `gate`, to a platform of station `stop` or to the gate of town `stop`. Answers tracks times two
+/// The cheapest way from standing on track `from` (walked `from & 1`), or out of any gate of the town
+/// that `gate` belongs to, to a platform of station `stop` or to the gate of town `stop`. Answers tracks times two
 /// plus one when walked backwards. Tracks that are taken count as longer.
 priv fn Rail.way(r: Rail, me: u32, from: u32, gate: u32, stop: Stop) -> Vec<u32> {
     let states = r.tracks.len() * 2
@@ -1140,10 +1150,15 @@ priv fn Rail.way(r: Rail, me: u32, from: u32, gate: u32, stop: Stop) -> Vec<u32>
         cost[from] = 0.0
         heap.push((0.0, from))
     } else {
-        for i in r.first[gate]..r.first[gate.to_u64() + 1] {
-            let e = r.ends[i]
-            cost[e] = r.toll(me, e, stop)
-            millionfold.rail.heap_push(mut heap, cost[e], e)
+        for j in 0..r.joints.len() {
+            if !r.joints[j].alive || r.joints[j].town != r.joints[gate].town { continue }
+            // A gate that somebody is passing through is worth a detour.
+            let busy: f32 = if me != NOBODY && r.owner[r.joints[j].block] != 0 { 60.0 } else { 0.0 }
+            for i in r.first[j]..r.first[j + 1] {
+                let e = r.ends[i]
+                cost[e] = r.toll(me, e, stop) + busy
+                millionfold.rail.heap_push(mut heap, cost[e], e)
+            }
         }
     }
     let goal = NONE
@@ -1513,8 +1528,13 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
             r.trains[i].goal = if goal.town { last.end } else { last.start + (last.end - last.start + length) / 2.0 }
             r.trains[i].head = start
             r.trains[i].state = .Running
-            // Beyond a gate there is room to put the engine in front again.
-            if here.town { r.trains[i].flipped = false }
+            // Beyond a gate there is room to put the engine in front again, and to get up speed.
+            if here.town {
+                r.trains[i].flipped = false
+                let (top, push, _) = figures(r.lines[line].freight)
+                let g = r.trains[i].route[r.trains[i].granted - 1]
+                r.trains[i].speed = std.f32.min(std.f32.min(top, r.tracks[g.track].limit), std.f32.sqrt(2.0 * push * 1.5 * std.f32.max(g.end - g.margin - start, 0.0)))
+            }
             else if r.trains[i].route[0].back != was_back { r.trains[i].flipped = !r.trains[i].flipped }
             r.trains[i].call = next
             r.trains[i].waited = 0.0
@@ -1811,8 +1831,10 @@ priv fn Rail.plan_out(r: Rail, i: u64, goal: Stop) -> Vec<Step> {
     if goal.town {
         let last = route[route.len() - 1]
         let t = r.tracks[last.track]
-        route.push(Step { block: r.joints[if last.back { t.from } else { t.to }].block, start: last.end, end: last.end, track: last.track, back: last.back, safe: false, margin: r.joints[if last.back { t.from } else { t.to }].clear })
-        route.push(Step { block: NONE, start: last.end, end: last.end + r.trains[i].length + 1.0, track: last.track, back: last.back, safe: true })
+        let gate = r.joints[if last.back { t.from } else { t.to }]
+        route.push(Step { block: gate.block, start: last.end, end: last.end, track: last.track, back: last.back, safe: false, margin: gate.clear })
+        // Far enough that the gate is given back even where several tracks part at it.
+        route.push(Step { block: NONE, start: last.end, end: last.end + r.trains[i].length + gate.clear + 1.0, track: last.track, back: last.back, safe: true })
     }
     r.pass_through(mut route)
     route
