@@ -1,0 +1,82 @@
+/// Makes the close-ups of buildings on a thread of its own, so that a large one never holds up a frame. Open one beside
+/// the scene, `trade` once a frame, and close it at the end. Without one, `Buildings` makes its close-ups itself.
+namespace millionfold.workshop
+
+struct Order { model: u32, plan: millionfold.architecture.Plan }
+
+/// Orders under way at a time: enough to keep the thread busy, few enough that none is out of date.
+const AHEAD: u64 = 6
+
+pub linear struct Workshop {
+    orders: std.sync.Sink<Order>
+    ready: std.sync.Channel<(u32, millionfold.mesh.Mesh)>
+    thread: Option<std.sys.Thread<u64>>
+    under_way: u64 = 0
+}
+
+struct Bench { orders: std.sync.Channel<Order>, ready: std.sync.Sink<(u32, millionfold.mesh.Mesh)> }
+
+pub fn Workshop.open() -> Workshop needs { std.sys.Threads } {
+    let orders = std.sync.Channel.new<Order>(AHEAD)
+    let ready = std.sync.Channel.new<(u32, millionfold.mesh.Mesh)>(0)
+    let sink = orders.sink()
+    let out = ready.sink()
+    let options = std.sys.Thread.Options { name: .Some("buildings") }
+    match std.sys.Thread.spawn(Bench { orders: move orders, ready: move out }, options, { move b => work(move b) }) {
+        .Ok(t) => Workshop { orders: move sink, ready: move ready, thread: .Some(move t) }
+        .Err(f) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move f
+            let Bench { orders: unused, ready: unsaid } = move arg
+            std.sync.Channel.release(move unused)
+            std.sync.Sink.release(move unsaid)
+            Workshop { orders: move sink, ready: move ready, thread: .None }
+        }
+    }
+}
+
+/// Hands over what is finished and takes new orders. Never waits.
+pub fn Workshop.trade(mut w: Workshop, mut b: millionfold.buildings.Buildings) {
+    if w.thread is .None { return }
+    b.served = true
+    while true {
+        match w.ready.try_recv() {
+            .Ok(done) => {
+                w.under_way -= 1
+                b.ready.push(move done)
+            }
+            .Err(_) => break
+        }
+    }
+    for m in b.wanted {
+        if w.under_way >= AHEAD { break }
+        // The list is one frame old: some of it may have arrived since.
+        if b.asked[m] || b.shelf.held[m] > 0 { continue }
+        if w.orders.try_send(Order { model: m, plan: b.library.models[m].plan }) is .Err(_) { break }
+        b.asked[m] = true
+        w.under_way += 1
+    }
+}
+
+/// Lets the thread finish what it is at and waits for it, a few milliseconds.
+pub fn Workshop.close(move w: Workshop) -> u64 {
+    let Workshop { orders, ready, thread, under_way: _ } = move w
+    std.sync.Sink.close(orders)
+    std.sync.Sink.release(move orders)
+    let made: u64 = if move thread is .Some(t) { std.sys.Thread.join(move t) } else { 0 }
+    std.sync.Channel.release(move ready)
+    made
+}
+
+/// The life of the thread. Answers how many close-ups it made.
+priv fn work(move b: Bench) -> u64 {
+    let Bench { orders, ready } = move b
+    let made: u64 = 0
+    while true {
+        let o = orders.recv() catch { _ => break }
+        if ready.send((o.model, millionfold.architecture.build(o.plan, .Near))) is .Err(_) { break }
+        made += 1
+    }
+    std.sync.Sink.release(move ready)
+    std.sync.Channel.release(move orders)
+    made
+}

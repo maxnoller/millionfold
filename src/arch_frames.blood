@@ -1,0 +1,111 @@
+/// Where the time of single frames goes while buildings come and go: `arch frames` flies over a city of more than a
+/// million in ways that need many close-ups, and reports the slowest frames with what each step took.
+namespace millionfold.arch_frames
+
+/// Nanoseconds this thread has run, and was ready to run but had to wait for a processor.
+priv fn turns() -> (u64, u64) needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/thread-self/schedstat")).ok() ?? ""
+    let parts = std.text.split(text.trim(), " ")
+    if parts.len() < 2 { return (0, 0) }
+    ((try std.num.parse_u64(parts[0])).ok() ?? 0, (try std.num.parse_u64(parts[1])).ok() ?? 0)
+}
+
+@derive(Copy)
+struct Frame { k: u64, all: u64, ran: u64, held: u64, buildings: u64, spent: millionfold.buildings.Spent, cost: millionfold.scene.Cost }
+
+priv fn less(a: millionfold.buildings.Spent, b: millionfold.buildings.Spent) -> millionfold.buildings.Spent {
+    millionfold.buildings.Spent {
+        place: a.place - b.place, choose: a.choose - b.choose, make: a.make - b.make, load: a.load - b.load
+        chunks: a.chunks - b.chunks, meshes: a.meshes - b.meshes, vertices: a.vertices - b.vertices
+    }
+}
+
+const FRAMES: u64 = 150
+
+/// The camera of one flight at frame `k`.
+priv fn flight(name: str, k: u64) -> millionfold.scene.Camera {
+    let mid = millionfold.world.N.to_f32() / 2.0
+    let t = k.to_f32()
+    match name {
+        "pan" => millionfold.scene.Camera { x: mid - 60.0 + t * 0.8, z: mid + 10.0, turn: 0.7, tilt: 0.45, dist: 14.0 }
+        "dive" => {
+            let s = std.f32.smoothstep(0.0, 1.0, std.f32.min(t / 60.0, 1.0))
+            millionfold.scene.Camera { x: mid + 40.0, z: mid + 40.0, turn: 0.7 + 0.3 * s, tilt: 0.8 - 0.4 * s, dist: 250.0 * (1.0 - s) + 14.0 }
+        }
+        "jumps" => {
+            let j = k / 30
+            millionfold.scene.Camera { x: mid - 90.0 + (j * 37 % 180).to_f32(), z: mid + 90.0 - (j * 71 % 180).to_f32(), turn: j.to_f32(), tilt: 0.4, dist: 18.0 }
+        }
+        _ => millionfold.scene.Camera { x: mid + 6.0, z: mid + 6.0, turn: 0.7, tilt: 0.5, dist: 45.0 }
+    }
+}
+
+pub fn run() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Threads, std.sys.Fs, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } {
+    try {
+        let _ = millionfold.gl.Window.make(true, 1600, 900)?
+        let c = millionfold.city.City.new(7)
+        millionfold.shot.town(mut c, millionfold.world.N / 2 - 24)
+        let scene = millionfold.scene.Scene.new(std.sys.Fs.read(millionfold.glyphs.FILE)?)?
+        let shop = millionfold.workshop.Workshop.open()
+        for name in ["pan", "dive", "jumps", "days"] {
+            let list: Vec<Frame> = []
+            for k in 0..FRAMES {
+                let fresh = name == "days" && k % 15 == 5
+                if fresh {
+                    for j in 0u64..300 {
+                        let b = (k * 7919 + j * 104729) % c.w.buildings.len()
+                        if c.w.buildings[b].alive { c.w.buildings[b].level = c.w.buildings[b].level % 5 + 1 }
+                    }
+                }
+                let view = millionfold.scene.View { camera: flight(name, k), hour: 15.0, overlay: .None, zones: false, cursor: .None, width: 1600, height: 900, fresh, whole: false }
+                let was = scene.buildings.spent
+                let placed = scene.land.placing
+                let (ran, held) = turns()
+                let t = std.perf.now_ns()
+                shop.trade(mut scene.buildings)
+                scene.draw(c, view, 0.016)
+                let t2 = std.perf.now_ns()
+                let (ran2, held2) = turns()
+                millionfold.gl.G.finish()
+                let s = less(scene.buildings.spent, was)
+                s.place = scene.land.placing - placed
+                s.chunks = scene.cost.rebuilt
+                list.push(Frame { k, all: t2 - t, ran: ran2 - ran, held: held2 - held, buildings: s.place + s.choose + s.make + s.load, spent: s, cost: scene.cost })
+            }
+            // The very first frame brings the whole city.
+            if name == "pan" { let _ = try list.remove(0) }
+            let sum: u64 = 0
+            let over: u64 = 0
+            // A frame in which this thread hardly waited for a processor shows what the work itself takes.
+            let calm: u64 = 0
+            let most: u64 = 0
+            let meshes: u64 = 0
+            for f in list {
+                sum += f.buildings
+                meshes += f.spent.meshes
+                if f.buildings > 2_000_000 { over += 1 }
+                if f.held < 300_000 {
+                    calm += 1
+                    most = std.num.max(most, f.buildings)
+                }
+            }
+            list.sort_by { (a: Frame, b: Frame) -> Ordering => b.buildings.cmp(a.buildings) }
+            std.sys.Stdio.eprintln("$name: buildings ${sum / list.len() / 1000} us a frame, median ${list[list.len() / 2].buildings / 1000}, $over of ${list.len()} over 2 ms, at most ${most / 1000} in the $calm frames that hardly waited, $meshes close-ups, ${scene.stock.vertices.room / 1000} thousand vertices of room")
+            for f in list.view_of()[0..3] { tell("buildings", f) }
+            list.sort_by { (a: Frame, b: Frame) -> Ordering => b.all.cmp(a.all) }
+            for f in list.view_of()[0..2] { tell("whole frame", f) }
+        }
+        let made = millionfold.workshop.Workshop.close(move shop)
+        std.sys.Stdio.eprintln("$made close-ups made by the workshop")
+        0
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+    }
+}
+
+priv fn tell(what: str, f: Frame) needs { std.sys.Stdio } {
+    let s = f.spent
+    let c = f.cost
+    std.sys.Stdio.eprintln("  worst $what, frame ${f.k}: buildings ${f.buildings / 1000} us = place ${s.place / 1000} (${s.chunks} chunks) + choose ${s.choose / 1000} + make ${s.make / 1000} + load ${s.load / 1000} (${s.meshes} meshes, ${s.vertices} vertices); draw ${f.all / 1000}, ran ${f.ran / 1000}, waited ${f.held / 1000}; sweep ${c.sweep / 1000} cars ${c.cars / 1000} plan ${c.plan / 1000} calls ${c.calls / 1000}, rebuilt ${c.rebuilt}")
+}
