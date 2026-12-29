@@ -1,0 +1,269 @@
+/// Orders about money, districts, progress and land. Each is a `Decree` that goes through `App.decree`: it is done
+/// to the city on the screen, and again to the real one when that comes home from its day.
+///
+/// What a second press takes back, such as a budget or a policy, has no place in the undo history. What changes the
+/// map has one.
+namespace millionfold.app
+
+/// A name that fits into an order.
+@derive(Copy)
+pub struct Letters { of: [u8; 40], len: u64 }
+
+pub fn Letters.new(s: str) -> Letters {
+    let l = Letters { of: [0u8; 40], len: s.floor_char_boundary(std.num.min(s.len(), 40)) }
+    for k in 0..l.len { l.of[k] = s.byte(k) }
+    l
+}
+
+pub fn Letters.text(l: Letters) -> str {
+    // Cut at the end of a letter, so what comes out is always whole.
+    let s: str = ""
+    s.push_utf8(l.of[..l.len]) ?? ()
+    s
+}
+
+@derive(Copy)
+pub enum Decree {
+    Budget { service: u64, percent: u64 }
+    Fee { fee: u64, percent: u64 }
+    /// What people of one schooling pay above or below the tax on homes.
+    Tilt { learned: u64, extra: f32 }
+    Borrow { amount: i64, days: u64 }
+    /// A loan is known by its amount and rate, because its place in the list moves when another is paid off.
+    Repay { borrowed: i64, rate: i64, amount: i64 }
+    Found { name: Letters }
+    Name { district: u64, name: Letters }
+    Paint { district: u64, x0: u64, y0: u64, x1: u64, y1: u64 }
+    Dissolve { district: u64 }
+    Hold { district: u64, policy: u64, on: bool }
+    Favour { district: u64, good: u8 }
+    Unlock { node: u64 }
+    Raise { wonder: u64, x: u64, y: u64 }
+    Buy { piece: u64 }
+}
+
+@derive(Copy)
+pub enum Upset {
+    Purse { why: millionfold.ledger.Refusal }, Quarter { why: millionfold.districts.Refusal }
+    Step { why: millionfold.progress.Refusal }, Land { why: millionfold.estate.Refusal }
+}
+
+/// Whether the order belongs into the undo history.
+pub fn Decree.is_kept(d: Decree) -> bool { d is .Paint { .. } | .Raise { .. } }
+
+/// What the order is called when it is taken back.
+pub fn Decree.name(d: Decree) -> str {
+    match d { .Paint { .. } => "Paint a district", .Raise { wonder, .. } => millionfold.progress.landmark_name(wonder), _ => "" }
+}
+
+/// Does what the player ordered, whole or not at all.
+pub fn rule(mut c: millionfold.city.City, d: Decree) fails { Upset } {
+    match d {
+        .Budget { .. } | .Fee { .. } | .Tilt { .. } | .Borrow { .. } | .Repay { .. } => purse(mut c, d) catch { why => fail Upset.Purse { why } }
+        .Unlock { node } => millionfold.progress.unlock(mut c, node) catch { why => fail Upset.Step { why } }
+        .Raise { wonder, x, y } => { let _ = millionfold.progress.raise(mut c, wonder, x, y) catch { why => fail Upset.Step { why } } }
+        .Buy { piece } => millionfold.estate.buy(mut c, piece) catch { why => fail Upset.Land { why } }
+        _ => quarter(mut c, d) catch { why => fail Upset.Quarter { why } }
+    }
+}
+
+priv fn purse(mut c: millionfold.city.City, d: Decree) fails { millionfold.ledger.Refusal } {
+    match d {
+        .Budget { service, percent } => millionfold.ledger.set_budget(mut c, service, percent)?
+        .Fee { fee, percent } => millionfold.ledger.set_fee(mut c, fee, percent)?
+        .Tilt { learned, extra } => millionfold.ledger.set_tilt(mut c, learned, extra)?
+        .Borrow { amount, days } => millionfold.ledger.borrow(mut c, amount, days)?
+        .Repay { borrowed, rate, amount } => {
+            for k in 0..c.books.loans.len() {
+                if c.books.loans[k].borrowed != borrowed || c.books.loans[k].rate != rate { continue }
+                millionfold.ledger.repay(mut c, k, amount)?
+                return
+            }
+            fail .NoSuchLoan
+        }
+        _ => {}
+    }
+}
+
+priv fn quarter(mut c: millionfold.city.City, d: Decree) fails { millionfold.districts.Refusal } {
+    match d {
+        .Found { name } => { let _ = millionfold.districts.create(mut c, name.text())? }
+        .Name { district, name } => millionfold.districts.rename(mut c, district, name.text())?
+        .Paint { district, x0, y0, x1, y1 } => { let _ = millionfold.districts.paint(mut c, x0, y0, x1, y1, district)? }
+        .Dissolve { district } => millionfold.districts.dissolve(mut c, district)?
+        .Hold { district, policy, on } => millionfold.districts.set_policy(mut c, district, policy, on)?
+        .Favour { district, good } => millionfold.districts.set_favour(mut c, district, good)?
+        _ => {}
+    }
+}
+
+/// Carries out an order, with a memory if it is of the kind that is taken back.
+pub fn ruled(mut c: millionfold.city.City, mut h: millionfold.undo.History, d: Decree) fails { Upset } {
+    if !d.is_kept() {
+        rule(mut c, d)?
+        return
+    }
+    h.begin_city(c)
+    let went = try rule(mut c, d)
+    let _ = h.finish_city(c, d.name(), 0)
+    went?
+}
+
+/// Gives an order, and says why if it is refused.
+pub fn App.decree(mut a: App, d: Decree) -> bool {
+    if !a.allowed(.Rule(d)) { return false }
+    let h = if a.away { std.mem.replace(mut a.shadow, .None) ?? a.past.clone() } else { std.mem.replace(mut a.past, millionfold.undo.History.new()) }
+    let went = try ruled(mut a.city, mut h, d)
+    if a.away { a.shadow = .Some(move h) } else { a.past = move h }
+    match went {
+        .Err(why) => {
+            a.say(upset(why), true)
+            a.sounds.push(.Refuse)
+            false
+        }
+        .Ok(_) => {
+            if a.away { a.waiting.push(.Rule(d)) }
+            a.repeat(.Rule(d))
+            a.fresh = true
+            a.changed = true
+            a.study.seen = 0
+            a.sound_of(.Rule(d))
+            if d is .Raise { .. } { a.look_over() }
+            true
+        }
+    }
+}
+
+/// Why an order was refused, in English.
+pub fn upset(u: Upset) -> str {
+    match u {
+        .Purse { why } => match why {
+            .TooMuch => "Nobody lends the city that much", .TooManyLoans => "Five loans at a time are enough"
+            .NoSuchLoan => "This loan is paid off", .NoMoney => "Not enough money", .OutOfRange => "Not within these limits"
+            .Relief => "The province allows no more than 80% for now"
+        }
+        .Quarter { why } => match why {
+            .NoRoom => "There are too many districts", .NoSuchDistrict => "This district is gone"
+            .CitywideOnly => "This rule holds everywhere or nowhere", .Locked => "This rule has to be unlocked first"
+            .BadName => "This name does not work", .NoSuchPolicy | .BadRule => "There is no such rule", .NoSuchGood => "Nobody makes this"
+        }
+        .Step { why } => match why {
+            .NoPoints => "Not enough points", .RankTooLow => "The city needs a higher rank", .NeedsFirst => "Something else comes first"
+            .AlreadyOpen => "This is open already", .NoSuchNode => "There is nothing there", .Locked => "This has to be unlocked first"
+            .AlreadyStands => "It stands already", .NeedsWater => "It must stand near water", .Site { why } => millionfold.names.refusal(why)
+        }
+        .Land { why } => match why {
+            .NoSuchPiece => "Outside the map", .Owned => "This land is yours already", .NotAdjoining => "Only land beside your own is for sale"
+            .NoMoney => "Not enough money"
+        }
+    }
+}
+
+// ---- What the panels share ----
+
+/// What the panels for money, trade, districts, progress and news remember.
+pub struct Study {
+    money: u64 = 0
+    /// The ledger shows one day, twelve or sixty.
+    span: u64 = 0
+    trade: u64 = 0
+    good: u64 = 0
+    /// The district in hand; 0 is the whole city.
+    district: u64 = 0
+    /// Its name while it is written, and for which it is.
+    name: str = ""
+    named: u64 = 0
+    /// The button to dissolve it was pressed once.
+    sure: bool = false
+    /// The rectangle being painted.
+    frame: Option<(u64, u64, u64, u64)> = .None
+    progress: u64 = 0
+    news: u64 = 0
+    /// A knob in the player's hand, and where it stands.
+    knob: str = ""
+    at: f32 = 0.0
+    /// What a loan would be.
+    amount: f32 = 0.3
+    days: f32 = 0.25
+    /// The firms in deepest trouble and how many there are, for the day before `seen`.
+    seen: u64 = 0
+    troubled: Vec<u32> = []
+    ailing: u64 = 0
+    /// The second page of a building with a firm.
+    firm: bool = false
+    /// The land under the pointer, and what `asked` stands for.
+    survey: Option<millionfold.estate.Survey> = .None
+    asked: u64 = 0
+    /// The rank the player was last told of.
+    rank: u8 = 0
+}
+
+/// A slider whose order goes out when it is let go. Answers what to show now, and whether that is to be ordered.
+pub fn App.knob(mut a: App, r: millionfold.ui.Rect, key: str, now: f32) -> (f32, bool) {
+    let mine = a.study.knob == key
+    let shown = if mine { a.study.at } else { now }
+    let v = a.ui.slider(r, key, shown)
+    let moved = v != shown && a.ui.hold != 0
+    // A quick click presses and lets go within one frame.
+    if (mine || moved) && a.ui.released {
+        a.study.knob = ""
+        return (v, true)
+    }
+    if moved {
+        a.study.knob = key.clone()
+        a.study.at = v
+    }
+    (v, false)
+}
+
+/// Tabs under the title of a sheet, three in a row. Answers the open one and how much room they took.
+pub fn App.leaves(mut a: App, r: millionfold.ui.Rect, y: f32, names: Vec<str>, open: u64) -> (u64, f32) {
+    let pick = open
+    let across = std.num.min(names.len(), 3)
+    let wide = (r.w + 6.0) / across.to_f32()
+    for k in 0..names.len() {
+        let at = millionfold.ui.rect(r.x + (k % across).to_f32() * wide, y + (k / across).to_f32() * 34.0, wide - 6.0, 29.0)
+        if a.ui.button(at, "Leaf ${names[k]}", names[k], k == open) { pick = k }
+    }
+    (pick, ((names.len() + across - 1) / across).to_f32() * 34.0)
+}
+
+/// Cents as money, down to the last one.
+pub fn cents(n: i64) -> str {
+    let c = n.abs()
+    let small = c % 100
+    "${if n < 0 { "-" } else { "" }}\u{20AC}${millionfold.names.whole(c / 100)}.${small / 10}${small % 10}"
+}
+
+/// A word from the simulation, which writes them small, as the beginning of a line.
+pub fn App.headed(mut a: App, s: str) -> str {
+    let t = a.ui.told(s)
+    if t.len() == 0 { return t }
+    let first: u64 = if t.byte(0) < 0xC0 { 1 } else { 2 }
+    a.ui.own("${std.text.upper(t[0..first].clone())}${t[first..t.len()]}")
+}
+
+/// Terms that add up to a number, one line each with a bar for its weight. Answers the height they took.
+pub fn App.terms(mut a: App, r: millionfold.ui.Rect, y0: f32, terms: Vec<millionfold.money_causes.Term>, tell: fn(f64) -> str) -> f32 {
+    let y = y0
+    let most: f64 = 0.0001
+    for t in terms { most = std.f64.max(most, t.amount.abs()) }
+    for t in terms {
+        let name = a.headed(t.cause.name())
+        if t.good != millionfold.economy.NIL && t.good.to_u64() < a.city.eco.good_names.len() {
+            name = a.ui.own("$name: ${a.ui.told(a.city.eco.good_names[t.good].clone())}")
+        }
+        let _ = a.ui.name(r.x, y, 13.0, millionfold.ui.INK, a.ui.shortened(13.0, r.w - 162.0, name))
+        let bar = (t.amount.abs() / most).to_f32() * 54.0
+        a.ui.fill(millionfold.ui.rect(r.right() - 154.0, y - 4.0, bar, 8.0), if t.amount < 0.0 { millionfold.ui.BRICK } else { millionfold.ui.MOSS })
+        a.ui.right(r.right(), y, 13.0, millionfold.ui.INK, tell(t.amount))
+        y += 21.0
+    }
+    y - y0
+}
+
+/// The latest closed day in the books.
+pub fn App.page_of_day(a: App) -> Option<millionfold.ledger.Page> {
+    let n = a.city.books.pages.len()
+    if n == 0 { .None } else { .Some(a.city.books.pages[n - 1]) }
+}
