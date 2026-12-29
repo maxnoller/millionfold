@@ -1,0 +1,167 @@
+/// The region in the city's day: what may cross the map edge, who and what does, and what it moves in the books.
+///
+/// Trade belongs to the economy. Before it, `open_border` tells it how much of each good the roads, railways, harbours
+/// and airports can take; after it, `settle` hands exactly what was bought and sold to them. Only what travels without
+/// any of these, by post and in small boats, never enters the region's books.
+///
+/// Trains, ships and planes move on by `move_on` in every phase, a tenth of a day at a time, so that no phase gets long.
+namespace millionfold.region_day
+
+/// Units of freight a day by post and in small boats, which every city has.
+pub fn parcels(people: u64) -> i64 { 4_000 + people.to_i64() / 2 }
+
+/// Units of freight a day for each vehicle an hour a road over the map edge has room for, and people likewise.
+const FREIGHT_A_LANE: f32 = 40.0
+const PEOPLE_A_LANE: f32 = 8.0
+
+/// Moves trains, ships and planes through one of the city's phases.
+pub fn move_on(mut c: millionfold.city.City) { c.province.advance((millionfold.regional.DAY * 1000.0).to_u32() / millionfold.city.PHASES.to_u32()) }
+
+/// Counts the lanes over the map edge towards each town. Only roads joined to the biggest network count.
+pub fn find_gates(mut c: millionfold.city.City) {
+    let n = millionfold.world.N
+    let lanes = Vec.filled<f32>(c.province.towns.len(), 0.0)
+    let size = Vec.filled<u32>(c.net.pieces, 0)
+    for p in c.net.piece { size[p] += 1 }
+    let main: u64 = 0
+    for k in 1..size.len() { if size[k] > size[main] { main = k } }
+    for t in 0..c.province.towns.len() {
+        let side = c.province.towns[t].side
+        if side == .Beyond || size.len() == 0 { continue }
+        for k in 0..n {
+            // Each corner belongs to one edge, or its lanes would count twice.
+            if (side is .West | .East) && (k == 0 || k == n - 1) { continue }
+            let i = match side { .West => k * n, .East => k * n + n - 1, .South => (n - 1) * n + k, _ => k }
+            let v = c.net.node_of[i]
+            if v != millionfold.traffic.NONE && c.net.piece[v].to_u64() == main { lanes[t] += c.w.road[i].capacity() }
+        }
+    }
+    let most = millionfold.siting.HEAP.to_f32()
+    for t in 0..lanes.len() {
+        c.province.towns[t].road_open = lanes[t] > 0.0
+        c.province.towns[t].road_goods = std.f32.min(lanes[t] * FREIGHT_A_LANE * c.prog.perks.crossing, most).to_u32()
+        c.province.towns[t].road_people = std.f32.min(lanes[t] * PEOPLE_A_LANE, most).to_u32()
+    }
+}
+
+/// `room` shared out: first what cannot wait, then the rest, and what is left over as headroom in proportion.
+pub fn allot(room: f64, urgent: [f64], wish: [f64]) -> Vec<f64> {
+    let first: f64 = 0.0
+    let all: f64 = 0.0
+    for g in 0..wish.len() {
+        first += urgent[g]
+        all += wish[g]
+    }
+    let must = if first > 0.0 { std.f64.min(room / first, 1.0) } else { 0.0 }
+    let rest = if all > first { std.f64.clamp((room - first) / (all - first), 0.0, 1.0) } else { 0.0 }
+    // Even what nobody has asked for may be asked for today.
+    let spare = std.f64.max(room - all, 0.0)
+    let least = all / wish.len().to_f64() * 0.1 + 1.0
+    let whole = all + least * wish.len().to_f64()
+    [urgent[g] * must + (wish[g] - urgent[g]) * rest + spare * (wish[g] + least) / whole for g in 0..wish.len()]
+}
+
+/// Cents a unit in hundredths of what a good is worth, there and back, by `Mode.index`.
+const DUES_IN: [f64; 4] = [15.0, 11.0, 8.0, 30.0]
+const DUES_OUT: [f64; 4] = [10.0, 7.0, 5.0, 20.0]
+
+/// Tells the economy what may cross the map edge today and what carriage costs. Call it right before the trade.
+pub fn open_border(mut c: millionfold.city.City) {
+    find_gates(mut c)
+    let room = c.province.room()
+    let ids = [g for g in 0..c.eco.goods.len() if c.eco.goods[g].physical]
+    // The hold carriers have on the border today, as `economy.handling` will find it: they serve yesterday's crossings.
+    let crossed: i64 = 0
+    for g in ids { crossed += c.eco.border.moved_in[g] + c.eco.border.moved_out[g] }
+    let hold = 0.5 + 0.5 * std.f64.min(c.eco.market.others_got[millionfold.economy.HAULAGE].to_f64() / std.num.max(crossed, 1).to_f64(), 1.0)
+    // What firms ordered last night, and what everybody else bought yesterday.
+    let urgent: Vec<f64> = []
+    let into: Vec<f64> = []
+    let away: Vec<f64> = []
+    for g in ids {
+        let offer = c.eco.sum.offer[g]
+        let others = c.eco.market.others_want[g]
+        let lack = if c.eco.goods[g].tradable { std.num.max(c.eco.sum.want[g] + others - offer, 0) } else { 0 }
+        let over = if c.eco.goods[g].tradable { std.num.max(offer - c.eco.sum.want[g] - others, 0) } else { 0 }
+        into.push(lack.to_f64() / hold)
+        urgent.push(std.num.clamp(c.eco.sum.need[g] + others - offer, 0, lack).to_f64() / hold)
+        away.push(std.num.min(over, millionfold.economy.depth(c.eco.goods[g], c.stats.people)).to_f64() / hold)
+    }
+    // Roads and post serve both ways together; of them each side gets what the other modes leave it to carry.
+    let own_in = (room.into[1] + room.into[2] + room.into[3]).to_f64()
+    let own_out = (room.out[1] + room.out[2] + room.out[3]).to_f64()
+    let shared = room.into[0].to_f64() + parcels(c.stats.people).to_f64() / hold
+    let left_in = std.f64.max(total(into) - own_in, 0.0)
+    let left_out = std.f64.max(total(away) - own_out, 0.0)
+    let out = if left_in + left_out > shared { shared * left_out / (left_in + left_out) } else { left_out + (shared - left_in - left_out) * 0.2 }
+    let perk = std.f64.max(c.prog.perks.crossing.to_f64(), 0.01)
+    let most_in = allot(own_in + shared - out, urgent, into)
+    let most_out = allot(own_out + out, away, away)
+    let there = mean(DUES_IN, [shared - out, room.into[1].to_f64(), room.into[2].to_f64(), room.into[3].to_f64()])
+    let back = mean(DUES_OUT, [out, room.out[1].to_f64(), room.out[2].to_f64(), room.out[3].to_f64()])
+    for k in 0..ids.len() {
+        let g = ids[k]
+        c.eco.border.most_in[g] = (most_in[k] / perk).to_i64()
+        c.eco.border.most_out[g] = (most_out[k] / perk).to_i64()
+        c.eco.border.cost_in[g] = (c.eco.goods[g].base.to_f64() * there / 100.0).to_i64()
+        c.eco.border.cost_out[g] = (c.eco.goods[g].base.to_f64() * back / 100.0).to_i64()
+    }
+    c.eco.border.linked = true
+}
+
+priv fn total(v: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in v { sum += x }
+    sum
+}
+
+/// The mean of `v`, each counted as much as `by` says.
+priv fn mean(v: [f64], by: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..v.len { sum += v[k] * by[k] }
+    if total(by) > 0.0 { sum / total(by) } else { v[0] }
+}
+
+/// How much there is to see in the city, 0..1.
+pub fn appeal(c: millionfold.city.City) -> f32 { std.f32.clamp(c.stats.mood / 250.0 + c.prog.stands.len().to_f32() * 0.08, 0.0, 1.0) }
+
+/// Hands over what was traded, sends travellers on their way, and books it all. Call it right after the trade.
+pub fn settle(mut c: millionfold.city.City) {
+    let day = millionfold.regional.CityDay { people: c.stats.people, appeal: appeal(c), sell: [0u32; 16], buy: [0u32; 16] }
+    for g in 0..millionfold.regional.GOODS {
+        if !c.eco.goods[g].physical { continue }
+        day.sell[g] = std.num.clamp(c.eco.border.moved_out[g], 0, millionfold.siting.HEAP.to_i64()).to_u32()
+        day.buy[g] = std.num.clamp(c.eco.border.moved_in[g], 0, millionfold.siting.HEAP.to_i64()).to_u32()
+    }
+    let o = c.province.day(day)
+    weigh_terminals(mut c)
+    // Residents pay for their half of the seats; visitors, and the freight, bring money from outside. Three fifths of the
+    // running costs are wages of people who live here, as with every service.
+    let half = o.fares * 50
+    c.books.book_cents(millionfold.ledger.JOURNEYS, o.fares * 100)
+    c.books.book_cents(millionfold.ledger.CARRIAGE, o.carriage * 100)
+    c.books.book_cents(millionfold.ledger.CROSSINGS, -o.upkeep * 100)
+    c.eco.purse += o.upkeep * 60 - half
+    c.eco.abroad += o.upkeep * 40 - half - o.carriage * 100
+}
+
+/// Tiles around a terminal that people come from.
+const NEAR: i64 = 60
+
+/// Counts the people around a few terminals a day, for sharing out travellers.
+priv fn weigh_terminals(mut c: millionfold.city.City) {
+    let n = c.province.terminals.len()
+    for turn in 0..std.num.min(n, 3) {
+        let k = (c.w.day * 3 + turn) % n
+        if !c.province.terminals[k].alive { continue }
+        let (x, z) = (c.province.terminals[k].at.x.to_i64(), c.province.terminals[k].at.z.to_i64())
+        let around: u64 = 0
+        for b in c.w.buildings { if b.alive && (b.x.to_i64() - x).abs() < NEAR && (b.y.to_i64() - z).abs() < NEAR { around += b.used.to_u64() } }
+        c.province.terminals[k].weight = 1.0 + around.to_f32() / 4000.0
+    }
+}
+
+/// Puts the noise of trains, ships and planes on the map.
+pub fn drone(mut c: millionfold.city.City) {
+    for (at, amount) in c.province.noises() { if millionfold.siting.tile(at) is .Some(i) { c.f.noise[i] += amount } }
+}

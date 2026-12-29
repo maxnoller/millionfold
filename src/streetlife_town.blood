@@ -8,6 +8,11 @@ const PLACES: u64 = 96
 const EACH: u64 = 60
 /// Ways are searched for a few workplaces each frame.
 const ROUND: u64 = 8
+/// The same for a town that must not hold up a frame, and how many residents it asks in one.
+const FEW: u64 = 2
+const ASKED: u64 = 6000
+/// Buildings whose footfall it counts in one frame.
+const TROD: u64 = 12000
 
 pub struct Town {
     roads: millionfold.roads.Roads
@@ -17,11 +22,33 @@ pub struct Town {
     mark: f32 = -1.0
     /// Direction code of every edge.
     code: Vec<u32>
+    /// The joint on each tile, and the segment that leaves each joint north, east, south and west. Both remember roads
+    /// that are gone, so that a road keeps its number for as long as there is a town.
+    spot: Vec<u32> = []
+    arms: Vec<[u32; 4]> = []
+    /// On curved roads: the number here of each segment of the city, which gives numbers of roads that are gone to new ones.
+    known: Vec<u32> = []
+    /// All numbers are others than before: nobody on the street can keep their place.
+    anew: bool = false
     /// The next demand while it is put together.
     trips: Vec<millionfold.streetlife.cars.Trip>
     legs: Vec<u32>
-    goals: Vec<(u32, Vec<u32>)>
+    /// By the junction at each workplace: residents, and the junctions they live at.
+    goals: Vec<(u32, Vec<(u32, u32)>)>
     done: u64 = 0
+    /// Spreads work over more frames, each of them short.
+    gentle: bool = false
+    /// Lots are being drawn: how many residents were asked, how many of them picked, and the place of each workplace.
+    drawing: bool = false
+    tries: u64 = 0
+    picked: u64 = 0
+    seat: Map<u32, u64>
+    /// Footfall is still to be counted for the new flows.
+    unpaced: bool = false
+    /// The people on each segment and the parks, as far as they have been counted, and for how many buildings.
+    walk: Vec<f32>
+    patches: Vec<millionfold.streetlife.walkers.Patch>
+    trod: u64 = 0
     /// Lots are to be drawn as soon as the residents are at hand.
     stale: bool = false
     /// Where the lots were drawn last.
@@ -33,7 +60,7 @@ pub struct Town {
 pub fn Town.new() -> Town {
     let r = millionfold.roads.Roads.new()
     r.rev = 1
-    Town { roads: move r, demand: millionfold.streetlife.Demand.none(), code: [], trips: [], legs: [], goals: [] }
+    Town { roads: move r, demand: millionfold.streetlife.Demand.none(), code: [], trips: [], legs: [], goals: [], seat: Map.new(), walk: [], patches: [] }
 }
 
 /// Widths and lanes as the tiles paint them.
@@ -45,7 +72,7 @@ priv fn build_like(k: millionfold.world.Road) -> (f32, u8, u16) {
 
 /// Takes over a city whose roads are curves: the network is there already, only the edges need their directions.
 priv fn Town.trace(mut t: Town, c: millionfold.city.City) {
-    let rev = t.roads.rev + 1
+    t.number(c.w.roads)
     let g = c.w.roads.graph()
     t.code = Vec.filled<u32>(c.net.edges.len(), NONE)
     for w in g.ways {
@@ -59,21 +86,64 @@ priv fn Town.trace(mut t: Town, c: millionfold.city.City) {
                 least = off
             }
         }
-        if best != NONE { t.code[best] = w.key }
+        if best != NONE { t.code[best] = t.known[w.key / 2] * 2 + w.key % 2 }
     }
-    t.roads = c.w.roads.clone()
-    t.roads.rev = rev
 }
 
+/// Takes over the joints and segments of a curved network. A segment that runs as it did keeps its number.
+priv fn Town.number(mut t: Town, r: millionfold.roads.Roads) {
+    if t.known.len() == 0 || t.roads.segments.len() > r.segments.len() + 4096 {
+        t.anew = t.roads.segments.len() > 0
+        t.known = []
+        let rev = t.roads.rev
+        t.roads = millionfold.roads.Roads.new()
+        t.roads.rev = rev
+    }
+    t.roads.rev += 1
+    t.roads.joints = r.joints.clone()
+    for s in mut t.roads.segments { s.alive = false }
+    for i in 0..r.segments.len() {
+        let s = r.segments[i]
+        if i >= t.known.len() { t.known.push(NONE) }
+        if !s.alive { continue }
+        let k = t.known[i]
+        if k != NONE {
+            let was = t.roads.segments[k]
+            if was.from == s.from && was.to == s.to && was.curve == s.curve {
+                t.roads.segments[k] = s
+                continue
+            }
+        }
+        t.known[i] = t.roads.segments.len().to_u32()
+        t.roads.segments.push(s)
+    }
+}
+
+/// Takes over the road graph of a city on tiles. Joints and segments that were there before keep their numbers, because
+/// vehicles and people on the street know their place by them; what is gone stays in the lists, not alive.
 priv fn Town.lay(mut t: Town, c: millionfold.city.City) {
     if millionfold.roadcity.is_curved(c.w) {
+        t.spot = []
+        t.arms = []
         t.trace(c)
         return
     }
     let n = millionfold.world.N
-    let rev = t.roads.rev + 1
-    let r = millionfold.roads.Roads.new()
-    r.rev = rev
+    // Each road is two edges. Once most numbers belong to roads that are gone, it is time for new ones.
+    if t.spot.len() == 0 || t.roads.segments.len() > c.net.edges.len() + 4096 {
+        t.anew = t.roads.segments.len() > 0
+        t.spot = Vec.filled<u32>(millionfold.world.TILES, NONE)
+        t.known = []
+        t.arms = []
+        let rev = t.roads.rev
+        t.roads = millionfold.roads.Roads.new()
+        t.roads.rev = rev
+    }
+    let r = std.mem.replace(mut t.roads, millionfold.roads.Roads.new())
+    r.rev += 1
+    for j in mut r.joints { j.alive = false }
+    for s in mut r.segments { s.alive = false }
+    let joint: Vec<u32> = []
     for k in 0..c.net.nodes.len() {
         let i = c.net.nodes[k]
         // Where the ground shows signal heads, there are signals.
@@ -81,35 +151,60 @@ priv fn Town.lay(mut t: Town, c: millionfold.city.City) {
         let control: millionfold.roads.Control = if arms >= 3 && c.w.road[i] == .Avenue { .Signals } else { .Auto }
         let x = (i.to_u64() % n).to_f32() + 0.5
         let z = (i.to_u64() / n).to_f32() + 0.5
-        r.joints.push(millionfold.roads.Joint { at: millionfold.roads.Point { x, z }, y: std.f32.max(c.w.height[i], 0.0), control })
+        let j = millionfold.roads.Joint { at: millionfold.roads.Point { x, z }, y: std.f32.max(c.w.height[i], 0.0), control }
+        if t.spot[i] == NONE {
+            t.spot[i] = r.joints.len().to_u32()
+            r.joints.push(j)
+            t.arms.push([NONE; 4])
+        } else { r.joints[t.spot[i]] = j }
+        joint.push(t.spot[i])
     }
     t.code = Vec.filled<u32>(c.net.edges.len(), NONE)
     for e in 0..c.net.edges.len() {
         let back = c.net.twin[e]
         if back != NONE && back.to_u64() < e || t.code[e] != NONE { continue }
         let q = c.net.edges[e]
-        let a = r.joints[q.from].at
-        let b = r.joints[q.to].at
+        let (from, to) = (joint[q.from], joint[q.to])
+        let a = r.joints[from].at
+        let b = r.joints[to].at
         // The first tile past the junction says what kind of road this is.
         let l = std.f32.max(std.f32.abs(b.x - a.x) + std.f32.abs(b.z - a.z), 1.0)
         let kind = c.w.road[millionfold.world.at((a.x + (b.x - a.x) / l).to_u64(), (a.z + (b.z - a.z) / l).to_u64())]
         let (width, lanes, side) = build_like(kind)
-        let id = r.segments.len().to_u32()
-        r.segments.push(millionfold.roads.Segment {
-            from: q.from, to: q.to, curve: millionfold.roads.straight(a, b), kind, ahead: lanes, back: lanes, width, right: side, left: side
-        })
-        t.code[e] = id * 2
-        if back != NONE { t.code[back] = id * 2 + 1 }
+        let arm: u64 = if b.z < a.z { 0 } else if b.x > a.x { 1 } else if b.z > a.z { 2 } else { 3 }
+        let id = t.arms[from][arm]
+        // Seen from its other end it is still the same road.
+        let turned = id != NONE && r.segments[id].from == to && r.segments[id].to == from
+        let same = turned || id != NONE && r.segments[id].from == from && r.segments[id].to == to
+        // Two roads between the same junctions need two numbers.
+        if !same || r.segments[id].alive {
+            id = r.segments.len().to_u32()
+            turned = false
+            r.segments.push(millionfold.roads.Segment { from, to, curve: millionfold.roads.straight(a, b), kind })
+        }
+        r.segments[id] = millionfold.roads.Segment { kind, ahead: lanes, back: lanes, width, right: side, left: side, alive: true, ..r.segments[id] }
+        t.arms[from][arm] = id
+        t.arms[to][(arm + 2) % 4] = id
+        let way: u32 = if turned { 1 } else { 0 }
+        t.code[e] = id * 2 + way
+        if back != NONE { t.code[back] = id * 2 + 1 - way }
     }
     t.roads = move r
 }
 
-/// People and parks along the roads, from what stands beside them.
-priv fn Town.footfall(mut t: Town, c: millionfold.city.City) {
+/// People and parks along the roads, from what stands beside them: all of it at once, or some buildings a call in a
+/// gentle town. Answers whether that was the last of them.
+priv fn Town.footfall(mut t: Town, c: millionfold.city.City) -> bool {
     let n = millionfold.world.N
-    let walk = Vec.filled<f32>(t.roads.segments.len(), 0.0)
-    t.demand.patches.clear()
-    for b in c.w.buildings {
+    if t.trod == 0 {
+        t.walk = Vec.filled<f32>(t.roads.segments.len(), 0.0)
+        t.patches.clear()
+    }
+    let walk = std.mem.take(mut t.walk)
+    let from = std.num.min(t.trod, c.w.buildings.len())
+    let to = if t.gentle { std.num.min(from + TROD, c.w.buildings.len()) } else { c.w.buildings.len() }
+    for k in from..to {
+        let b = c.w.buildings[k]
         if !b.alive { continue }
         let s = b.size.to_u64()
         let x0 = b.x.to_u64()
@@ -117,7 +212,7 @@ priv fn Town.footfall(mut t: Town, c: millionfold.city.City) {
         let park = b.kind == .Park || b.kind == .Plaza
         if park {
             let mid = millionfold.roads.Point { x: x0.to_f32() + s.to_f32() / 2.0, z: y0.to_f32() + s.to_f32() / 2.0 }
-            t.demand.patches.push(millionfold.streetlife.walkers.Patch {
+            t.patches.push(millionfold.streetlife.walkers.Patch {
                 at: mid, radius: s.to_f32() * 0.42, y: std.f32.max(c.w.height[millionfold.world.at(x0 + s / 2, y0 + s / 2)], 0.0), people: 6.0 * (s * s).to_f32()
             })
         }
@@ -135,31 +230,54 @@ priv fn Town.footfall(mut t: Town, c: millionfold.city.City) {
             if code != NONE { walk[code / 2] += many }
         }
     }
+    if to < c.w.buildings.len() {
+        t.walk = move walk
+        t.trod = to
+        return false
+    }
+    t.trod = 0
     for i in 0..walk.len() {
         let s = t.roads.segments[i]
         let len = c_len(s)
         walk[i] = if s.kind == .Highway { 0.0 } else { std.f32.min(walk[i] + len / 60.0, len / 3.0) }
     }
     t.demand.walk = move walk
+    t.demand.patches = std.mem.take(mut t.patches)
+    true
 }
 
 priv fn c_len(s: millionfold.roads.Segment) -> f32 { std.f32.hypot(s.curve.d.x - s.curve.a.x, s.curve.d.z - s.curve.a.z) * 16.0 }
 
-/// Draws commuters by lot, some from all over the city and as many from around `at`, by workplace.
+/// Starts to draw commuters by lot, some from all over the city and as many from around `at`, by workplace.
 priv fn Town.draw_lots(mut t: Town, c: millionfold.city.City, at: millionfold.roads.Point) {
-    let rng = std.rand.seeded(c.net_rev * 31 + 7)
     t.trips.clear()
     t.legs.clear()
     t.goals.clear()
+    t.seat = Map.new()
     t.done = 0
+    t.tries = 0
+    t.picked = 0
     t.around = at
+    t.drawing = c.w.residents.len() > 0 && c.net.nodes.len() > 0
+    if t.drawing { t.ask(c) }
+}
+
+/// Asks more residents, all of them at once unless the town is gentle.
+priv fn Town.ask(mut t: Town, c: millionfold.city.City) {
+    let rng = std.rand.seeded(c.net_rev * 31 + 7 + t.tries * 977)
     let all = c.w.residents.len()
-    if all == 0 || c.net.nodes.len() == 0 { return }
-    let seat: Map<u32, u64> = Map.new()
-    let picked: u64 = 0
+    let at = t.around
+    let most = PLACES * EACH * 8
+    let to = if t.gentle { std.num.min(t.tries + ASKED, most) } else { most }
+    let from = t.tries
+    t.tries = to
+    t.drawing = to < most
     // A run of neighbours in the list keeps this cheap: many share a workplace.
-    for tries in 0u64..PLACES * EACH * 8 {
-        if picked >= PLACES * EACH { break }
+    for tries in from..to {
+        if t.picked >= PLACES * EACH {
+            t.drawing = false
+            break
+        }
         let who = rng.below(all)
         let p = c.w.residents[who]
         if !p.alive || p.home == 0 || p.work == 0 { continue }
@@ -171,15 +289,15 @@ priv fn Town.draw_lots(mut t: Town, c: millionfold.city.City, at: millionfold.ro
         }
         let door = c.door(g)
         if door == NONE { continue }
-        if (try seat.get(door)).ok() is .Some(k) {
+        if (try t.seat.get(door)).ok() is .Some(k) {
             if t.goals[k].1.len() < EACH {
-                t.goals[k].1.push(who.to_u32())
-                picked += 1
+                t.goals[k].1.push((who.to_u32(), c.door(h)))
+                t.picked += 1
             }
         } else if t.goals.len() < PLACES {
-            seat.insert(door, t.goals.len())
-            t.goals.push((door, [who.to_u32()]))
-            picked += 1
+            t.seat.insert(door, t.goals.len())
+            t.goals.push((door, [(who.to_u32(), c.door(h))]))
+            t.picked += 1
         }
     }
 }
@@ -225,17 +343,16 @@ priv fn towards(net: millionfold.traffic.Net, goal: u32) -> Vec<u32> {
 
 /// Finds ways for a few more workplaces; answers whether that was the last of them.
 priv fn Town.seek(mut t: Town, c: millionfold.city.City) -> bool needs { std.tasks.Tasks } {
-    let to = std.num.min(t.done + ROUND, t.goals.len())
+    let to = std.num.min(t.done + (if t.gentle { FEW } else { ROUND }), t.goals.len())
     let these: Vec<u64> = [k for k in t.done..to]
-    let trees: Vec<Vec<u32>> = std.tasks.par_map_dynamic(these, 1) { k => towards(c.net, t.goals[k].0) }
+    // The other threads may be busy with a day; a frame must not wait for them.
+    let trees: Vec<Vec<u32>> = if t.gentle { [towards(c.net, t.goals[k].0) for k in these] }
+        else { std.tasks.par_map_dynamic(these, 1) { k => towards(c.net, t.goals[k].0) } }
     let way: Vec<u32> = []
     for i in 0..these.len() {
         let g = t.goals[these[i]].0
-        for who in t.goals[these[i]].1 {
-            if who.to_u64() >= c.w.residents.len() { continue }
-            let p = c.w.residents[who]
-            if p.home == 0 { continue }
-            let j = c.door(c.w.buildings[p.home - 1])
+        for (who, home) in t.goals[these[i]].1 {
+            let j = home
             if j == NONE || j == g { continue }
             way.clear()
             while j != g && way.len() < 4000 {
@@ -263,6 +380,14 @@ priv fn Town.seek(mut t: Town, c: millionfold.city.City) -> bool needs { std.tas
     t.done >= t.goals.len()
 }
 
+/// Counts the people on foot and publishes them together with the flows.
+priv fn Town.tread(mut t: Town, c: millionfold.city.City) {
+    if !t.footfall(c) { return }
+    t.unpaced = false
+    t.demand.rev += 1
+    t.stale = true
+}
+
 /// Keeps up with the city. Call it every frame; it does nothing most of the time and spreads long work.
 pub fn Town.follow(mut t: Town, c: millionfold.city.City, at: millionfold.roads.Point) needs { std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
@@ -277,25 +402,29 @@ pub fn Town.follow(mut t: Town, c: millionfold.city.City, at: millionfold.roads.
         // Ways over the old network mean nothing on the new one.
         t.demand.trips = []
         t.demand.legs = []
+        t.demand.rev += 1
         t.goals.clear()
+        t.drawing = false
         t.mark = -1.0
     }
     if t.mark != mark {
         t.mark = mark
         t.demand.flow = Vec.filled<f32>(t.roads.segments.len() * 2, 0.0)
         for e in 0..edges { if t.code[e] != NONE { t.demand.flow[t.code[e]] = c.net.edges[e].flow } }
-        t.footfall(c)
-        t.demand.rev += 1
-        t.stale = true
-    } else if !home { } else if t.stale {
+        t.unpaced = true
+        t.trod = 0
+        if !t.gentle { t.tread(c) }
+    } else if t.unpaced { t.tread(c) } else if t.drawing { if home { t.ask(c) } } else if t.goals.len() > 0 {
+        if t.seek(c) {
+            t.demand.trips = std.mem.take(mut t.trips)
+            t.demand.legs = std.mem.take(mut t.legs)
+            t.goals.clear()
+            t.demand.rev += 1
+        }
+    } else if home && (t.stale || std.f32.hypot(at.x - t.around.x, at.z - t.around.z) > 60.0) {
         t.stale = false
         t.draw_lots(c, at)
-    } else if t.goals.len() > 0 && t.seek(c) {
-        t.demand.trips = std.mem.take(mut t.trips)
-        t.demand.legs = std.mem.take(mut t.legs)
-        t.goals.clear()
-        t.demand.rev += 1
-    } else if t.goals.len() == 0 && std.f32.hypot(at.x - t.around.x, at.z - t.around.z) > 60.0 { t.draw_lots(c, at) }
+    }
     t.cost = std.perf.now_ns() - t0
 }
 
@@ -304,6 +433,10 @@ pub struct Life {
     street: millionfold.streetlife.Street
     stage: millionfold.streetlife.stage.Stage
     town: Town
+    /// Through this a `Surveyor` cuts the windows, if there is one.
+    post: millionfold.surveyor.Post = millionfold.surveyor.Post {}
+    /// Seconds that did not pass yet because a frame had a new window to take in.
+    owed: f32 = 0.0
 }
 
 pub fn Life.new(mut scene: millionfold.scene.Scene, seed: u64) -> Life needs { millionfold.gl.G } {
@@ -319,10 +452,17 @@ pub fn Life.new(mut scene: millionfold.scene.Scene, seed: u64) -> Life needs { m
 
 /// Forgets everyone, for another city.
 pub fn Life.forget(mut l: Life) {
+    l.clear()
+    l.town = Town.new()
+}
+
+/// Takes everyone off the street; others come as they did on the first day.
+priv fn Life.clear(mut l: Life) {
     let limits = l.street.limits
     l.street = millionfold.streetlife.Street.new(l.street.fleet.seed.to_u64(), limits)
     l.street.tiles = true
-    l.town = Town.new()
+    l.post.forget()
+    l.owed = 0.0
 }
 
 /// Lets `secs` seconds pass before anybody looks, for pictures. The scene must have seen the ground once.
@@ -340,19 +480,30 @@ pub fn Life.play(mut l: Life, mut scene: millionfold.scene.Scene, c: millionfold
     // From high above nothing here is larger than a dot.
     if v.camera.dist > 110.0 || c.net.edges.len() == 0 { return }
     let at = millionfold.roads.Point { x: v.camera.x, z: v.camera.z }
+    l.town.gentle = l.post.served
     l.town.follow(c, at)
+    if l.town.anew {
+        l.town.anew = false
+        l.clear()
+    }
     // The first street waits until it is known who is on it.
-    if l.street.demand_rev == 0 && (l.town.goals.len() > 0 || l.town.stale) && c.w.residents.len() > 0 { return }
+    if l.street.demand_rev == 0 && (l.town.goals.len() > 0 || l.town.stale || l.town.drawing || l.town.unpaced) && c.w.residents.len() > 0 { return }
     let curved = millionfold.roadcity.is_curved(c.w)
     l.street.tiles = !curved
-    l.street.look(l.town.roads, l.town.demand, at, v.hour)
-    if dt > 0.0 {
-        l.street.step(v.hour, dt)
+    let entered = if l.post.served { l.post.exchange(mut l.street, l.town.roads, l.town.demand, at, v.hour) } else {
+        l.street.look(l.town.roads, l.town.demand, at, v.hour)
+        false
+    }
+    // Taking in a window is enough for one frame: the time that passed is made up for in the next.
+    if entered && dt > 0.0 { l.owed += dt } else if dt > 0.0 {
+        l.street.step(v.hour, dt + l.owed)
+        l.owed = 0.0
         l.street.wild.sail(c.w.height, millionfold.world.N, at, 70.0, 14, dt)
     }
     if curved {
         let street = l.street
-        scene.signal(v) { h => match street.signal(h.end / 2, h.end % 2 == 1) { .Red => .Red, .Amber => .Amber, .Green => .Green } }
+        let known = l.town.known
+        scene.signal(v) { h => match street.signal(if h.end.to_u64() / 2 < known.len() { known[h.end / 2] } else { NONE }, h.end % 2 == 1) { .Red => .Red, .Amber => .Amber, .Green => .Green } }
     }
     l.stage.lay(l.street, mut scene.stock, scene.land, c.w, if curved { .Ways } else { .Tiles }, millionfold.streetlife.stage.Sight.of(v), dt)
 }

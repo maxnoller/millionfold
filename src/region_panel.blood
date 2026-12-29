@@ -1,0 +1,711 @@
+/// The player's hand on railways, harbours, airports, lines, pipes and contracts.
+///
+/// Every order is a `millionfold.works.Works` and goes through `App.commission`: it is done to the city on the screen,
+/// and again to the real one when that comes home from its day.
+namespace millionfold.app
+
+/// Carries out an order with a memory, so that it can be taken back.
+pub fn put_up(mut c: millionfold.city.City, mut h: millionfold.undo.History, o: millionfold.works.Works) fails { millionfold.siting.Refusal } {
+    h.begin_city(c)
+    let went = try millionfold.works.perform(mut c, o)
+    if went is .Ok(back) { if back.len() > 0 { h.note(millionfold.works.Deed { forth: o, back: back.clone() }) } }
+    let _ = h.finish_city(c, o.name(), 0)
+    let _ = went?
+}
+
+/// Gives an order, and says why if it is refused.
+pub fn App.commission(mut a: App, o: millionfold.works.Works) -> bool {
+    if !a.allowed(.Works(o)) { return false }
+    // The real history stays with the real city; its picture gets a copy.
+    let h = if a.away { std.mem.replace(mut a.shadow, .None) ?? a.past.twin() } else { std.mem.replace(mut a.past, millionfold.undo.History.new()) }
+    let went = try put_up(mut a.city, mut h, o)
+    if a.away { a.shadow = .Some(move h) } else { a.past = move h }
+    if went is .Err(why) {
+        a.say(millionfold.works.refusal(o, why), true)
+        a.sounds.push(.Refuse)
+        return false
+    }
+    if a.away { a.waiting.push(.Works(o)) }
+    a.repeat(.Works(o))
+    a.fresh = true
+    a.changed = true
+    a.sound_of(.Works(o))
+    a.look_over()
+    true
+}
+
+// ---- What the tools have in mind ----
+
+const NOWHERE: u32 = 4294967295
+
+pub struct Yard {
+    /// The order a press or its end would give here, what it costs, and why it cannot be.
+    act: Option<millionfold.works.Works> = .None
+    price: i64 = 0
+    refusal: Option<millionfold.siting.Refusal> = .None
+    /// The state of the city in which that was asked.
+    asked: u64 = 0
+    /// The tool in hand lies below ground, so the picture shows what is there.
+    below: bool = false
+    one_way: bool = false
+    platforms: u64 = 2
+    berths: u64 = 1
+    /// How buildings stand, in radians, until a drag turns them.
+    turn: f32 = 0.0
+    /// The station, harbour or airport whose lines are looked after, and further stops of a new line.
+    picked: Option<Place> = .None
+    stops: [millionfold.works.Halt; 8] = [millionfold.works.Halt { town: true }; 8]
+    count: u64 = 0
+    /// Where a new line leads; `NOWHERE` ends at the last stop.
+    town: u32 = 0
+    freight: bool = false
+    page: u64 = 0
+    /// The contract being thought about.
+    partner: u32 = 0
+    what: millionfold.regional.Utility = .Power
+    selling: bool = false
+    share: f32 = 0.5
+}
+
+@derive(Copy)
+pub struct Place { mode: millionfold.regional.Mode, at: millionfold.roads.Point }
+
+/// Takes what the tool would do here, and does it when `now`.
+priv fn App.propose(mut a: App, act: Option<millionfold.works.Works>, below: bool, now: bool) {
+    let p = a.city.province
+    let state = a.city.w.build_rev + p.rail.rev + p.grids.power.rev + p.grids.water.rev + p.grids.sewer.rev + a.city.w.day + p.terminals.len()
+    a.yard.below = below
+    if act != a.yard.act || state != a.yard.asked {
+        a.yard.act = act
+        a.yard.asked = state
+        a.yard.price = 0
+        a.yard.refusal = .None
+        if act is .Some(o) {
+            match try millionfold.works.price(a.city, o) { .Ok(cost) => a.yard.price = cost, .Err(why) => a.yard.refusal = .Some(why) }
+        }
+    }
+    if now && act is .Some(o) {
+        let _ = a.commission(o)
+        a.yard.act = .None
+    }
+}
+
+/// Lets go of what was begun, but keeps the switches.
+priv fn App.leave_yard(mut a: App) {
+    a.yard.act = .None
+    a.yard.refusal = .None
+    a.yard.below = false
+    a.yard.picked = .None
+    a.yard.count = 0
+}
+
+priv fn App.yard_label(mut a: App) -> str {
+    let .Some(o) = a.yard.act else { return "" }
+    let s: str = ""
+    if a.yard.refusal is .Some(why) { return "\n${a.ui.told(millionfold.works.refusal(o, why))}" }
+    if o is .Track { curve, .. } { s.push("\n${a.ui.sentence("{} m", [millionfold.names.whole((curve.length() * 16.0).to_i64())])}") }
+    if a.yard.price > 0 { s.push("\n${millionfold.names.euros(a.yard.price)}") }
+    if a.yard.price > a.city.w.money && !a.city.w.unlimited { s.push("\n${a.ui.told("Not enough money")}") }
+    s
+}
+
+/// A hint until the first press, then the price.
+priv fn App.hinted(mut a: App, hint: str) -> str { if a.yard.act is .None { "\n${a.ui.told(hint)}" } else { a.yard_label() } }
+
+// ---- Tools that build ----
+
+priv fn App.track_tool(mut a: App, t: Touch, form: millionfold.roads.Form) {
+    if !t.held && !t.released {
+        a.propose(.None, form == .Tunnel, false)
+        return
+    }
+    let curve = a.city.province.rail.course(t.from, t.at)
+    if curve.length() < 2.0 { a.propose(.None, form == .Tunnel, false) }
+    else { a.propose(.Some(.Track { curve, form, one_way: a.yard.one_way }), form == .Tunnel, t.released) }
+}
+
+/// Where a building stands that is pressed down and turned by dragging: the place, and the turn.
+priv fn App.set_down(mut a: App, t: Touch) -> (millionfold.roads.Point, bool) {
+    let at = if t.held || t.released { t.from } else { t.at }
+    let turned = millionfold.siting.distance(t.from, t.at) > 2.0
+    if turned {
+        // Upright and level come easily.
+        let step = std.f32.PI / 24.0
+        a.yard.turn = std.f32.round(std.f32.atan2(t.at.z - t.from.z, t.at.x - t.from.x) / step) * step
+    }
+    // Half tiles are fine enough, and keep the price from being asked for in every frame.
+    (millionfold.siting.point(std.f32.round(at.x * 2.0) / 2.0, std.f32.round(at.z * 2.0) / 2.0), turned)
+}
+
+priv fn App.station_tool(mut a: App, t: Touch, freight: bool) {
+    let (at, turned) = a.set_down(t)
+    let turn = a.yard.turn
+    if !turned { if a.city.province.rail.loose_end(t.at, 5.0) is .Some(end) {
+        // A track that ends here runs straight into the station.
+        let half = millionfold.rail.station_size(freight, a.yard.platforms).0 / 2.0
+        at = millionfold.siting.beside(end.0, end.1, half, 0.0)
+        turn = std.f32.atan2(end.1.z, end.1.x)
+    } }
+    a.propose(.Some(.Station { at, turn, freight, platforms: a.yard.platforms }), false, t.released)
+}
+
+/// The quay turns to the water by itself.
+priv fn App.harbour_tool(mut a: App, t: Touch, freight: bool) {
+    let (at, turned) = a.set_down(t)
+    let berths = std.num.min(a.yard.berths, 6)
+    if !turned {
+        let best: f32 = 1.0e9
+        for k in 0u64..24 {
+            let turn = k.to_f32() * std.f32.PI / 12.0
+            let .Ok(q) = try millionfold.sea.survey_harbour(a.city.w, at, turn, freight, berths) else { continue }
+            if q.pier < best {
+                best = q.pier
+                a.yard.turn = turn
+            }
+        }
+    }
+    a.propose(.Some(.Harbour { at, turn: a.yard.turn, freight, berths }), false, t.released)
+}
+
+priv fn App.airport_tool(mut a: App, t: Touch, size: millionfold.air.Size) {
+    let (at, _) = a.set_down(t)
+    a.propose(.Some(.Airport { at, turn: a.yard.turn, size }), false, t.released)
+}
+
+priv fn App.spot_tool(mut a: App, t: Touch, o: millionfold.works.Works, below: bool) { a.propose(.Some(o), below, t.released) }
+
+priv fn App.wire_tool(mut a: App, t: Touch, wire: millionfold.power.Wire) {
+    let long = millionfold.siting.distance(t.from, t.at) > 1.0
+    a.propose(if (t.held || t.released) && long { .Some(.Wire { a: t.from, b: t.at, wire }) } else { .None }, wire == .Buried, t.released)
+}
+
+priv fn App.pipe_tool(mut a: App, t: Touch, sewer: bool, bore: millionfold.pipes.Bore) {
+    let long = millionfold.siting.distance(t.from, t.at) > 1.0
+    a.propose(if (t.held || t.released) && long { .Some(.Pipe { sewer, a: t.from, b: t.at, bore }) } else { .None }, true, t.released)
+}
+
+priv fn App.take_tool(mut a: App, t: Touch, below: bool) {
+    let what = millionfold.works.pick(a.city.province, a.city.w, t.at, below)
+    a.propose(match what { .Some(k) => .Some(.Take { what: k }), .None => .None }, below, t.released)
+}
+
+// ---- The kits ----
+
+priv const DISTANT: str = "Region"
+
+pub fn tracks_kit() -> Kit {
+    Kit {
+        group: DISTANT, tab: "Railways", key: 0x34
+        sign: { mut a, x, y, ink =>
+            a.ui.line((x - 7.0, y + 10.0), (x - 3.0, y - 10.0), 2.4, ink)
+            a.ui.line((x + 7.0, y + 10.0), (x + 3.0, y - 10.0), 2.4, ink)
+            for k in 0u64..4 {
+                let d = k.to_f32()
+                a.ui.line((x - 9.5 + d * 1.5, y + 7.0 - d * 5.0), (x + 9.5 - d * 1.5, y + 7.0 - d * 5.0), 2.0, ink)
+            }
+        }
+        crafts: [
+            Craft {
+                name: "Railway track", note: "Drag; ends join by themselves", price: millionfold.rail.TRACK_PRICE, unit: "each 16 m"
+                use: { mut a, t => a.track_tool(t, .Ground) }, marks: { mut a, l => a.yard_marks(l) }
+                label: { mut a => a.hinted("Drag from one place to the other") }, foot: 44.0, form: { mut a, r => a.track_form(r) }, drop: { mut a => a.leave_yard() }
+            }
+            Craft {
+                name: "Railway bridge", note: "Over water and streets", price: millionfold.rail.TRACK_PRICE * 7 / 2, unit: "each 16 m"
+                use: { mut a, t => a.track_tool(t, .Bridge) }, marks: { mut a, l => a.yard_marks(l) }
+                label: { mut a => a.hinted("Drag from one place to the other") }, foot: 44.0, form: { mut a, r => a.track_form(r) }, drop: { mut a => a.leave_yard() }
+            }
+            Craft {
+                name: "Railway tunnel", note: "Under everything", price: millionfold.rail.TRACK_PRICE * 5, unit: "each 16 m"
+                use: { mut a, t => a.track_tool(t, .Tunnel) }, marks: { mut a, l => a.yard_marks(l) }
+                label: { mut a => a.hinted("Drag from one place to the other") }, foot: 44.0, form: { mut a, r => a.track_form(r) }, drop: { mut a => a.leave_yard() }
+            }
+            Craft {
+                name: "Railway station", note: "For travellers; drag to turn it", price: millionfold.rail.station_price(false, 2)
+                use: { mut a, t => a.station_tool(t, false) }, marks: { mut a, l => a.yard_marks(l) }
+                label: { mut a => a.yard_label() }, foot: 44.0, form: { mut a, r => a.platform_form(r) }, drop: { mut a => a.leave_yard() }
+            }
+            Craft {
+                name: "Freight yard", note: "For goods; drag to turn it", price: millionfold.rail.station_price(true, 2)
+                use: { mut a, t => a.station_tool(t, true) }, marks: { mut a, l => a.yard_marks(l) }
+                label: { mut a => a.yard_label() }, foot: 44.0, form: { mut a, r => a.platform_form(r) }, drop: { mut a => a.leave_yard() }
+            }
+        ]
+    }
+}
+
+pub fn harbours_kit() -> Kit {
+    Kit { group: DISTANT, tab: "Harbours", crafts: [
+        Craft {
+            name: "Ferry harbour", note: "On the shore, for travellers", price: millionfold.sea.harbour_price(false, 1)
+            use: { mut a, t => a.harbour_tool(t, false) }, marks: { mut a, l => a.yard_marks(l) }
+            label: { mut a => a.yard_label() }, foot: 44.0, form: { mut a, r => a.berth_form(r) }, drop: { mut a => a.leave_yard() }
+        }
+        Craft {
+            name: "Cargo port", note: "On the shore, for goods", price: millionfold.sea.harbour_price(true, 1)
+            use: { mut a, t => a.harbour_tool(t, true) }, marks: { mut a, l => a.yard_marks(l) }
+            label: { mut a => a.yard_label() }, foot: 44.0, form: { mut a, r => a.berth_form(r) }, drop: { mut a => a.leave_yard() }
+        }
+    ] }
+}
+
+pub fn airports_kit() -> Kit {
+    Kit { group: DISTANT, tab: "Airports", crafts: [
+        Craft {
+            name: "Airstrip", note: "For near towns, no freight", price: millionfold.air.Size.Strip.figures().2, use: { mut a, t => a.airport_tool(t, .Strip) }
+            marks: { mut a, l => a.yard_marks(l) }, label: { mut a => a.yard_label() }, drop: { mut a => a.leave_yard() }
+        }
+        Craft {
+            name: "Airport", note: "Drag to turn the runway", price: millionfold.air.Size.Field.figures().2, use: { mut a, t => a.airport_tool(t, .Field) }
+            marks: { mut a, l => a.yard_marks(l) }, label: { mut a => a.yard_label() }, drop: { mut a => a.leave_yard() }
+        }
+        Craft {
+            name: "Large airport", note: "Stands for 24 planes", price: millionfold.air.Size.Hub.figures().2, use: { mut a, t => a.airport_tool(t, .Hub) }
+            marks: { mut a, l => a.yard_marks(l) }, label: { mut a => a.yard_label() }, drop: { mut a => a.leave_yard() }
+        }
+    ] }
+}
+
+pub fn lines_kit() -> Kit {
+    Kit { group: DISTANT, tab: "Lines", crafts: [
+        Craft {
+            name: "Lines and routes", note: "Trains, ships and planes"
+            use: { mut a, t => a.line_tool(t) }, marks: { mut a, l => a.line_marks(l) }
+            label: { mut a => "\n${a.ui.told(if a.yard.picked is .None { "Click a station, harbour or airport" } else { "Shift and click adds a stop" })}" }
+            foot: 352.0, form: { mut a, r => a.line_form(r) }
+            back: { mut a =>
+                let had = a.yard.picked is .Some(_)
+                a.leave_yard()
+                had
+            }
+            drop: { mut a => a.leave_yard() }
+        }
+    ] }
+}
+
+priv fn wire_craft(name: str, note: str, wire: millionfold.power.Wire, use: fn(mut App, Touch) -> ()) -> Craft {
+    Craft {
+        name: name.clone(), note: note.clone(), price: wire.figures().2, unit: "each 16 m", use, marks: { mut a, l => a.yard_marks(l) }
+        label: { mut a => a.hinted("Drag from one place to the other") }, drop: { mut a => a.leave_yard() }
+    }
+}
+
+priv fn spot_craft(name: str, note: str, price: i64, use: fn(mut App, Touch) -> ()) -> Craft {
+    Craft { name: name.clone(), note: note.clone(), price, use, marks: { mut a, l => a.yard_marks(l) }, label: { mut a => a.yard_label() }, drop: { mut a => a.leave_yard() } }
+}
+
+pub fn wires_kit() -> Kit {
+    Kit { group: "Utilities", tab: "Lines", crafts: [
+        wire_craft("Power line", "On masts, for 60,000 kW", .Overhead) { mut a, t => a.wire_tool(t, .Overhead) }
+        wire_craft("High-voltage line", "On tall masts, for 400,000 kW", .Trunk) { mut a, t => a.wire_tool(t, .Trunk) }
+        wire_craft("Buried cable", "Out of sight, for 120,000 kW", .Buried) { mut a, t => a.wire_tool(t, .Buried) }
+        spot_craft("Transformer kiosk", "Feeds a few blocks", millionfold.power.Size.Kiosk.figures().2) { mut a, t => a.spot_tool(t, .Transformer { x: t.tile.0, y: t.tile.1, size: .Kiosk }, false) }
+        spot_craft("Transformer station", "Feeds a district", millionfold.power.Size.District.figures().2) { mut a, t => a.spot_tool(t, .Transformer { x: t.tile.0, y: t.tile.1, size: .District }, false) }
+        spot_craft("Main transformer station", "Feeds a whole borough", millionfold.power.Size.Major.figures().2) { mut a, t => a.spot_tool(t, .Transformer { x: t.tile.0, y: t.tile.1, size: .Major }, false) }
+    ] }
+}
+
+priv fn pipe_craft(name: str, note: str, bore: millionfold.pipes.Bore, use: fn(mut App, Touch) -> ()) -> Craft {
+    Craft {
+        name: name.clone(), note: note.clone(), price: bore.figures().1, unit: "each 16 m", use, marks: { mut a, l => a.yard_marks(l) }
+        label: { mut a => a.hinted("Drag from one place to the other") }, drop: { mut a => a.leave_yard() }
+    }
+}
+
+pub fn mains_kit() -> Kit {
+    Kit { group: "Utilities", tab: "Mains", crafts: [
+        pipe_craft("Water main", "For 30,000 people", .Narrow) { mut a, t => a.pipe_tool(t, false, .Narrow) }
+        pipe_craft("Wide water main", "For 140,000 people", .Wide) { mut a, t => a.pipe_tool(t, false, .Wide) }
+        pipe_craft("Water tunnel", "For 600,000 people", .Tunnel) { mut a, t => a.pipe_tool(t, false, .Tunnel) }
+        spot_craft("Water hub", "Serves the streets around it", millionfold.pipes.Job.Hub.price()) { mut a, t => a.spot_tool(t, .Knot { sewer: false, x: t.tile.0, y: t.tile.1, job: .Hub }, true) }
+        spot_craft("Pressure pump", "Lifts water up a hill", millionfold.pipes.Job.Pump.price()) { mut a, t => a.spot_tool(t, .Knot { sewer: false, x: t.tile.0, y: t.tile.1, job: .Pump }, true) }
+        spot_craft("Water tower", "Keeps water for dry days", millionfold.pipes.Job.Tower.price()) { mut a, t => a.spot_tool(t, .Knot { sewer: false, x: t.tile.0, y: t.tile.1, job: .Tower }, true) }
+    ] }
+}
+
+pub fn sewers_kit() -> Kit {
+    Kit { group: "Utilities", tab: "Sewers", crafts: [
+        pipe_craft("Sewer", "Runs downhill, for 30,000 people", .Narrow) { mut a, t => a.pipe_tool(t, true, .Narrow) }
+        pipe_craft("Wide sewer", "Runs downhill, for 140,000 people", .Wide) { mut a, t => a.pipe_tool(t, true, .Wide) }
+        pipe_craft("Sewer tunnel", "Runs downhill, for 600,000 people", .Tunnel) { mut a, t => a.pipe_tool(t, true, .Tunnel) }
+        spot_craft("Sewer hub", "Drains the streets around it", millionfold.pipes.Job.Hub.price()) { mut a, t => a.spot_tool(t, .Knot { sewer: true, x: t.tile.0, y: t.tile.1, job: .Hub }, true) }
+        spot_craft("Sewage lift", "Lifts it back to the surface", millionfold.pipes.Job.Pump.price()) { mut a, t => a.spot_tool(t, .Knot { sewer: true, x: t.tile.0, y: t.tile.1, job: .Pump }, true) }
+    ] }
+}
+
+pub fn contracts_kit() -> Kit {
+    Kit { group: "Utilities", tab: "Contracts", crafts: [
+        Craft {
+            name: "Contracts with towns", note: "Buy or sell power and water", use: { mut a, _t => a.propose(.None, a.yard.what != .Power, false) }
+            marks: { mut a, l => a.town_marks(l) }, foot: 246.0, form: { mut a, r => a.contract_form(r) }, drop: { mut a => a.leave_yard() }
+        }
+    ] }
+}
+
+pub fn networks_kit() -> Kit {
+    Kit { group: "Clear", tab: "Networks", crafts: [
+        spot_craft("Take down networks", "Tracks, ports, masts and wires", 0) { mut a, t => a.take_tool(t, false) }
+        spot_craft("Take out what lies below", "Pipes, cables and tunnels", 0) { mut a, t => a.take_tool(t, true) }
+    ] }
+}
+
+// ---- Over the map ----
+
+priv fn App.yard_ink(a: App) -> millionfold.ui.Ink {
+    if a.yard.refusal is .Some(_) { return millionfold.ui.BRICK }
+    if a.yard.act is .Some(.Take { .. }) { return millionfold.ui.BRICK }
+    if a.yard.price > a.city.w.money && !a.city.w.unlimited { millionfold.ui.OCHRE } else { millionfold.ui.TEAL }
+}
+
+/// A line over the ground, bit by bit, so that it follows the land.
+priv fn App.trace_curve(mut a: App, l: Lens, c: millionfold.roads.Curve, ink: millionfold.ui.Ink) {
+    let steps = std.num.clamp((c.length() / 2.0).to_u64(), 1, 60)
+    let last: Option<(f32, f32)> = .None
+    for k in 0..=steps {
+        let p = c.at(k.to_f32() / steps.to_f32())
+        let q = a.on_ground(l, p.x, p.z)
+        if last is .Some(u) { if q is .Some(v) { a.ui.line(u, v, 4.0, ink) } }
+        last = q
+    }
+}
+
+priv fn App.trace_box(mut a: App, l: Lens, at: millionfold.roads.Point, turn: f32, size: (f32, f32), ink: millionfold.ui.Ink) {
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let along = millionfold.siting.point(cos, sin)
+    let (x, z) = (size.0 / 2.0, size.1 / 2.0)
+    let c = [millionfold.siting.beside(at, along, x * k.0, z * k.1) for k in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]]
+    for k in 0u64..4 { a.trace_curve(l, millionfold.roads.straight(c[k], c[(k + 1) % 4]), ink) }
+    a.trace_curve(l, millionfold.roads.straight(millionfold.siting.beside(at, along, 0.0 - x, 0.0), millionfold.siting.beside(at, along, x, 0.0)), ink.fade(0.4))
+}
+
+priv fn App.dot(mut a: App, l: Lens, p: millionfold.roads.Point, r: f32, ink: millionfold.ui.Ink) {
+    if a.on_ground(l, p.x, p.z) is .Some(q) { a.ui.disc(q.0, q.1, r, ink) }
+}
+
+/// Draws what would be built.
+priv fn App.yard_marks(mut a: App, l: Lens) {
+    a.town_marks(l)
+    let .Some(o) = a.yard.act else { return }
+    if a.ui.over && a.drag is .None { return }
+    let ink = a.yard_ink()
+    match o {
+        .Track { curve, .. } => {
+            a.trace_curve(l, curve, ink)
+            for p in [curve.a, curve.d] { a.dot(l, p, 6.0, ink) }
+        }
+        .Station { at, turn, freight, platforms } => a.trace_box(l, at, turn, millionfold.rail.station_size(freight, platforms), ink)
+        .Harbour { at, turn, freight, berths } => a.trace_box(l, at, turn, millionfold.sea.quay_size(freight, berths), ink)
+        .Airport { at, turn, size } => a.trace_box(l, at, turn, (size.figures().0 + 4.0, millionfold.air.WIDTH), ink)
+        .Transformer { x, y, size } => {
+            a.trace_box(l, millionfold.siting.point(x.to_f32() + 1.0, y.to_f32() + 1.0), 0.0, (2.0, 2.0), ink)
+            a.circle(l, x.to_f32() + 1.0, y.to_f32() + 1.0, size.figures().1, ink)
+        }
+        .Knot { x, y, job, .. } => {
+            a.trace_box(l, millionfold.siting.point(x.to_f32() + 0.5, y.to_f32() + 0.5), 0.0, (1.0, 1.0), ink)
+            if job == .Hub { a.circle(l, x.to_f32() + 0.5, y.to_f32() + 0.5, millionfold.pipes.HUB_REACH, ink) }
+        }
+        .Wire { a: from, b: to, wire } => a.run_marks(l, try millionfold.works.plan_wire(a.city.province, a.city.w, from, to, wire), from, to, ink)
+        .Pipe { sewer, a: from, b: to, bore } => a.run_marks(l, try millionfold.works.plan_pipe(a.city.province, a.city.w, sewer, from, to, bore), from, to, ink)
+        .Take { what } => match what {
+            .Track { a: from, b: to, .. } => {
+                let (t, _) = a.city.province.rail.track_near(a.hover_at, 1.0)
+                a.trace_curve(l, if t == NOWHERE { millionfold.roads.straight(from, to) } else { a.city.province.rail.tracks[t].curve }, ink)
+            }
+            .Wire { a: from, b: to, .. } | .Pipe { a: from, b: to, .. } => a.trace_curve(l, millionfold.roads.straight(from, to), ink)
+            .Terminal { at, .. } => a.circle(l, at.x, at.z, 8.0, ink)
+            .Bus { at } | .Knot { at, .. } => a.circle(l, at.x, at.z, 1.6, ink)
+        }
+        _ => {}
+    }
+}
+
+priv fn App.run_marks(
+    mut a: App, l: Lens, move run: Result<millionfold.works.Run, millionfold.siting.Refusal>, from: millionfold.roads.Point, to: millionfold.roads.Point, ink: millionfold.ui.Ink
+) {
+    let .Ok(r) = run else {
+        a.trace_curve(l, millionfold.roads.straight(from, to), ink)
+        return
+    }
+    for k in 0..r.spots.len() {
+        if k > 0 { a.trace_curve(l, millionfold.roads.straight(r.spots[k - 1], r.spots[k]), ink) }
+        a.dot(l, r.spots[k], if r.fresh[k] { 6.0 } else { 9.0 }, ink)
+    }
+}
+
+/// Where the neighbours' tracks, power lines, mains and sewers reach the edge of the map.
+priv fn App.town_marks(mut a: App, l: Lens) {
+    let tool = craft(a.tool)
+    let .Some(c) = tool else { return }
+    let rails = c.name.starts_with("Railway")
+    let wires = c.name.contains("line") || c.name.contains("cable") || c.name.contains("Transformer")
+    let deals = c.name == "Contracts with towns"
+    let mains = c.name.contains("ater ")
+    let drains = c.name.contains("ewer") || c.name.contains("Sewage")
+    for t in 0..a.city.province.towns.len() {
+        let p = a.city.province
+        if p.towns[t].side == .Beyond { continue }
+        let spot: Option<millionfold.roads.Point> = if rails { .Some(p.towns[t].rail) }
+            else if wires || (deals && a.yard.what == .Power) { .Some(p.grids.power.buses[p.towns[t].bus].at) }
+            else if mains || (deals && a.yard.what == .Water) { .Some(p.grids.water.knots[p.towns[t].main].at) }
+            else if drains || deals { .Some(p.grids.sewer.knots[p.towns[t].drain].at) } else { .None }
+        let .Some(at) = spot else { continue }
+        let .Some(q) = a.on_ground(l, at.x, at.z) else { continue }
+        let name = p.towns[t].name.clone()
+        a.ui.disc(q.0, q.1, 8.0, millionfold.ui.OCHRE)
+        a.ui.disc(q.0, q.1, 4.0, millionfold.ui.CARD)
+        let _ = a.ui.name(q.0 + 14.0, q.1, 14.0, millionfold.ui.OCHRE, a.ui.own(name))
+    }
+}
+
+// ---- Switches at the foot of the drawer ----
+
+priv fn App.track_form(mut a: App, r: millionfold.ui.Rect) { a.yard.one_way = a.ui.toggle(millionfold.ui.rect(r.x - 6.0, r.y + 8.0, r.w + 6.0, 28.0), "One way only", a.yard.one_way) }
+
+/// A whole number set with a slider.
+priv fn App.count_dial(mut a: App, r: millionfold.ui.Rect, y: f32, name: str, value: u64, most: u64) -> u64 {
+    let _ = a.ui.text(r.x, r.y + y, 14.0, millionfold.ui.INK, name)
+    let v = a.ui.slider(millionfold.ui.rect(r.x + 100.0, r.y + y - 12.0, r.w - 136.0, 24.0), "Dial $name", (value - 1).to_f32() / (most - 1).to_f32())
+    a.ui.right(r.right(), r.y + y, 14.0, millionfold.ui.INK, "$value")
+    1 + std.f32.round(v * (most - 1).to_f32()).to_u64()
+}
+
+priv fn App.platform_form(mut a: App, r: millionfold.ui.Rect) { a.yard.platforms = a.count_dial(r, 22.0, "Platforms", a.yard.platforms, 8) }
+
+priv fn App.berth_form(mut a: App, r: millionfold.ui.Rect) { a.yard.berths = a.count_dial(r, 22.0, "Berths", std.num.min(a.yard.berths, 6), 6) }
+
+/// Steps through the towns for which `fits` holds, and `NOWHERE` when `none` may be chosen too.
+priv fn App.next_town(a: App, from: u32, back: bool, none: bool, mode: Option<millionfold.regional.Mode>) -> u32 {
+    let n = a.city.province.towns.len().to_u32()
+    let at = if from >= n { n } else { from }
+    for k in 1..=(n + 1) {
+        let t = (if back { at + n + 1 - k } else { at + k }) % (n + 1)
+        if t == n {
+            if none { return NOWHERE }
+            continue
+        }
+        if a.leads_to(t, mode) { return t }
+    }
+    NOWHERE
+}
+
+/// Whether trains, ships, planes or, without a mode, lines and pipes can lead to a town.
+priv fn App.leads_to(a: App, town: u32, mode: Option<millionfold.regional.Mode>) -> bool {
+    let p = a.city.province
+    if town.to_u64() >= p.towns.len() { return false }
+    match mode {
+        .Some(.Rail) => p.rail.gate_of(town) != NOWHERE, .Some(.Sea) => p.towns[town].water is .Some(_), .Some(.Air) => p.towns[town].has_air
+        _ => p.towns[town].side != .Beyond
+    }
+}
+
+priv fn App.town_name(mut a: App, t: u32) -> str {
+    if t.to_u64() >= a.city.province.towns.len() { return a.ui.told("No town") }
+    let name = a.city.province.towns[t].name.clone()
+    a.ui.own(name)
+}
+
+/// A town between two arrows. Answers the one to take.
+priv fn App.town_switch(mut a: App, r: millionfold.ui.Rect, y: f32, town: u32, none: bool, mode: Option<millionfold.regional.Mode>) -> u32 {
+    let out = town
+    if !a.leads_to(town, mode) && !(none && town == NOWHERE) { out = a.next_town(NOWHERE, false, none, mode) }
+    if a.ui.button(millionfold.ui.rect(r.x, r.y + y, 30.0, 28.0), "Town before", "<", false) { out = a.next_town(out, true, none, mode) }
+    if a.ui.button(millionfold.ui.rect(r.right() - 30.0, r.y + y, 30.0, 28.0), "Town after", ">", false) { out = a.next_town(out, false, none, mode) }
+    let name = a.town_name(out)
+    a.ui.middle(r.x + r.w / 2.0, r.y + y + 14.0, 15.0, millionfold.ui.INK, name)
+    out
+}
+
+// ---- Lines and routes ----
+
+priv fn App.line_tool(mut a: App, t: Touch) {
+    a.yard.below = false
+    if !t.released { return }
+    let .Some(.Terminal { mode, at }) = millionfold.works.pick(a.city.province, a.city.w, t.at, false) else {
+        // Beside every station means none.
+        if !t.shift { a.leave_yard() }
+        return
+    }
+    if t.shift && mode == .Rail && a.yard.count > 0 && a.yard.count + 1 < millionfold.works.STOPS {
+        if a.yard.stops[a.yard.count - 1].at != at {
+            a.yard.stops[a.yard.count] = millionfold.works.Halt { town: false, at }
+            a.yard.count += 1
+        }
+        return
+    }
+    a.yard.picked = .Some(Place { mode, at })
+    a.yard.stops[0] = millionfold.works.Halt { town: false, at }
+    a.yard.count = 1
+    a.yard.page = 0
+}
+
+priv fn App.line_marks(mut a: App, l: Lens) {
+    for i in 0..a.city.province.terminals.len() {
+        let t = a.city.province.terminals[i]
+        if t.alive { a.dot(l, t.at, 7.0, millionfold.ui.OCHRE) }
+    }
+    let .Some(p) = a.yard.picked else { return }
+    a.circle(l, p.at.x, p.at.z, 8.0, millionfold.ui.TEAL)
+    for k in 1..std.num.max(a.yard.count, 1) { a.trace_curve(l, millionfold.roads.straight(a.yard.stops[k - 1].at, a.yard.stops[k].at), millionfold.ui.TEAL) }
+}
+
+/// A line of the open station as its row shows it: how many craft it has, and the orders its buttons give.
+priv struct Row { name: str, count: u32, freight: bool, fewer: millionfold.works.Works, more: millionfold.works.Works, close: millionfold.works.Works }
+
+priv fn App.halt_name(mut a: App, h: millionfold.works.Halt) -> str {
+    if h.town { return a.town_name(h.id) }
+    let .Ok(t) = try millionfold.works.terminal_at(a.city.province, .Rail, h.at) else { return "" }
+    a.ui.sentence("Station {}", [millionfold.names.whole(a.city.province.terminals[t].id.to_i64() + 1)])
+}
+
+priv fn App.rows_of(mut a: App, p: Place) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let .Ok(t) = try millionfold.works.terminal_at(a.city.province, p.mode, p.at) else { return move out }
+    let id = a.city.province.terminals[t].id
+    match p.mode {
+        .Rail => for i in 0..a.city.province.rail.lines.len() {
+            let l = a.city.province.rail.lines[i]
+            if !l.alive || !l.stops.contains(millionfold.rail.Stop { town: false, id }) { continue }
+            let (count, freight) = (l.trains, l.freight)
+            let .Some(line) = millionfold.works.name_line(a.city.province, i.to_u32()) else { continue }
+            let first = a.halt_name(line.stops[0])
+            let last = a.halt_name(line.stops[line.count - 1])
+            out.push(Row {
+                name: "$first - $last", count, freight, fewer: .Trains { line, count: std.num.max(count, 1) - 1 }
+                more: .Trains { line, count: count + 1 }, close: .CloseLine { line }
+            })
+        }
+        .Sea => for i in 0..a.city.province.sea.routes.len() {
+            let q = a.city.province.sea.routes[i]
+            if !q.alive || q.harbour != id { continue }
+            let (town, count, freight) = (q.town, q.ships, q.freight)
+            out.push(Row {
+                name: a.town_name(town), count, freight, fewer: .Ships { harbour: p.at, town, count: std.num.max(count, 1) - 1 }
+                more: .Ships { harbour: p.at, town, count: count + 1 }, close: .CloseShipping { harbour: p.at, town }
+            })
+        }
+        .Air => for i in 0..a.city.province.air.routes.len() {
+            let q = a.city.province.air.routes[i]
+            if !q.alive || q.airport != id { continue }
+            let (town, count, freight) = (q.town, q.planes, q.freight)
+            out.push(Row {
+                name: a.town_name(town), count, freight, fewer: .Planes { airport: p.at, town, freight, count: std.num.max(count, 1) - 1 }
+                more: .Planes { airport: p.at, town, freight, count: count + 1 }, close: .CloseFlights { airport: p.at, town, freight }
+            })
+        }
+        .Road => {}
+    }
+    move out
+}
+
+/// The order for a new line from the open station with one craft on it.
+priv fn App.new_line(a: App, p: Place, freight: bool) -> Option<millionfold.works.Works> {
+    let town = a.yard.town
+    match p.mode {
+        .Rail => {
+            let halts = [a.yard.stops[k] for k in 0..a.yard.count]
+            if town != NOWHERE { halts.push(millionfold.works.Halt { town: true, id: town }) }
+            if halts.len() < 2 { return .None }
+            .Some(.OpenLine { line: millionfold.works.service(halts, freight), trains: 1, headway: 0.0 })
+        }
+        .Sea => if town == NOWHERE { .None } else { .Some(.OpenShipping { harbour: p.at, town, ships: 1 }) }
+        .Air => if town == NOWHERE { .None } else { .Some(.OpenFlights { airport: p.at, town, freight, planes: 1 }) }
+        .Road => .None
+    }
+}
+
+priv fn App.line_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let .Some(p) = a.yard.picked else {
+        let _ = a.ui.prose(r.x, r.y + 24.0, r.w, 13.0, millionfold.ui.FADED, "Click a station, harbour or airport to see its lines and open new ones.")
+        return
+    }
+    let .Ok(t) = try millionfold.works.terminal_at(a.city.province, p.mode, p.at) else {
+        a.leave_yard()
+        return
+    }
+    let freight = a.city.province.terminals[t].freight
+    let title = match p.mode { .Rail => if freight { "Freight yard" } else { "Railway station" }, .Sea => if freight { "Cargo port" } else { "Ferry harbour" }, _ => "Airport" }
+    let _ = a.ui.bold(r.x, r.y + 24.0, 15.0, millionfold.ui.INK, title)
+    if p.mode == .Air {
+        a.yard.freight = a.ui.toggle(millionfold.ui.rect(r.x - 6.0, r.y + 40.0, r.w + 6.0, 28.0), "Freight planes", a.yard.freight)
+        freight = a.yard.freight
+    } else if p.mode == .Rail {
+        let names = ""
+        for k in 0..a.yard.count {
+            if k > 0 { names.push(", ") }
+            names.push(a.halt_name(a.yard.stops[k]))
+        }
+        let line = a.ui.shortened(13.0, r.w, names)
+        let _ = a.ui.name(r.x, r.y + 54.0, 13.0, millionfold.ui.FADED, line)
+    }
+    a.yard.town = a.town_switch(r, 74.0, a.yard.town, p.mode == .Rail && a.yard.count > 1, .Some(p.mode))
+    let face = millionfold.ui.rect(r.x, r.y + 110.0, r.w, 30.0)
+    let order = a.new_line(p, freight)
+    let price = match order { .Some(o) => (try millionfold.works.price(a.city, o)).ok() ?? 0, .None => 0 }
+    let caption = a.ui.sentence("Open for {}", [millionfold.names.euros(price)])
+    if a.ui.button(face, "Open the line", caption, false) { if order is .Some(o) { let _ = a.commission(o) } }
+    let rows = a.rows_of(p)
+    let _ = a.ui.text(r.x, r.y + 162.0, 13.0, millionfold.ui.FADED, if rows.len() == 0 { "No lines yet" } else { "Lines from here" })
+    let pages = std.num.max((rows.len() + 3) / 4, 1)
+    if a.yard.page >= pages { a.yard.page = 0 }
+    for k in 0u64..4 {
+        let at = a.yard.page * 4 + k
+        if at >= rows.len() { break }
+        let y = r.y + 176.0 + k.to_f32() * 34.0
+        let q = rows[at]
+        let name = a.ui.shortened(14.0, r.w - 130.0, q.name)
+        let _ = a.ui.name(r.x, y + 14.0, 14.0, millionfold.ui.INK, name)
+        if a.ui.button(millionfold.ui.rect(r.right() - 122.0, y, 28.0, 28.0), "Fewer $k", "-", false) && q.count > 0 { let _ = a.commission(q.fewer) }
+        a.ui.middle(r.right() - 78.0, y + 14.0, 14.0, millionfold.ui.INK, "${q.count}")
+        if a.ui.button(millionfold.ui.rect(r.right() - 62.0, y, 28.0, 28.0), "More $k", "+", false) { let _ = a.commission(q.more) }
+        if a.ui.button(millionfold.ui.rect(r.right() - 28.0, y, 28.0, 28.0), "Close line $k", "x", false) { let _ = a.commission(q.close) }
+    }
+    if pages > 1 {
+        if a.ui.button(millionfold.ui.rect(r.x, r.y + 314.0, r.w, 28.0), "More lines", a.ui.sentence("Page {} of {}", ["${a.yard.page + 1}", "$pages"]), false) { a.yard.page += 1 }
+    }
+}
+
+// ---- Contracts ----
+
+priv fn App.contract_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    a.yard.partner = a.town_switch(r, 16.0, a.yard.partner, false, .None)
+    let kinds: [(millionfold.regional.Utility, str); 3] = [(.Power, "Power"), (.Water, "Water"), (.Sewage, "Waste water")]
+    let each = (r.w + 6.0) / 3.0
+    for k in 0u64..3 {
+        let face = millionfold.ui.rect(r.x + k.to_f32() * each, r.y + 52.0, each - 6.0, 28.0)
+        if a.ui.button(face, "Contract ${kinds[k].1}", kinds[k].1, a.yard.what == kinds[k].0) { a.yard.what = kinds[k].0 }
+    }
+    let (town, what) = (a.yard.partner, a.yard.what)
+    if town == NOWHERE { return }
+    if (try millionfold.works.find_deal(a.city.province, town, what)).ok() is .Some(id) {
+        let d = a.city.province.deals[id]
+        let left = d.until - std.num.min(a.city.province.today, d.until)
+        let units = a.units(d.amount, what)
+        let _ = a.ui.text(r.x, r.y + 104.0, 14.0, millionfold.ui.INK, if d.selling { "The city sells" } else { "The city buys" })
+        a.ui.right(r.right(), r.y + 104.0, 14.0, millionfold.ui.INK, units)
+        let _ = a.ui.text(r.x, r.y + 128.0, 13.0, millionfold.ui.FADED, a.ui.sentence("{} days left", [millionfold.names.whole(left.to_i64())]))
+        let cost = a.city.province.penalty(id)
+        if a.ui.button(millionfold.ui.rect(r.x, r.y + 150.0, r.w, 30.0), "End contract", a.ui.sentence("End it for {}", [millionfold.names.euros(cost)]), false) { let _ = a.commission(.Cancel { town, what }) }
+        return
+    }
+    a.yard.selling = a.ui.toggle(millionfold.ui.rect(r.x - 6.0, r.y + 88.0, r.w + 6.0, 28.0), "The city sells", a.yard.selling)
+    let selling = a.yard.selling
+    let o = a.city.province.offer(town, what, selling)
+    if o.most == 0 {
+        let _ = a.ui.prose(r.x, r.y + 134.0, r.w, 13.0, millionfold.ui.FADED, "This town does not offer that")
+        return
+    }
+    a.yard.share = a.ui.slider(millionfold.ui.rect(r.x, r.y + 122.0, r.w, 24.0), "Contract size", a.yard.share)
+    let amount = std.num.clamp((o.most.to_f32() * a.yard.share / 1000.0).to_u32() * 1000, std.num.min(1000, o.most), o.most)
+    let units = a.units(amount, what)
+    let _ = a.ui.name(r.x, r.y + 160.0, 14.0, millionfold.ui.INK, units)
+    let sum = amount.to_i64() * o.price.to_i64() / 100_000
+    a.ui.right(r.right(), r.y + 160.0, 14.0, if selling { millionfold.ui.MOSS } else { millionfold.ui.INK }, a.ui.sentence("{} a day", [millionfold.names.signed(if selling { sum } else { 0 - sum })]))
+    if a.ui.button(millionfold.ui.rect(r.x, r.y + 180.0, r.w, 30.0), "Sign contract", "Sign for 90 days", false) { let _ = a.commission(.Sign { town, what, selling, amount, days: 90 }) }
+}
+
+priv fn App.units(mut a: App, amount: u32, what: millionfold.regional.Utility) -> str {
+    let many = millionfold.names.whole(amount.to_i64())
+    if what == .Power { a.ui.sentence("{} kW", [many]) } else { a.ui.sentence("For {} people", [many]) }
+}
