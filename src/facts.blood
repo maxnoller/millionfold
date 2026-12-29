@@ -75,6 +75,9 @@ pub struct Facts {
     loud: Trouble = Trouble {}
     /// Homes on roads that do not join the ones most people live on.
     apart: Trouble = Trouble {}
+    /// Schools and colleges on such roads, and the pupils and students of the city who found no way yesterday.
+    remote: Trouble = Trouble {}
+    unreached: u64 = 0
     /// Homes out of reach of a service, by the layers of `millionfold.city`.
     bare: [Trouble; 8]
     jam: Jam = Jam {}
@@ -179,12 +182,43 @@ priv fn Facts.land(mut f: Facts, w: millionfold.world.World) {
 @derive(Copy)
 struct Piece { power: bool = false, water: bool = false, people: u64 = 0 }
 
+/// A look at a city that is not over yet. In a city of millions it takes longer than a frame has, so the game spreads it.
+pub struct Look {
+    f: Facts
+    /// How the city stood when the look began. Once it stands differently, begin again.
+    built: u64
+    paved: u64
+    /// The network says something certain.
+    fresh: bool
+    pieces: Vec<Piece>
+    /// The piece of road each building is on.
+    on: Vec<u32>
+    main: u64 = 0
+    sum: f32 = 0.0
+    /// Building costs of each service, which the ledger turns into its bill.
+    base: [i64; 16]
+    /// Buildings seen so far, in the first round and then in the second.
+    at: u64 = 0
+    second: bool = false
+}
+
+/// Buildings a frame has time for.
+pub const GLANCE: u64 = 15_000
+
 pub fn Facts.look(c: millionfold.city.City) -> Facts {
+    let l = Look.begin(c)
+    while !l.go_on(c, std.u64.MAX) { }
+    move l.f
+}
+
+/// Looks at the land; the buildings follow in `go_on`.
+pub fn Look.begin(c: millionfold.city.City) -> Look {
     let f = Facts {
         day: c.w.day, money: c.w.money, unlimited: c.w.unlimited, gifted: millionfold.difficulty.has_been_gifted(c), stats: c.stats, taxes: c.taxes, demand: c.demand
         ..Facts.blank()
     }
     f.land(c.w)
+    f.unreached = c.travel.stats.lost[millionfold.travel.Purpose.School.index()] + c.travel.stats.lost[millionfold.travel.Purpose.College.index()]
     if c.books.loans.len() < 5 { f.credit = std.num.max(millionfold.ledger.credit_limit(c) - millionfold.ledger.debt(c), 0) }
     f.sellers = [seller(c, .Power), seller(c, .Water)]
     f.larder = c.eco.larder
@@ -198,79 +232,113 @@ pub fn Facts.look(c: millionfold.city.City) -> Facts {
     if asked > 0 { f.kept_out = 1.0 - came.to_f32() / asked.to_f32() }
     // While the player builds in a pause the network is older than the roads, and says nothing certain.
     let fresh = millionfold.travel.current(c) && c.net.spots.len() > 0
-    let none = millionfold.traffic.NONE
-    let n = c.w.buildings.len()
-    let pieces = Vec.filled<Piece>(c.net.pieces, Piece {})
-    let on = Vec.filled<u32>(n, none)
-    for i in 0..n {
-        let b = c.w.buildings[i]
-        if !b.alive || !fresh { continue }
-        // Looking for the door takes long. Where all roads hang together, any door leads to the same piece.
-        let d = if c.net.pieces == 1 && (b.flags & 4) != 0 { 0 } else { c.door(b) }
-        if d == none { continue }
-        let p = c.net.piece[d]
-        on[i] = p
-        if makes_power(b.kind) || (b.flags & 1) != 0 { pieces[p].power = true }
-        if makes_water(b.kind) || (b.flags & 2) != 0 { pieces[p].water = true }
-        if b.kind == .Homes { pieces[p].people += b.used.to_u64() }
+    Look {
+        f, built: c.w.build_rev, paved: c.net_rev, fresh, pieces: Vec.filled<Piece>(c.net.pieces, Piece {})
+        on: Vec.filled<u32>(c.w.buildings.len(), millionfold.traffic.NONE), base: [0i64; 16]
     }
-    let main: u64 = 0
-    for p in 0..pieces.len() { if pieces[p].people > pieces[main].people { main = p } }
-    let sum: f32 = 0.0
-    // Building costs of each service, which the ledger turns into its bill.
-    let base: [i64; 16] = [0i64; 16]
-    for i in 0..n {
+}
+
+/// Whether the city still stands as it did when the look began.
+pub fn Look.holds(l: Look, c: millionfold.city.City) -> bool { l.built == c.w.build_rev && l.paved == c.net_rev && l.on.len() == c.w.buildings.len() }
+
+/// Looks at up to `most` more buildings. True once `f` is whole.
+pub fn Look.go_on(mut l: Look, c: millionfold.city.City, most: u64) -> bool {
+    let n = l.on.len()
+    let end = l.at + std.num.min(most, n - l.at)
+    if !l.second {
+        l.find_pieces(c, l.at, end)
+        l.at = end
+        if end < n { return false }
+        for p in 0..l.pieces.len() { if l.pieces[p].people > l.pieces[l.main].people { l.main = p } }
+        l.at = 0
+        l.second = true
+        // A small city is seen at one glance.
+        if most < n { return false }
+        end = n
+    }
+    l.see(c, l.at, end)
+    l.at = end
+    if end < n { return false }
+    l.sum_up(c)
+    true
+}
+
+/// Finds the piece of road each building is on, and what the pieces carry.
+priv fn Look.find_pieces(mut l: Look, c: millionfold.city.City, from: u64, to: u64) {
+    if !l.fresh { return }
+    for i in from..to {
         let b = c.w.buildings[i]
         if !b.alive { continue }
-        f.buildings += 1
+        // Looking for the door takes long. Where all roads hang together, any door leads to the same piece.
+        let d = if c.net.pieces == 1 && (b.flags & 4) != 0 { 0 } else { c.door(b) }
+        if d == millionfold.traffic.NONE { continue }
+        let p = c.net.piece[d]
+        l.on[i] = p
+        if makes_power(b.kind) || (b.flags & 1) != 0 { l.pieces[p].power = true }
+        if makes_water(b.kind) || (b.flags & 2) != 0 { l.pieces[p].water = true }
+        if b.kind == .Homes { l.pieces[p].people += b.used.to_u64() }
+    }
+}
+
+priv fn Look.see(mut l: Look, c: millionfold.city.City, from: u64, to: u64) {
+    let none = millionfold.traffic.NONE
+    let fresh = l.fresh
+    for i in from..to {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        l.f.buildings += 1
         let used = b.used.to_u32()
         let road = (b.flags & 4) != 0
         let home = b.kind == .Homes
-        if b.zone == .None { f.tally(b.kind, road) } else { f.tallest = std.num.max(f.tallest, b.level) }
-        if b.zone == .None { base[millionfold.ledger.service_of(b.kind)] += c.bureau.facilities.cost_of(i, b) }
+        let far = fresh && l.on[i] != none && l.on[i].to_u64() != l.main
+        if far && b.kind is .School | .College | .University { l.f.remote.add(i, b, b.guests.to_u32()) }
+        if b.zone == .None { l.f.tally(b.kind, road) } else { l.f.tallest = std.num.max(l.f.tallest, b.level) }
+        if b.zone == .None { l.base[millionfold.ledger.service_of(b.kind)] += c.bureau.facilities.cost_of(i, b) }
         if home {
-            f.homes += 1
-            if (b.flags & 1) != 0 { f.homes_lit += 1 }
-            if (b.flags & 2) != 0 { f.homes_wet += 1 }
+            l.f.homes += 1
+            if (b.flags & 1) != 0 { l.f.homes_lit += 1 }
+            if (b.flags & 2) != 0 { l.f.homes_wet += 1 }
         }
         if !road {
             // A building with a road at its door but no mark yet is simply too new for the city to have looked.
-            if fresh && on[i] == none { f.roadless.add(i, b, used) }
+            if fresh && l.on[i] == none { l.f.roadless.add(i, b, used) }
         } else {
-            let fed = if fresh && on[i] != none { pieces[on[i]] } else { Piece { power: c.stats.power_made > 0.0, water: c.stats.water_made > 0.0 } }
-            if (b.flags & 1) == 0 { if fed.power { f.dim.add(i, b, used) } else { f.dark.add(i, b, used) } }
-            if (b.flags & 2) == 0 { if fed.water { f.thirsty.add(i, b, used) } else { f.dry.add(i, b, used) } }
+            let fed = if fresh && l.on[i] != none { l.pieces[l.on[i]] } else { Piece { power: c.stats.power_made > 0.0, water: c.stats.water_made > 0.0 } }
+            if (b.flags & 1) == 0 { if fed.power { l.f.dim.add(i, b, used) } else { l.f.dark.add(i, b, used) } }
+            if (b.flags & 2) == 0 { if fed.water { l.f.thirsty.add(i, b, used) } else { l.f.dry.add(i, b, used) } }
         }
         let at = spot(b)
         if (b.flags & 8) != 0 {
-            f.burning.add(i, b, used)
-            if c.f.cover[millionfold.city.FIRE * millionfold.world.TILES + at] < BARE { f.unanswered.add(i, b, used) }
+            l.f.burning.add(i, b, used)
+            if c.f.cover[millionfold.city.FIRE * millionfold.world.TILES + at] < BARE { l.f.unanswered.add(i, b, used) }
         }
         if !home || used == 0 { continue }
-        f.x += b.x.to_f32() * used.to_f32()
-        f.y += b.y.to_f32() * used.to_f32()
-        sum += used.to_f32()
+        l.f.x += b.x.to_f32() * used.to_f32()
+        l.f.y += b.y.to_f32() * used.to_f32()
+        l.sum += used.to_f32()
         for k in 0u64..8 {
-            if c.f.cover[k * millionfold.world.TILES + at] < BARE { f.bare[k].add(i, b, used) }
+            if c.f.cover[k * millionfold.world.TILES + at] < BARE { l.f.bare[k].add(i, b, used) }
         }
         let smoke = c.f.smoke[at]
-        if smoke > SMOKY { f.smoky.add(i, b, (smoke * used.to_f32() * 8.0).to_u32()) }
+        if smoke > SMOKY { l.f.smoky.add(i, b, (smoke * used.to_f32() * 8.0).to_u32()) }
         let noise = c.f.noise[at]
-        if noise > LOUD { f.loud.add(i, b, (noise * used.to_f32() * 8.0).to_u32()) }
-        if fresh && on[i] != none && on[i].to_u64() != main { f.apart.add(i, b, used) }
+        if noise > LOUD { l.f.loud.add(i, b, (noise * used.to_f32() * 8.0).to_u32()) }
+        if far { l.f.apart.add(i, b, used) }
     }
+}
+
+priv fn Look.sum_up(mut l: Look, c: millionfold.city.City) {
     for k in 0..millionfold.ledger.BUDGETS {
-        if k == millionfold.ledger.ROADS { f.road_cost = millionfold.ledger.bill(c, k, f.road_cost) / 100 }
-        else { f.service_cost += millionfold.ledger.bill(c, k, base[k]) / 100 }
+        if k == millionfold.ledger.ROADS { l.f.road_cost = millionfold.ledger.bill(c, k, l.f.road_cost) / 100 }
+        else { l.f.service_cost += millionfold.ledger.bill(c, k, l.base[k]) / 100 }
     }
-    f.service_cost += millionfold.ledger.vehicles(c) / 100
-    if sum > 0.0 {
-        f.x /= sum
-        f.y /= sum
+    l.f.service_cost += millionfold.ledger.vehicles(c) / 100
+    if l.sum > 0.0 {
+        l.f.x /= l.sum
+        l.f.y /= l.sum
     }
-    if f.smoky.worst != 0 { f.smoke_from = source(c, f.smoky) }
-    f.jam = jam(c.net)
-    f
+    if l.f.smoky.worst != 0 { l.f.smoke_from = source(c, l.f.smoky) }
+    l.f.jam = jam(c.net)
 }
 
 /// The town that could sell most of something and has no contract for it yet, plus one, or zero.
