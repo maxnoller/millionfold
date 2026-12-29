@@ -42,7 +42,45 @@ pub struct Way {
     /// Against a one-way street: nobody may drive it, though people may walk.
     barred: bool = false
     under: bool = false
+    /// Whether people may walk here.
+    walk: bool = true
+    cycle: Cycling = .Mixed
 }
+
+/// What a road offers cyclists.
+@derive(Copy, Eq, Show)
+pub enum Cycling {
+    /// Not allowed, as on highways and in most tunnels.
+    None
+    /// Among the cars.
+    Mixed
+    /// A marked lane, open against one-way streets as well.
+    Lane
+    /// A path of its own.
+    Path
+}
+
+/// The player's rule for one turn, from the edge with key `into` to the edge with key `out`:
+/// how many lanes of the approach lead there. None means the turn is banned.
+@derive(Copy, Eq)
+pub struct Turn { into: u32, out: u32, lanes: u8 }
+
+/// One way through a junction that has rules of its own.
+@derive(Copy)
+pub struct Bend {
+    out: u32
+    /// Share of the approach's lanes that lead this way; 0 is banned.
+    share: f32
+    /// Whether walkers get from here to there without a crossing that has been removed.
+    walk: bool
+    flow: f32 = 0.0
+    /// Seconds lost in the queue for this turn, beyond the junction's own delay.
+    wait: f32 = 0.0
+}
+
+/// The end of edge `into` at a junction with rules of its own: its turns are `bends[from..to]`.
+@derive(Copy)
+pub struct Arm { into: u32, from: u32, to: u32 }
 
 @derive(Copy)
 pub struct Edge {
@@ -63,8 +101,14 @@ pub struct Edge {
     road: millionfold.world.Road
     barred: bool
     under: bool
+    walk: bool
+    cycle: Cycling
     /// An accident has closed a lane.
     crash: bool = false
+    /// Yesterday's traffic by itself, an hour at the busiest time: cars, people on foot, cyclists.
+    today: f32 = 0.0
+    walkers: f32 = 0.0
+    cyclists: f32 = 0.0
 }
 
 /// A place on a road: the share `along` of the way down an edge.
@@ -91,6 +135,10 @@ pub struct Net {
     pieces: u64
     /// What rules at each junction; `Auto` where two roads or fewer meet and nobody has to wait.
     control: Vec<millionfold.roads.Control>
+    /// Junctions with rules for single turns: the arm each edge ends in, or `NONE`, and the turns.
+    arm_of: Vec<u32>
+    arms: Vec<Arm>
+    bends: Vec<Bend>
     /// Edges near each square of `CELL` tiles: `near[cell[c]..cell[c + 1]]`, one of each pair.
     cell: Vec<u32>
     near: Vec<u32>
@@ -103,8 +151,8 @@ pub struct Net {
 
 pub fn Net.empty() -> Net {
     Net {
-        spots: [], edges: [], curves: [], first: [0], twin: [], piece: [], pieces: 0, control: [], cell: [], near: []
-        nodes: [], node_of: [], edge_of: []
+        spots: [], edges: [], curves: [], first: [0], twin: [], piece: [], pieces: 0, control: [], arm_of: [], arms: [], bends: []
+        cell: [], near: [], nodes: [], node_of: [], edge_of: []
     }
 }
 
@@ -139,7 +187,7 @@ pub fn Net.weave(move spots: Vec<Spot>, ways: [Way]) -> Net {
         seat[w.key] = edges.len().to_u32()
         edges.push(Edge {
             from: w.from, to: w.to, tiles: w.tiles, speed: w.speed, capacity: w.capacity, key: w.key, road: w.road
-            barred: w.barred, under: w.under, cost: w.tiles / w.speed + 1.0
+            barred: w.barred, under: w.under, walk: w.walk, cycle: w.cycle, cost: w.tiles / w.speed + 1.0
         })
         curves.push(w.curve)
     }
@@ -191,12 +239,93 @@ pub fn Net.weave(move spots: Vec<Spot>, ways: [Way]) -> Net {
         let wish = spots[i].control
         control.push(if first[i + 1] - first[i] < 3 { .Auto } else if wish == .Auto { .GiveWay } else { wish })
     }
+    let arm_of = Vec.filled<u32>(edges.len(), NONE)
     let net = Net {
+        arm_of: move arm_of, arms: [], bends: []
         spots: move spots, edges: move edges, curves: move curves, first: move first, twin: move twin, piece: move piece
         pieces, control: move control, cell: move cell, near: move near, nodes: [], node_of: [], edge_of: []
     }
     net.price()
     net
+}
+
+priv fn has(some: [u32], key: u32) -> bool {
+    for k in some { if k == key { return true } }
+    false
+}
+
+/// Puts the player's turn rules and removed crossings in force. `closed` holds the keys of edges
+/// at whose start the crossing is gone. Rules for roads that no longer exist are passed over.
+pub fn Net.restrict(mut net: Net, turns: [Turn], closed: [u32]) {
+    std.slice.fill(mut net.arm_of, NONE)
+    net.arms.clear()
+    net.bends.clear()
+    if turns.len() == 0 && closed.len() == 0 { return }
+    let special = Vec.filled<bool>(net.spots.len(), false)
+    for e in net.edges {
+        for t in turns { if t.into == e.key { special[e.to] = true } }
+        for k in closed { if k == e.key { special[e.from] = true } }
+    }
+    for n in 0..net.spots.len() {
+        let from = net.first[n].to_u64()
+        let to = net.first[n + 1].to_u64()
+        if !special[n] || to - from < 3 { continue }
+        // The roads in the order they lie around the junction.
+        let around: Vec<(f32, u32)> = []
+        for k in from..to {
+            let h = net.curves[k].heading(0.02)
+            around.push((std.f32.atan2(h.z, h.x), k.to_u32()))
+        }
+        around.sort_by { (a: (f32, u32), b: (f32, u32)) -> Ordering => if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else { .Greater } }
+        let open: Vec<bool> = [!has(closed, net.edges[a.1].key) for a in around]
+        let ways = around.len()
+        for i in 0..ways {
+            let into = net.twin[around[i].1]
+            if into == NONE { continue }
+            let key = net.edges[into].key
+            let lanes: u32 = 0
+            for t in turns { if t.into == key { lanes += t.lanes.to_u32() } }
+            net.arm_of[into] = net.arms.len().to_u32()
+            let start = net.bends.len().to_u32()
+            // Walkers go round one side or the other, over every road in between.
+            for step in 1..ways {
+                let j = (i + step) % ways
+                let one = true
+                let other = true
+                for k in 1..step { if !open[(i + k) % ways] { one = false } }
+                for k in step + 1..ways { if !open[(i + k) % ways] { other = false } }
+                let share: f32 = 1.0
+                for t in turns {
+                    if t.into == key && t.out == net.edges[around[j].1].key {
+                        share = if t.lanes == 0 { 0.0 } else { t.lanes.to_f32() / lanes.to_f32() }
+                    }
+                }
+                net.bends.push(Bend { out: around[j].1, share, walk: one || other })
+            }
+            net.arms.push(Arm { into, from: start, to: net.bends.len().to_u32() })
+        }
+    }
+}
+
+/// Carries over the traffic of turns that are still there. `kept` is as in `inherit`.
+pub fn Net.inherit_turns(mut net: Net, old: Net, kept: [u32]) {
+    for a in net.arms {
+        if kept[a.into] == NONE || old.arm_of[kept[a.into]] == NONE { continue }
+        let was = old.arms[old.arm_of[kept[a.into]]]
+        for b in a.from..a.to {
+            for k in was.from..was.to { if old.bends[k].out == kept[net.bends[b].out] { net.bends[b].flow = old.bends[k].flow } }
+        }
+    }
+}
+
+/// The turn from edge `into` to edge `out` as (allowed, seconds lost).
+pub fn Net.bend(net: Net, into: u32, out: u32) -> (bool, f32) {
+    let a = net.arm_of[into]
+    if a == NONE { return (true, 0.0) }
+    for k in net.arms[a].from..net.arms[a].to {
+        if net.bends[k].out == out { return (net.bends[k].share > 0.0, net.bends[k].wait) }
+    }
+    (false, 0.0)
 }
 
 /// The point the share `t` of the way down an edge.
@@ -370,14 +499,26 @@ pub fn Net.price(mut net: Net) {
             net.edges[back].wait = wait
             net.edges[back].cost = e.tiles / e.speed * slow + wait
             net.edges[back].full = std.f32.max(road, gate)
+            let arm = net.arm_of[back]
+            if arm == NONE { continue }
+            for b in net.arms[arm].from..net.arms[arm].to {
+                // Lanes set apart for one direction do not help the others.
+                let lane = net.bends[b].share
+                let q = net.bends[b].flow / std.f32.max(lanes * share * lane, 1.0)
+                net.bends[b].wait = if lane > 0.0 && lane < 1.0 { std.f32.min(14.0 * q * q * q, 240.0) } else { 0.0 }
+            }
         }
     }
 }
 
-/// Takes in a day of traffic, in cars an hour per edge. Flows move halfway to their new values,
-/// so repeated days settle on spread-out routes. Costs follow with `price`.
-pub fn Net.absorb(mut net: Net, hourly: [f32]) {
-    for e in 0..net.edges.len() { net.edges[e].flow = (net.edges[e].flow + hourly[e]) / 2.0 }
+/// Takes in a day of traffic, in cars an hour per edge and per turn of `bends`. Flows move a third of the way to their
+/// new values, so repeated days settle on spread-out routes instead of swinging between two. Costs follow with `price`.
+pub fn Net.absorb(mut net: Net, hourly: [f32], turning: [f32]) {
+    for e in 0..net.edges.len() {
+        net.edges[e].today = hourly[e]
+        net.edges[e].flow += (hourly[e] - net.edges[e].flow) / 3.0
+    }
+    for b in 0..turning.len() { net.bends[b].flow += (turning[b] - net.bends[b].flow) / 3.0 }
 }
 
 /// Speed over the whole edge, waiting included, in kilometres an hour.
@@ -404,7 +545,7 @@ priv fn passes(e: Edge, by: Passage) -> bool {
 
 priv fn toll(e: Edge, by: Passage) -> f32 { if by == .Tram { e.tiles } else { e.cost } }
 
-/// Scratch space for `Net.route`.
+/// Scratch space for `Net.route`: for each edge, the cost of getting to its end and the edge before it.
 pub struct Seeker { dist: Vec<f32>, by: Vec<u32>, seen: Vec<u32>, heap: Vec<(f32, u32)> }
 
 pub fn Seeker.new() -> Seeker { Seeker { dist: [], by: [], seen: [], heap: [] } }
@@ -439,26 +580,19 @@ priv fn heap_pop(mut h: Vec<(f32, u32)>) -> (f32, u32) {
     top
 }
 
-priv fn Seeker.reach(mut s: Seeker, node: u32, d: f32, by: u32) {
-    if d >= s.dist[node] { return }
-    if s.dist[node] > 1.0e29 { s.seen.push(node) }
-    s.dist[node] = d
-    s.by[node] = by
-    heap_push(mut s.heap, d, node)
+priv fn Seeker.reach(mut s: Seeker, edge: u32, d: f32, by: u32) {
+    if d >= s.dist[edge] { return }
+    if s.dist[edge] > 1.0e29 { s.seen.push(edge) }
+    s.dist[edge] = d
+    s.by[edge] = by
+    heap_push(mut s.heap, d, edge)
 }
 
-/// A quickest way from one place to another, or `None`. Meant for single, short trips such as from
-/// one stop to the next; the whole city's trips go through `millionfold.paths`.
+/// A quickest way from one place to another, or `None`. Obeys turn rules and turns round only at
+/// dead ends. Meant for single, short trips such as from one stop to the next; the whole city's
+/// trips go through `millionfold.paths`.
 pub fn Net.route(net: Net, mut s: Seeker, a: Place, b: Place, by: Passage) -> Option<Vec<Step>> {
     if a.edge == NONE || b.edge == NONE { return .None }
-    if s.dist.len() != net.spots.len() {
-        s.dist = Vec.filled<f32>(net.spots.len(), 1.0e30)
-        s.by = Vec.filled<u32>(net.spots.len(), NONE)
-        s.seen.clear()
-    }
-    for n in s.seen { s.dist[n] = 1.0e30 }
-    s.seen.clear()
-    s.heap.clear()
     let at = net.twin[a.edge]
     let bt = net.twin[b.edge]
     // Further down the same road, on whichever side leads there.
@@ -468,42 +602,50 @@ pub fn Net.route(net: Net, mut s: Seeker, a: Place, b: Place, by: Passage) -> Op
             return .Some([Step { edge: at, from: 1.0 - a.along, to: 1.0 - b.along }])
         }
     }
-    let ea = net.edges[a.edge]
-    if passes(ea, by) { s.reach(ea.to, (1.0 - a.along) * toll(ea, by), a.edge) }
-    if at != NONE && passes(net.edges[at], by) { s.reach(ea.from, a.along * toll(net.edges[at], by), at) }
-    let eb = net.edges[b.edge]
+    if s.dist.len() != net.edges.len() {
+        s.dist = Vec.filled<f32>(net.edges.len(), 1.0e30)
+        s.by = Vec.filled<u32>(net.edges.len(), NONE)
+        s.seen.clear()
+    }
+    for e in s.seen { s.dist[e] = 1.0e30 }
+    s.seen.clear()
+    s.heap.clear()
+    if passes(net.edges[a.edge], by) { s.reach(a.edge, (1.0 - a.along) * toll(net.edges[a.edge], by), NONE) }
+    if at != NONE && passes(net.edges[at], by) { s.reach(at, a.along * toll(net.edges[at], by), NONE) }
     let best: f32 = 1.0e30
     let last = NONE
+    let before = NONE
     while s.heap.len() > 0 {
-        let (d, n) = heap_pop(mut s.heap)
-        if d > s.dist[n] { continue }
+        let (d, e) = heap_pop(mut s.heap)
+        if d > s.dist[e] { continue }
         if d >= best { break }
-        if n == eb.from && passes(eb, by) && d + b.along * toll(eb, by) < best {
-            best = d + b.along * toll(eb, by)
-            last = b.edge
-        }
-        if n == eb.to && bt != NONE && passes(net.edges[bt], by) && d + (1.0 - b.along) * toll(net.edges[bt], by) < best {
-            best = d + (1.0 - b.along) * toll(net.edges[bt], by)
-            last = bt
-        }
-        for k in net.first[n]..net.first[n.to_u64() + 1] {
-            let e = net.edges[k]
-            if passes(e, by) { s.reach(e.to, d + toll(e, by), k) }
+        let n = net.edges[e].to.to_u64()
+        let dead_end = net.first[n + 1] - net.first[n] == 1
+        for k in net.first[n]..net.first[n + 1] {
+            let next = net.edges[k]
+            if !passes(next, by) || (k == net.twin[e] && !dead_end) { continue }
+            let (free, wait) = net.bend(e, k)
+            if !free { continue }
+            let here = d + (if by == .Car { wait } else { 0.0 })
+            if k == b.edge || k == bt {
+                // The stretch of the last road up to `b`.
+                let part = if k == b.edge { b.along } else { 1.0 - b.along }
+                if here + part * toll(next, by) < best {
+                    best = here + part * toll(next, by)
+                    last = k
+                    before = e
+                }
+            }
+            s.reach(k, here + toll(next, by), e)
         }
     }
     if last == NONE { return .None }
     let back: Vec<Step> = [Step { edge: last, from: 0.0, to: if last == b.edge { b.along } else { 1.0 - b.along } }]
-    let node = net.edges[last].from
-    while true {
-        let e = s.by[node]
-        // Coming all the way down the first road is never quicker than joining it at `a`.
-        let starts = e == a.edge || e == at
-        if starts {
-            back.push(Step { edge: e, from: if e == a.edge { a.along } else { 1.0 - a.along }, to: 1.0 })
-            break
-        }
-        back.push(Step { edge: e, from: 0.0, to: 1.0 })
-        node = net.edges[e].from
+    let e = before
+    while e != NONE {
+        let first = s.by[e] == NONE
+        back.push(Step { edge: e, from: if !first { 0.0 } else if e == a.edge { a.along } else { 1.0 - a.along }, to: 1.0 })
+        e = s.by[e]
     }
     let n = back.len()
     .Some([back[n - 1 - i] for i in 0..n])
@@ -534,6 +676,8 @@ pub enum Denied {
     NoDepot
     NoSuchLine
     NoSuchStop
+    /// Ferries need open water all the way, and piers at its edge.
+    NoWater
     TooMany
 }
 

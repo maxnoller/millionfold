@@ -1,0 +1,297 @@
+/// Turns, crossings, cycling, taxis, ferries, through traffic, garages, and where trips come from.
+namespace millionfold.travel
+
+/// The edge between two junctions of `town`, given as tiles.
+priv fn between(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) -> u32 {
+    c.refresh_net()
+    let a = at(x0, y0)
+    let b = at(x1, y1)
+    for e in 0..c.net.edges.len() {
+        let p = c.net.spots[c.net.edges[e].from].at
+        let q = c.net.spots[c.net.edges[e].to].at
+        if millionfold.traffic.apart(p, a) < 0.1 && millionfold.traffic.apart(q, b) < 0.1 { return e.to_u32() }
+    }
+    NONE
+}
+
+priv fn turning(c: millionfold.city.City, into: u32, out: u32) -> millionfold.traffic.Bend {
+    let arm = c.net.arms[c.net.arm_of[into]]
+    for b in arm.from..arm.to { if c.net.bends[b].out == out { return c.net.bends[b] } }
+    millionfold.traffic.Bend { out: NONE, share: 0.0, walk: false }
+}
+
+test "a banned turn is taken by nobody, and trips find another way" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(12000)
+        // Eastward on the middle street, turning south at the first crossing in the offices.
+        let into = between(mut c, 110, 60, 120, 60)
+        let out = between(mut c, 120, 60, 120, 70)
+        assert into != NONE && out != NONE
+        // Lanes first, so that the turn is counted.
+        let on = between(mut c, 120, 60, 130, 60)
+        millionfold.turns.set_lanes(mut c, into, [(out, 1), (on, 1)])?
+        for day in 0u64..3 { c.commute() }
+        assert balanced(c) && c.travel.stats.stranded() == 0
+        assert turning(c, into, out).flow > 0.0
+        assert turning(c, into, out).share == 0.5
+        millionfold.turns.ban(mut c, into, out)?
+        c.refresh_net()
+        assert !millionfold.turns.allowed(c.net, into, out)
+        for day in 0u64..12 { c.commute() }
+        assert balanced(c) && c.travel.stats.stranded() == 0
+        assert !millionfold.turns.allowed(c.net, into, out) && millionfold.turns.allowed(c.net, into, on)
+        assert turning(c, into, out).flow < 3.0
+        // Buses keep to it as well.
+        let s = millionfold.traffic.Seeker.new()
+        let a = c.net.nearest(at(115, 60), 2.0)
+        let b = c.net.nearest(at(120, 65), 2.0)
+        let .Some(way) = c.net.route(mut s, a, b, .Car) else { assert false; return }
+        for i in 1..way.len() { assert millionfold.turns.allowed(c.net, way[i - 1].edge, way[i].edge) }
+        assert way.len() > 2
+        millionfold.turns.allow(mut c, into, out)?
+        c.commute()
+        let .Some(short) = c.net.route(mut s, a, b, .Car) else { assert false; return }
+        assert short.len() == 2
+    }
+}
+
+test "turn orders are refused where they make no sense" {
+    let c = town(0)
+    let into = between(mut c, 110, 60, 120, 60)
+    let back = between(mut c, 120, 60, 110, 60)
+    let far = between(mut c, 40, 40, 50, 40)
+    assert (try millionfold.turns.ban(mut c, into, back)) is .Err(.NoWay)
+    assert (try millionfold.turns.ban(mut c, into, far)) is .Err(.NoWay)
+    assert (try millionfold.turns.ban(mut c, 4000000000, far)) is .Err(.NoRoad)
+    // The corner of town has only two roads.
+    let corner = between(mut c, 50, 40, 40, 40)
+    assert (try millionfold.turns.ban(mut c, corner, back)) is .Err(.NoJunction)
+    let all: Vec<(u32, u8)> = []
+    let n = c.net.edges[into].to.to_u64()
+    for k in c.net.first[n]..c.net.first[n + 1] { if k != back { all.push((k, 0)) } }
+    assert all.len() == 3 && (try millionfold.turns.set_lanes(mut c, into, all)) is .Err(.NoWay)
+}
+
+test "without its crossings a junction sends walkers round" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(3000)
+        c.commute()
+        let from = c.net.corner(c.net.nearest(at(50, 60), 2.0))
+        let goal = c.net.corner(c.net.nearest(at(70, 60), 2.0))
+        let s = scout(c)
+        let way: Vec<u32> = []
+        let before = s.way(c.travel.ladder, c.travel.fares[FOOT], from, c.travel.goal_of[goal], mut way)
+        for k in [between(mut c, 60, 60, 60, 50), between(mut c, 60, 60, 60, 70)] {
+            millionfold.turns.set_crossing(mut c, k, false)?
+        }
+        assert !millionfold.turns.has_crossing(c, between(mut c, 60, 60, 60, 50))
+        c.commute()
+        assert balanced(c) && c.travel.stats.stranded() == 0
+        let s = scout(c)
+        way.clear()
+        let after = s.way(c.travel.ladder, c.travel.fares[FOOT], from, c.travel.goal_of[goal], mut way)
+        assert before < millionfold.paths.FAR && after < millionfold.paths.FAR && after > before * 3 / 2
+        millionfold.turns.set_crossing(mut c, between(mut c, 60, 60, 60, 50), true)?
+        c.commute()
+        let s = scout(c)
+        way.clear()
+        // One crossing is enough to get by.
+        assert s.way(c.travel.ladder, c.travel.fares[FOOT], from, c.travel.goal_of[goal], mut way) == before
+    }
+}
+
+test "cycle lanes bring out cyclists, and they use them" {
+    provide { std.tasks.PoolTasks } {
+        let plain = town(12000)
+        let laned = town(12000)
+        millionfold.tiles.set_cycle(mut laned, 40, 60, 160, 60, true)?
+        assert (try millionfold.tiles.set_cycle(mut laned, 300, 60, 310, 60, true)) is .Err(.NoRoad)
+        let bikes: [u64; 2] = [0, 0]
+        for day in 0u64..4 {
+            plain.commute()
+            laned.commute()
+            bikes[0] += plain.travel.stats.modes[1]
+            bikes[1] += laned.travel.stats.modes[1]
+        }
+        assert bikes[1] > bikes[0] * 21 / 20
+        let a = between(mut plain, 90, 60, 100, 60)
+        let b = between(mut laned, 90, 60, 100, 60)
+        assert laned.net.edges[b].cycle == .Lane && laned.net.edges[b].cyclists > plain.net.edges[a].cyclists * 1.2
+        assert laned.net.edges[b].capacity < plain.net.edges[a].capacity
+        assert balanced(plain) && balanced(laned)
+        assert plain.net.edges[a].walkers >= 0.0
+    }
+}
+
+test "taxis never carry more than there are taxis for" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(12000)
+        assert (try millionfold.transit.set_taxis(mut c, 1)) is .Err(.NoDepot)
+        let _ = put(mut c, 92, 72, .BusDepot, 10, 0)
+        assert (try millionfold.transit.set_taxis(mut c, 61)) is .Err(.NoDepot)
+        c.commute()
+        assert c.travel.stats.modes[6] == 0
+        let was: u64 = 0
+        for n in [5u16, 40] {
+            millionfold.transit.set_taxis(mut c, n)?
+            c.commute()
+            c.commute()
+            let rides = c.travel.stats.modes[6]
+            assert rides > was && rides <= n.to_u64() * millionfold.transit.TAXI_TRIPS
+            assert c.travel.stats.fares == rides.to_i64() && c.travel.stats.taxi_wait > 0.0
+            assert balanced(c)
+            was = rides
+        }
+    }
+}
+
+test "a ferry crosses where no road does" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.city.City.new(1)
+        std.slice.fill(mut c.w.height, 3.0)
+        c.w.unlimited = true
+        // A river from top to bottom, with a bend, and a road along each bank.
+        for y in 0..millionfold.world.N {
+            for x in 100u64..120 { c.w.height[millionfold.world.at(x, y)] = -4.0 }
+        }
+        c.w.lay_line(97, 40, 97, 80, .Street)?
+        c.w.lay_line(122, 40, 122, 80, .Street)?
+        for k in 0u64..3 {
+            c.w.lay_line(90, 40 + k * 20, 97, 40 + k * 20, .Street)?
+            c.w.lay_line(122, 40 + k * 20, 129, 40 + k * 20, .Street)?
+        }
+        let home = put(mut c, 95, 62, .Homes, 600, 400)
+        let work = put(mut c, 123, 62, .Offices, 600, 400)
+        for i in 0u64..400 { c.w.residents.push(person(home, work + 1, 400)) }
+        c.commute()
+        assert c.travel.stats.lost[0] == 400
+        let id = millionfold.transit.open_line(mut c, .Ferry, 7)
+        assert (try millionfold.transit.extend(mut c, id, at(90, 40))) is .Err(.NoWater)
+        millionfold.transit.extend(mut c, id, at(98, 58))?
+        millionfold.transit.extend(mut c, id, at(121, 66))?
+        millionfold.transit.set_fleet(mut c, id, 2)?
+        c.commute()
+        assert c.travel.plan.lines[id].runs() && balanced(c)
+        assert c.travel.stats.lost[0] == 0 && c.travel.stats.modes[3] == 400
+        assert c.travel.plan.lines[id].riders == 800
+        let boats: Vec<millionfold.transit.Vehicle> = []
+        for t in 0u64..300 { millionfold.transit.vehicles(c.travel.plan, c.net, t.to_f64() * 5.0, mut boats) }
+        assert boats.len() == 600
+        for b in boats { assert b.at.x > 97.0 && b.at.x < 122.5 && b.at.z > 57.0 && b.at.z < 68.0 }
+        // An island of land across the river from end to end leaves no way.
+        for x in 100u64..120 { for y in 61u64..63 { c.w.height[millionfold.world.at(x, y)] = 3.0 } }
+        c.w.road_rev += 1
+        c.commute()
+        assert !c.travel.plan.lines[id].runs() && c.travel.stats.lost[0] == 400
+    }
+}
+
+test "strangers cross the map between its edges when that is quicker" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(500)
+        c.commute()
+        assert c.travel.stats.made[7] == 0
+        c.w.lay_line(0, 60, 39, 60, .Avenue)?
+        c.commute()
+        // One road leads nowhere else.
+        assert c.travel.stats.made[7] == 0
+        c.w.lay_line(100, 0, 100, 39, .Avenue)?
+        c.commute()
+        let s = c.travel.stats
+        assert s.made[7] > 0 && s.made[7] == s.passed && s.lost[7] == 0 && s.modes[0] >= s.passed
+        assert balanced(c)
+        // A slow way through town keeps more of them out.
+        for e in mut c.net.edges { e.cost *= 6.0 }
+        c.commute()
+        assert c.travel.stats.passed < s.passed && c.travel.stats.skirted > s.skirted
+    }
+}
+
+test "a garage eases the search for a space, and its price counts" {
+    provide { std.tasks.PoolTasks } {
+        let cars: Vec<u64> = []
+        for (spaces, price) in [(0u32, 0u32), (4000, 0), (4000, 2000)] {
+            let c = town(20000)
+            let job = c.w.residents[1].work - 1
+            for p in mut c.w.residents { if p.work != 0 { p.work = job + 1 } }
+            c.w.buildings[job].cap = 20
+            let b = c.w.buildings[job]
+            if spaces > 0 { c.travel.garages.push(Garage { at: at(b.x.to_u64(), b.y.to_u64()), spaces, price }) }
+            let sum: u64 = 0
+            for day in 0u64..5 {
+                c.commute()
+                sum += c.travel.stats.modes[0]
+            }
+            cars.push(sum)
+            if spaces > 0 { assert c.travel.garages[0].used > 0 && c.travel.garages[0].used <= spaces }
+        }
+        assert cars[1] > cars[0] && cars[2] < cars[1]
+    }
+}
+
+priv fn sum(some: [millionfold.trace.Ending]) -> f32 {
+    let n: f32 = 0.0
+    for e in some { n += e.n }
+    n
+}
+
+test "the trips behind a road add up to its traffic" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(12000)
+        assert !millionfold.trace.road(mut c, 0)
+        c.w.lay_line(0, 60, 39, 60, .Avenue)?
+        c.w.lay_line(100, 0, 100, 39, .Avenue)?
+        let _ = bus_line(mut c, 6)?
+        let into = between(mut c, 110, 60, 120, 60)
+        let out = between(mut c, 120, 60, 120, 70)
+        millionfold.turns.ban(mut c, into, out)?
+        let _ = put(mut c, 92, 72, .BusDepot, 10, 0)
+        millionfold.transit.set_taxis(mut c, 30)?
+        for day in 0u64..2 {
+            c.commute()
+            c.w.day += 1
+        }
+        let busy: u64 = 0
+        for e in 0u32..c.net.edges.len().to_u32() {
+            assert millionfold.trace.road(mut c, e)
+            // In slices of nothing, and with the next day going on meanwhile.
+            while !millionfold.trace.step(mut c, 0) { if e == 7 { let _ = step(mut c, 0) } }
+            let t: view millionfold.trace.Trace = c.travel.trace
+            assert std.f32.abs(sum(t.starts) + t.buses - t.total) < 0.01 * (1.0 + t.total)
+            assert std.f32.abs(sum(t.goals) + t.buses - t.total) < 0.01 * (1.0 + t.total)
+            let whys: f32 = t.buses
+            for n in t.purposes { whys += n }
+            assert std.f32.abs(whys - t.total) < 0.01 * (1.0 + t.total)
+            if t.total > 50.0 { busy += 1 }
+            if e != 7 && c.travel.job.stage == .Idle { assert t.total == c.net.edges[e].today }
+        }
+        assert busy > 10
+    }
+}
+
+test "a building knows who came, even after the roads have changed" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(5000)
+        c.commute()
+        let job = c.w.residents[1].work - 1
+        let home = c.w.residents[1].home - 1
+        let staff: u64 = 0
+        let house: u64 = 0
+        for p in c.w.residents {
+            if p.work == job + 1 { staff += 1 }
+            if p.home == home + 1 { house += 1 }
+        }
+        c.w.lay_line(85, 35, 85, 85, .Avenue)?
+        for part in 0u64..14 { let _ = step(mut c, 0) }
+        assert millionfold.trace.building(mut c, job)
+        while !millionfold.trace.step(mut c, 0) { }
+        assert c.travel.trace.purposes[0] == staff.to_f32()
+        assert c.travel.trace.goals[0].n >= staff.to_f32()
+        assert millionfold.trace.building(mut c, home)
+        while !millionfold.trace.step(mut c, 0) { }
+        let t: view millionfold.trace.Trace = c.travel.trace
+        // Everyone in the house has work or school, and some went out as well.
+        assert t.total >= house.to_f32() && t.starts.len() == 1 && sum(t.goals) == t.total
+        assert millionfold.traffic.apart(t.starts[0].at, c.net.spots[c.door(c.w.buildings[home])].at) < 0.3
+    }
+}
