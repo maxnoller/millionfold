@@ -17,6 +17,8 @@ const NOWHERE: u32 = 4294967295
 const DRY: f32 = -1000.0
 /// How far a stream stands above the ground it runs down, in tiles. Its bed is narrower than a tile can show.
 const SHEET: f32 = 0.03
+/// Corners around a change whose hidden water levels are drawn anew with it.
+const MARGIN: u64 = 24
 
 /// How the picture shows the water of one tile.
 @derive(Copy, Eq)
@@ -41,7 +43,7 @@ pub struct Land {
     /// Whether each chunk shows any water.
     pools: Vec<bool>
     /// Road level at the middle of tiles that are bridged.
-    deck: Vec<f32>
+    deck: Vec<f32>, decked: bool = false
     /// Which way each building faces.
     side: Vec<u8>
     heights: u32, levels: u32, tiles: u32, lots: u32, city: u32
@@ -245,8 +247,9 @@ pub fn Land.moved(l: Land, w: millionfold.world.World, row: u64) -> bool {
     w.water.len() > 0 && l.drunk.view_of()[from..to] != w.water.view_of()[from..to]
 }
 
-/// Heights of ground and water at the corners in the rows of chunks `row`.
-priv fn Land.survey(mut l: Land, w: millionfold.world.World, row: u64) {
+/// Heights of ground and water at the corners in the rows of chunks `row`. Returns whether a corner fell dry or got wet.
+priv fn Land.survey(mut l: Land, w: millionfold.world.World, row: u64) -> bool {
+    let shores = false
     let high: f32 = -1000.0
     let low: f32 = 1000.0
     for y in row * SIDE..row * SIDE + SIDE + 1 {
@@ -261,6 +264,7 @@ priv fn Land.survey(mut l: Land, w: millionfold.world.World, row: u64) {
             let brim = if many > 0.0 { (before.level + here.level) / many / 16.0 } else if before.runs || here.runs { h + SHEET } else { DRY }
             let k = y * CORNERS + x
             l.corner[k] = h
+            if (l.brim[k] == DRY) != (brim == DRY) { shores = true }
             l.brim[k] = brim
             high = std.f32.max(high, h)
             low = std.f32.min(low, h)
@@ -269,6 +273,7 @@ priv fn Land.survey(mut l: Land, w: millionfold.world.World, row: u64) {
     }
     l.highs[row] = high
     l.lows[row] = low
+    shores
 }
 
 @derive(Copy)
@@ -289,23 +294,28 @@ priv fn Land.column(l: Land, w: millionfold.world.World, a: u64, b: u64) -> Colu
     c
 }
 
-/// Draws the water surface through the levels that `survey` found and on below the dry ground around them.
-priv fn Land.settle(mut l: Land) {
+/// Draws the water surface through the levels that `survey` found and on below the dry ground around them, between two
+/// corners of the map. What lies outside stays as it is and leads on into it.
+priv fn Land.settle(mut l: Land, x0: u64, y0: u64, x1: u64, y1: u64) {
     let far: u16 = 65535
-    for k in 0..CORNERS * CORNERS {
-        l.sea[k] = l.brim[k]
-        l.apart[k] = if l.brim[k] == DRY { far } else { 0 }
+    for y in y0..y1 {
+        for k in y * CORNERS + x0..y * CORNERS + x1 {
+            l.sea[k] = l.brim[k]
+            l.apart[k] = if l.brim[k] == DRY { far } else { 0 }
+        }
     }
-    // Once down and once up the map, every corner looks at the four before it.
+    // Once down and once up, every corner looks at the four before it.
     for back in [false, true] {
-        for q in 0..CORNERS {
-            let y = if back { CORNERS - 1 - q } else { q }
-            for p in 0..CORNERS {
-                let x = if back { CORNERS - 1 - p } else { p }
+        for q in y0..y1 {
+            let y = if back { y0 + y1 - 1 - q } else { q }
+            let edge = if back { y + 1 >= CORNERS } else { y == 0 }
+            for p in x0..x1 {
+                let x = if back { x0 + x1 - 1 - p } else { p }
                 let k = y * CORNERS + x
                 if l.apart[k] == 0 { continue }
-                if p > 0 { l.reach(k, if back { k + 1 } else { k - 1 }) }
-                if q == 0 { continue }
+                if back && x + 1 < CORNERS { l.reach(k, k + 1) }
+                if !back && x > 0 { l.reach(k, k - 1) }
+                if edge { continue }
                 let j = if back { k + CORNERS } else { k - CORNERS }
                 l.reach(k, j)
                 if x > 0 { l.reach(k, j - 1) }
@@ -314,7 +324,9 @@ priv fn Land.settle(mut l: Land) {
         }
     }
     // No water lies that high beside the rest: the surface stays well below.
-    for k in 0..CORNERS * CORNERS { if l.apart[k] == far { l.sea[k] = std.f32.min(0.0, l.corner[k] - 1.0) } }
+    for y in y0..y1 {
+        for k in y * CORNERS + x0..y * CORNERS + x1 { if l.apart[k] == far { l.sea[k] = std.f32.min(0.0, l.corner[k] - 1.0) } }
+    }
     for id in 0..CHUNKS {
         let any = false
         for y in id / ACROSS * SIDE..id / ACROSS * SIDE + SIDE + 1 {
@@ -347,17 +359,28 @@ pub fn Land.any_water(l: Land, x0: u64, z0: u64, x1: u64, z1: u64) -> bool {
 /// Takes in the whole ground anew, then the water and the bridges that depend on it.
 priv fn Land.shape(mut l: Land, w: millionfold.world.World) needs { millionfold.gl.G } {
     l.study(w)
+    l.send(0, 0, CORNERS, CORNERS)
+}
+
+/// Hands the heights of ground and water between two corners of the map to the graphics card.
+priv fn Land.send(l: Land, x0: u64, y0: u64, x1: u64, y1: u64) needs { millionfold.gl.G } {
+    let many = (x1 - x0) * (y1 - y0)
+    let ground = std.Vec.with_capacity<f32>(many)
+    let pairs = std.Vec.with_capacity<f32>(many * 2)
+    for y in y0..y1 {
+        for k in y * CORNERS + x0..y * CORNERS + x1 {
+            ground.push(l.corner[k])
+            pairs.push(l.sea[k])
+            pairs.push(std.num.min(l.apart[k], 1000).to_f32())
+        }
+    }
+    let (x, y, w, h) = (x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
     millionfold.gl.G.active(0x84C0)
     millionfold.gl.G.bind_texture(0x0DE1, l.heights)
-    millionfold.gl.G.tex_f32(0x0DE1, 0, 0, 0, CORNERS.to_i32(), CORNERS.to_i32(), 0x1903, 0x1406, l.corner)
-    let pairs = std.Vec.with_capacity<f32>(CORNERS * CORNERS * 2)
-    for k in 0..CORNERS * CORNERS {
-        pairs.push(l.sea[k])
-        pairs.push(std.num.min(l.apart[k], 1000).to_f32())
-    }
+    millionfold.gl.G.tex_f32(0x0DE1, 0, x, y, w, h, 0x1903, 0x1406, ground)
     millionfold.gl.G.active(0x84CD)
     millionfold.gl.G.bind_texture(0x0DE1, l.levels)
-    millionfold.gl.G.tex_f32(0x0DE1, 0, 0, 0, CORNERS.to_i32(), CORNERS.to_i32(), 0x8227, 0x1406, pairs)
+    millionfold.gl.G.tex_f32(0x0DE1, 0, x, y, w, h, 0x8227, 0x1406, pairs)
 }
 
 /// Ground and water levels without a picture, for tests.
@@ -366,17 +389,57 @@ pub fn Land.study(mut l: Land, w: millionfold.world.World) {
     l.taken = l.graded.height.clone()
     l.drunk = w.water.clone()
     for i in 0..millionfold.world.TILES { l.runs[i] = if wetness(w, i) == .Stream { 255 } else { 0 } }
-    for row in 0..ACROSS { l.survey(w, row) }
-    l.settle()
+    for row in 0..ACROSS { let _ = l.survey(w, row) }
+    l.settle(0, 0, CORNERS, CORNERS)
     l.span(w)
+}
+
+/// Takes in only what has changed since the last time, for a new road or a lifted field. Returns the corners to send to
+/// the graphics card: all of them where shores have moved, because water levels run on below the land.
+pub fn Land.follow(mut l: Land, w: millionfold.world.World) -> (u64, u64, u64, u64) {
+    let all = (0u64, 0u64, CORNERS, CORNERS)
+    l.sense(w)
+    if l.taken.len() == 0 || l.drunk.len() != w.water.len() {
+        l.study(w)
+        return all
+    }
+    let (x0, x1, y0, y1) = (N, 0u64, N, 0u64)
+    for y in 0..N {
+        let from = y * N
+        let ground = l.taken.view_of()[from..from + N] != l.graded.height.view_of()[from..from + N]
+        let water = w.water.len() > 0 && l.drunk.view_of()[from..from + N] != w.water.view_of()[from..from + N]
+        if !ground && !water { continue }
+        y0 = std.num.min(y0, y)
+        y1 = y + 1
+        for x in 0..N {
+            let i = from + x
+            if l.taken[i] == l.graded.height[i] && (!water || l.drunk[i] == w.water[i]) { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            l.taken[i] = l.graded.height[i]
+            if water { l.drunk[i] = w.water[i] }
+            l.runs[i] = if wetness(w, i) == .Stream { 255 } else { 0 }
+        }
+    }
+    if x1 == 0 { return (0, 0, 0, 0) }
+    // Shared corners belong to the row of chunks before and after.
+    let shores = false
+    for row in (std.num.max(y0, 1) - 1) / SIDE..std.num.min(y1 / SIDE + 1, ACROSS) { if l.survey(w, row) { shores = true } }
+    let q = if shores { all } else {
+        (std.num.max(x0, MARGIN) - MARGIN, std.num.max(y0, MARGIN) - MARGIN, std.num.min(x1 + 1 + MARGIN, CORNERS), std.num.min(y1 + 1 + MARGIN, CORNERS))
+    }
+    l.settle(q.0, q.1, q.2, q.3)
+    l.span(w)
+    q
 }
 
 /// Bridges rise from the banks at a drivable slope until ships could pass below.
 priv fn Land.span(mut l: Land, w: millionfold.world.World) {
+    // Curved roads have bridges of their own.
+    if w.roads.live && !l.decked { return }
     let queue: Vec<u32> = []
     for i in 0..millionfold.world.TILES {
         l.deck[i] = NO_DECK
-        // Curved roads have bridges of their own.
         if w.roads.live || w.road[i] == .None { continue }
         let k = i / N * CORNERS + i % N
         for j in [k, k + 1, k + CORNERS, k + CORNERS + 1] {
@@ -386,6 +449,7 @@ priv fn Land.span(mut l: Land, w: millionfold.world.World) {
             }
         }
     }
+    l.decked = queue.len() > 0
     if queue.len() == 0 { return }
     // Bridged tiles start out high; those next to a bank are where the ramps begin. All this counts from the water.
     for i in queue { l.deck[i] = 100.0 }
@@ -864,10 +928,11 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
     for b in 0..bands {
         if l.row >= ACROSS || (b >= 3 && !whole && std.perf.now_ns() - began > 900_000) { break }
         let row = outward(l.row, l.middle)
-        // Ground or water moved: water levels depend on far places, so all of it is taken in at once. Rows
-        // already seen in this sweep get their turn in the next.
+        // Ground or water moved: all of that is taken in at once. Rows already seen in this sweep get their turn in
+        // the next.
         if !whole && l.moved(c.w, row) {
-            l.shape(c.w)
+            let (x0, y0, x1, y1) = l.follow(c.w)
+            if x1 > 0 { l.send(x0, y0, x1, y1) }
             l.again = true
         }
         l.scan(c, row, overlay, now, mut flora)
