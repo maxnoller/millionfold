@@ -1,42 +1,108 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<div align="center">
+
+<img src="assets/icon.svg" width="96" height="96" alt="">
 
 # Millionfold
 
+**Build a city for a million people, and get to know any one of them.**
+
 [![CI](https://github.com/maxnoller/millionfold/actions/workflows/ci.yml/badge.svg)](https://github.com/maxnoller/millionfold/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/maxnoller/millionfold?include_prereleases&label=release&color=126062)](https://github.com/maxnoller/millionfold/releases)
+![Linux x86-64](https://img.shields.io/badge/Linux-x86--64-126062)
+![Written in Blood](https://img.shields.io/badge/written_in-Blood-a8322a)
 
-An original city-builder written entirely in [Blood](https://github.com/anomalyco/blood), with OpenGL called directly from
-the language: no engine and no C. The goal is cities of a million residents and more, each simulated one by one, on a map
-16 km across. In development.
+[Download](https://github.com/maxnoller/millionfold/releases) · [How to play](docs/playing.md) · [Make mods](docs/modding.md) · [What is in it](docs/features.md) · [What it was measured to do](docs/scale.md)
 
-![A town with the budget open](docs/pictures/budget.png)
+</div>
+
+![A city on both banks of a river in the evening sun, joined by two bridges](docs/pictures/evening.jpg)
+
+Millionfold is an original city-builder. You draw the streets, and people move in: each resident has a home, a job or a
+school, a purse, a family and a way to work, and every car you see is going somewhere. The whole game, simulation,
+renderer, interface and sound, is written in [Blood](https://github.com/anomalyco/blood), with no engine and no C.
+
+It is playable and still in development.
+
+## Look around
+
+<table>
+<tr>
+<td width="50%"><img src="docs/pictures/downtown.jpg" alt="Towers of many shapes along avenues with trees"><br><sub>Every building is made by rules, not taken from a library</sub></td>
+<td width="50%"><img src="docs/pictures/autumn-street.jpg" alt="Cars wait at a crossing between autumn trees"><br><sub>Cars queue, turn, give way and park</sub></td>
+</tr>
+<tr>
+<td><img src="docs/pictures/night.jpg" alt="Lit windows beside a dark river with a bridge"><br><sub>Night, with lamps, windows and headlights</sub></td>
+<td><img src="docs/pictures/winter.jpg" alt="The same city under snow"><br><sub>Four seasons, with weather that people and heating feel</sub></td>
+</tr>
+<tr>
+<td><img src="docs/pictures/spring-park.jpg" alt="A park in blossom between houses and towers"><br><sub>Parks in blossom</sub></td>
+<td><img src="docs/pictures/bridge-at-dusk.jpg" alt="A long bridge at dusk with sailing boats"><br><sub>Dusk from the roofs</sub></td>
+</tr>
+<tr>
+<td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines on the map and the sheet of a resident"><br><sub>Draw lines stop by stop, and ask a resident how life is</sub></td>
+<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>Twenty-seven maps show what helps and what hurts</sub></td>
+</tr>
+</table>
+
+<sub>All pictures come straight from the game. The city by the river was laid out by a generator for these pictures; the town
+with the interface was built and played by a script.</sub>
+
+## What you can do
+
+- **Roads as you like them.** Bends, arcs, grids at any angle, bridges, tunnels, roundabouts and interchanges, on lots that
+  follow the street.
+- **An economy that adds up.** Goods travel from field and mine through works to the shops. The budget books every coin and
+  says why it changed.
+- **A city that moves.** Buses, trams, metro, trains and ferries, lorries, taxis, bicycles, harbours and airports.
+- **Services with limits.** Beds, school places, hearses, ploughs, cables and pipes, each with its own vehicles and queues.
+- **People with lives.** Follow anyone through the day, read their story, and see what lifts or spoils their mood.
+- **Land to shape.** Six kinds of land 16 km across, rivers that flow and flood, forests that grow, and a map editor.
+- **Districts, policies, scenarios**, disasters if you want them, a photo studio, camera flights and time-lapses.
+- **Mods** with buildings, rules, land and Lua scripts. English and German. A full set of adjustable keys.
+
+## A million, measured
+
+A scripted player took an empty map to a million residents with the city's own money. On a six-core Ryzen 5 2600X with a
+GTX 1080, at 1600 × 900 and high quality:
+
+| | A grown city of 1.0 million | A generated city of 3.0 million |
+|---|---|---|
+| A day in the city, usual | 0.25 s | 1.7 s |
+| Memory of the simulation, at most | 371 MB | 647 MB |
+| A picture, usual | 4 to 6 ms | about 14 ms |
+| Size of a saved city | 18 MB | 50 MB |
+
+Over a year every resident, every coin and every piece of goods was counted, and none was lost. The same start gives the
+same city on 1, 4 or 12 threads. Single pictures still take much longer than the usual ones; [scale.md](docs/scale.md) has
+all figures, the bad ones too.
 
 ## Play
 
-Needs Linux on x86-64 with X11 or XWayland and OpenGL 4.3.
+You need Linux on x86-64 (Ubuntu 22.04 or newer, or similar), X11 or XWayland, and a graphics driver with OpenGL 4.3.
 
-Every green run of [CI](https://github.com/maxnoller/millionfold/actions/workflows/ci.yml) keeps the packed game for two
-weeks under "Artifacts", for those who are signed in to GitHub. Versions with a number appear under
-[Releases](https://github.com/maxnoller/millionfold/releases). Unpack it and start `./play.sh`. Press F1 in the game for the
-keys. The game speaks English and German.
+1. Download `millionfold-…-linux-x86_64.tar.gz` from the [releases](https://github.com/maxnoller/millionfold/releases).
+2. Unpack it and start `./play.sh`.
 
-To build it yourself, install Blood 0.0.26, a C compiler to link with, and the headers of GL, EGL, X11 and ALSA:
+[How to play](docs/playing.md) has the first steps, the keys, and what to do when something is wrong.
+
+## Build it
+
+Install Blood 0.0.26, a C compiler to link with, and the headers of GL, EGL, X11 and ALSA. Then, in this folder:
 
 ```sh
 blood build -o build/millionfold --release
 build/millionfold
 ```
 
-Start it from this folder, since it reads `assets/`.
+- `blood check` and `blood test --release` must pass. `tools/shard.sh 1 8` runs an eighth of the tests, of which there are
+  more than 1,300. CI runs them all, and starts the packed game on a machine without a screen.
+- [docs/features.md](docs/features.md) names every ability, the tests that prove it, and the gaps that are left.
+- [AGENTS.md](AGENTS.md) has the rules for working on the code. Most of the game was written by AI agents that follow them.
 
-## Work on it
-
-- `blood check` and `blood test --release` must pass; `tools/shard.sh 1 8` runs an eighth of the tests.
-- [AGENTS.md](AGENTS.md) has the rules. Most of the game was written by AI agents that follow them.
-- [docs/features.md](docs/features.md) lists the features, with a test for each and the gaps that are left.
-- [docs/modding.md](docs/modding.md) shows how to add land, buildings, rules and scripts, and
-  [docs/first-map.md](docs/first-map.md) how to make a map.
+[Reports of faults](https://github.com/maxnoller/millionfold/issues/new/choose) are welcome, best with the saved city.
 
 ## Licence
 
-None has been chosen yet, so all rights are reserved: you may read the code here, but not reuse it. The letters in
-`assets/font` come from the DejaVu fonts, whose [licence](assets/font/LICENSE.txt) goes with them.
+No licence has been chosen yet, so all rights are reserved: you may read the code and play the released versions, but not
+reuse the code. The letters in `assets/font` come from the DejaVu fonts, whose [licence](assets/font/LICENSE.txt) goes with
+them.
