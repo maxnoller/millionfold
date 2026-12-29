@@ -1,0 +1,308 @@
+/// One look at the city, from which the guide, the advisor and the scenarios judge it.
+///
+/// This is the only file of theirs that reads the simulation. Everything here is either copied from it or counted
+/// from its own marks, such as the power flag of a building, so no judgement can disagree with what the city does.
+/// Take a look after a day has passed, or after the player has built something.
+namespace millionfold.facts
+
+/// Buildings that share a trouble, and where it is worst.
+@derive(Copy)
+pub struct Trouble {
+    buildings: u64 = 0
+    people: u64 = 0
+    /// Building index plus one of the worst case, or zero.
+    worst: u32 = 0
+    /// Its middle, in tiles.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    most: u32 = 0
+}
+
+@derive(Copy)
+pub struct Count { kind: millionfold.world.Kind, all: u64, linked: u64 }
+
+@derive(Copy)
+pub struct Jam { load: f32 = 0.0, capacity: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0, roads: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Source { Industry, Power, Landfill, Traffic }
+
+pub struct Facts {
+    day: u64 = 0
+    money: i64 = 0
+    unlimited: bool = false
+    stats: millionfold.city.Stats = millionfold.city.Stats {}
+    taxes: millionfold.city.Taxes = millionfold.city.Taxes {}
+    demand: millionfold.city.Demand = millionfold.city.Demand {}
+    /// Length of road in tiles, how much of it crosses water, and what it costs each day.
+    road: u64 = 0
+    bridge: u64 = 0
+    road_cost: i64 = 0
+    /// What the services cost each day.
+    service_cost: i64 = 0
+    /// Tiles zoned for homes and for work, and how many of them still wait for a building.
+    home_land: u64 = 0
+    home_free: u64 = 0
+    work_land: u64 = 0
+    work_free: u64 = 0
+    /// Tiles of each zone, in the order of `ZONES`.
+    zones: [u64; 7]
+    /// Buildings placed by the player, by kind.
+    placed: Vec<Count>
+    /// Homes that stand, and those among them with power and with water.
+    homes: u64 = 0
+    homes_lit: u64 = 0
+    homes_wet: u64 = 0
+    /// Buildings of every kind, and how many reached the top level.
+    buildings: u64 = 0
+    tallest: u8 = 0
+    roadless: Trouble = Trouble {}
+    /// Without power although a plant feeds their roads, on roads no plant feeds, and the same for water.
+    dim: Trouble = Trouble {}
+    dark: Trouble = Trouble {}
+    thirsty: Trouble = Trouble {}
+    dry: Trouble = Trouble {}
+    burning: Trouble = Trouble {}
+    /// Burning out of reach of any fire station.
+    unanswered: Trouble = Trouble {}
+    smoky: Trouble = Trouble {}
+    smoke_from: Source = .Traffic
+    loud: Trouble = Trouble {}
+    /// Homes on roads that do not join the ones most people live on.
+    apart: Trouble = Trouble {}
+    /// Homes out of reach of a service, by the layers of `millionfold.city`.
+    bare: [Trouble; 8]
+    jam: Jam = Jam {}
+    /// The middle of the city, weighed by residents, in tiles.
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+pub const ZONES: [millionfold.world.Zone; 7] = [.HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+
+/// Cover below this counts as none: a tenth of what stands beside the service.
+pub const BARE: f32 = 0.1
+/// At this much smoke a home loses fifteen points of health; at this much noise, five of mood.
+pub const SMOKY: f32 = 0.5
+pub const LOUD: f32 = 0.6
+
+pub fn Facts.blank() -> Facts { Facts { placed: [], zones: [0u64; 7], bare: [Trouble {}; 8] } }
+
+priv fn Trouble.add(mut t: Trouble, id: u64, b: millionfold.world.Building, weight: u32) {
+    t.buildings += 1
+    t.people += b.used.to_u64()
+    if weight + 1 > t.most {
+        t.most = weight + 1
+        t.worst = id.to_u32() + 1
+        t.x = b.x.to_f32() + b.size.to_f32() / 2.0
+        t.y = b.y.to_f32() + b.size.to_f32() / 2.0
+    }
+}
+
+/// People affected, with a little for each empty building so that a new town is heard too.
+pub fn Trouble.weight(t: Trouble) -> f32 { t.people.to_f32() + t.buildings.to_f32() * 2.0 }
+
+pub fn Facts.count(f: Facts, kind: millionfold.world.Kind) -> u64 {
+    for c in f.placed { if c.kind == kind { return c.all } }
+    0
+}
+
+/// Buildings of a kind that have a road.
+pub fn Facts.linked(f: Facts, kind: millionfold.world.Kind) -> u64 {
+    for c in f.placed { if c.kind == kind { return c.linked } }
+    0
+}
+
+pub fn Facts.net(f: Facts) -> i64 { f.stats.income - f.stats.upkeep }
+
+pub fn Facts.idle(f: Facts) -> u64 { f.stats.workers - std.num.min(f.stats.employed, f.stats.workers) }
+
+/// True for the kinds whose place on the road network feeds it with power, and with water.
+pub fn makes_power(k: millionfold.world.Kind) -> bool { k is .WindFarm | .GasPlant | .SolarField | .Reactor }
+pub fn makes_water(k: millionfold.world.Kind) -> bool { k is .Pump }
+
+/// Power plants of any kind that stand, or that have a road.
+pub fn Facts.any_power(f: Facts) -> u64 {
+    let n: u64 = 0
+    for c in f.placed { if makes_power(c.kind) { n += c.all } }
+    n
+}
+
+pub fn Facts.linked_power(f: Facts) -> u64 {
+    let n: u64 = 0
+    for c in f.placed { if makes_power(c.kind) { n += c.linked } }
+    n
+}
+
+/// Roads and zones live on tiles for now. A network of free curves only has to replace this function.
+priv fn Facts.land(mut f: Facts, w: millionfold.world.World) {
+    let seen: [u64; 8] = [0u64; 8]
+    let free: [u64; 8] = [0u64; 8]
+    let price: i64 = 0
+    for i in 0..millionfold.world.TILES {
+        let r = w.road[i]
+        if r != .None {
+            f.road += 1
+            price += r.price() / 20
+            if w.height[i] < millionfold.world.SEA { f.bridge += 1 }
+        }
+        let z = w.zone[i]
+        if z == .None { continue }
+        let k: u64 = match z { .None => 7, .HomesLow => 0, .HomesMid => 1, .HomesHigh => 2, .ShopsLow => 3, .ShopsHigh => 4, .Industry => 5, .Offices => 6, .Mixed | .Terrace => 1, .LowCost => 2 }
+        seen[k] += 1
+        if w.plot[i] == 0 { free[k] += 1 }
+        // Homes over shops are land for work as well.
+        if z == .Mixed {
+            f.work_land += 1
+            if w.plot[i] == 0 { f.work_free += 1 }
+        }
+    }
+    f.road_cost = price
+    for k in 0u64..7 {
+        f.zones[k] = seen[k]
+        if k < 3 {
+            f.home_land += seen[k]
+            f.home_free += free[k]
+        } else {
+            f.work_land += seen[k]
+            f.work_free += free[k]
+        }
+    }
+}
+
+/// What a connected piece of road carries.
+@derive(Copy)
+struct Piece { power: bool = false, water: bool = false, people: u64 = 0 }
+
+pub fn Facts.look(c: millionfold.city.City) -> Facts {
+    let f = Facts {
+        day: c.w.day, money: c.w.money, unlimited: c.w.unlimited, stats: c.stats, taxes: c.taxes, demand: c.demand
+        ..Facts.blank()
+    }
+    f.land(c.w)
+    // While the player builds in a pause the network is older than the roads, and says nothing certain.
+    let fresh = c.net_rev == c.w.road_rev && c.net.nodes.len() > 0
+    let none = millionfold.traffic.NONE
+    let n = c.w.buildings.len()
+    let pieces = Vec.filled<Piece>(c.net.pieces, Piece {})
+    let on = Vec.filled<u32>(n, none)
+    for i in 0..n {
+        let b = c.w.buildings[i]
+        if !b.alive || !fresh { continue }
+        let d = c.door(b)
+        if d == none { continue }
+        let p = c.net.piece[d]
+        on[i] = p
+        if makes_power(b.kind) || (b.flags & 1) != 0 { pieces[p].power = true }
+        if makes_water(b.kind) || (b.flags & 2) != 0 { pieces[p].water = true }
+        if b.kind == .Homes { pieces[p].people += b.used.to_u64() }
+    }
+    let main: u64 = 0
+    for p in 0..pieces.len() { if pieces[p].people > pieces[main].people { main = p } }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        f.buildings += 1
+        let used = b.used.to_u32()
+        let road = (b.flags & 4) != 0
+        let home = b.kind == .Homes
+        if b.zone == .None { f.tally(b.kind, road) } else { f.tallest = std.num.max(f.tallest, b.level) }
+        f.service_cost += millionfold.city.running_cost(b.kind)
+        if home {
+            f.homes += 1
+            if (b.flags & 1) != 0 { f.homes_lit += 1 }
+            if (b.flags & 2) != 0 { f.homes_wet += 1 }
+        }
+        if !road {
+            // A building with a road at its door but no mark yet is simply too new for the city to have looked.
+            if fresh && on[i] == none { f.roadless.add(i, b, used) }
+        } else {
+            let fed = if fresh && on[i] != none { pieces[on[i]] } else { Piece { power: c.stats.power_made > 0.0, water: c.stats.water_made > 0.0 } }
+            if (b.flags & 1) == 0 { if fed.power { f.dim.add(i, b, used) } else { f.dark.add(i, b, used) } }
+            if (b.flags & 2) == 0 { if fed.water { f.thirsty.add(i, b, used) } else { f.dry.add(i, b, used) } }
+        }
+        let at = spot(b)
+        if (b.flags & 8) != 0 {
+            f.burning.add(i, b, used)
+            if c.f.cover[millionfold.city.FIRE * millionfold.world.TILES + at] < BARE { f.unanswered.add(i, b, used) }
+        }
+        if !home || used == 0 { continue }
+        f.x += b.x.to_f32() * used.to_f32()
+        f.y += b.y.to_f32() * used.to_f32()
+        sum += used.to_f32()
+        for k in 0u64..8 {
+            if c.f.cover[k * millionfold.world.TILES + at] < BARE { f.bare[k].add(i, b, used) }
+        }
+        let smoke = c.f.smoke[at]
+        if smoke > SMOKY { f.smoky.add(i, b, (smoke * used.to_f32() * 8.0).to_u32()) }
+        let noise = c.f.noise[at]
+        if noise > LOUD { f.loud.add(i, b, (noise * used.to_f32() * 8.0).to_u32()) }
+        if fresh && on[i] != none && on[i].to_u64() != main { f.apart.add(i, b, used) }
+    }
+    if sum > 0.0 {
+        f.x /= sum
+        f.y /= sum
+    }
+    if f.smoky.worst != 0 { f.smoke_from = source(c, f.smoky) }
+    f.jam = jam(c.net)
+    f
+}
+
+priv fn Facts.tally(mut f: Facts, kind: millionfold.world.Kind, road: bool) {
+    let more: u64 = if road { 1 } else { 0 }
+    for k in 0..f.placed.len() {
+        if f.placed[k].kind == kind {
+            f.placed[k].all += 1
+            f.placed[k].linked += more
+            return
+        }
+    }
+    f.placed.push(Count { kind, all: 1, linked: more })
+}
+
+/// The tile the simulation reads its fields at for a building.
+priv fn spot(b: millionfold.world.Building) -> u64 {
+    let half = b.size.to_u64() / 2
+    millionfold.world.at(b.x.to_u64() + half, b.y.to_u64() + half)
+}
+
+/// The chimney that weighs most on a place; traffic when none stands within twenty tiles.
+priv fn source(c: millionfold.city.City, t: Trouble) -> Source {
+    let best: f32 = 0.0
+    let from: Source = .Traffic
+    for b in c.w.buildings {
+        if !b.alive { continue }
+        let (what, smoke): (Source, f32) = match b.kind {
+            .Works => (.Industry, 0.02 * b.used.to_f32())
+            .GasPlant => (.Power, 9.0)
+            .Landfill => (.Landfill, 5.0)
+            _ => (.Traffic, 0.0)
+        }
+        let dx = b.x.to_f32() - t.x
+        let dy = b.y.to_f32() - t.y
+        let far = dx * dx + dy * dy
+        if smoke <= 0.0 || far > 400.0 { continue }
+        let felt = smoke / (4.0 + far)
+        if felt > best {
+            best = felt
+            from = what
+        }
+    }
+    from
+}
+
+/// Roads that carry more than they were built for, and the end of the fullest one.
+priv fn jam(net: millionfold.traffic.Net) -> Jam {
+    let j = Jam {}
+    let n = millionfold.world.N
+    for e in net.edges {
+        let load = e.flow / e.capacity
+        if load > 1.0 { j.roads += 1 }
+        if load > j.load {
+            let tile = net.nodes[e.to].to_u64()
+            j = Jam { load, capacity: e.capacity, x: (tile % n).to_f32() + 0.5, y: (tile / n).to_f32() + 0.5, roads: j.roads }
+        }
+    }
+    j
+}
