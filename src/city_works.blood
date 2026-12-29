@@ -2,6 +2,11 @@
 namespace millionfold.city
 
 const DOWN: u8 = 152
+/// Buildings given to one task at a time.
+const LOT: u64 = 4096
+
+/// The first building of each part when all of them are looked at side by side.
+fn City.lots(c: City) -> Vec<u64> { [k * LOT for k in 0..(c.w.buildings.len() + LOT - 1) / LOT] }
 
 /// Finds every building's junction again when roads or buildings have changed.
 pub fn City.refresh_doors(mut c: City) {
@@ -11,6 +16,21 @@ pub fn City.refresh_doors(mut c: City) {
     let doors = std.mem.take(mut c.doors)
     doors.clear()
     for b in c.w.buildings { doors.push(if b.alive { c.door(b) } else { millionfold.traffic.NONE }) }
+    c.doors = move doors
+}
+
+/// The same over all cores.
+fn City.find_doors(mut c: City) needs { std.tasks.Tasks } {
+    if c.doors_road == c.net_rev && c.doors_build == c.w.build_rev && c.doors.len() == c.w.buildings.len() { return }
+    c.doors_road = c.net_rev
+    c.doors_build = c.w.build_rev
+    let doors = Vec.filled<u32>(c.w.buildings.len(), millionfold.traffic.NONE)
+    std.tasks.par_for_chunks_mut(mut doors, LOT) { ci, mut out =>
+        for k in 0..out.len() {
+            let b = c.w.buildings[ci * LOT + k]
+            if b.alive { out[k] = c.door(b) }
+        }
+    }
     c.doors = move doors
 }
 
@@ -72,12 +92,19 @@ pub fn City.utilities(mut c: City) needs { std.tasks.Tasks } {
     let houses = c.w.buildings.len()
     // Prices, policies and perks change what is drawn; budgets, staff and add-ons what the works reach.
     let draws = Vec.filled<[f32; 3]>(houses, [0.0; 3])
+    std.tasks.par_for_chunks_mut(mut draws, LOT) { ci, mut out =>
+        for k in 0..out.len() {
+            let i = ci * LOT + k
+            let b = c.w.buildings[i]
+            if b.alive { out[k] = [millionfold.ledger.power_draw(c, i), millionfold.ledger.water_draw(c, i), 1.0] }
+        }
+    }
     let foul = Vec.filled<f32>(houses, 0.0)
     for i in 0..houses {
         let b = c.w.buildings[i]
-        if !b.alive { continue }
-        let work: (f32, f32) = if b.zone == .None { c.effort(i) } else { (1.0, 0.0) }
-        draws[i] = [millionfold.ledger.power_draw(c, i), millionfold.ledger.water_draw(c, i), work.0]
+        if !b.alive || b.zone != .None { continue }
+        let work = c.effort(i)
+        draws[i][2] = work.0
         foul[i] = work.1
     }
     c.province.grids.draws = move draws
@@ -127,28 +154,40 @@ priv fn City.empty_drains(mut c: City) {
 const PITS: f32 = 3000.0
 
 /// Turns what the networks bring into what each building feels.
-priv fn City.receive(mut c: City) {
+priv fn City.receive(mut c: City) needs { std.tasks.Tasks } {
+    let got = Vec.filled<u8>(c.w.buildings.len(), 0)
+    std.tasks.par_for_chunks_mut(mut got, LOT) { ci, mut out =>
+        for k in 0..out.len() {
+            let b = c.w.buildings[ci * LOT + k]
+            if b.alive { out[k] = c.province.grids.service(b) }
+        }
+    }
+    // Sums of whole numbers, so their order does not matter.
+    let without: f32 = 0.0
+    for i in 0..got.len() { if (got[i] & millionfold.grids.SEWER) == 0 && c.w.buildings[i].alive { without += c.w.buildings[i].used.to_f32() } }
+    let buildings = std.mem.take(mut c.w.buildings)
+    std.tasks.par_for_chunks_mut(mut buildings, LOT) { ci, mut out =>
+        for k in 0..out.len() {
+            let b = out[k]
+            if !b.alive { continue }
+            let i = ci * LOT + k
+            let road: u8 = if c.doors[i] == millionfold.traffic.NONE { 0 } else { millionfold.world.ROAD }
+            out[k].flags = (b.flags & (DOWN | millionfold.world.REFUSE)) | road | (got[i] & (millionfold.world.POWER | millionfold.world.WATER))
+            out[k].drained = (got[i] & millionfold.grids.SEWER) != 0 || (millionfold.world.mix(b.seed) & 1023).to_f32() / 1024.0 * without < PITS
+        }
+    }
+    c.w.buildings = move buildings
     let lit: f32 = 0.0
     let wet: f32 = 0.0
     let drained: f32 = 0.0
     let people: f32 = 0.0
-    let without: f32 = 0.0
-    for b in c.w.buildings { if b.alive && (c.province.grids.service(b) & millionfold.grids.SEWER) == 0 { without += b.used.to_f32() } }
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if !b.alive { continue }
-        let got = c.province.grids.service(b)
-        let road: u8 = if c.doors[i] == millionfold.traffic.NONE { 0 } else { millionfold.world.ROAD }
-        let sewer = (got & millionfold.grids.SEWER) != 0 || (millionfold.world.mix(b.seed) & 1023).to_f32() / 1024.0 * without < PITS
-        c.w.buildings[i].flags = (b.flags & (DOWN | millionfold.world.REFUSE)) | road | (got & (millionfold.world.POWER | millionfold.world.WATER))
-        c.w.buildings[i].drained = sewer
-        if b.kind == .Homes {
-            let n = b.used.to_f32()
-            people += n
-            if (got & millionfold.world.POWER) != 0 { lit += n }
-            if (got & millionfold.world.WATER) != 0 { wet += n }
-            if sewer { drained += n }
-        }
+    for b in c.w.buildings {
+        if !b.alive || b.kind != .Homes { continue }
+        let n = b.used.to_f32()
+        people += n
+        if (b.flags & millionfold.world.POWER) != 0 { lit += n }
+        if (b.flags & millionfold.world.WATER) != 0 { wet += n }
+        if b.drained { drained += n }
     }
     let all = std.f32.max(people, 1.0)
     let s = c.stats
@@ -226,8 +265,64 @@ const CHURCHYARD: f32 = 1500.0
 /// The share of something that villagers see to by themselves.
 priv fn City.themselves(c: City, many: f32) -> f32 { std.f32.clamp(2.0 - c.stats.people.to_f32() / many, 0.0, 1.0) }
 
+/// What one building asks of the services today.
+@derive(Copy)
+struct Ask { cell: u32, piece: u32, stock: u32, used: u16, home: bool = false, waste: bool = false, ruin: bool = false, down: bool = false }
+
+/// The refuse a building makes in a day.
+priv fn refuse_from(b: millionfold.world.Building) -> f32 {
+    let used = b.used.to_f32()
+    if b.kind == .Homes { used + b.shop_used.to_f32() * 0.6 } else { used * 0.6 + b.guests.to_f32() * 0.2 }
+}
+
+/// The refuse that the buildings of one part make.
+priv fn City.refuse_of(c: City, from: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in from..std.num.min(from + LOT, c.w.buildings.len()) {
+        let b = c.w.buildings[i]
+        if b.alive && (b.flags & millionfold.world.ABANDONED) == 0 && millionfold.services.duty(b.kind).is_none() { sum += refuse_from(b) }
+    }
+    sum
+}
+
+/// What the buildings of one part ask for, in their order.
+priv fn City.asks(c: City, from: u64) -> Vec<Ask> {
+    let out = Vec.with_capacity<Ask>(LOT)
+    for i in from..std.num.min(from + LOT, c.w.buildings.len()) {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        out.push(Ask {
+            cell: millionfold.services.cell_of(millionfold.ground.centre(b)).to_u32(), piece: c.piece_of(i), stock: b.stock, used: b.used
+            home: b.kind == .Homes, waste: millionfold.services.duty(b.kind).is_none(), ruin: (b.flags & millionfold.world.ABANDONED) != 0, down: (b.flags & DOWN) != 0
+        })
+    }
+    out
+}
+
+/// Whether refuse waits at the door of a building.
+priv fn waits(b: millionfold.world.Building) -> bool { b.alive && b.stock != 0 && b.kind != .Battery && millionfold.services.duty(b.kind).is_none() }
+
+/// How much of it is taken away today.
+priv fn collected(access: Vec<f32>, b: millionfold.world.Building, compost: f32) -> f32 {
+    b.stock.to_f32() * std.f32.max(access[WASTE * millionfold.services.CELLS + millionfold.services.cell_of(millionfold.ground.centre(b))], compost)
+}
+
+/// The refuse taken and left behind on the rounds through one part of the buildings.
+priv fn City.rounds(c: City, access: Vec<f32>, from: u64, compost: f32) -> (f32, f32) {
+    let taken: f32 = 0.0
+    let left: f32 = 0.0
+    for i in from..std.num.min(from + LOT, c.w.buildings.len()) {
+        let b = c.w.buildings[i]
+        if !waits(b) { continue }
+        let gone = collected(access, b, compost)
+        taken += gone
+        left += b.stock.to_f32() - gone
+    }
+    (taken, left)
+}
+
 /// Shares out care, safety, schooling and collection by capacity and distance, and does the rounds.
-pub fn City.serve(mut c: City) {
+pub fn City.serve(mut c: City) needs { std.tasks.Tasks } {
     let cells = millionfold.services.CELLS
     let g = std.mem.replace(mut c.grid, millionfold.services.Grid {
         need: [], access: [], people: [], crime: [], sick: [], bodies: [], piece: []
@@ -242,44 +337,48 @@ pub fn City.serve(mut c: City) {
     let kids = std.f32.min(c.stats.kids.to_f32() / total, 0.5)
     // Fewer visit in cold and rain; half of what draws people is indoors.
     let outdoors = 0.5 + 0.5 * c.weather.outdoors()
-    let made: f32 = 0.0
     let ruin = Vec.filled<f32>(cells, 0.0)
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if !b.alive { continue }
-        let tile = millionfold.ground.centre(b)
-        let cell = millionfold.services.cell_of(tile)
-        let piece = c.piece_of(i)
-        if piece != millionfold.traffic.NONE { g.piece[cell] = piece }
-        if (b.flags & millionfold.world.ABANDONED) != 0 {
-            ruin[cell] += 1.0
-            continue
+    // Refuse piles up at the doors first; `stock` is what waits there.
+    let made: f32 = 0.0
+    for m in std.tasks.par_map_dynamic(c.lots(), 1, { from => c.refuse_of(from) }) { made += m }
+    let buildings = std.mem.take(mut c.w.buildings)
+    std.tasks.par_for_chunks_mut(mut buildings, LOT) { _ci, mut out =>
+        for b in mut out {
+            if b.alive && (b.flags & millionfold.world.ABANDONED) == 0 && millionfold.services.duty(b.kind).is_none() { b.stock = std.num.min(b.stock + refuse_from(b).to_u32(), 60000) }
         }
-        let used = b.used.to_f32()
-        let refuse = if b.kind == .Homes { used + b.shop_used.to_f32() * 0.6 } else { used * 0.6 + b.guests.to_f32() * 0.2 }
-        if millionfold.services.duty(b.kind).is_none() {
-            // `stock` is the refuse waiting at the door.
-            made += refuse
-            c.w.buildings[i].stock = std.num.min(b.stock + refuse.to_u32(), 60000)
-            g.need[WASTE * cells + cell] += c.w.buildings[i].stock.to_f32()
+    }
+    c.w.buildings = move buildings
+    for list in std.tasks.par_map_dynamic(c.lots(), 1, { from => c.asks(from) }) {
+        for a in list {
+            let cell = a.cell.to_u64()
+            if a.piece != millionfold.traffic.NONE { g.piece[cell] = a.piece }
+            if a.ruin {
+                ruin[cell] += 1.0
+                continue
+            }
+            let used = a.used.to_f32()
+            if a.waste { g.need[WASTE * cells + cell] += a.stock.to_f32() }
+            g.need[FIRE * cells + cell] += used
+            if a.home {
+                g.people[cell] += used
+                g.need[POLICE * cells + cell] += used * (0.6 + g.crime[cell])
+                g.need[SCHOOL * cells + cell] += used * kids
+                g.need[COLLEGE * cells + cell] += used * 0.05
+                g.need[LEISURE * cells + cell] += used * outdoors
+                if a.down { g.need[REFUGE * cells + cell] += used }
+            }
         }
-        g.need[FIRE * cells + cell] += used
-        g.need[MAIL * cells + cell] += used
-        g.need[PHONE * cells + cell] += used
-        if b.kind == .Homes {
-            g.people[cell] += used
-            g.need[POLICE * cells + cell] += used * (0.6 + g.crime[cell])
-            g.need[SCHOOL * cells + cell] += used * kids
-            g.need[COLLEGE * cells + cell] += used * 0.05
-            g.need[LEISURE * cells + cell] += used * outdoors
-            if (b.flags & DOWN) != 0 { g.need[REFUGE * cells + cell] += used }
-        }
+    }
+    // Everybody who may see a fire has a letter box and a telephone as well.
+    for cell in 0..cells {
+        g.need[MAIL * cells + cell] = g.need[FIRE * cells + cell]
+        g.need[PHONE * cells + cell] = g.need[FIRE * cells + cell]
     }
     for cell in 0..cells {
         g.need[HEALTH * cells + cell] = g.sick[cell] + g.people[cell] * 0.002
         g.need[FAREWELL * cells + cell] = g.bodies[cell]
     }
-    g.serve(mut posts, c.cell_districts(posts))
+    g.serve_wide(mut posts, c.cell_districts(posts))
     for p in posts {
         let load = std.f32.min(p.load, 65000.0).to_u16()
         match c.w.buildings[p.who].kind {
@@ -296,19 +395,22 @@ pub fn City.serve(mut c: City) {
     let churchyard = c.themselves(CHURCHYARD)
     let taken: f32 = 0.0
     let waiting: f32 = 0.0
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if !b.alive || b.stock == 0 { continue }
-        if b.kind == .Battery || millionfold.services.duty(b.kind).is_some() { continue }
-        let heap = b.stock.to_f32()
-        let gone = heap * std.f32.max(g.access[WASTE * cells + millionfold.services.cell_of(millionfold.ground.centre(b))], compost)
-        taken += gone
-        waiting += heap - gone
-        c.w.buildings[i].stock = (heap - gone).to_u32()
-        // A week of a full building's refuse at the door is too much.
-        let limit = std.num.max(b.cap.to_u32(), 4) * 5
-        c.w.buildings[i].flags = if heap - gone > limit.to_f32() { b.flags | millionfold.world.REFUSE } else { b.flags & 191 }
+    for r in std.tasks.par_map_dynamic(c.lots(), 1, { from => c.rounds(g.access, from, compost) }) {
+        taken += r.0
+        waiting += r.1
     }
+    let doors = std.mem.take(mut c.w.buildings)
+    std.tasks.par_for_chunks_mut(mut doors, LOT) { _ci, mut out =>
+        for b in mut out {
+            if !waits(b) { continue }
+            let left = b.stock.to_f32() - collected(g.access, b, compost)
+            b.stock = left.to_u32()
+            // A week of a full building's refuse at the door is too much.
+            let limit = std.num.max(b.cap.to_u32(), 4) * 5
+            b.flags = if left > limit.to_f32() { b.flags | millionfold.world.REFUSE } else { b.flags & 191 }
+        }
+    }
+    c.w.buildings = move doors
     c.stats.refuse_made = made
     c.stats.refuse_taken = taken
     c.stats.refuse_waiting = waiting
@@ -392,42 +494,22 @@ pub fn hotel_beds(b: millionfold.world.Building) -> u16 {
 }
 
 /// Works out what every address offers its people today.
-pub fn City.appraise(mut c: City) {
+pub fn City.appraise(mut c: City) needs { std.tasks.Tasks } {
     // Buildings demolished from here on are swept tomorrow: today's places still call them open.
     c.sweeping.append_move(move std.mem.take(mut c.w.condemned))
     let cells = millionfold.services.CELLS
-    let places = std.mem.take(mut c.places)
-    places.clear()
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if !b.alive || (b.flags & millionfold.world.ABANDONED) != 0 {
-            // Everybody who still worked here leaves today, see `live`. A firm that has just closed left them in place.
-            if b.alive {
-                c.w.buildings[i].used = 0
-                c.w.buildings[i].shop_used = 0
-                c.w.buildings[i].guests = 0
-            }
-            places.push(Place {})
-            continue
+    let places = Vec.filled<Place>(c.w.buildings.len(), Place {})
+    // Everybody who still worked in an abandoned building leaves today, see `live`. A firm that has just closed left
+    // them in place.
+    for b in mut c.w.buildings {
+        if b.alive && (b.flags & millionfold.world.ABANDONED) != 0 {
+            b.used = 0
+            b.shop_used = 0
+            b.guests = 0
         }
-        let at = millionfold.ground.centre(b)
-        let cell = millionfold.services.cell_of(at)
-        let schooling = if b.kind == .Homes { 0 } else { millionfold.services.schooling(b.kind, b.level) }
-        let usual: f32 = match schooling { 0 => 17.0, 1 => 22.0, 2 => 30.0, _ => 42.0 }
-        let wage = std.f32.min((usual + b.level.to_f32()) * c.eco.pay + 0.5, 1000.0).to_i16()
-        if b.kind != .Homes {
-            places.push(Place { schooling, wage, open: true })
-            continue
-        }
-        let mood = millionfold.causes.Sum {}
-        c.home_mood(i, mut mood)
-        let health = millionfold.causes.Sum {}
-        c.home_health(i, mut health)
-        places.push(Place {
-            want: mood.total, goal: health.total, rent: c.rent(b), wage, district: c.dist.of[at]
-            crime: std.f32.min(c.grid.crime[cell] * 40.0, 200.0).to_u8()
-            care: (c.grid.access[HEALTH * cells + cell] * 10.0).to_u8(), open: true
-        })
+    }
+    std.tasks.par_for_chunks_mut(mut places, LOT) { ci, mut out =>
+        for k in 0..out.len() { out[k] = c.place_of(ci * LOT + k) }
     }
     let hurt: f32 = 0.0
     for hit in c.struck {
@@ -442,6 +524,28 @@ pub fn City.appraise(mut c: City) {
     c.struck.clear()
     c.stats.hurt = hurt.to_u64()
     c.places = move places
+}
+
+/// What building `i` means today to those who live or work in it, apart from what has struck it.
+priv fn City.place_of(c: City, i: u64) -> Place {
+    let cells = millionfold.services.CELLS
+    let b = c.w.buildings[i]
+    if !b.alive || (b.flags & millionfold.world.ABANDONED) != 0 { return Place {} }
+    let schooling = if b.kind == .Homes { 0 } else { millionfold.services.schooling(b.kind, b.level) }
+    let usual: f32 = match schooling { 0 => 17.0, 1 => 22.0, 2 => 30.0, _ => 42.0 }
+    let wage = std.f32.min((usual + b.level.to_f32()) * c.eco.pay + 0.5, 1000.0).to_i16()
+    if b.kind != .Homes { return Place { schooling, wage, open: true } }
+    let at = millionfold.ground.centre(b)
+    let cell = millionfold.services.cell_of(at)
+    let mood = millionfold.causes.Sum {}
+    c.home_mood(i, mut mood)
+    let health = millionfold.causes.Sum {}
+    c.home_health(i, mut health)
+    Place {
+        want: mood.total, goal: health.total, rent: c.rent(b), wage, district: c.dist.of[at]
+        crime: std.f32.min(c.grid.crime[cell] * 40.0, 200.0).to_u8()
+        care: (c.grid.access[HEALTH * cells + cell] * 10.0).to_u8(), open: true
+    }
 }
 
 /// The daily rent of a home, for each adult. Good land and good buildings cost more.
@@ -499,6 +603,17 @@ priv const GAS_AT_FULL: f32 = 9.0
 /// Tiles downwind over which it comes down.
 priv const PLUME: u64 = 9
 
+/// Adds to a field what the traffic of the day leaves along the roads.
+priv fn traffic_dust(net: millionfold.traffic.Net, mut field: Vec<f32>, share: f32) needs { std.tasks.Tasks } {
+    let part = millionfold.world.N * 32
+    std.tasks.par_for_chunks_mut(mut field, part) { ci, mut out =>
+        for k in 0..out.len() {
+            let e = net.edge_of[ci * part + k]
+            if e != millionfold.traffic.NONE { out[k] += net.edges[e].flow / 4000.0 * share }
+        }
+    }
+}
+
 pub fn City.pollute(mut c: City) needs { std.tasks.Tasks } {
     for k in 0..c.w.buildings.len() {
         let b = c.w.buildings[k]
@@ -539,13 +654,14 @@ pub fn City.pollute(mut c: City) needs { std.tasks.Tasks } {
             c.f.smoke[millionfold.world.at(x.to_u64(), z.to_u64())] += p.smoke / GAS_AT_FULL * GAS_SMOKE / PLUME.to_f32()
         }
     }
-    for i in 0..c.net.edge_of.len() {
-        let e = c.net.edge_of[i]
-        if e != millionfold.traffic.NONE {
-            let flow = c.net.edges[e].flow / 4000.0
-            c.f.noise[i] += flow
-            c.f.smoke[i] += flow * 0.3
-        }
+    // A network that nobody has drawn yet has no tiles.
+    if c.net.edge_of.len() == millionfold.world.TILES {
+        let noise = std.mem.take(mut c.f.noise)
+        traffic_dust(c.net, mut noise, 1.0)
+        c.f.noise = move noise
+        let smoke = std.mem.take(mut c.f.smoke)
+        traffic_dust(c.net, mut smoke, 0.3)
+        c.f.smoke = move smoke
     }
     // Wind clears the air.
     let clear = 0.97 - std.f32.min(c.weather.wind, 20.0) * 0.003
@@ -553,11 +669,11 @@ pub fn City.pollute(mut c: City) needs { std.tasks.Tasks } {
     for pass in 0u64..2 {
         spread(mut c.f.smoke, mut c.f.spare, clear, c.weather.toward_x * push, c.weather.toward_z * push)
     }
+    millionfold.region_day.drone(mut c)
 }
 
 /// Noise fades with distance, and the river carries sewage away.
 pub fn City.disperse(mut c: City) needs { std.tasks.Tasks } {
-    millionfold.region_day.drone(mut c)
     for pass in 0u64..2 {
         spread(mut c.f.noise, mut c.f.spare, 0.80, 0.0, 0.0)
         if c.fouled { drift(c.w, mut c.f.murk, mut c.f.spare) }
@@ -571,16 +687,9 @@ pub fn City.paint_cover(mut c: City) needs { std.tasks.Tasks } {
     let cover = std.mem.take(mut c.f.cover)
     // A quarter of the layers each day; services change slowly.
     let turn = c.w.day % 4
-    let due: [bool; 12] = [false; 12]
-    for l in 0..LAYERS {
-        if l == TRANSIT || l % 4 != turn { continue }
-        let mark = millionfold.covers.mark_met(c.grid.access.view_of()[(l * millionfold.services.CELLS)..((l + 1) * millionfold.services.CELLS)])
-        due[l] = mark != c.f.marks[l]
-        c.f.marks[l] = mark
-    }
     std.tasks.par_for_chunks_mut(mut cover, n * 32) { ci, mut out =>
         let layer = ci / (n / 32)
-        if due[layer] {
+        if layer != TRANSIT && layer % 4 == turn {
             let base = layer * millionfold.services.CELLS
             let mid: [f32; 256] = [0.0; 256]
             for row in 0u64..32 {
@@ -615,6 +724,7 @@ pub fn City.paint_cover(mut c: City) needs { std.tasks.Tasks } {
     }
     c.f.value = move value
     c.f.cover = move cover
+    for l in 0..LAYERS { if l != TRANSIT && l % 4 == turn { c.f.marks[l] = c.mark(l) } }
 }
 
 /// Shares the services out once more after building, without another day's refuse or funerals.
