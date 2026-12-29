@@ -3,7 +3,7 @@
 namespace millionfold.roads
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere, TooNarrow }
+pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere, TooNarrow, NotOurs, Claimed }
 
 /// Why a command cannot be carried out, and the place to point at.
 @derive(Copy)
@@ -11,9 +11,10 @@ pub struct Refused { why: Why, at: Point }
 
 /// One stroke of road. The lifts are metres above the ground at either end: a few for a bridge or a
 /// ramp, negative for a tunnel. An end that meets a road takes that road's height instead.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Path { curve: Curve, lift_a: f32 = 0.0, lift_b: f32 = 0.0 }
 
+@derive(Eq)
 pub struct Order {
     paths: Vec<Path>
     kind: millionfold.world.Road
@@ -75,6 +76,8 @@ pub struct Edit {
     lots: Vec<u32>
     /// Buildings (not plus one) whose land is gone; the city pulls them down.
     displaced: Vec<u32>
+    /// Buildings (not plus one) that lost their road and stand free now.
+    stranded: Vec<u32> = []
     cost: i64 = 0
     /// Where the change can be seen: the boxes of all that went, came or moved.
     areas: Vec<Bounds> = []
@@ -233,7 +236,8 @@ priv fn Trace.solve(mut k: Trace, g: Land, stops: [Stop], slope: f32) fails { Re
     if where != NONE.to_u64() { fail Refused { why: .TooSteep, at: k.p[where] } }
 }
 
-struct Draft { stops: Vec<Stop>, traces: Vec<Trace>, half: f32 }
+/// `way` is the direction of the path at hand while it is straight.
+struct Draft { stops: Vec<Stop>, traces: Vec<Trace>, half: f32, way: Point = ORIGIN }
 
 /// The stop on a segment `along` tiles from its start: one of its joints when that is near, or a split.
 priv fn Draft.split(mut d: Draft, r: Roads, segment: u32, along: f32) -> u32 {
@@ -315,6 +319,11 @@ priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u3
     for id in r.index.segments.find(Bounds.around(p, d.half)) {
         let k = r.index.tracks[id]
         let (t, o) = k.near(p)
+        // A road that goes on where this one ends keeps its own end, however short it is.
+        if (t <= 0.0 || t >= 1.0) && o >= WELD {
+            let ahead = r.segments[id].curve.heading(t)
+            if std.f32.abs(ahead.dot(d.way)) > 0.98 && std.f32.abs(ahead.dot(p.minus(r.segments[id].curve.at(t)))) > o * 0.98 { continue }
+        }
         if o < gap && o < d.half + r.segments[id].half() + 0.02 && level_with(o, y, r.height_at(id, t)) {
             gap = o
             best = id
@@ -370,6 +379,13 @@ priv fn fork(a: f32, both: f32) -> f32 {
     both * 1.15 / std.f32.sin(std.f32.clamp(a, 0.2, std.f32.HALF_PI)) + 0.12
 }
 
+/// Whether one road leads from joint to joint.
+priv fn Roads.next_to(r: Roads, a: u32, b: u32) -> bool {
+    if a == NONE { return false }
+    for id in r.index.links[a] { if r.segments[id].from == b || r.segments[id].to == b { return true } }
+    false
+}
+
 /// Finds every place where a path meets the roads that exist and the paths before it.
 priv fn Draft.meet(mut d: Draft, r: Roads, mut k: Trace) {
     let n = k.s.len()
@@ -408,6 +424,8 @@ priv fn Draft.meet(mut d: Draft, r: Roads, mut k: Trace) {
                     }
                     seen.push(j)
                     if r.joints[j].at.gap(first.at) < WELD || r.joints[j].at.gap(last.at) < WELD { continue }
+                    // The other end of a short road that this path begins or ends at lies behind it, not beside it.
+                    if (s < 0.01 && r.next_to(first.joint, j)) || (s > k.s[n - 1] - 0.01 && r.next_to(last.joint, j)) { continue }
                     k.cuts.push(Cut { s, stop: d.at_joint(r, j, r.joints[j].at) })
                 }
             }
@@ -791,6 +809,50 @@ pub fn price(kind: millionfold.world.Road, on_foot: bool, form: Form) -> i64 {
     (if on_foot { 6 } else { kind.price() }) * (match form { .Ground => 1, .Bridge => 4, .Tunnel => 6 })
 }
 
+/// Checks the ground under a strip of road: that the city owns it, that no railway or works has taken it, and
+/// that no building stands there without a lot. With `clear` such buildings are noted instead. Bridges pass over rails.
+fn Roads.tread(r: Roads, g: Land, k: Track, s: Segment, ends: (f32, f32), clear: bool, mut displaced: Vec<u32>) fails { Refused } {
+    if s.form == .Tunnel || (g.plot is .None && g.claim is .None && g.estate is .None) { return }
+    let half = s.half() - 0.04
+    let long = k.length()
+    let n = std.f32.ceil(long / 0.4).to_u64()
+    let wide = std.f32.ceil(half / 0.45).to_i64()
+    for i in 0..=n {
+        let t = k.t_at(long * i.to_f32() / n.to_f32())
+        let m = s.curve.at(t)
+        if !g.ours(m) { fail Refused { why: .NotOurs, at: m } }
+        let side = s.curve.heading(t).right()
+        for j in -wide..=wide {
+            let p = m.beyond(side, half * j.to_f32() / wide.to_f32())
+            if !g.holds(p) { continue }
+            match g.taken(p) {
+                .Free => {}
+                .Rail => if s.form != .Bridge || s.height(ends.0, ends.1, t) - g.at(p) < CLEARANCE + 0.5 { fail Refused { why: .Claimed, at: p } }
+                _ => fail Refused { why: .Claimed, at: p }
+            }
+            let b = r.squatter(g, p)
+            if b == 0 { continue }
+            if !clear { fail Refused { why: .Blocked, at: p } }
+            if !displaced.contains(b - 1) { displaced.push(b - 1) }
+        }
+    }
+}
+
+/// Whether a road could lie here again: the ground is ours and free, and no building stands in its way but those in `mine`.
+pub fn Roads.fits(r: Roads, g: Land, s: Segment, mine: Vec<u32>) -> bool {
+    let k = Track.new(s.curve)
+    let found: Vec<u32> = []
+    if (try r.tread(g, k, s, (r.joints[s.from].y, r.joints[s.to].y), true, mut found)).is_err() { return false }
+    if s.form != .Tunnel {
+        for id in r.index.lots.find(k.bounds().grown(s.half())) {
+            let l = r.lots[id]
+            if l.building != 0 && k.lot_gap(l) < s.half() - 0.45 { found.push(l.building - 1) }
+        }
+    }
+    for b in found { if !mine.contains(b) { return false } }
+    true
+}
+
 /// Works out an order in full, or says why and where it cannot be done. The roads must be fresh.
 pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
     let s = o.spec()
@@ -803,6 +865,7 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
     let d = Draft { stops: [], traces: [], half: s.width / 2.0 }
     for path in o.paths {
         let c = path.curve
+        d.way = if c.is_straight() { c.d.minus(c.a).unit() } else { ORIGIN }
         let a = d.attach(r, g, c.a, path.lift_a)?
         let b = d.attach(r, g, c.d, path.lift_b)?
         let c2 = if c.is_straight() { straight(d.stops[a].at, d.stops[b].at) } else { c.pinned(d.stops[a].at, d.stops[b].at) }
@@ -845,7 +908,12 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
     }
     let tracks: Vec<Track> = [Track.new(q.curve) for q in p.pieces]
     let boxes: Vec<Bounds> = [k.bounds().grown(p.width / 2.0) for k in tracks]
-    for k in 0..p.pieces.len() { p.strike(r, k, meet, tracks, boxes)? }
+    for k in 0..p.pieces.len() {
+        let q = p.pieces[k]
+        let s = Segment { curve: q.curve, form: q.form, rise_b: q.rise_b, rise_c: q.rise_c, ..like }
+        r.tread(g, tracks[k], s, (p.stops[q.a].y, p.stops[q.b].y), o.clear, mut p.displaced)?
+        p.strike(r, k, meet, tracks, boxes)?
+    }
     for k in 0..p.pieces.len() {
         let q = p.pieces[k]
         let long = tracks[k].length()
