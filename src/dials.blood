@@ -1,0 +1,110 @@
+/// What the player tells the city in numbers: taxes, budgets, tariffs, rules, loans. An order for one of them is
+/// remembered as a `Memo`, a few bytes instead of a look at the whole map, and can be taken back and given again.
+///
+/// Nothing is taken back that has changed since. A loan is taken back by paying off what is left of it, and paying one
+/// off by borrowing the same again on the old terms, if the city still has that much credit. Interest stays paid.
+namespace millionfold.dials
+
+/// One number the player sets. District 0 is the whole city.
+@derive(Copy, Eq)
+pub enum Dial {
+    /// Homes, shops, industry, offices.
+    Tax(u64)
+    Budget(u64)
+    Fee(u64)
+    Tilt(u64)
+    Rule { district: u64, policy: u64 }
+    Favour(u64)
+    Style(u64)
+}
+
+@derive(Copy)
+pub enum Memo {
+    Turned { dial: Dial, old: i64, new: i64 }
+    /// `stands` is false while the order is taken back.
+    Lent { loan: millionfold.ledger.Loan, days: u64, stands: bool }
+    /// The loan as it was before `paid` of it went back.
+    Paid { loan: millionfold.ledger.Loan, paid: i64, stands: bool }
+}
+
+priv fn bits(v: f32) -> i64 { std.f32.to_bits(v).to_i64() }
+priv fn number(v: i64) -> f32 { std.f32.from_bits(v.to_u32()) }
+
+/// Where a dial stands. Fractions come as their bits, so that they compare exactly.
+pub fn read(c: millionfold.city.City, d: Dial) -> i64 {
+    match d {
+        .Tax(k) => bits(match k { 0 => c.taxes.homes, 1 => c.taxes.shops, 2 => c.taxes.works, _ => c.taxes.offices })
+        .Budget(k) => c.books.budget[k].to_i64()
+        .Fee(k) => c.books.fees[k].to_i64()
+        .Tilt(k) => bits(c.books.tilt[k])
+        .Rule { district, policy } => ((if district == 0 { c.dist.everywhere } else { c.dist.policy[district] }) >> policy.to_u32() & 1).to_i64()
+        .Favour(q) => c.dist.favour[q].to_i64()
+        .Style(q) => c.dist.style[q].to_i64()
+    }
+}
+
+/// Turns a dial, with every check an order would meet. False when the city does not let it.
+priv fn turn(mut c: millionfold.city.City, d: Dial, v: i64) -> bool {
+    match d {
+        .Tax(k) => {
+            match k { 0 => c.taxes.homes = number(v), 1 => c.taxes.shops = number(v), 2 => c.taxes.works = number(v), _ => c.taxes.offices = number(v) }
+            true
+        }
+        .Budget(k) => (try millionfold.ledger.set_budget(mut c, k, v.to_u64())).is_ok()
+        .Fee(k) => (try millionfold.ledger.set_fee(mut c, k, v.to_u64())).is_ok()
+        .Tilt(k) => (try millionfold.ledger.set_tilt(mut c, k, number(v))).is_ok()
+        .Rule { district, policy } => (try millionfold.districts.set_policy(mut c, district, policy, v == 1)).is_ok()
+        .Favour(q) => (try millionfold.districts.set_favour(mut c, q, v.to_u8())).is_ok()
+        .Style(q) => (try millionfold.districts.set_style(mut c, q, v.to_u8())).is_ok()
+    }
+}
+
+/// Loans have no number of their own: amount and rate tell them apart.
+pub fn find_loan(c: millionfold.city.City, borrowed: i64, rate: i64) -> Option<u64> {
+    for k in 0..c.books.loans.len() { if c.books.loans[k].borrowed == borrowed && c.books.loans[k].rate == rate { return .Some(k) } }
+    .None
+}
+
+/// What the city must have in hand for this.
+pub fn Memo.needs(m: Memo, c: millionfold.city.City, back: bool) -> i64 {
+    match m {
+        .Lent { loan, stands, .. } => if back && stands { match find_loan(c, loan.borrowed, loan.rate) { .Some(k) => c.books.loans[k].left, .None => 0 } } else { 0 }
+        .Paid { paid, .. } => if back { 0 } else { paid }
+        .Turned { .. } => 0
+    }
+}
+
+/// Takes an order back or gives it again. False when it no longer fits, and then nothing has happened.
+pub fn Memo.apply(mut m: Memo, mut c: millionfold.city.City, back: bool) -> bool {
+    match m {
+        .Turned { dial, old, new } => {
+            let (from, to) = if back { (new, old) } else { (old, new) }
+            read(c, dial) == from && turn(mut c, dial, to)
+        }
+        .Lent { loan, days, stands } => {
+            if stands != back { return false }
+            if back {
+                let .Some(k) = find_loan(c, loan.borrowed, loan.rate) else { return false }
+                if (try millionfold.ledger.repay(mut c, k, loan.borrowed)).is_err() { return false }
+                m = .Lent { loan, days, stands: false }
+                return true
+            }
+            if (try millionfold.ledger.borrow(mut c, loan.borrowed, days)).is_err() { return false }
+            // The bank may ask for more interest today.
+            m = .Lent { loan: c.books.loans[c.books.loans.len() - 1], days, stands: true }
+            true
+        }
+        .Paid { loan, paid, stands } => {
+            if stands != back { return false }
+            let there = find_loan(c, loan.borrowed, loan.rate)
+            if back {
+                if !millionfold.ledger.lend_again(mut c, there, loan, paid) { return false }
+            } else {
+                let .Some(k) = there else { return false }
+                if (try millionfold.ledger.repay(mut c, k, paid)).is_err() { return false }
+            }
+            m = .Paid { loan, paid, stands: !stands }
+            true
+        }
+    }
+}
