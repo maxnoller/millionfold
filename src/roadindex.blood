@@ -1,0 +1,508 @@
+/// Finding roads and lots by place, and the only code that adds or takes away joints, segments and lots.
+namespace millionfold.roads
+
+@derive(Copy)
+pub struct Bounds { x0: f32, z0: f32, x1: f32, z1: f32 }
+
+pub fn Bounds.around(p: Point, reach: f32) -> Bounds {
+    Bounds { x0: p.x - reach, z0: p.z - reach, x1: p.x + reach, z1: p.z + reach }
+}
+
+pub fn Bounds.grown(b: Bounds, by: f32) -> Bounds {
+    Bounds { x0: b.x0 - by, z0: b.z0 - by, x1: b.x1 + by, z1: b.z1 + by }
+}
+
+pub fn Bounds.with(b: Bounds, p: Point) -> Bounds {
+    Bounds { x0: std.f32.min(b.x0, p.x), z0: std.f32.min(b.z0, p.z), x1: std.f32.max(b.x1, p.x), z1: std.f32.max(b.z1, p.z) }
+}
+
+pub fn Bounds.joined(b: Bounds, o: Bounds) -> Bounds {
+    Bounds { x0: std.f32.min(b.x0, o.x0), z0: std.f32.min(b.z0, o.z0), x1: std.f32.max(b.x1, o.x1), z1: std.f32.max(b.z1, o.z1) }
+}
+
+pub fn Bounds.meets(b: Bounds, o: Bounds) -> bool { b.x0 <= o.x1 && o.x0 <= b.x1 && b.z0 <= o.z1 && o.z0 <= b.z1 }
+
+pub fn Lot.bounds(l: Lot) -> Bounds {
+    let k = l.corners()
+    Bounds.around(k[0], 0.0).with(k[1]).with(k[2]).with(k[3])
+}
+
+/// Numbered boxes, filed by the squares they touch.
+pub struct Grid { cell: f32 = 8.0, wide: u64 = 0, cells: Vec<Vec<u32>> = [], boxes: Vec<Bounds> = [] }
+
+pub fn Grid.new(side: u64, cell: f32) -> Grid {
+    let wide = std.f32.ceil(side.to_f32() / cell).to_u64()
+    Grid { cell, wide, cells: Vec.filled<Vec<u32>>(wide * wide, []) }
+}
+
+@inline
+priv fn Grid.slot(g: Grid, v: f32) -> u64 {
+    std.f32.clamp(v / g.cell, 0.0, (g.wide - 1).to_f32()).to_u64()
+}
+
+pub fn Grid.put(mut g: Grid, id: u32, b: Bounds) {
+    while g.boxes.len() <= id.to_u64() { g.boxes.push(b) }
+    g.boxes[id] = b
+    for z in g.slot(b.z0)..=g.slot(b.z1) {
+        for x in g.slot(b.x0)..=g.slot(b.x1) { g.cells[z * g.wide + x].push(id) }
+    }
+}
+
+pub fn Grid.drop(mut g: Grid, id: u32) {
+    let b = g.boxes[id]
+    let (x0, x1) = (g.slot(b.x0), g.slot(b.x1))
+    for z in g.slot(b.z0)..=g.slot(b.z1) {
+        for x in x0..=x1 {
+            let c = z * g.wide + x
+            for k in 0..g.cells[c].len() {
+                if g.cells[c][k] == id {
+                    let last = g.cells[c].len() - 1
+                    g.cells[c][k] = g.cells[c][last]
+                    g.cells[c].truncate(last)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Everything whose box meets `b`, in order of number.
+pub fn Grid.find(g: Grid, b: Bounds) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if g.wide == 0 { return out }
+    let (x0, x1, z0, z1) = (g.slot(b.x0), g.slot(b.x1), g.slot(b.z0), g.slot(b.z1))
+    for z in z0..=z1 {
+        for x in x0..=x1 {
+            for id in g.cells[z * g.wide + x] {
+                let o = g.boxes[id]
+                // A box in several squares is reported in the first one both share.
+                if o.meets(b) && std.num.max(g.slot(o.x0), x0) == x && std.num.max(g.slot(o.z0), z0) == z { out.push(id) }
+            }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// A segment's middle line as short straight pieces, with the distance run at each point.
+@derive(Copy)
+pub struct Track { n: u64, points: [Point; 17], far: [f32; 17] }
+
+pub fn Track.new(c: Curve) -> Track {
+    let n: u64 = if c.is_straight() { 1 } else if c.turning() < 0.25 { 8 } else { 16 }
+    let k = Track { n, points: [c.a; 17], far: [0.0; 17] }
+    for i in 1..=n {
+        k.points[i] = c.at(i.to_f32() / n.to_f32())
+        k.far[i] = k.far[i - 1] + k.points[i].gap(k.points[i - 1])
+    }
+    k
+}
+
+pub fn Track.length(k: Track) -> f32 { k.far[k.n] }
+
+pub fn Track.bounds(k: Track) -> Bounds {
+    let b = Bounds.around(k.points[0], 0.0)
+    for i in 1..=k.n { b = b.with(k.points[i]) }
+    b
+}
+
+/// The curve parameter after `along` tiles.
+pub fn Track.t_at(k: Track, along: f32) -> f32 {
+    for i in 1..=k.n {
+        if along <= k.far[i] || i == k.n {
+            let step = std.f32.max(k.far[i] - k.far[i - 1], 0.000001)
+            return std.f32.clamp(((i - 1).to_f32() + (along - k.far[i - 1]) / step) / k.n.to_f32(), 0.0, 1.0)
+        }
+    }
+    0.0
+}
+
+/// The tiles run at curve parameter `t`.
+pub fn Track.along_at(k: Track, t: f32) -> f32 {
+    let v = std.f32.clamp(t, 0.0, 1.0) * k.n.to_f32()
+    let i = std.num.min(v.to_u64(), k.n - 1)
+    k.far[i] + (k.far[i + 1] - k.far[i]) * (v - i.to_f32())
+}
+
+/// Distance from `p` to the piece from `a` to `b`, and how far along the piece the nearest point is.
+@inline
+pub fn piece_gap(a: Point, b: Point, p: Point) -> (f32, f32) {
+    let v = b.minus(a)
+    let l = v.dot(v)
+    let f = if l < 0.0000001 { 0.0 } else { std.f32.clamp(p.minus(a).dot(v) / l, 0.0, 1.0) }
+    (a.beyond(v, f).gap(p), f)
+}
+
+/// The nearest point of the track: its curve parameter and its distance.
+pub fn Track.near(k: Track, p: Point) -> (f32, f32) {
+    let best: f32 = 1.0e30
+    let t: f32 = 0.0
+    for i in 0..k.n {
+        let (d, f) = piece_gap(k.points[i], k.points[i + 1], p)
+        if d < best {
+            best = d
+            t = (i.to_f32() + f) / k.n.to_f32()
+        }
+    }
+    (t, best)
+}
+
+/// Distance from the piece `a` to `b` to a box around the origin that reaches `w` and `h` each way.
+priv fn box_gap(a: Point, b: Point, w: f32, h: f32) -> f32 {
+    // Clip the piece to the box; whatever is left lies inside.
+    let v = b.minus(a)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let hit = true
+    for side in [(a.x, v.x, w), (a.z, v.z, h)] {
+        let (p, d, r) = side
+        if std.f32.abs(d) < 0.0000001 {
+            if std.f32.abs(p) > r { hit = false }
+        } else {
+            let s = (0.0 - r - p) / d
+            let e = (r - p) / d
+            lo = std.f32.max(lo, std.f32.min(s, e))
+            hi = std.f32.min(hi, std.f32.max(s, e))
+        }
+    }
+    if hit && lo <= hi { return 0.0 }
+    let best: f32 = 1.0e30
+    for p in [a, b] {
+        let dx = std.f32.max(std.f32.abs(p.x) - w, 0.0)
+        let dz = std.f32.max(std.f32.abs(p.z) - h, 0.0)
+        best = std.f32.min(best, std.f32.sqrt(dx * dx + dz * dz))
+    }
+    for q in [Point { x: w, z: h }, Point { x: 0.0 - w, z: h }, Point { x: w, z: 0.0 - h }, Point { x: 0.0 - w, z: 0.0 - h }] {
+        best = std.f32.min(best, piece_gap(a, b, q).0)
+    }
+    best
+}
+
+/// Distance from a track's middle line to a lot; zero where it runs through.
+pub fn Track.lot_gap(k: Track, l: Lot) -> f32 { k.slab_gap(Slab.of(l)) }
+
+pub fn Track.slab_gap(k: Track, l: Slab) -> f32 {
+    let f = l.face
+    let e = f.right()
+    let m = l.at
+    let best: f32 = 1.0e30
+    let last = Point { x: k.points[0].minus(m).dot(e), z: k.points[0].minus(m).dot(f) }
+    for i in 1..=k.n {
+        let v = k.points[i].minus(m)
+        let p = Point { x: v.dot(e), z: v.dot(f) }
+        best = std.f32.min(best, box_gap(last, p, l.wide, l.deep))
+        last = p
+    }
+    best
+}
+
+/// All that is worked out from the arrays of `Roads`.
+pub struct Index {
+    /// Tiles along one side of the map; zero stands for `world.N`.
+    side: u64 = 0
+    /// The `rev` of the roads this was worked out from.
+    rev: u64 = 0
+    tracks: Vec<Track> = []
+    /// Segments at each joint, and lots along each segment, in order of number.
+    links: Vec<Vec<u32>> = []
+    fronts: Vec<Vec<u32>> = []
+    joints: Grid = Grid {}
+    segments: Grid = Grid {}
+    lots: Grid = Grid {}
+    /// Dead slots; the lowest is always taken first, so a loaded city carries on exactly like a kept one.
+    spare_joints: Vec<u32> = []
+    spare_segments: Vec<u32> = []
+    spare_lots: Vec<u32> = []
+    /// What the command under way has changed.
+    touched_joints: Vec<u32> = []
+    touched_segments: Vec<u32> = []
+    touched_lots: Vec<u32> = []
+    left_areas: Vec<Bounds> = []
+}
+
+priv fn heap_put(mut h: Vec<u32>, v: u32) {
+    h.push(v)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p] <= v { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = v
+}
+
+priv fn heap_take(mut h: Vec<u32>) -> u32 {
+    let n = h.len()
+    if n == 0 { return NONE }
+    let top = h[0]
+    let last = h[n - 1]
+    h.truncate(n - 1)
+    n -= 1
+    if n == 0 { return top }
+    let i: u64 = 0
+    while i * 2 + 1 < n {
+        let c = i * 2 + 1
+        if c + 1 < n && h[c + 1] < h[c] { c += 1 }
+        if h[c] >= last { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = last
+    top
+}
+
+/// Keeps a short list in order.
+priv fn list_put(mut v: Vec<u32>, id: u32) {
+    v.push(id)
+    let i = v.len() - 1
+    while i > 0 && v[i - 1] > id {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[i] = id
+}
+
+priv fn list_drop(mut v: Vec<u32>, id: u32) {
+    let k: u64 = 0
+    for i in 0..v.len() {
+        if v[i] == id { continue }
+        v[k] = v[i]
+        k += 1
+    }
+    v.truncate(k)
+}
+
+/// Roads on a map that is not `world.N` tiles wide.
+pub fn Roads.sized(side: u64) -> Roads { Roads { joints: [], segments: [], lots: [], index: Index { side } } }
+
+pub fn Roads.side(r: Roads) -> u64 { if r.index.side == 0 { millionfold.world.N } else { r.index.side } }
+
+/// Works the index out again if the arrays were written by hand, and drops lots and segments that lost
+/// what they hang on. Costs nothing when all is well.
+pub fn Roads.refresh(mut r: Roads) {
+    if r.index.rev == r.rev && r.index.segments.wide > 0 { return }
+    let side = r.side()
+    let x = Index {
+        side, rev: r.rev, joints: Grid.new(side, 8.0), segments: Grid.new(side, 8.0), lots: Grid.new(side, 4.0)
+        links: Vec.filled<Vec<u32>>(r.joints.len(), []), fronts: Vec.filled<Vec<u32>>(r.segments.len(), [])
+        tracks: Vec.with_capacity<Track>(r.segments.len())
+    }
+    for i in 0..r.segments.len() {
+        let s = r.segments[i]
+        let whole = s.alive && r.joints[s.from].alive && r.joints[s.to].alive
+        r.segments[i].alive = whole
+        let k = Track.new(s.curve)
+        x.tracks.push(k)
+        if whole {
+            x.segments.put(i.to_u32(), k.bounds().grown(s.half()))
+            x.links[s.from].push(i.to_u32())
+            if s.to != s.from { x.links[s.to].push(i.to_u32()) }
+        } else { x.spare_segments.push(i.to_u32()) }
+    }
+    for i in 0..r.joints.len() {
+        if x.links[i].len() == 0 { r.joints[i].alive = false }
+        if r.joints[i].alive { x.joints.put(i.to_u32(), Bounds.around(r.joints[i].at, 0.0)) } else { x.spare_joints.push(i.to_u32()) }
+    }
+    for i in 0..r.lots.len() {
+        let l = r.lots[i]
+        if l.alive && l.segment.to_u64() < r.segments.len() && r.segments[l.segment].alive {
+            x.lots.put(i.to_u32(), l.bounds())
+            x.fronts[l.segment].push(i.to_u32())
+        } else {
+            r.lots[i].alive = false
+            x.spare_lots.push(i.to_u32())
+        }
+    }
+    r.index = move x
+}
+
+pub fn Roads.length(r: Roads, segment: u32) -> f32 { r.index.tracks[segment].length() }
+
+/// Segments that meet at a joint.
+pub fn Roads.arms(r: Roads, joint: u32) -> [u32] { r.index.links[joint].view_of() }
+
+/// Lots along a segment.
+pub fn Roads.frontage(r: Roads, segment: u32) -> [u32] { r.index.fronts[segment].view_of() }
+
+/// The direction in which a segment leaves one of its joints.
+pub fn Segment.leaving(s: Segment, joint: u32) -> Point {
+    if s.from == joint { s.curve.heading(0.0) } else { s.curve.heading(1.0).times(-1.0) }
+}
+
+pub fn Roads.put_joint(mut r: Roads, at: Point, y: f32) -> u32 {
+    let j = Joint { at, y }
+    let id = heap_take(mut r.index.spare_joints)
+    if id == NONE {
+        id = r.joints.len().to_u32()
+        r.joints.push(j)
+        r.index.links.push([])
+    } else { r.joints[id] = j }
+    r.index.joints.put(id, Bounds.around(at, 0.0))
+    r.index.touched_joints.push(id)
+    id
+}
+
+pub fn Roads.drop_joint(mut r: Roads, id: u32) {
+    r.joints[id].alive = false
+    r.index.joints.drop(id)
+    r.index.touched_joints.push(id)
+    heap_put(mut r.index.spare_joints, id)
+}
+
+/// Adds a segment whose curve runs from joint to joint.
+pub fn Roads.put_segment(mut r: Roads, new: Segment) -> u32 {
+    let s = if new.curve.is_straight() { Segment { curve: straight(new.curve.a, new.curve.d), ..new } } else { new }
+    let k = Track.new(s.curve)
+    let id = heap_take(mut r.index.spare_segments)
+    if id == NONE {
+        id = r.segments.len().to_u32()
+        r.segments.push(s)
+        r.index.tracks.push(k)
+        r.index.fronts.push([])
+    } else {
+        r.segments[id] = s
+        r.index.tracks[id] = k
+    }
+    r.index.segments.put(id, k.bounds().grown(s.half()))
+    list_put(mut r.index.links[s.from], id)
+    if s.to != s.from { list_put(mut r.index.links[s.to], id) }
+    r.index.touched_segments.push(id)
+    r.index.touched_joints.push(s.from)
+    r.index.touched_joints.push(s.to)
+    id
+}
+
+/// Takes a segment away; its lots must be gone or belong to another segment by now.
+pub fn Roads.drop_segment(mut r: Roads, id: u32) {
+    let s = r.segments[id]
+    r.segments[id].alive = false
+    r.index.left_areas.push(r.index.segments.boxes[id])
+    r.index.segments.drop(id)
+    list_drop(mut r.index.links[s.from], id)
+    list_drop(mut r.index.links[s.to], id)
+    r.index.touched_segments.push(id)
+    r.index.touched_joints.push(s.from)
+    r.index.touched_joints.push(s.to)
+    heap_put(mut r.index.spare_segments, id)
+}
+
+pub fn Roads.put_lot(mut r: Roads, l: Lot) -> u32 {
+    let id = heap_take(mut r.index.spare_lots)
+    if id == NONE {
+        id = r.lots.len().to_u32()
+        r.lots.push(l)
+    } else { r.lots[id] = l }
+    r.index.lots.put(id, l.bounds())
+    list_put(mut r.index.fronts[l.segment], id)
+    r.index.touched_lots.push(id)
+    id
+}
+
+pub fn Roads.drop_lot(mut r: Roads, id: u32) {
+    let s = r.lots[id].segment
+    r.lots[id].alive = false
+    r.index.left_areas.push(r.index.lots.boxes[id])
+    r.index.lots.drop(id)
+    list_drop(mut r.index.fronts[s], id)
+    r.index.touched_lots.push(id)
+    heap_put(mut r.index.spare_lots, id)
+}
+
+/// Changes a lot in place, keeping its number.
+pub fn Roads.move_lot(mut r: Roads, id: u32, l: Lot) {
+    let was = r.lots[id]
+    if was.segment != l.segment {
+        list_drop(mut r.index.fronts[was.segment], id)
+        list_put(mut r.index.fronts[l.segment], id)
+    }
+    if was.at != l.at || was.turn != l.turn || was.width != l.width || was.depth != l.depth {
+        r.index.left_areas.push(r.index.lots.boxes[id])
+        r.index.lots.drop(id)
+        r.index.lots.put(id, l.bounds())
+    }
+    r.lots[id] = l
+    r.index.touched_lots.push(id)
+}
+
+/// A place on a road: the nearest point of a segment's middle line.
+@derive(Copy)
+pub struct Near { segment: u32, t: f32, along: f32, at: Point, gap: f32 }
+
+/// The segment whose middle line passes closest to `p`, within `reach` tiles.
+pub fn Roads.nearest_segment(r: Roads, p: Point, reach: f32) -> Option<Near> {
+    let best = Near { segment: NONE, t: 0.0, along: 0.0, at: p, gap: reach }
+    for id in r.index.segments.find(Bounds.around(p, reach)) {
+        let (t, gap) = r.index.tracks[id].near(p)
+        if gap < best.gap { best = Near { segment: id, t, along: 0.0, at: p, gap } }
+    }
+    if best.segment == NONE { return .None }
+    let s = best.segment
+    .Some(Near { along: r.index.tracks[s].along_at(best.t), at: r.segments[s].curve.at(best.t), ..best })
+}
+
+pub fn Roads.nearest_joint(r: Roads, p: Point, reach: f32) -> Option<u32> {
+    let best = NONE
+    let gap = reach
+    for id in r.index.joints.find(Bounds.around(p, reach)) {
+        let d = r.joints[id].at.gap(p)
+        if d <= gap && (d < gap || best == NONE) {
+            gap = d
+            best = id
+        }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+/// Distance from a point to a lot, zero inside.
+pub fn Lot.gap(l: Lot, p: Point) -> f32 { Slab.of(l).gap(p) }
+
+/// The lot nearest to `p` within `reach`; `free` skips lots that carry a building.
+pub fn Roads.nearest_lot(r: Roads, p: Point, reach: f32, free: bool) -> Option<u32> {
+    let best = NONE
+    let gap = reach
+    for id in r.index.lots.find(Bounds.around(p, reach)) {
+        if free && r.lots[id].building != 0 { continue }
+        let d = r.lots[id].gap(p)
+        if d <= gap && (d < gap || best == NONE) {
+            gap = d
+            best = id
+        }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+/// What lies under a point: the junction it is on, the topmost road, the lot.
+@derive(Copy)
+pub struct Under { joint: Option<u32>, road: Option<Near>, lot: Option<u32> }
+
+pub fn Roads.under(r: Roads, p: Point) -> Under {
+    let u = Under { joint: .None, road: .None, lot: .None }
+    let top: f32 = -1.0e30
+    for id in r.index.segments.find(Bounds.around(p, 0.0)) {
+        let (t, gap) = r.index.tracks[id].near(p)
+        let s = r.segments[id]
+        if gap > s.half() { continue }
+        let y = r.height_at(id, t)
+        if y <= top { continue }
+        top = y
+        u.road = .Some(Near { segment: id, t, along: r.index.tracks[id].along_at(t), at: s.curve.at(t), gap })
+        u.joint = if r.joints[s.from].at.gap(p) <= s.half() { .Some(s.from) } else if r.joints[s.to].at.gap(p) <= s.half() { .Some(s.to) } else { .None }
+    }
+    for id in r.index.lots.find(Bounds.around(p, 0.0)) { if r.lots[id].holds(p) { u.lot = .Some(id) } }
+    u
+}
+
+/// Live lots that touch a box.
+pub fn Roads.lots_in(r: Roads, b: Bounds) -> Vec<u32> { r.index.lots.find(b) }
+
+pub fn Roads.segments_in(r: Roads, b: Bounds) -> Vec<u32> { r.index.segments.find(b) }
+
+pub fn Roads.joints_in(r: Roads, b: Bounds) -> Vec<u32> { r.index.joints.find(b) }
+
+/// The joint from which the people of a lot set out: the nearer end of its segment.
+pub fn Roads.door(r: Roads, lot: u32) -> u32 {
+    let l = r.lots[lot]
+    let s = r.segments[l.segment]
+    if l.along * 2.0 <= r.length(l.segment) { s.from } else { s.to }
+}
