@@ -105,7 +105,7 @@ build)
   "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "$warm; blood build $2 -o /home/user/program --release" > "$out/log" 2>&1
   code=$?
   plain "$out/log"
-  [ $code = 0 ] && "$boat" files download "$id" /home/user/program "$3.new" > "$out/down" 2>&1 && chmod +x "$3.new" && mv "$3.new" "$3" || { cat "$out/down" 2>/dev/null; exit 1; }
+  [ $code = 0 ] && "$boat" files get "$id" /home/user/program "$3.new" > "$out/down" 2>&1 && chmod +x "$3.new" && mv "$3.new" "$3" || { cat "$out/down" 2>/dev/null; exit 1; }
   ;;
 run)
   shift
