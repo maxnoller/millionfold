@@ -11,7 +11,7 @@
 | `roadstamp.blood` | `plan_stamp`, `stamp`: roundabout, turning circle, diamond, cloverleaf |
 | `lots.blood` | Dividing land, `paint*`, `fill_block`, `plan_site`, `claim`, `occupy`, `vacate` |
 | `roadgraph.blood`, `roadnet.blood` | `Roads.graph` (nodes and ways), `Graph.net` (today's `traffic.Net`), `Roads.shade` |
-| `roadtiles.blood` | `from_tiles`, `Roads.shape` (earthworks) |
+| `roadtiles.blood` | `from_tiles` |
 | `roadcity.blood` | Everything a `World` needs on the day of the switch |
 | `roadaudit.blood`, `roadview.blood`, `roadbench.blood` | Invariants, SVG pictures, timings |
 
@@ -36,7 +36,17 @@ The shadow leaves out bridges, tunnels and footpaths, and `World.plot` follows l
    `roadcity.raise(mut w, lot, building)`. `World.place` calls `Roads.claim` with the footprint, then writes the building and
    `roadcity.occupy`. `World.bulldoze` calls `roadcity.raze` for a building and `roadcity.remove` for `Roads.under(p).road`.
 5. **Upkeep**: `roadcity.upkeep(w)` instead of the loop over tiles.
-6. **Drawing**: roads from segments and joints, buildings from `Lot.at` and `Lot.turn`. Until then the shadow is drawn, blocky but right.
+6. **Drawing** (road meshes, `roadmesh`). `World.height` stays the natural ground; `Graded.height` is the ground with cuttings and banks.
+   - At the start: `Works.new(N)`, `Graded.new(w.height, N, chunks)`, then one update as below.
+   - After every road command, undo or loading: `let chunks = works.update(w.roads)`, `let tiles = graded.update(works, w.roads, w.height, chunks)`,
+     then `works.build_all(...)` for the chunks into the renderer's store, and the land drawn anew at `tiles`. `Works.update` finds the
+     changes by itself, so it is enough to watch `w.roads.rev`; several commands in one frame need one update.
+   - After terraforming: `works.touch(box)` first, then the same with the chunks it answers.
+   - Natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. Graded ground: everything that is drawn or stands on the
+     land, such as buildings, plants, lamps, cars beside roads, and the pointer.
+   - Heights on a road come from `Roads.height_at` only (cubic, with `rise_b` and `rise_c`; settled, do not change), and near a
+     junction from the flat plate of the mesh, whose length `roadlayout` knows.
+   - Buildings: `Lot.at` and `Lot.turn`. Until all this is in, the shadow is drawn, blocky but right.
 7. Delete `World.lay_road`, `lay_line`, `paint_zone`, `near_road`, `Net.build` and `tiles.blood`, one reader after another.
 
 Steps 1 to 5 belong into one commit: after the first `convert`, any tile written by old code vanishes with the next edit beside it.
