@@ -18,7 +18,7 @@ pub enum Panel { None, Steps, Budget, Statistics, Maps, Building, Person }
 
 /// A window that holds everything else back.
 @derive(Copy, Eq, Show)
-pub enum Modal { None, Menu, Found, Settings, Help }
+pub enum Modal { None, Menu, Found, Settings, Help, Search }
 
 /// A change to the city. All of them pass through `App.order`, because the city may be away living its day.
 @derive(Copy)
@@ -82,18 +82,6 @@ pub struct Notice { text: str, count: u64 = 0, bad: bool, spots: Vec<(u16, u16)>
 
 pub struct Toast { text: str, left: f32, bad: bool }
 
-@derive(Copy)
-pub struct Settings {
-    size: f32 = 1.0
-    pan: f32 = 1.0
-    cycle: bool = true
-    invert: bool = false
-    german: bool = false
-    zones: bool = false
-    edges: bool = false
-    pins: bool = true
-}
-
 /// The form for a new city, with a map of the land it would stand on.
 pub struct Draft { name: str, seed: str, funds: u64 = 1, drawn: str = "", chart: Vec<Run> }
 
@@ -141,6 +129,11 @@ pub struct App {
     hover_at: millionfold.roads.Point = millionfold.roads.Point { x: 0.0, z: 0.0 }
     plan: Plan
     plan_for: Question = Question {}
+    /// What the plan would bring, and the supply of the roads it is worked out from.
+    reached: Option<millionfold.foresight.Reached> = .None
+    supply: Option<millionfold.foresight.Supply> = .None
+    prospect: Option<millionfold.foresight.Prospect> = .None
+    mains: Option<millionfold.foresight.Mains> = .None
     history: Vec<Sample>
     /// Days in a row each building has lacked power, water or a road.
     lacking: Vec<u8>
@@ -154,7 +147,20 @@ pub struct App {
     watch: Option<Watch> = .None
     follow: bool = false
     chart: Vec<Run>
-    settings: Settings = Settings {}
+    settings: Settings
+    /// The open page of the settings, and the action that waits for its new key.
+    page_of: u64 = 0
+    catching: str = ""
+    /// What is searched for, and the chosen line of the finds.
+    query: str = ""
+    find: u64 = 0
+    /// How the panels are arranged in this window.
+    top: f32 = 54.0
+    rail: f32 = 84.0
+    deep: u64 = 1
+    tight: bool = false
+    /// Frames a second, evened out.
+    rate: f32 = 0.0
     minimap: bool = true
     /// Where the open sheet ends, so the small map can step aside.
     sheet_end: f32 = 0.0
@@ -190,7 +196,7 @@ pub const FUNDS: [i64; 4] = [150_000, 400_000, 2_000_000, 0]
 pub fn App.new(font: millionfold.glyphs.Font, seed: u64) -> App {
     let a = App {
         city: millionfold.city.City.new(seed), name: millionfold.names.city(seed)
-        ui: millionfold.ui.Ui.new(font), plan: Plan { tiles: [], patches: [] }
+        ui: millionfold.ui.Ui.new(font), settings: Settings.new(), plan: Plan { tiles: [], patches: [] }
         history: [], lacking: [], notices: [], toasts: [], crowd: [], chart: [], waiting: [], spare: []
         draft: Draft { name: millionfold.names.city(seed), seed: "$seed", chart: [] }
     }
@@ -875,15 +881,17 @@ priv const DOWN: u64 = 0xFF54
 priv const ESCAPE: u64 = 0xFF1B
 
 priv fn App.hold_key(mut a: App, sym: u64, down: bool) {
-    match sym {
-        0x61 | 0xFF51 => a.held.left = down
-        0x64 | 0xFF53 => a.held.right = down
-        0x77 | 0xFF52 => a.held.up = down
-        0x73 | 0xFF54 => a.held.down = down
-        0x71 => a.held.turn_l = down
-        0x65 => a.held.turn_r = down
-        0xFFE1 | 0xFFE2 => a.held.shift = down
-        _ => {}
+    if sym == 0xFFE1 || sym == 0xFFE2 { a.held.shift = down }
+    for act in a.settings.meant(sym) {
+        match act {
+            .West => a.held.left = down
+            .East => a.held.right = down
+            .North => a.held.up = down
+            .South => a.held.down = down
+            .TurnLeft => a.held.turn_l = down
+            .TurnRight => a.held.turn_r = down
+            _ => {}
+        }
     }
 }
 
@@ -902,7 +910,7 @@ priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
                     continue
                 }
                 if down { a.ui.typed.push(sym) }
-                if !down || a.ui.focus.len() == 0 { a.hold_key(sym, down) }
+                if !down || a.ui.focus.len() == 0 && a.catching.len() == 0 { a.hold_key(sym, down) }
                 if sym == 0xFFE1 || sym == 0xFFE2 { a.ui.capital = down }
             }
             .Move { x, y } => {
@@ -914,8 +922,8 @@ priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
                     let moved = l.moved + std.f32.abs(dx) + std.f32.abs(dy)
                     a.look = .Some(Look { button: l.button, x: nx, y: ny, moved })
                     if moved > 5.0 {
-                        a.aim.turn += dx * 0.006
-                        a.aim.tilt += dy * (if a.settings.invert { -0.005f32 } else { 0.005 })
+                        a.aim.turn += dx * a.settings.mouse * (if a.settings.mirror { -0.006f32 } else { 0.006 })
+                        a.aim.tilt += dy * a.settings.mouse * (if a.settings.invert { -0.005f32 } else { 0.005 })
                     }
                 }
                 a.ui.x = nx
@@ -955,7 +963,10 @@ priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
 
 /// Steps back once: out of a drag, a tool, a drawer, a map, a sheet, and at last to the menu.
 pub fn App.back_out(mut a: App) {
-    if a.modal != .None { a.modal = .None }
+    if a.modal != .None {
+        a.modal = .None
+        a.ui.focus = ""
+    }
     else if a.drag is .Some(_) { a.drag = .None }
     else if a.tool != .Inspect {
         a.tool = .Inspect
@@ -1000,33 +1011,56 @@ pub fn App.set_speed(mut a: App, s: u64) {
 pub fn App.toggle_panel(mut a: App, p: Panel) { a.panel = if a.panel == p { .None } else { p } }
 
 priv fn App.keys(mut a: App) {
-    if a.ui.focus.len() > 0 { return }
     let typed = a.ui.typed.clone()
     for sym in typed {
-        if sym == ESCAPE {
-            a.back_out()
+        if a.catching.len() > 0 {
+            a.catch_key(sym)
             continue
         }
-        if a.modal != .None { continue }
-        match sym {
-            0x20 => a.set_speed(0)
-            0x31 | 0x32 | 0x33 => a.set_speed(sym - 0x30)
-            0xFFBE => a.modal = .Help
-            0x68 => {
-                let at = heart(a.city.w)
-                a.go_to(at.0, at.1)
-            }
-            0x6D => a.minimap = !a.minimap
-            0x2B | 0xFFAB => a.zoom(2.0)
-            0x2D | 0xFFAD => a.zoom(-2.0)
-            0xFF55 => a.aim.tilt += 0.12
-            0xFF56 => a.aim.tilt -= 0.12
-            _ => {
-                for p in sheets() { if p.key == sym { a.toggle_panel(p.panel) } }
-                let groups = toolbox()
-                for g in 0..groups.len() { if groups[g].key == sym { a.pick_group(g, true) } }
-            }
+        if sym == ESCAPE {
+            if a.ui.focus.len() > 0 && a.modal != .Search { a.ui.focus = "" } else { a.back_out() }
+            continue
         }
+        if a.modal != .None || a.ui.focus.len() > 0 { continue }
+        for act in a.settings.meant(sym) { a.perform(act) }
+    }
+}
+
+/// Gives the waiting action the key just pressed. Escape leaves it as it was.
+priv fn App.catch_key(mut a: App, sym: u64) {
+    // Shift has a meaning of its own while a road is drawn.
+    if sym == 0xFFE1 || sym == 0xFFE2 { return }
+    let id = std.mem.take(mut a.catching)
+    if sym == ESCAPE { return }
+    a.settings.assign(id, sym)
+    let others = a.settings.rivals(id)
+    if others.len() > 0 {
+        let text = a.ui.sentence("{} also means: {}", [key_name(sym), others[0].clone()])
+        a.say(text, true)
+    }
+}
+
+/// Does what a key, a search or a menu asks for.
+pub fn App.perform(mut a: App, act: Act) {
+    match act {
+        .Pause => a.set_speed(0)
+        .Speed(s) => a.set_speed(s)
+        .Help => a.modal = .Help
+        .Search => a.start_search()
+        .FullScreen => a.settings.full = !a.settings.full
+        .Start => {
+            let at = heart(a.city.w)
+            a.go_to(at.0, at.1)
+        }
+        .SmallMap => a.minimap = !a.minimap
+        .Closer => a.zoom(2.0)
+        .Farther => a.zoom(-2.0)
+        .TiltDown => a.aim.tilt += 0.12
+        .TiltUp => a.aim.tilt -= 0.12
+        .Sheet(p) => a.toggle_panel(p)
+        .Group(g) => a.pick_group(g, true)
+        // The rest lasts as long as the key is held.
+        _ => {}
     }
 }
 
@@ -1054,6 +1088,29 @@ pub fn App.pick_group(mut a: App, g: u64, cycle: bool) {
     a.tool = tools[0]
 }
 
+/// Works out what the plan would bring.
+priv fn App.foresee(mut a: App, to: (u64, u64)) {
+    a.reached = .None
+    a.supply = .None
+    a.prospect = .None
+    match a.tool {
+        .Place(k) => {
+            let at = plot_at(k, to)
+            if millionfold.city.reach(k).0 != millionfold.city.LAYERS { a.reached = .Some(millionfold.foresight.reached(a.city, k, at.0, at.1)) }
+            if millionfold.city.makes_power(k) + millionfold.city.makes_water(k) > 0.0 {
+                let m = match std.mem.replace(mut a.mains, .None) {
+                    .Some(old) => if old.key == millionfold.foresight.key(a.city) { move old } else { millionfold.foresight.Mains.new(mut a.city) }
+                    .None => millionfold.foresight.Mains.new(mut a.city)
+                }
+                a.supply = m.supply(mut a.city, k, at.0, at.1)
+                a.mains = .Some(move m)
+            }
+        }
+        .Zone(z) => a.prospect = millionfold.foresight.prospect(a.city, z, a.plan.tiles)
+        _ => {}
+    }
+}
+
 /// Uses the tool on the map. Presses on panels never get here.
 priv fn App.work(mut a: App) {
     let l = Lens.new(a.camera, a.ui.width, a.ui.height)
@@ -1065,7 +1122,7 @@ priv fn App.work(mut a: App) {
             a.hover = .Some((q.x.to_u64(), q.z.to_u64()))
         }
     }
-    if a.ui.wheel != 0.0 && !a.ui.over { a.zoom(a.ui.wheel) }
+    if a.ui.wheel != 0.0 && !a.ui.over { a.zoom(a.ui.wheel * a.settings.mouse * (if a.settings.unroll { -1.0f32 } else { 1.0 })) }
     let free = !a.ui.over && a.modal == .None
     if a.ui.pressed && free && a.hover is .Some(p) { a.drag = .Some(Drag { from: p, start: a.hover_at }) }
     let .Some(to) = a.hover else {
@@ -1101,6 +1158,7 @@ priv fn App.work(mut a: App) {
     if ask != a.plan_for || a.fresh {
         a.plan_for = ask
         a.plan = match stroke { .Some(s) => draw_road(a.city.w, s), .None => draw_up(a.city.w, a.tool, from, to) }
+        a.foresee(to)
     }
     if !a.ui.released || a.drag is .None { return }
     a.drag = .None
@@ -1124,6 +1182,7 @@ pub fn App.open_building(mut a: App, id: u32) {
 /// One frame: takes the input, moves the game on by `dt` seconds and draws the interface into `a.ui`.
 pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width: i32, height: i32) {
     a.ui.begin(width, height, a.settings.size)
+    if dt > 0.0 { a.rate += (1.0 / dt - a.rate) * 0.05 }
     a.listen(mut inbox)
     a.keys()
     a.count_crowd()
@@ -1139,13 +1198,14 @@ pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width
     a.toasts.retain { t => t.left > 0.0 }
     a.panels()
     let front = std.mem.take(mut a.ui.out)
+    let cuts = std.mem.take(mut a.ui.cuts)
     a.work()
     a.marks()
     if a.shown() != a.painted {
         a.painted = a.shown()
         a.fresh = true
     }
-    a.ui.out.append_move(move front)
+    a.ui.on_top(move front, cuts)
     if a.ui.over || a.modal != .None { a.ui.show_tip() } else { a.tool_label() }
     a.ui.finish()
 }
@@ -1156,7 +1216,7 @@ pub fn App.view(a: App, width: i32, height: i32) -> millionfold.scene.View {
     millionfold.scene.View {
         camera: a.camera.clone(), hour: if a.settings.cycle { a.hour } else { 13.0 }, overlay: a.shown()
         zones: zoning || a.settings.zones, cursor: if a.tool == .Inspect { a.hover } else { .None }
-        width, height, fresh: a.fresh
+        width, height, fresh: a.fresh, quality: a.settings.quality
     }
 }
 
@@ -1192,6 +1252,19 @@ struct Stage {
     inbox: Vec<millionfold.gl.Input>
     news: Vec<millionfold.gl.Input>
     last: u64
+    /// What the window was last told to be.
+    full: bool = false
+    size: u64
+}
+
+/// Carries out what the settings say about the window, once each time they change.
+priv fn Stage.obey(mut t: Stage, a: App) needs { millionfold.gl.X } {
+    let size = WINDOWS[a.settings.window]
+    if a.settings.full != t.full {
+        t.full = a.settings.full
+        t.window.ask_full(t.full, size.0, size.1)
+    } else if a.settings.window != t.size && !t.full { t.window.ask_size(size.0, size.1) }
+    t.size = a.settings.window
 }
 
 priv fn Stage.frame(mut t: Stage, mut a: App) needs { std.sys.Clock, millionfold.gl.X, millionfold.gl.G } {
@@ -1201,28 +1274,48 @@ priv fn Stage.frame(mut t: Stage, mut a: App) needs { std.sys.Clock, millionfold
     let dt = std.f32.min((now - t.last).to_f32() / 1.0e9, 0.1)
     t.last = now
     a.step(mut t.inbox, dt, t.window.width, t.window.height)
+    t.obey(a)
     a.paint(mut t.scene, t.window.width, t.window.height, dt)
     millionfold.gl.X.swap(t.window.display, t.window.handle)
-    // Displays that do not wait for the screen get about 120 frames a second.
+    let limit = LIMITS[a.settings.limit]
+    if limit == 0 { return }
+    let each = 1_000_000_000 / limit
     let spent = std.sys.Clock.now() - now
-    if spent < 8_000_000 { std.sys.Clock.sleep(std.time.nanos(8_000_000 - spent)) }
+    if spent < each { std.sys.Clock.sleep(std.time.nanos(each - spent)) }
+}
+
+/// Writes the settings file if they are not what it holds. A disk that refuses does not stop the game.
+priv fn keep(s: Settings, mut kept: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = s.write()
+    if now == kept { return }
+    kept = move now
+    if (try remember(s)).err() is .Some(e) { std.sys.Stdio.eprintln("the settings could not be kept: ${e.path}") }
 }
 
 /// Opens the window and plays until the player leaves.
 pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } {
     try {
-        let window = millionfold.gl.Window.open(1600, 900)?
+        let known = recall()
+        let chosen = Settings.new()
+        match move known {
+            .Some(s) => chosen = move s
+            // A new player gets the language of the computer.
+            .None => chosen.german = (std.sys.Env.var_non_empty("LANG") ?? "").starts_with("de")
+        }
+        let size = WINDOWS[chosen.window]
+        let window = millionfold.gl.Window.open(size.0, size.1)?
         let scene = millionfold.scene.Scene.new(atlas()?)?
         let a = App.new(scene.glyphs, 7)
         a.modal = .Found
-        // Starts in the language of the computer; the settings change it.
-        if (std.sys.Env.var_non_empty("LANG") ?? "").starts_with("de") {
-            a.settings.german = true
-            a.ui.speak(true)
-        }
-        let t = Stage { window: move window, scene: move scene, inbox: [], news: [], last: std.sys.Clock.now() }
+        a.ui.speak(chosen.german)
+        let kept = chosen.write()
+        let start = chosen.window
+        a.settings = move chosen
+        let t = Stage { window: move window, scene: move scene, inbox: [], news: [], last: std.sys.Clock.now(), size: start }
         while !a.quit {
             t.frame(mut a)
+            // Kept as soon as the settings are closed, so a crash loses nothing.
+            if a.modal != .Settings { keep(a.settings, mut kept) }
             if a.due() {
                 // Routing a large city's traffic takes longer than a frame, so the day is lived elsewhere
                 // while the game goes on with a picture of the city.
@@ -1235,6 +1328,7 @@ pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs
                 a.welcome(std.sync.Mutex.into_inner(move real))
             }
         }
+        keep(a.settings, mut kept)
         0
     } catch {
         millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
