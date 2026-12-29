@@ -64,14 +64,26 @@ pub struct City {
     /// Dead residents' slots, reused by newcomers.
     vacant: Vec<u32>
     rng: std.rand.Rng
+    eco: millionfold.economy.Economy
+    books: millionfold.ledger.Ledger
+    dist: millionfold.districts.Districts
+    prog: millionfold.progress.Progress
+    news: millionfold.chronicle.Chronicle
+    difficulty: millionfold.difficulty.Rules = millionfold.difficulty.Rules {}
     /// Add-ons, depots, car parks, power stations and welfare.
     bureau: millionfold.bureau.Bureau
 }
 
 pub fn City.new(seed: u64) -> City {
     let t = millionfold.world.TILES
+    let w = millionfold.world.World.new(seed)
     City {
-        w: millionfold.world.World.new(seed)
+        eco: millionfold.economy.Economy.new(w)
+        books: millionfold.ledger.Ledger.new(w.money)
+        dist: millionfold.districts.Districts.new()
+        prog: millionfold.progress.Progress.new()
+        news: millionfold.chronicle.Chronicle.new()
+        w: move w
         f: Fields {
             cover: Vec.filled<f32>(t * LAYERS, 0.0), smoke: Vec.filled<f32>(t, 0.0)
             noise: Vec.filled<f32>(t, 0.0), value: Vec.filled<f32>(t, 0.3), spare: Vec.filled<f32>(t, 0.0)
@@ -172,7 +184,8 @@ priv fn City.refresh_cover(mut c: City) {
         if !b.alive { continue }
         let (layer, radius, strength) = reach(b.kind)
         if layer == LAYERS { continue }
-        stamp(mut c.f.cover.items.slice_mut(layer * t, (layer + 1) * t), centre(b), radius, strength)
+        let force = strength * millionfold.ledger.quality(c, layer)
+        stamp(mut c.f.cover.items.slice_mut(layer * t, (layer + 1) * t), centre(b), radius, force)
     }
 }
 
@@ -196,6 +209,8 @@ priv fn City.utilities(mut c: City) {
     let p = c.net.pieces
     let need = Vec.filled<f32>(p, 0.0)
     let made = Vec.filled<f32>(p, 0.0)
+    let thirst = Vec.filled<f32>(p, 0.0)
+    c.stats.water_need = 0.0
     let wet = Vec.filled<f32>(p, 0.0)
     let doors = Vec.filled<u32>(c.w.buildings.len(), millionfold.traffic.NONE)
     c.stats.power_made = 0.0
@@ -208,14 +223,19 @@ priv fn City.utilities(mut c: City) {
         if d == millionfold.traffic.NONE { continue }
         let k = c.net.piece[d]
         doors[i] = k
-        need[k] += b.used.to_f32()
-        made[k] += makes_power(b.kind)
-        wet[k] += makes_water(b.kind)
-        c.stats.power_need += b.used.to_f32()
-        c.stats.power_made += makes_power(b.kind)
-        c.stats.water_made += makes_water(b.kind)
+        let draw = b.used.to_f32() * millionfold.ledger.power_draw(c, i)
+        let sip = b.used.to_f32() * millionfold.ledger.water_draw(c, i)
+        let power = makes_power(b.kind) * millionfold.ledger.quality(c, millionfold.ledger.POWER)
+        let water = makes_water(b.kind) * millionfold.ledger.quality(c, millionfold.ledger.WATER)
+        need[k] += draw
+        thirst[k] += sip
+        made[k] += power
+        wet[k] += water
+        c.stats.power_need += draw
+        c.stats.water_need += sip
+        c.stats.power_made += power
+        c.stats.water_made += water
     }
-    c.stats.water_need = c.stats.power_need
     for i in 0..c.w.buildings.len() {
         let flags: u8 = c.w.buildings[i].flags & 24
         let k = doors[i]
@@ -224,7 +244,7 @@ priv fn City.utilities(mut c: City) {
             // A short supply browns out a matching share of buildings.
             let luck = (c.w.buildings[i].seed & 1023).to_f32() / 1024.0
             if made[k] > 0.0 && luck * need[k] <= made[k] { flags |= 1 }
-            if wet[k] > 0.0 && luck * need[k] <= wet[k] { flags |= 2 }
+            if wet[k] > 0.0 && luck * thirst[k] <= wet[k] { flags |= 2 }
         }
         c.w.buildings[i].flags = flags
     }
@@ -377,7 +397,7 @@ priv fn City.upgrade(mut c: City) {
         if c.rng.unit_f32() < 0.00012 * (1.2 - fire) { c.w.buildings[i].flags = b.flags | 8 }
         let served = (b.flags & 7) == 7
         let full = b.used.to_u32() * 10 >= b.cap.to_u32() * 7
-        if served && full && b.level < 5 && c.rng.unit_f32() < 0.02 {
+        if served && full && b.level < millionfold.districts.max_level(c, at) && c.rng.unit_f32() < 0.02 {
             if c.f.value[at] > 0.22 + 0.1 * b.level.to_f32() {
                 c.w.buildings[i].level = b.level + 1
                 c.w.buildings[i].cap = capacity(b.zone, b.size, b.level + 1)
@@ -393,7 +413,6 @@ priv fn City.upgrade(mut c: City) {
 priv fn City.live(mut c: City) needs { std.tasks.Tasks } {
     let t = millionfold.world.TILES
     let day = c.w.day.to_u32()
-    let tax = (c.taxes.homes - 0.10) * 120.0
     let residents = std.mem.take(mut c.w.residents)
     std.tasks.par_for_chunks_mut(mut residents, 16384) { ci, mut part =>
         for k in 0..part.len() {
@@ -401,7 +420,13 @@ priv fn City.live(mut c: City) needs { std.tasks.Tasks } {
             if !p.alive { continue }
             let who = (ci * 16384 + k).to_u32()
             let luck = millionfold.world.mix(who ^ day.wrapping_mul(2654435761))
-            if p.work != 0 && !c.w.buildings[p.work - 1].alive { p.work = 0 }
+            // A closed firm's workers are free to look elsewhere.
+            if p.work != 0 && (!c.w.buildings[p.work - 1].alive || (c.w.buildings[p.work - 1].flags & 16) != 0) { p.work = 0 }
+            // Firms with more staff than jobs let a share of them go.
+            if p.work != 0 && c.w.buildings[p.work - 1].used > c.w.buildings[p.work - 1].cap {
+                let staff = c.w.buildings[p.work - 1].used.to_u32()
+                if (luck >> 4) % staff >= c.w.buildings[p.work - 1].cap.to_u32() { p.work = 0 }
+            }
             if p.home != 0 && !c.w.buildings[p.home - 1].alive { p.home = 0 }
             p.age_days += 1
             if p.home == 0 {
@@ -413,7 +438,7 @@ priv fn City.live(mut c: City) needs { std.tasks.Tasks } {
             let at = centre(b)
             let smoke = std.f32.min(c.f.smoke[at], 1.5)
             let care = c.f.cover[HEALTH * t + at]
-            let want: f32 = 46.0 + 20.0 * c.f.value[at] + 12.0 * c.f.cover[LEISURE * t + at] - tax
+            let want: f32 = 46.0 + 20.0 * c.f.value[at] + 12.0 * c.f.cover[LEISURE * t + at] + millionfold.districts.comfort(c, at, p.learned)
             if (b.flags & 1) == 0 { want -= 18.0 }
             if (b.flags & 2) == 0 { want -= 18.0 }
             want += 6.0 * c.f.cover[POLICE * t + at] + 4.0 * c.f.cover[WASTE * t + at]
@@ -617,50 +642,14 @@ pub fn City.commute(mut c: City) needs { std.tasks.Tasks } {
         let p = c.w.residents[trips[k * total / 256].who]
         transit += c.f.cover[TRANSIT * t + centre(c.w.buildings[p.home - 1])] / 256.0
     }
-    let out = c.net.assign(trips, 0.25 * (1.0 - 0.6 * transit))
+    let out = c.net.assign(trips, millionfold.ledger.peak(c, transit))
     for k in 0..trips.len() { c.w.residents[trips[k].who].commute = out.minutes[k] }
     c.stats.stranded += out.lost
     c.stats.commute = out.mean_minutes
 }
 
-priv fn City.budget(mut c: City) {
-    let income: f32 = 0.0
-    let upkeep: i64 = 0
-    for b in c.w.buildings {
-        if !b.alive { continue }
-        let used = b.used.to_f32()
-        let worth = 1.0 + 0.25 * b.level.to_f32()
-        match b.kind {
-            .Homes => income += used * worth * c.taxes.homes * 6.0
-            .Shops => income += used * worth * c.taxes.shops * 11.0
-            .Works => income += used * worth * c.taxes.works * 10.0
-            .Offices => income += used * worth * c.taxes.offices * 13.0
-            _ => upkeep += running_cost(b.kind)
-        }
-    }
-    for r in c.w.road { upkeep += r.price() / 20 }
-    // Garbage, care and policing cost more per head as the city grows.
-    upkeep += (c.stats.people.to_f32() * 0.35).to_i64()
-    c.stats.income = income.to_i64()
-    c.stats.upkeep = upkeep
-    c.w.money += c.stats.income - upkeep
-}
-
-priv fn City.weigh_demand(mut c: City) {
-    let s = c.stats
-    let people = std.num.max(s.people, 1).to_f32()
-    let spare = (s.beds.to_f32() - s.people.to_f32()) / std.f32.max(people, 400.0)
-    let vacancies = (s.jobs.to_f32() - s.employed.to_f32()) / std.f32.max(people, 400.0)
-    let idle = (s.workers - s.employed).to_f32() / std.f32.max(people, 400.0)
-    c.demand.homes = std.f32.clamp(0.75 - spare * 4.0 + vacancies * 2.0 - idle * 2.0 + (s.mood - 50.0) * 0.01, 0.0, 1.0)
-    let work = std.f32.clamp(0.25 + idle * 5.0 - vacancies * 5.0, 0.0, 1.0)
-    c.demand.shops = std.f32.clamp(work - (c.taxes.shops - 0.10) * 5.0, 0.0, 1.0)
-    c.demand.works = std.f32.clamp(work - (c.taxes.works - 0.10) * 5.0, 0.0, 1.0)
-    c.demand.offices = std.f32.clamp(work - (c.taxes.offices - 0.10) * 5.0 - 0.05, 0.0, 1.0)
-}
-
 /// A whole day. The game spreads the phases over several frames; tests run them at once.
-pub const PHASES: u64 = 6
+pub const PHASES: u64 = 10
 
 pub fn City.phase(mut c: City, k: u64) needs { std.tasks.Tasks } {
     match k {
@@ -673,10 +662,17 @@ pub fn City.phase(mut c: City, k: u64) needs { std.tasks.Tasks } {
         2 => c.society()
         3 => c.commute()
         4 => c.environment()
+        5 => millionfold.districts.survey(mut c)
+        6 => millionfold.districts.calm_air(mut c)
+        7 => {
+            // Everything that has to do with money, and the news of the day.
+            millionfold.economy.trade(mut c)
+            millionfold.ledger.close_day(mut c)
+            millionfold.chronicle.listen(mut c)
+            millionfold.economy.weigh_demand(mut c)
+        }
+        8 => c.upgrade()
         _ => {
-            c.budget()
-            c.weigh_demand()
-            c.upgrade()
             c.grow(4000 + c.stats.people / 20)
             c.w.day += 1
         }
