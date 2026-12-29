@@ -6,6 +6,10 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
+| ☑ Built and proven | 33 | 51 | 14 | 98 |
+| ☐ Partly built: something is missing | 0 | 5 | 0 | 5 |
+| ☐ Partly built: there, but the Test is not fully shown | 11 | 12 | 2 | 25 |
+| ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
 | ☐ Missing | 0 | 0 | 3 | 3 |
 | All | 44 | 68 | 19 | 131 |
 
@@ -18,14 +22,12 @@ The order is my judgement of how much a player would miss each one, core first. 
 | | Entry | Priority | What a player misses | Who could build it, and how | Size |
 |---|---|---|---|---|---|
 | 1 | F65 | important | Disasters cannot be switched off. | App and interface: a switch in a new city and in the settings for the existing `City.disasters`. | small |
-| 2 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
-| 3 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 4 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
-| 5 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
-| 6 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
-| 7 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
-| 8 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 9 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 2 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
+| 3 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
+| 4 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
+| 5 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
+| 6 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 7 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Comes with the switch to curved roads
 
@@ -35,7 +37,7 @@ The branch does not finish all of them by itself. Its tests do not show that a b
 
 ### Built, but the Test is not fully shown
 
-42 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: G1, F3, F5, F6, F7, F9, F10, F11, F15, F25, F33, F34, F35, F37, F41, F46, F56, F63, F66. Important: G11, G26, G30, F4, F12, F26, F27, F31, F32, F36, F38, F40, F42, F44, F45, F52, F53, F57, F64, F67, F68. Extra: G34, G39.
+25 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: G1, F3, F5, F6, F7, F15, F25, F46, F56, F63, F66. Important: G26, G30, F4, F12, F26, F27, F45, F52, F53, F57, F67, F68. Extra: G34, G39.
 
 ### What nobody has measured
 
