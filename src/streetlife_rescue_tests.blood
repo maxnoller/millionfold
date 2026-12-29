@@ -132,3 +132,171 @@ test "engines, ambulances and patrols of the city's own cases drive to where the
         assert hits == 0
     }
 }
+
+/// Seconds a patrol takes to an accident that blocks a lane of an avenue, with `flow` vehicles an hour. On the way it
+/// is checked that nobody drives through the wreck, that others get past it, and that the lane is free again afterwards.
+priv fn to_the_accident(flow: f32, seed: u64) -> (f32, u64) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let (r, d) = long_street(flow, .Avenue)
+    let s = millionfold.streetlife.Street.new(seed, .{ radius: 900.0 })
+    let _ = s.look(r, d, point(45.0, 40.0), 8.0)
+    for _ in 0u64..300 { s.step(8.0, 0.1) }
+    s.wreck(millionfold.streetlife.cars.Wreck { id: 9, code: 8, at: 90.0, seed: 5 })
+    let x = s.fleet.wrecks[0]
+    assert x.shuts
+    let broken: u64 = 0
+    for c in s.fleet.cars { if c.mode == .Broken { broken += 1 } }
+    assert broken == 1
+    let legs: Vec<u32> = [k * 2 for k in 0u32..5]
+    assert s.send(millionfold.streetlife.cars.Task { id: 1, body: .Patrol, legs: move legs, from: 80.0, to: 90.0 - SHORT, stay: 15.0 })
+    let l = s.ways.lanes[x.lane]
+    let past: Set<u32> = Set.new()
+    let hits: u64 = 0
+    let k: u64 = 0
+    while s.fleet.tasks[0].state != .Done && k < 6000 {
+        k += 1
+        s.step(8.0, 0.1)
+        if k % 5 == 0 { hits += millionfold.streetlife.trials.crashes(s, 0.02, hits == 0) }
+        for c in s.fleet.cars { if c.lane == l.left && c.s > x.s + 6.0 { let _ = past.insert(c.id) } }
+    }
+    assert s.fleet.tasks[0].state == .Done
+    assert hits == 0
+    let took = s.fleet.tasks[0].took
+    s.clear_wreck(9, false)
+    assert s.fleet.wrecks.len() == 0
+    let again = false
+    for _ in 0u64..900 {
+        s.step(8.0, 0.1)
+        for c in s.fleet.cars { if c.lane == x.lane && c.s - c.len > x.s { again = true } }
+    }
+    assert again
+    std.sys.Stdio.eprintln("flow $flow: patrol $took s, ${past.len()} others went past")
+    (took, past.len())
+}
+
+test "help reaches an accident that blocks a lane, sooner on a clear road" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Three evenings each, because a red light more or less counts for as much as the traffic.
+        let (clear, busy, past) = (0.0f32, 0.0f32, 0u64)
+        for seed in 3u64..6 {
+            clear += to_the_accident(150.0, seed).0
+            let (took, others) = to_the_accident(1100.0, seed)
+            busy += took
+            past += others
+        }
+        assert clear < busy
+        assert past > 4
+    }
+}
+
+test "an accident lowers what a road can take until help has cleared it, and a patrol of the city comes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let c = town()
+        let mid = millionfold.world.N.to_f32() / 2.0
+        let at = point(mid, mid)
+        let (e, far) = (NONE, 1.0e9f32)
+        for k in 0..c.net.edges.len() {
+            let q = c.net.edges[k]
+            let d = millionfold.traffic.apart(c.net.curves[k].at(0.5), at)
+            if d < far && q.tiles > 5.0 && !q.barred {
+                far = d
+                e = k.to_u32()
+            }
+        }
+        c.travel.crashes = [millionfold.travel.Crash { key: c.net.edges[e].key, at: c.net.curves[e].at(0.5), until: c.w.day + 2 }]
+        c.net.block([c.net.edges[e].key])
+        c.pass_day()
+        assert c.net.edges[e].crash
+        // The same traffic fills what is left of the road much more.
+        let n = c.net.clone()
+        n.price()
+        let shut = n.edges[e].full
+        n.block([])
+        n.price()
+        assert shut > 2.0 * n.edges[e].full && n.edges[e].full > 0.0
+        let t = millionfold.streetlife.town.Town.new()
+        for _ in 0u64..16 { t.follow(c, at) }
+        let s = millionfold.streetlife.Street.new(7, .{ radius: 600.0 })
+        s.tiles = true
+        let r = Rescue {}
+        let _ = s.look(t.roads, t.demand, at, 8.0)
+        r.follow(c, t, mut s, at, 0.1)
+        assert s.fleet.wrecks.len() == 1
+        let place = c.travel.crashes[0].at
+        let best: f32 = 1.0e9
+        for k in 0u64..2400 {
+            let _ = s.look(t.roads, t.demand, at, 8.0)
+            r.follow(c, t, mut s, at, 0.1)
+            s.step(8.0, 0.1)
+            for q in s.fleet.cars {
+                if q.body != .Patrol || q.mode != .Dwell { continue }
+                let p = millionfold.streetlife.stand(s.ways, q)
+                best = std.f32.min(best, std.f32.hypot(p.x / 16.0 - place.x, p.z / 16.0 - place.z))
+            }
+            if s.fleet.wrecks.len() == 0 { break }
+        }
+        assert best < 2.0
+        assert s.fleet.wrecks.len() == 0
+        for _ in 0u64..3 { c.pass_day() }
+        assert !c.net.edges[e].crash
+    }
+}
+
+test "where there is a breakdown post its truck takes the wreck away" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let c = millionfold.city.City.new(7)
+        c.disasters = false
+        millionfold.shot.town(mut c, 30)
+        millionfold.streetlife.view.people(mut c, 3)
+        let _ = millionfold.roadcity.convert(mut c.w)
+        let mid = millionfold.world.N / 2
+        let at = point(mid.to_f32(), mid.to_f32())
+        let site = millionfold.steward.site(c.w, millionfold.world.at(mid, mid), 2, false) ?? 0
+        let (x, y) = (site % millionfold.world.N, site / millionfold.world.N)
+        let post = millionfold.service_bench.found(mut c.bureau.facilities, mut c.w, .TowPost, .TownHall, x, y)
+        c.pass_day()
+        let (e, far) = (NONE, 1.0e9f32)
+        for k in 0..c.net.edges.len() {
+            let q = c.net.edges[k]
+            let d = millionfold.traffic.apart(c.net.curves[k].at(0.5), at)
+            if d < far && q.tiles > 4.0 && !q.barred {
+                far = d
+                e = k.to_u32()
+            }
+        }
+        let key = c.net.edges[e].key
+        let place = c.net.curves[e].at(0.5)
+        c.travel.crashes = [millionfold.travel.Crash { key, at: place, until: c.w.day + 4 }]
+        c.net.block([key])
+        c.pass_day()
+        let rounds: u64 = 0
+        for o in c.bureau.care.rounds { if o.task == .Tow && o.building == post { rounds += 1 } }
+        std.sys.Stdio.eprintln("rounds $rounds of ${c.bureau.care.rounds.len()}, crashes ${c.travel.crashes.len()}, edge $far away, curved ${millionfold.roadcity.is_curved(c.w)}")
+        assert rounds > 0
+        let t = millionfold.streetlife.town.Town.new()
+        for _ in 0u64..40 { t.follow(c, at) }
+        let s = millionfold.streetlife.Street.new(7, .{ radius: 600.0 })
+        let r = Rescue {}
+        let _ = s.look(t.roads, t.demand, at, 8.0)
+        r.follow(c, t, mut s, at, 0.1)
+        assert s.fleet.wrecks.len() > 0
+        let best: f32 = 1.0e9
+        let hits: u64 = 0
+        for k in 0u64..3000 {
+            r.follow(c, t, mut s, at, 0.1)
+            s.step(8.0, 0.1)
+            if k % 5 == 0 { hits += millionfold.streetlife.trials.crashes_with(s, .TowTruck, 0.15) }
+            for q in s.fleet.cars {
+                if q.body != .TowTruck || q.mode != .Dwell { continue }
+                // It never uses a siren, only its amber light.
+                assert (millionfold.streetlife.lights(s.ways, q) & 40) == 32
+                let p = millionfold.streetlife.stand(s.ways, q)
+                best = std.f32.min(best, std.f32.hypot(p.x / 16.0 - place.x, p.z / 16.0 - place.z))
+            }
+            if s.fleet.wrecks.len() == 0 { break }
+        }
+        std.sys.Stdio.eprintln("sent ${r.sent} arrived ${r.arrived} best $best hits $hits wrecks ${s.fleet.wrecks.len()}")
+        assert best < 2.5
+        assert s.fleet.wrecks.len() == 0
+        assert hits == 0
+    }
+}
