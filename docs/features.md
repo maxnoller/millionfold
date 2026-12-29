@@ -6,9 +6,9 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 35 | 55 | 16 | 106 |
+| ☑ Built and proven | 35 | 56 | 16 | 107 |
 | ☐ Partly built: something is missing | 1 | 3 | 0 | 4 |
-| ☐ Partly built: there, but the Test is not fully shown | 8 | 10 | 1 | 19 |
+| ☐ Partly built: there, but the Test is not fully shown | 8 | 9 | 1 | 18 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
 | ☐ Missing | 0 | 8 | 4 | 12 |
 | All | 44 | 76 | 21 | 141 |
@@ -43,7 +43,7 @@ The switch to curved roads has landed. Of the twelve entries that waited for it,
 
 ### Built, but the Test is not fully shown
 
-19 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F3, F7, F15, F25, F46, F56, F63, F66. Important: G26, F12, F26, F27, F45, F52, F53, F57, F67, F68. Extra: G34.
+18 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F3, F7, F15, F25, F46, F56, F63, F66. Important: G26, F12, F26, F27, F52, F53, F57, F67, F68. Extra: G34.
 
 ### What nobody has measured
 
@@ -259,7 +259,7 @@ Written before the work began. For what is open now, see [What is still missing]
 | ☑ F42 | see families, singles, students and pensioners choose homes they can afford | Everyone moves into the first free flat. | After a rent rise, low earners move to denser housing before they leave the city. | **Proven.** `city_proof` "after a rent rise low earners move to denser homes before they leave"; `city_life` "rents far above wages put people on the street, and cheap homes and support bring them back". | important | city life, services, weather | [S4](#s4), [S12](#s12) |
 | ☑ F43 | follow a visible person or car to its true destination | The person clicked disappears round the corner. | A followed commuter arrives at their own workplace, and the camera keeps up. | **Proven.** `streetwatch` "a click on a commuter's car opens who it is, and followed they arrive at their own workplace with the camera" and "everybody in the street can be asked who they are, whether driving or on foot". Passers-by have no trip of their own: whoever is clicked on foot becomes a resident from nearby, goes for their walk, and has no workplace to arrive at. | important | street life; photo mode, time lapse, map editor | [S12](#s12), [S14](#s14) |
 | ☑ F44 | attract tourists who sleep in hotels and visit sights | Nobody ever visits. | A landmark raises visitor numbers, hotel use and shop income. | **Proven.** `city_proof` "a landmark brings visitors, fills hotels and raises what shops take" (where the shops have goods left); `city_services` "travellers and landmarks bring tourists, beds bound them, and a disaster keeps them away". | important | city life, services, weather; rail, harbours, airports, grids | [S5](#s5), [S12](#s12) |
-| ☐ F45 | read short messages from residents and firms about true events | Messages repeat, or contradict the city. | Every message in a year can be traced to a state on that day, and opens the right place. | **Partly, proof short.** `chronicle` "what residents say is true on the day they say it"; `chronicle` "no sentence comes back within thirty days". A click opens the right place: `mentor` "a click on a message goes to the place it speaks of, and the message names the street there". Still missing: a test that traces the messages of firms and the town hall, not only those of residents, to a state on that day. | important | economy, districts, progression | [S12](#s12), [S36](#s36) |
+| ☑ F45 | read short messages from residents and firms about true events | Messages repeat, or contradict the city. | Every message in a year can be traced to a state on that day, and opens the right place. | **Proven.** `chronicle` "what residents say is true on the day they say it"; `chronicle` "no sentence comes back within thirty days". A click opens the right place: `mentor` "a click on a message goes to the place it speaks of, and the message names the street there". Firms, the exchange and the town hall: `truth` "what firms, the exchange and the town hall say is true on the day they say it, and leads to the right place" plays 150 days in which each of their fourteen kinds of news comes up. | important | economy, districts, progression | [S12](#s12), [S36](#s36) |
 
 ### Economy
 
