@@ -50,7 +50,9 @@ the boxes an edit touched (`Edit.areas`). **Everything that reads tiles goes on 
 - Upkeep comes from `roadcity.upkeep`.
 
 ## What remains
-Delete what still speaks of tiles, one reader after another (see the table below; all of them work on the shadow). `tiles.build` stays for old saves.
+The ground, its shader, the draft of the network, the time-lapse and new maps know no road tiles any more: founding, loading and old recordings
+convert. `tiles.build` and the signs for tiles stay for old saves, `World.lay_road` for sketches. Street life still has a branch for tiles
+(`Town.lay`, the stage's `.Tiles`), which only runs for a world that is not live. The readers in the table work on the shadow.
 
 ## How it is drawn
 - `World.height` stays the natural ground: planning roads (`roadcity.ground`), terraforming, water, saves. `Land.graded.height` is the ground with
@@ -86,8 +88,6 @@ Delete what still speaks of tiles, one reader after another (see the table below
 | `rail` over roads | Yes: level crossings only where the road lies on the ground. `level_crossings` takes `Segment.curve` |
 | `regional`: road at the map's edge | Yes for a road on the ground; exact: `Node.outside` |
 | `City.door`, noise and smoke by `edge_of`, traffic overlay | Yes, through `Graph.net`. Exact: `Graph.node_of[Roads.door(lot)]` |
-| `streets.course` (cars straight from node to node) | No: drive along `Way.curve` |
-| `streets.walk`, `land` (road surface), `models.facing` | Until curved meshes and `Lot.turn` replace them |
 | `flora`, `panels`, small map, `console`, `scene` textures, script `tile()` | Yes |
 | `stress.broken` | Yes, and it asks `Roads.audit` as well |
 

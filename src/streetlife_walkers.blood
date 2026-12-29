@@ -72,7 +72,20 @@ pub struct Patch { at: millionfold.roads.Point, radius: f32, y: f32, people: f32
 
 /// A place where a line stops, on foot.
 @derive(Copy)
-pub struct Halt { foot: u32, s: f32, side: f32, people: f32, here: u32 = 0, bus: bool = false, was: bool = false }
+pub struct Halt {
+    foot: u32, s: f32, side: f32
+    /// People who come a second at the busiest hour, seconds since doors were last open here, and between two vehicles.
+    rate: f32, since: f32 = 0.0, headway: f32 = 600.0
+    here: u32 = 0, bus: bool = false, was: bool = false
+    /// The direction of the road and the line, by which the place is known in the next window.
+    code: u32 = NONE, line: u32 = NONE
+}
+
+/// More people than this do not fit beside a stop.
+pub const CROWDED: f32 = 60.0
+
+/// How many should be waiting there now, with the share `rush` of the busiest hour's traffic under way.
+pub fn Halt.due(h: Halt, rush: f32) -> u32 { std.f32.min(h.rate * h.since * rush, CROWDED).to_u32() }
 
 pub struct Crowd {
     people: Vec<Person>
@@ -263,7 +276,7 @@ priv fn step_one(q: Crowd, w: millionfold.streetlife.ways.Ways, gates: [millionf
                 p.tx = at.x
                 p.tz = at.z
             }
-            if p.clock > 400.0 { p.act = .Gone }
+            if p.clock > 400.0 + 2.0 * q.halts[p.stop].headway { p.act = .Gone }
             return p
         }
         .Stroll | .Stand | .Sit => {
@@ -356,6 +369,7 @@ priv fn step_one(q: Crowd, w: millionfold.streetlife.ways.Ways, gates: [millionf
 /// Moves everyone by `dt` and counts who is where.
 pub fn Crowd.step(mut q: Crowd, w: millionfold.streetlife.ways.Ways, gates: [millionfold.streetlife.cars.Gate], dt: f32) needs { std.tasks.Tasks } {
     q.turn += 1
+    for h in mut q.halts { h.since = if h.bus { 0.0 } else { h.since + dt } }
     for i in 0..q.on.len() { q.on[i].store(0, .Relaxed) }
     for i in 0..q.asking.len() { q.asking[i].store(0, .Relaxed) }
     for i in 0..q.here.len() { q.here[i].store(0, .Relaxed) }
@@ -442,8 +456,9 @@ priv fn Crowd.join(mut q: Crowd, patch: u32, born: bool) {
     })
 }
 
-/// Lets people out of doors where streets are too quiet, and forgets those who are gone.
-pub fn Crowd.spawn(mut q: Crowd, w: millionfold.streetlife.ways.Ways, tide: f32, most: u64) {
+/// Lets people out of doors where streets are too quiet, and forgets those who are gone. Who strolls keeps other hours
+/// than who rides: `tide` is for the pavements and parks, `rush` for the stops.
+pub fn Crowd.spawn(mut q: Crowd, w: millionfold.streetlife.ways.Ways, tide: f32, rush: f32, most: u64) {
     if q.turn % 8 == 0 {
         let k: u64 = 0
         while k < q.people.len() {
@@ -491,17 +506,23 @@ pub fn Crowd.spawn(mut q: Crowd, w: millionfold.streetlife.ways.Ways, tide: f32,
             }
         }
         q.halts[k].was = h.bus
-        if h.bus || h.here.to_f32() >= h.people * tide || (q.turn + k * 7) % 40 != 0 || q.people.len() >= most { continue }
+        if h.bus || (q.turn + k * 7) % 8 != 0 { continue }
+        let due = h.due(rush)
+        // The longer the queue, the more of the pavement it takes.
+        let long = std.f32.min(6.0 + due.to_f32() * 0.4, f.len * 0.8)
+        for _n in h.here..due {
+        if q.people.len() >= most { break }
         q.serial += 1
         let id = q.serial
         let seed = millionfold.world.mix(id.wrapping_mul(362437) ^ q.seed)
-        let t = w.afoot(h.foot, h.s + (dice(id, 1) - 0.5) * 6.0, - f.side * (f.width / 2.0 - 0.45 - 0.5 * dice(id, 2)))
+        let t = w.afoot(h.foot, std.f32.clamp(h.s + (dice(id, 1) - 0.5) * long, 0.5, std.f32.max(f.len - 0.5, 0.6)), - f.side * (f.width / 2.0 - 0.45 - 0.5 * dice(id, 2)))
         let from = w.afoot(h.foot, h.s + (dice(id, 3) - 0.5) * 16.0, f.side * (f.width / 2.0 + 0.5))
         q.people.push(Person {
             id, path: h.foot, s: h.s, v: 1.2, side: 0.0, act: .Queue, figure: (seed % FIGURES).to_u8(), stop: k.to_u32()
             x: from.x, y: from.y, z: from.z, tx: t.x, tz: t.z, yaw: std.f32.atan2(t.x - from.x, t.z - from.z), mind: id, seed
         })
         q.halts[k].here += 1
+        }
     }
 }
 
@@ -588,7 +609,12 @@ pub fn Crowd.attach(mut q: Crowd, w: millionfold.streetlife.ways.Ways, old: mill
     let keep: Vec<Person> = []
     for x in q.people {
         let p = x
-        if p.act == .Queue || p.act == .Gone || p.patch != NONE && !known { continue }
+        // `stand_by` finds the places of those who wait.
+        if p.act == .Queue {
+            keep.push(p)
+            continue
+        }
+        if p.act == .Gone || p.patch != NONE && !known { continue }
         if !known { p.trip = NONE }
         if p.patch == NONE {
             if p.path == NONE || map[p.path] == NONE { continue }
@@ -625,7 +651,8 @@ pub fn Crowd.attach(mut q: Crowd, w: millionfold.streetlife.ways.Ways, old: mill
 
 /// Puts a waiting place on the pavement beside each stop, in the order of the fleet's stops.
 pub fn Crowd.stand_by(mut q: Crowd, w: millionfold.streetlife.ways.Ways, f: millionfold.streetlife.cars.Fleet) {
-    q.halts.clear()
+    let old = std.mem.take(mut q.halts)
+    let place = Vec.filled<u32>(old.len(), NONE)
     for d in 0..w.dirs.len() {
         for k in f.book.stop_of[d]..f.book.stop_of[d + 1] {
             let x = w.dirs[d]
@@ -637,7 +664,30 @@ pub fn Crowd.stand_by(mut q: Crowd, w: millionfold.streetlife.ways.Ways, f: mill
             // Seen from the start of the segment.
             let total = w.dirs[d - d % 2].skip + x.span + w.dirs[d - d % 2 + 1].skip
             let s = (if ahead { along } else { total - along }) - p.skip
-            q.halts.push(Halt { foot, s: std.f32.clamp(s, 0.5, std.f32.max(p.len - 0.5, 0.6)), side: 0.0, people: 7.0 })
+            let stop = f.book.stops[k]
+            let trip = f.book.trips[stop.trip]
+            let one = Halt {
+                foot, s: std.f32.clamp(s, 0.5, std.f32.max(p.len - 0.5, 0.6)), side: 0.0, rate: stop.hourly / 3600.0, headway: trip.headway
+                since: trip.headway * dice(stop.code, trip.line.wrapping_add(31)), code: stop.code, line: trip.line
+            }
+            if std.Vec.find_index(old, { h => h.code == one.code && h.line == one.line && std.f32.abs(h.s - one.s) < 12.0 }) is .Some(i) {
+                one.since = old[i].since
+                one.was = old[i].was
+                place[i] = q.halts.len().to_u32()
+            }
+            q.halts.push(one)
         }
+    }
+    for p in mut q.people {
+        if p.act != .Queue { continue }
+        let now = if p.stop.to_u64() < place.len() { place[p.stop] } else { NONE }
+        if now == NONE {
+            p.act = .Gone
+            p.stop = NONE
+            continue
+        }
+        p.stop = now
+        p.path = q.halts[now].foot
+        q.halts[now].here += 1
     }
 }
