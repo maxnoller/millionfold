@@ -69,13 +69,15 @@ pub fn weight(m: Mode, why: Purpose) -> i32 {
     }
 }
 
-/// A trip bound for a goal kept elsewhere. The top three bits of `who` say why. The low 24 bits of
+/// A trip bound for a goal kept elsewhere. The top three bits of `who` say why, and the next is set for trips by
+/// night, see `millionfold.shifts`. The low 24 bits of
 /// `start` are the rank it starts from, the next four how it was made, and then one is set for those
 /// a taxi was free for, and one for those a bus on call has a seat for.
 @derive(Copy)
 pub struct Trip { start: u32, who: u32 }
 
-priv const WHO: u32 = 536870911
+priv const WHO: u32 = 268435455
+priv const BY_NIGHT: u32 = 268435456
 pub const RANK: u32 = 16777215
 priv const TICKET: u32 = 268435456
 priv const SEAT: u32 = 536870912
@@ -131,6 +133,8 @@ pub struct Stats {
     made: [u64; 8]
     lost: [u64; 8]
     modes: [u64; 8]
+    /// Trips to work, to shops and for pleasure that were made by night.
+    late: u64 = 0
     /// Trips that reached their goal. Always `made` less `lost`.
     arrived: u64 = 0
     mean_commute: f32 = 0.0
@@ -203,6 +207,7 @@ pub struct Rest {
     modes: [u64; 8] = [0; 8]
     minutes: u64 = 0
     paid: u64 = 0
+    late: u64 = 0
 }
 
 /// Everybody at once, for `Job.passes`.
@@ -241,6 +246,7 @@ priv struct Worker {
     boarded: u64
     /// Fares paid on buses on call.
     paid: u64 = 0
+    late: u64 = 0
     done: Vec<Batch>
     /// The batch in hand, how far it has come, and its goals.
     batch: u64 = 0
@@ -267,6 +273,8 @@ priv struct Job {
     at: u64 = 0
     /// Rank of the junction in front of each building.
     doors: Vec<u32>
+    /// For each building, how many of 256 workers and of 256 guests travel by night.
+    late: Vec<(u8, u8)>
     shops: Vec<u32>
     parks: Vec<u32>
     works: Vec<u32>
@@ -375,7 +383,7 @@ pub fn Kept.none() -> Kept {
 
 priv fn Job.new() -> Job {
     Job {
-        doors: [], shops: [], parks: [], works: [], homes: [], gates: []
+        doors: [], late: [], shops: [], parks: [], works: [], homes: [], gates: []
         park: [], spaces: [], meters: [], grants: [], own: [], staff: [], marks: [], keen: [], seekers: [], buses: []
         chunks: [], extra: [], extra_made: [0, 0, 0, 0, 0, 0, 0, 0], extra_lost: [0, 0, 0, 0, 0, 0, 0, 0]
         stock: [], every: [], goals: [], batches: [], builder: [], opening: [], parked: [], stats: Stats.none()
@@ -468,6 +476,7 @@ priv fn adopt(mut c: millionfold.city.City, move net: millionfold.traffic.Net, k
     }
     c.travel.pressure = move pressure
     let old = std.mem.replace(mut c.net, move net)
+    c.w.roads.paint = millionfold.turns.arrows(c.net)
     millionfold.transit.locate(mut c.travel.plan, c.net)
     c.travel.open = false
     for s in c.net.spots { if s.outside { c.travel.open = true } }
@@ -579,6 +588,7 @@ pub fn restore(mut c: millionfold.city.City, past: [millionfold.traffic.Edge], c
         c.travel.pressure = Vec.filled<f32>(net.spots.len(), if c.travel.pressure.len() > 0 { c.travel.stats.parking } else { 0.0 })
     }
     c.net = move net
+    c.w.roads.paint = millionfold.turns.arrows(c.net)
     millionfold.rounds.pave(mut c)
     mark_crashes(mut c)
     same
@@ -759,11 +769,11 @@ priv fn cost_of(c: millionfold.city.City, t: Tie, calm: bool, tariff: f32, payin
         .Reach => return [0, 0, 0, 0]
         .Road { edge, bend } => {
             let e = c.net.edges[edge]
-            let turn = if bend == NONE { millionfold.traffic.Bend { out: edge, share: 1.0, walk: true } } else { c.net.bends[bend] }
-            let car = if e.barred || turn.share == 0.0 { far } else { std.num.max(((drive(c, edge, calm) + turn.wait) * 100.0).to_i32(), 1) }
+            let turn = if bend == NONE { millionfold.traffic.Bend { out: edge, lanes: millionfold.traffic.ALL, walk: true } } else { c.net.bends[bend] }
+            let car = if e.barred || turn.lanes == 0 { far } else { std.num.max(((drive(c, edge, calm) + turn.wait) * 100.0).to_i32(), 1) }
             let foot = if !e.walk || !turn.walk { far } else { fine(e.tiles / WALK + 3.0) }
             let own = e.cycle is .Lane | .Path
-            let open = e.cycle != .None && (own || !e.barred) && turn.share > 0.0
+            let open = e.cycle != .None && (own || !e.barred) && turn.lanes != 0
             return [car, foot, if open { std.num.max((pedal(e) * 100.0).to_i32(), 1) } else { far }, foot]
         }
         .Board { line, .. } | .Alight { line, .. } | .Leg { line, .. } => line
@@ -982,6 +992,7 @@ priv fn search_time(pressure: f32) -> i32 {
 
 priv fn place(mut c: millionfold.city.City, i: u64) {
     let b = c.w.buildings[i]
+    c.travel.job.late.push(millionfold.shifts.shares(b))
     let d = if !b.alive { NONE } else if c.doors_road == c.net_rev && c.doors_build == c.w.build_rev && i < c.doors.len() { c.doors[i] } else { c.door(b) }
     if d == NONE {
         c.travel.job.doors.push(NONE)
@@ -1105,7 +1116,7 @@ priv fn outings(c: millionfold.city.City, block: u64) -> Chunk {
             let k = why.index()
             made[k] += 1
             if home == NONE || goal == NONE { lost[k] += 1 }
-            else { raw.push(Fresh { goal, trip: Trip { start: home, who: who | (k.to_u32() << 29) }, ends: (p.home - 1, to) }) }
+            else { raw.push(Fresh { goal, trip: Trip { start: home, who: who | (k.to_u32() << 29) | (if why == .Work && millionfold.shifts.works_late(who, c.travel.job.late[to].0.to_u32()) { BY_NIGHT } else { 0 }) }, ends: (p.home - 1, to) }) }
         }
         if p.age_days < 216 { continue }
         let luck = millionfold.world.mix(who ^ day)
@@ -1121,7 +1132,7 @@ priv fn outings(c: millionfold.city.City, block: u64) -> Chunk {
             continue
         }
         let id = pick(c, home, some, luck)
-        raw.push(Fresh { goal: c.travel.job.doors[id], trip: Trip { start: home, who: who | (k.to_u32() << 29) }, ends: (p.home - 1, id) })
+        raw.push(Fresh { goal: c.travel.job.doors[id], trip: Trip { start: home, who: who | (k.to_u32() << 29) | (if millionfold.shifts.stays_late(luck, c.travel.job.late[id].1.to_u32()) { BY_NIGHT } else { 0 }) }, ends: (p.home - 1, id) })
     }
     sort_trips(c.travel.goal_at, raw, made, lost)
 }
@@ -1342,7 +1353,8 @@ priv fn ship(mut j: Job, why: Purpose, from: u32, to: u32, ends: (u32, u32)) {
     if from == NONE || to == NONE { j.extra_lost[k] += 1 }
     else {
         let who = j.extra.len().to_u32() & WHO
-        j.extra.push(Fresh { goal: to, trip: Trip { start: from, who: who | (k.to_u32() << 29) }, ends })
+        let late: u32 = if why == .Leisure && millionfold.shifts.stays_late(who, millionfold.shifts.TRAVELLERS) { BY_NIGHT } else { 0 }
+        j.extra.push(Fresh { goal: to, trip: Trip { start: from, who: who | (k.to_u32() << 29) | late }, ends })
     }
 }
 
@@ -1524,13 +1536,6 @@ pub struct Offer {
     call_fare: i32 = 0
 }
 
-/// Whether someone makes such a trip by night: one worker in ten has the night shift, and a third of those who go out
-/// come home late. Always the same people, as jobs and habits do not change from day to day.
-pub fn by_night(who: u32, why: Purpose) -> bool {
-    let of: u32 = match why { .Work => 26, .Shop => 12, .Leisure => 85, _ => 0 }
-    (millionfold.world.mix(who.wrapping_mul(1540483477) ^ why.index().to_u32()) & 255) < of
-}
-
 priv fn taste_of(who: u32) -> u32 { millionfold.world.mix(who.wrapping_mul(2654435761).wrapping_add(77)) }
 
 /// Whether someone has a car. Newcomers arrive in one.
@@ -1703,8 +1708,10 @@ priv fn embark(mut w: Worker, c: millionfold.city.City) {
                 let who = t.who & WHO
                 let start = t.start & RANK
                 let seat = (t.start & SEAT) != 0
+                let late = (t.who & BY_NIGHT) != 0
                 w.made[kind] += 1
-                let legs = if c.travel.ways > WAYS && by_night(who, why) { NIGHT } else { FOOT }
+                if late { w.late += 1 }
+                let legs = if late && c.travel.ways > WAYS { NIGHT } else { FOOT }
                 let ends: i32 = if seat { (if (j.marks[g] & FREE) == 0 { 1 } else { 0 }) + (if (j.marks[start] & FREE) == 0 { 1 } else { 0 }) } else { 0 }
                 let (mode, time) = choose(c.travel.taste, who, why, Offer {
                     drive: w.sweeps[CAR].cost(start, lane), foot: w.sweeps[legs].cost(start, lane), cycle: w.sweeps[BIKE].cost(start, lane)
@@ -1805,6 +1812,7 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
         for k in w.sweeps { landed += k.landed }
         part.minutes += w.minutes
         part.paid += w.paid
+        part.late += w.late
     }
     std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut w =>
         std.slice.fill(mut w[0].parked, 0)
@@ -1813,6 +1821,7 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
         w[0].modes = [0, 0, 0, 0, 0, 0, 0, 0]
         w[0].boarded = 0
         w[0].paid = 0
+        w[0].late = 0
         for k in 0..ways { w[0].sweeps[k].landed = 0 }
         w[0].minutes = 0
     }
@@ -1847,6 +1856,7 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
         for r in 0..p.parked.len() { c.travel.job.parked[r] += p.parked[r] }
         minutes += p.minutes
         paid += p.paid
+        c.travel.job.stats.late += p.late
     }
     let commuters = c.travel.job.stats.made[0] - c.travel.job.stats.lost[0]
     c.travel.job.stats.mean_commute = if commuters > 0 { minutes.to_f32() / commuters.to_f32() } else { 0.0 }
@@ -1924,7 +1934,8 @@ priv fn settle_roads(mut c: millionfold.city.City) {
     for l in c.travel.plan.lines {
         if !l.runs() || !l.ride.on_road() { continue }
         let each = (if l.ride == .Bus { 2.0 } else { 1.0 }) * 3600.0 / std.f32.max(l.headway, 20.0)
-        for g in l.legs { for s in g.steps { buses[s.edge] += each * (s.to - s.from) } }
+        // Not where buses have a lane that no car may use.
+        for g in l.legs { for s in g.steps { if l.ride != .Bus || !c.net.edges[s.edge].bus { buses[s.edge] += each * (s.to - s.from) } } }
     }
     for e in 0..edges { hourly[e] += buses[e] }
     c.net.absorb(hourly, turning)
@@ -2005,12 +2016,15 @@ priv fn settle_lines(mut c: millionfold.city.City) {
             l.riders = 0
             l.late = 0
             l.crowd = 0.0
+            for s in mut l.stops { s.board = 0.0 }
         }
         for e in mut c.net.edges {
             e.walkers = 0.0
             e.cyclists = 0.0
         }
         let paying = fares_at(c)
+        // For each stop who gets on there on the way out and who on the way home.
+        let out: Vec<Vec<(u32, u32)>> = [[(0u32, 0u32) for _s in l.stops] for l in c.travel.plan.lines]
         for i in 0..c.travel.ties.len() {
             let late = if c.travel.ways > WAYS { c.travel.job.flows[NIGHT][i] } else { 0 }
             let n = c.travel.job.flows[FOOT][i] + late
@@ -2024,6 +2038,7 @@ priv fn settle_lines(mut c: millionfold.city.City) {
                 // Everyone goes home again the same way, boarding where they got off.
                 .Board { line, stop, .. } | .Alight { line, stop, .. } => {
                     c.travel.plan.lines[line].riders += n.to_u64()
+                    if c.travel.ties[i] is .Board { .. } { out[line][stop].0 += n } else { out[line][stop].1 += n }
                     c.travel.plan.lines[line].late += late.to_u64()
                     if paying[line][stop] > 0.0 { paid[line] += n.to_u64() }
                 }
@@ -2037,6 +2052,7 @@ priv fn settle_lines(mut c: millionfold.city.City) {
                 }
             }
         }
+        for l in 0..out.len() { for k in 0..out[l].len() { c.travel.plan.lines[l].stops[k].board = std.num.max(out[l][k].0, out[l][k].1).to_f32() * 0.25 } }
     }
     let tariff = millionfold.ledger.fare_share(c)
     let rate = millionfold.ledger.vehicle_rate(c)
@@ -2160,7 +2176,10 @@ pub fn journey(c: millionfold.city.City, mut s: millionfold.paths.Scout, who: u3
     if p.work == 0 { return .None }
     let b = c.w.buildings[p.work - 1]
     let goal = c.door(b)
-    if goal == NONE { .None } else { journey_to(c, mut s, who, errand_of(p, b.kind), home, goal) }
+    if goal == NONE { return .None }
+    let why = errand_of(p, b.kind)
+    let late = why == .Work && millionfold.shifts.works_late(who, millionfold.shifts.shares(b).0.to_u32())
+    journey_to(c, mut s, who, why, late, home, goal)
 }
 
 /// Whether the costs of all ways are ready to be asked about.
@@ -2175,15 +2194,15 @@ priv fn ready(l: millionfold.paths.Ladder, t: millionfold.paths.Tariff) -> bool 
 /// A scout for `journey` and `sample`; make a new one whenever `Travel.shape` has changed.
 pub fn scout(c: millionfold.city.City) -> millionfold.paths.Scout { millionfold.paths.Scout.new(c.travel.ladder) }
 
-/// How someone at junction `from` gets to junction `goal`. Does not say who is lucky with a taxi.
-pub fn journey_to(c: millionfold.city.City, mut s: millionfold.paths.Scout, who: u32, why: Purpose, from: u32, goal: u32) -> Option<Journey> {
+/// How someone at junction `from` gets to junction `goal`, by day or `late`. Does not say who is lucky with a taxi.
+pub fn journey_to(c: millionfold.city.City, mut s: millionfold.paths.Scout, who: u32, why: Purpose, late: bool, from: u32, goal: u32) -> Option<Journey> {
     let l: view millionfold.paths.Ladder = c.travel.ladder
     let drive: Vec<u32> = []
     let walk: Vec<u32> = []
     let ride: Vec<u32> = []
     let end = c.travel.goal_of[goal]
     let by_car = s.way(l, c.travel.fares[CAR], from, end, mut drive)
-    let on_foot = s.way(l, c.travel.fares[if c.travel.ways > WAYS && by_night(who, why) { NIGHT } else { FOOT }], from, end, mut walk)
+    let on_foot = s.way(l, c.travel.fares[if late && c.travel.ways > WAYS { NIGHT } else { FOOT }], from, end, mut walk)
     let by_bike = s.way(l, c.travel.fares[BIKE], from, end, mut ride)
     let park = if c.travel.pressure.len() > goal.to_u64() { search_time(c.travel.pressure[goal]) } else { 0 }
     let (mode, time) = choose(c.travel.taste, who, why, Offer { drive: by_car, foot: on_foot, cycle: by_bike, park })
