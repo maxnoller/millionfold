@@ -7,7 +7,9 @@ name=millionfold-$1-linux-x86_64
 rm -rf "dist/$name"
 mkdir -p "dist/$name/docs"
 blood build millionfold.main -o "dist/$name/millionfold" --release
-cp -R assets mods README.md "dist/$name/"
+cp -R assets mods "dist/$name/"
+cp docs/playing.md "dist/$name/README.md"
+cp CHANGELOG.md "dist/$name/"
 cp docs/modding.md docs/first-map.md docs/first_town.lua "dist/$name/docs/"
 # The runtime of Blood is part of the program, so its licences go along.
 mkdir "dist/$name/licences"
