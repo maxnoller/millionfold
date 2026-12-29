@@ -128,8 +128,8 @@ pointed out and left aside; the mod runs all the same.
 ### Maps: `[[map]]`
 
 `name`, `text`, `seed`, `base` (metres of level land above the sea), `hills` (their height), `rim` (how much the land
-rises towards the edge), `trees` (0 to 1), and features. Positions are shares of the map from north-west to south-east, so
-a map fits any map size:
+rises towards the edge), `trees` (0 to 1), `climate`, features and roads. Positions are shares of the map from north-west
+to south-east, so a map fits any map size:
 
 ```toml
 [[map.feature]]
@@ -140,6 +140,24 @@ width = 260               # metres
 size = 7                  # metres deep, or high
 bend = 0.05               # how far it strays, as a share of the map
 ```
+
+Water comes from the sea and over the edge of the map. A lake that nothing leads to gets a stream to the nearest water,
+or to the edge.
+
+`climate` is one of `temperate`, `rainy_coast`, `cold_north`, `harsh_inland`, `dry_south` and `humid_and_warm`.
+
+Everybody comes to a new city by road, so say where one leads in. It is a highway that runs straight in from an edge:
+
+```toml
+[[map.road]]
+edge = "west"             # north, east, south or west
+at = 0.42                 # where on that edge, from its north or west end
+deep = 0.2                # how far it reaches into the map; 0.2 if left out
+```
+
+If there is water at that spot, the road looks for dry land a little to either side. A map that names no road, or none
+that finds dry land, gets one where the way in is easiest. The game looks at a mod's map as it does at one from the map
+editor, and says why if nobody can play on it: no road in, no fresh water or sea, or too little land to build on.
 
 ### Scenarios: `[[scenario]]`
 
