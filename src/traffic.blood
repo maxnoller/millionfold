@@ -45,6 +45,10 @@ pub struct Way {
     /// Whether people may walk here.
     walk: bool = true
     cycle: Cycling = .Mixed
+    /// Lanes for cars in this direction.
+    lanes: u8 = 1
+    /// Buses have a lane to themselves.
+    bus: bool = false
 }
 
 /// What a road offers cyclists.
@@ -60,8 +64,8 @@ pub enum Cycling {
     Path
 }
 
-/// The player's rule for one turn, from the edge with key `into` to the edge with key `out`:
-/// how many lanes of the approach lead there. None means the turn is banned.
+/// The player's rule for one turn, from the edge with key `into` to the edge with key `out`: which lanes of the
+/// approach lead there, the one nearest to the middle of the road in the lowest bit. None means the turn is banned.
 @derive(Copy, Eq)
 pub struct Turn { into: u32, out: u32, lanes: u8 }
 
@@ -69,12 +73,13 @@ pub struct Turn { into: u32, out: u32, lanes: u8 }
 @derive(Copy)
 pub struct Bend {
     out: u32
-    /// Share of the approach's lanes that lead this way; 0 is banned.
-    share: f32
+    /// The lanes of the approach that lead this way, as in `Turn`; 0 is banned.
+    lanes: u8
     /// Whether walkers get from here to there without a crossing that has been removed.
     walk: bool
     flow: f32 = 0.0
-    /// Seconds lost in the queue for this turn, beyond the junction's own delay.
+    /// Seconds lost in the queue for this turn beyond what the approach loses on average; less than nothing where
+    /// its lanes move faster than the others.
     wait: f32 = 0.0
 }
 
@@ -109,6 +114,8 @@ pub struct Edge {
     today: f32 = 0.0
     walkers: f32 = 0.0
     cyclists: f32 = 0.0
+    lanes: u8 = 1
+    bus: bool = false
 }
 
 /// A place on a road: the share `along` of the way down an edge.
@@ -195,7 +202,7 @@ pub fn Net.join(move spots: Vec<Spot>, ways: [Way]) -> Net {
         let w: view Way = ways[i]
         edges.push(Edge {
             from: w.from, to: w.to, tiles: w.tiles, speed: w.speed, capacity: w.capacity, key: w.key, road: w.road
-            barred: w.barred, under: w.under, walk: w.walk, cycle: w.cycle, cost: w.tiles / w.speed + 1.0
+            barred: w.barred, under: w.under, walk: w.walk, cycle: w.cycle, lanes: w.lanes, bus: w.bus, cost: w.tiles / w.speed + 1.0
         })
         curves.push(w.curve)
     }
@@ -331,8 +338,6 @@ pub fn Net.restrict(mut net: Net, turns: [Turn], closed: [u32]) {
             if into == NONE { continue }
             let key = net.edges[into].key
             let some: Vec<Turn> = if ruled.has(key) { rules_for(turns, rules, key) } else { [] }
-            let lanes: u32 = 0
-            for t in some { lanes += t.lanes.to_u32() }
             net.arm_of[into] = net.arms.len().to_u32()
             let start = net.bends.len().to_u32()
             // Walkers go round one side or the other, over every road in between.
@@ -342,14 +347,13 @@ pub fn Net.restrict(mut net: Net, turns: [Turn], closed: [u32]) {
                 let other = true
                 for k in 1..step { if !open[(i + k) % ways] { one = false } }
                 for k in step + 1..ways { if !open[(i + k) % ways] { other = false } }
-                let share: f32 = 1.0
-                for t in some {
-                    if t.out == net.edges[around[j].1].key {
-                        share = if t.lanes == 0 { 0.0 } else { t.lanes.to_f32() / lanes.to_f32() }
-                    }
-                }
-                net.bends.push(Bend { out: around[j].1, share, walk: one || other })
+                let lanes = ALL
+                for t in some { if t.out == net.edges[around[j].1].key { lanes = t.lanes } }
+                net.bends.push(Bend { out: around[j].1, lanes, walk: one || other })
             }
+            let masks: Vec<u8> = [if net.edges[net.bends[b].out].barred { 0u8 } else { net.bends[b].lanes } for b in start.to_u64()..net.bends.len()]
+            cover(mut masks, net.edges[into].lanes)
+            for k in 0..masks.len() { net.bends[start.to_u64() + k].lanes = masks[k] }
             net.arms.push(Arm { into, from: start, to: net.bends.len().to_u32() })
         }
     }
@@ -400,7 +404,7 @@ pub fn Net.bend(net: Net, into: u32, out: u32) -> (bool, f32) {
     let a = net.arm_of[into]
     if a == NONE { return (true, 0.0) }
     for k in net.arms[a].from..net.arms[a].to {
-        if net.bends[k].out == out { return (net.bends[k].share > 0.0, net.bends[k].wait) }
+        if net.bends[k].out == out { return (net.bends[k].lanes != 0, net.bends[k].wait) }
     }
     (false, 0.0)
 }
@@ -568,9 +572,16 @@ priv fn city_rule(total: f32, now: millionfold.roads.Control) -> millionfold.roa
     if total > 1300.0 { .Signals } else if total < 900.0 { .GiveWay } else { now }
 }
 
-/// For the traffic that arrives where edge `k` leaves, under a rule: (seconds lost, cars an hour that get through,
-/// share of the road's own capacity in that).
-priv fn Net.arrive(net: Net, x: Crossroads, k: u64, rule: millionfold.roads.Control) -> (f32, f32, f32) {
+/// What the end of a road does to the cars there: seconds each loses with nobody before it, how many an hour the road
+/// takes, and which share of those gets through the junction.
+@derive(Copy)
+priv struct Gate { delay: f32, room: f32, share: f32 }
+
+/// Seconds lost at a gate, or in a lane of it, that is so full.
+priv fn Gate.lost(g: Gate, full: f32) -> f32 { std.f32.min(g.delay + 14.0 * full * full * full, 240.0) }
+
+/// For the traffic that arrives where edge `k` leaves, under a rule.
+priv fn Net.arrive(net: Net, x: Crossroads, k: u64, rule: millionfold.roads.Control) -> Gate {
     let e = net.edges[net.twin[k]]
     let along = x.total
     if x.ways > 2 {
@@ -589,16 +600,129 @@ priv fn Net.arrive(net: Net, x: Crossroads, k: u64, rule: millionfold.roads.Cont
         }
     }
     let (delay, share) = junction(rule, e, x.total, along, x.widest, x.ways)
-    let lanes = e.capacity * net.care * (if e.crash { 0.35 } else { 1.0 })
-    let gate = e.flow / (lanes * share)
-    (std.f32.min(delay + 14.0 * gate * gate * gate, 240.0), lanes, share)
+    Gate { delay, room: e.capacity * net.care * (if e.crash { 0.35 } else { 1.0 }), share }
 }
 
-/// Seconds lost in the queue for one turn, beyond those of the junction, where `most` cars an hour get through in all.
-priv fn queue(b: Bend, most: f32) -> f32 {
-    // Lanes set apart for one direction do not help the others.
-    let q = b.flow / std.f32.max(most * b.share, 1.0)
-    if b.share > 0.0 && b.share < 1.0 { std.f32.min(14.0 * q * q * q, 240.0) } else { 0.0 }
+/// Every lane of a road.
+pub const ALL: u8 = 255
+
+/// So much more gets through a lane where everybody goes the same way: nobody waits behind a car that turns.
+pub const ALONE: f32 = 1.2
+
+/// Most lanes that are told apart.
+const MOST: u64 = 8
+
+/// Lanes a road has, as the bits of a mask.
+pub fn lanes_of(count: u8) -> u8 {
+    let n = std.num.clamp(count.to_u32(), 1, 8)
+    ((1u32 << n) - 1).to_u8()
+}
+
+/// Makes masks fit a road with so many lanes, which may have been rebuilt since they were set. A direction whose lanes
+/// are gone gets all; a lane that leads nowhere is open to every direction that is not banned.
+pub fn cover(mut masks: Vec<u8>, count: u8) {
+    let all = lanes_of(count)
+    let used: u8 = 0
+    for m in mut masks {
+        if m == 0 { continue }
+        m = if (m & all) == 0 { all } else { m & all }
+        used |= m
+    }
+    for m in mut masks { if m != 0 { m |= all & ~used } }
+}
+
+/// How full each lane gets at the line, as its cars over those that get through. `ways` holds for each direction its
+/// lanes and its cars an hour, `rest` are cars that take any lane, and `most` get through on all lanes together if
+/// every lane leads everywhere. Drivers choose the shortest queue among the lanes that lead where they want to go.
+pub fn fill_lanes(ways: [(u8, f32)], rest: f32, count: u8, most: f32) -> [f32; 8] {
+    let all = lanes_of(count).to_u32()
+    let n = std.num.clamp(count.to_u64(), 1, MOST)
+    let room: [f32; 8] = [0.0; 8]
+    for k in 0..n {
+        let open: u64 = 0
+        for w in ways { if ((w.0.to_u32() >> k.to_u32()) & 1) == 1 { open += 1 } }
+        room[k] = std.f32.max(most / n.to_f32() * (if open == 1 { ALONE } else { 1.0 }), 1.0)
+    }
+    let out: [f32; 8] = [0.0; 8]
+    // The lanes that fill most, given that cars avoid them where they can; then the same among the others.
+    let done: u32 = 0
+    while done != all {
+        let most_full: f32 = -1.0
+        let worst = all & ~done
+        for part in 1..all + 1 {
+            if (part & done) != 0 || (part & ~all) != 0 { continue }
+            let cars = if (all & ~done & ~part) == 0 { rest } else { 0.0 }
+            for w in ways {
+                let mine = w.0.to_u32() & all
+                if mine != 0 && (mine & ~done) != 0 && (mine & ~done & ~part) == 0 { cars += w.1 }
+            }
+            let space: f32 = 0.0
+            for k in 0..n { if ((part >> k.to_u32()) & 1) == 1 { space += room[k] } }
+            if cars / space > most_full + 0.000001 {
+                most_full = cars / space
+                worst = part
+            }
+        }
+        for k in 0..n { if ((worst >> k.to_u32()) & 1) == 1 { out[k] = most_full } }
+        done |= worst
+    }
+    out
+}
+
+/// What becomes of the directions of an approach.
+pub struct Queues {
+    /// Seconds lost by the cars of each direction, in the order asked; nothing for one that is banned.
+    waits: Vec<f32>
+    /// By all of them on average.
+    mean: f32
+    /// How full the fullest lane is.
+    full: f32
+}
+
+priv fn queues(g: Gate, ways: [(u8, f32)], flow: f32, count: u8) -> Queues {
+    let known: f32 = 0.0
+    for w in ways { if w.0 != 0 { known += w.1 } }
+    // Yesterday's turns may add up to more than comes today; nobody is counted twice.
+    let part = if known > flow && known > 0.0 { flow / known } else { 1.0 }
+    let rest = std.f32.max(flow - known, 0.0)
+    let open: Vec<(u8, f32)> = [(w.0, w.1 * part) for w in ways]
+    let full = fill_lanes(open, rest, count, g.room * g.share)
+    let q = Queues { waits: [], mean: 0.0, full: 0.0 }
+    let least = full[0]
+    for k in 0..std.num.clamp(count.to_u64(), 1, MOST) {
+        q.full = std.f32.max(q.full, full[k])
+        least = std.f32.min(least, full[k])
+    }
+    let sum = g.lost(least) * rest
+    for w in open {
+        if w.0 == 0 {
+            q.waits.push(0.0)
+            continue
+        }
+        let mine: f32 = 1.0e9
+        for k in 0..std.num.clamp(count.to_u64(), 1, MOST) { if ((w.0.to_u32() >> k.to_u32()) & 1) == 1 { mine = std.f32.min(mine, full[k]) } }
+        let lost = g.lost(if mine < 1.0e8 { mine } else { least })
+        q.waits.push(lost)
+        sum += lost * w.1
+    }
+    q.mean = if flow > 0.001 { sum / flow } else { g.lost(least) }
+    q
+}
+
+/// The directions of an approach with rules, as `queues` wants them.
+priv fn Net.directions(net: Net, a: Arm) -> Vec<(u8, f32)> { [(net.bends[b].lanes, net.bends[b].flow) for b in a.from..a.to] }
+
+/// What the cars on edge `into` would lose at its junction with today's traffic there, if its lanes led where `ways`
+/// says: for each direction its lanes and its cars an hour.
+pub fn Net.foretell(net: Net, into: u32, ways: [(u8, f32)]) -> Queues {
+    let e = net.edges[into]
+    let n = e.to.to_u64()
+    let back = net.twin[into]
+    if back == NONE { return Queues { waits: [0.0 for _w in ways], mean: 0.0, full: 0.0 } }
+    let masks: Vec<u8> = [w.0 for w in ways]
+    cover(mut masks, e.lanes)
+    let fitted: Vec<(u8, f32)> = [(masks[k], ways[k].1) for k in 0..ways.len()]
+    queues(net.arrive(net.crossroads(n), back.to_u64(), net.control[n]), fitted, e.flow, e.lanes)
 }
 
 /// Works out what every edge costs under its present flow, and lets the city pick between give way
@@ -615,15 +739,22 @@ pub fn Net.price(mut net: Net) {
 priv fn Net.price_road(mut net: Net, x: Crossroads, k: u64, rule: millionfold.roads.Control) {
     let back = net.twin[k]
     let e = net.edges[back]
-    let (wait, lanes, share) = net.arrive(x, k, rule)
-    let road = e.flow / lanes
+    let g = net.arrive(x, k, rule)
+    let road = e.flow / g.room
     let slow = std.f32.min(1.0 + 0.6 * road * road * road, 12.0)
+    let gate = e.flow / (g.room * g.share)
+    let wait = g.lost(gate)
+    let arm = net.arm_of[back]
+    if arm != NONE {
+        let a = net.arms[arm]
+        let q = queues(g, net.directions(a), e.flow, e.lanes)
+        gate = q.full
+        wait = q.mean
+        for b in a.from..a.to { net.bends[b].wait = if net.bends[b].lanes == 0 { 0.0 } else { q.waits[(b - a.from).to_u64()] - wait } }
+    }
     net.edges[back].wait = wait
     net.edges[back].cost = e.tiles / e.speed * slow + wait
-    net.edges[back].full = std.f32.max(road, e.flow / (lanes * share))
-    let arm = net.arm_of[back]
-    if arm == NONE { return }
-    for b in net.arms[arm].from..net.arms[arm].to { net.bends[b].wait = queue(net.bends[b], lanes * share) }
+    net.edges[back].full = std.f32.max(road, gate)
 }
 
 /// Seconds a car loses on average at junction `n` if `rule` held there and the traffic stayed as it is. With the rule
@@ -635,13 +766,13 @@ pub fn Net.delay_under(net: Net, n: u32, rule: millionfold.roads.Control) -> f32
     for k in x.from..x.to {
         let back = net.twin[k]
         if back == NONE || net.edges[back].barred { continue }
-        let (wait, lanes, share) = net.arrive(x, k, law)
-        sum += wait * net.edges[back].flow
+        let e = net.edges[back]
+        let g = net.arrive(x, k, law)
+        let arm = net.arm_of[back]
+        let wait = if arm == NONE { g.lost(e.flow / (g.room * g.share)) } else { queues(g, net.directions(net.arms[arm]), e.flow, e.lanes).mean }
+        sum += wait * e.flow
         plain += wait
         open += 1.0
-        let arm = net.arm_of[back]
-        if arm == NONE { continue }
-        for b in net.arms[arm].from..net.arms[arm].to { sum += queue(net.bends[b], lanes * share) * net.bends[b].flow }
     }
     // Without any traffic every road counts the same.
     if x.total >= 1.0 { sum / x.total } else if open > 0.0 { plain / open } else { 0.0 }
@@ -650,11 +781,21 @@ pub fn Net.delay_under(net: Net, n: u32, rule: millionfold.roads.Control) -> f32
 /// Takes in a day of traffic, in cars an hour per edge and per turn of `bends`. Flows move a third of the way to their
 /// new values, so repeated days settle on spread-out routes instead of swinging between two. Costs follow with `price`.
 pub fn Net.absorb(mut net: Net, hourly: [f32], turning: [f32]) {
+    // Turns counted for the first time start with the share they have today.
+    let fresh: Vec<(u32, u32)> = []
+    if turning.len() > 0 {
+        for i in 0..net.arms.len() {
+            let sum: f32 = 0.0
+            for b in net.arms[i].from..net.arms[i].to { sum += net.bends[b].flow }
+            if sum == 0.0 { for b in net.arms[i].from..net.arms[i].to { fresh.push((net.arms[i].into, b)) } }
+        }
+    }
     for e in 0..net.edges.len() {
         net.edges[e].today = hourly[e]
         net.edges[e].flow += (hourly[e] - net.edges[e].flow) / 3.0
     }
     for b in 0..turning.len() { net.bends[b].flow += (turning[b] - net.bends[b].flow) / 3.0 }
+    for q in fresh { net.bends[q.1].flow = turning[q.1] * net.edges[q.0].flow / std.f32.max(hourly[q.0], 0.001) }
 }
 
 /// Speed over the whole edge, waiting included, in kilometres an hour.
