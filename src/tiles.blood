@@ -230,16 +230,29 @@ pub fn Rules.tidy(mut r: Rules, road: [millionfold.world.Road]) {
     }
 }
 
+/// Why the road network refused an order, in the words of the traffic rules.
+pub fn denied(e: millionfold.roads.Refused) -> millionfold.traffic.Denied {
+    match e.why {
+        .OffMap => .OffMap
+        .TooSteep => .Steep
+        .Water => .Water
+        .NoMoney => .NoMoney
+        .NothingThere => .NoRoad
+        .TooNarrow => .WrongRoad
+        .TooShort | .TooSharp | .Blocked | .NotOurs | .Claimed => .Blocked
+    }
+}
+
 /// Decides who goes first at a junction. `Auto` hands it back to the city.
 pub fn set_control(mut c: millionfold.city.City, x: u64, y: u64, control: millionfold.roads.Control) fails { millionfold.traffic.Denied } {
     if x >= millionfold.world.N || y >= millionfold.world.N { fail millionfold.traffic.Denied.OffMap }
+    let _ = millionfold.roadcity.adopt(mut c)
+    c.w.roads.refresh()
     let i = millionfold.world.at(x, y)
     if c.w.road[i] == .None { fail millionfold.traffic.Denied.NoRoad }
-    let ways: u64 = 0
-    for d in 0u64..4 { if joined(c.w.road, i, d) { ways += 1 } }
-    if ways < 3 { fail millionfold.traffic.Denied.NoJunction }
-    c.travel.plan.rules.control[i] = control
-    c.travel.plan.rev += 1
+    let .Some(j) = c.w.roads.nearest_joint(middle(i), 0.75) else { fail millionfold.traffic.Denied.NoJunction }
+    if c.w.roads.arms(j).len < 3 { fail millionfold.traffic.Denied.NoJunction }
+    let _ = millionfold.roadcity.govern(mut c.w, j, control) catch { e => fail denied(e) }
 }
 
 /// Every tile from one to another in a row or column.
@@ -257,128 +270,76 @@ priv fn stretch(x0: u64, y0: u64, x1: u64, y1: u64) -> Vec<u64> fails { millionf
     out
 }
 
-/// Makes a stretch of road one-way, in the direction it is drawn.
-pub fn set_oneway(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) fails { millionfold.traffic.Denied } {
+/// The roads along a row or column of tiles, cut at its ends.
+priv fn along(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) -> (Vec<u32>, millionfold.roads.Point) fails { millionfold.traffic.Denied } {
     let run = stretch(x0, y0, x1, y1)?
     if run.len() < 2 { fail millionfold.traffic.Denied.TooClose }
-    for i in run { if c.w.road[i] == .None { fail millionfold.traffic.Denied.NoRoad } }
-    let way = heading(run[0], run[run.len() - 1]).to_u8() + 1
-    for i in run { c.travel.plan.rules.oneway[i] = way }
-    c.travel.plan.rev += 1
+    let _ = millionfold.roadcity.adopt(mut c)
+    let (a, b) = (middle(run[0]), middle(run[run.len() - 1]))
+    let before = c.w.roads.rev
+    let ids = c.w.roads.stretch(a, b) catch { e => fail denied(e) }
+    if c.w.roads.rev != before { c.w.road_rev += 1 }
+    (move ids, b.minus(a))
 }
 
-/// Price of cycle lanes on both sides, per tile.
-pub const CYCLE_PRICE: i64 = 12
-
-/// Marks cycle lanes on a stretch of road, or takes them away again.
-pub fn set_cycle(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, on: bool) fails { millionfold.traffic.Denied } {
-    let run = stretch(x0, y0, x1, y1)?
-    let cost: i64 = 0
-    for i in run {
-        if c.w.road[i] == .None { fail millionfold.traffic.Denied.NoRoad }
-        if c.w.road[i] == .Highway { fail millionfold.traffic.Denied.WrongRoad }
-        if on && !c.travel.plan.rules.cycle[i] { cost += CYCLE_PRICE }
-    }
-    millionfold.traffic.charge(mut c.w, cost)?
-    for i in run { c.travel.plan.rules.cycle[i] = on }
-    c.travel.plan.rev += 1
+/// Makes a stretch of road one-way, in the direction it is drawn.
+pub fn set_oneway(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) fails { millionfold.traffic.Denied } {
+    let (ids, h) = along(mut c, x0, y0, x1, y1)?
+    let _ = millionfold.roadcity.one_way(mut c.w, ids, .Some(h)) catch { e => fail denied(e) }
 }
 
 /// Opens a stretch of road to both directions again.
 pub fn set_twoway(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64) fails { millionfold.traffic.Denied } {
-    for i in stretch(x0, y0, x1, y1)? { c.travel.plan.rules.oneway[i] = 0 }
-    c.travel.plan.rev += 1
+    let (ids, _) = along(mut c, x0, y0, x1, y1)?
+    let _ = millionfold.roadcity.one_way(mut c.w, ids, .None) catch { e => fail denied(e) }
 }
 
-/// The tiles under a way through a network of road tiles, from its first to its last, each with the sign that
-/// lets traffic through in that direction.
-pub fn run(net: millionfold.traffic.Net, way: [millionfold.traffic.Step]) -> Vec<(u32, u8)> {
-    let out: Vec<(u32, u8)> = []
-    for s in way {
-        let e = net.edges[s.edge]
-        let i = net.nodes[e.from].to_u64()
-        let d = heading(i, net.nodes[e.to].to_u64())
-        let first = (s.from * e.tiles + 0.5).to_u64()
-        let last = (s.to * e.tiles + 0.5).to_u64()
-        for k in 0..=last {
-            if k >= first {
-                // Two roads share the tile where they meet; it belongs to the later one.
-                if out.len() > 0 && out[out.len() - 1].0.to_u64() == i { out[out.len() - 1].1 = d.to_u8() + 1 }
-                else { out.push((i.to_u32(), d.to_u8() + 1)) }
-            }
-            if k < last { i = beside(i, d) }
-        }
-    }
-    out
-}
-
-/// Makes the roads along a way one-way in its direction, or opens them to both sides again.
-pub fn steer(mut c: millionfold.city.City, way: [millionfold.traffic.Step], one: bool) fails { millionfold.traffic.Denied } {
-    let tiles = run(c.net, way)
-    if one && tiles.len() < 2 { fail millionfold.traffic.Denied.TooClose }
-    for t in tiles { c.travel.plan.rules.oneway[t.0] = if one { t.1 } else { 0 } }
-    c.travel.plan.rev += 1
-}
-
-/// What cycle lanes along a way would cost; taking them off is free.
-pub fn cycle_price(c: millionfold.city.City, way: [millionfold.traffic.Step], on: bool) -> i64 fails { millionfold.traffic.Denied } {
+/// Marks cycle lanes on both sides of a stretch of road, or takes them away again.
+pub fn set_cycle(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, on: bool) fails { millionfold.traffic.Denied } {
+    let (ids, _) = along(mut c, x0, y0, x1, y1)?
+    let lane = millionfold.roads.SIDE_CYCLE
     let cost: i64 = 0
-    for t in run(c.net, way) {
-        if c.w.road[t.0] == .Highway { fail millionfold.traffic.Denied.WrongRoad }
-        if on && !c.travel.plan.rules.cycle[t.0] { cost += CYCLE_PRICE }
+    let bits: Vec<(u16, u16)> = []
+    for id in ids {
+        let s = c.w.roads.segments[id]
+        let wish = if on { (s.right | lane, s.left | lane) } else { (s.right & (65535 - lane), s.left & (65535 - lane)) }
+        cost += c.w.roads.plan_options(millionfold.roadcity.ground(c.w), [id], wish.0, wish.1) catch { e => fail denied(e) }
+        bits.push(wish)
     }
-    cost
-}
-
-/// Paints cycle lanes on the roads along a way, or takes them off.
-pub fn paint_cycle(mut c: millionfold.city.City, way: [millionfold.traffic.Step], on: bool) fails { millionfold.traffic.Denied } {
-    let cost = cycle_price(c, way, on)?
-    millionfold.traffic.charge(mut c.w, cost)?
-    for t in run(c.net, way) { c.travel.plan.rules.cycle[t.0] = on }
-    c.travel.plan.rev += 1
+    if !c.w.unlimited && c.w.money < cost { fail millionfold.traffic.Denied.NoMoney }
+    for k in 0..ids.len() { let _ = millionfold.roadcity.equip(mut c.w, [ids[k]], bits[k].0, bits[k].1) catch { e => fail denied(e) } }
 }
 
 /// Rebuilds a stretch of existing road as another kind, for the difference in price. Zones and
 /// buildings beside it, signs and stops all stay.
 pub fn upgrade(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) fails { millionfold.traffic.Denied } {
-    let run = stretch(x0, y0, x1, y1)?
-    let cost: i64 = 0
-    for i in run {
-        if c.w.road[i] == .None || kind == .None { fail millionfold.traffic.Denied.NoRoad }
-        let wet: i64 = if c.w.height[i] < millionfold.world.SEA { 4 } else { 1 }
-        cost += std.num.max(kind.price() - c.w.road[i].price(), 0) * wet
-    }
-    millionfold.traffic.charge(mut c.w, cost)?
-    for i in run { c.w.road[i] = kind }
-    c.w.road_rev += 1
+    let (ids, _) = along(mut c, x0, y0, x1, y1)?
+    let _ = millionfold.roadcity.upgrade(mut c.w, ids, millionfold.roads.Upgrade { kind }) catch { e => fail denied(e) }
 }
 
-/// What a tunnel costs over the same road above ground, and how many tiles it may have.
-pub const BORE: i64 = 9
+/// How many tiles a tunnel drawn straight from road to road may have.
 pub const SHORTEST: u64 = 5
 pub const LONGEST: u64 = 160
 
-/// Bores a tunnel between two road tiles, under whatever lies between them.
+/// Bores a tunnel between two places on roads, under whatever lies between them.
 pub fn dig(mut c: millionfold.city.City, x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road) fails { millionfold.traffic.Denied } {
     let run = stretch(x0, y0, x1, y1)?
     if run.len() < SHORTEST { fail millionfold.traffic.Denied.TooClose }
     if run.len() > LONGEST { fail millionfold.traffic.Denied.TooFar }
+    let _ = millionfold.roadcity.adopt(mut c)
     let (a, b) = (run[0], run[run.len() - 1])
     if kind == .None || c.w.road[a] == .None || c.w.road[b] == .None { fail millionfold.traffic.Denied.NoRoad }
-    for t in c.travel.plan.rules.tunnels {
-        if (t.a.to_u64() == a && t.b.to_u64() == b) || (t.a.to_u64() == b && t.b.to_u64() == a) { fail millionfold.traffic.Denied.Blocked }
-    }
-    millionfold.traffic.charge(mut c.w, kind.price() * BORE * run.len().to_i64())?
-    c.travel.plan.rules.tunnels.push(Tunnel { a: a.to_u32(), b: b.to_u32(), road: kind })
-    c.travel.plan.rev += 1
+    let path = millionfold.roads.Path { curve: millionfold.roads.straight(middle(a), middle(b)), lift_a: -9.0, lift_b: -9.0 }
+    let _ = millionfold.roadcity.lay(mut c.w, millionfold.roads.Order { paths: [path], kind }) catch { e => fail denied(e) }
 }
 
-/// Closes every tunnel that starts or ends on a tile.
+/// Closes the tunnels that lead down from the road on a tile, with their ramps.
 pub fn fill_in(mut c: millionfold.city.City, x: u64, y: u64) fails { millionfold.traffic.Denied } {
     if x >= millionfold.world.N || y >= millionfold.world.N { fail millionfold.traffic.Denied.OffMap }
-    let i = millionfold.world.at(x, y).to_u32()
-    let n = c.travel.plan.rules.tunnels.len()
-    c.travel.plan.rules.tunnels.retain { t => t.a != i && t.b != i }
-    if c.travel.plan.rules.tunnels.len() == n { fail millionfold.traffic.Denied.NoWay }
-    c.travel.plan.rev += 1
+    let _ = millionfold.roadcity.adopt(mut c)
+    c.w.roads.refresh()
+    let .Some(j) = c.w.roads.nearest_joint(middle(millionfold.world.at(x, y)), 0.75) else { fail millionfold.traffic.Denied.NoWay }
+    let ids = c.w.roads.sunken(millionfold.roadcity.ground(c.w), j)
+    if ids.len() == 0 { fail millionfold.traffic.Denied.NoWay }
+    let _ = millionfold.roadcity.remove(mut c.w, ids) catch { e => fail denied(e) }
 }

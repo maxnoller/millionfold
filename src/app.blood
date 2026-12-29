@@ -38,6 +38,8 @@ pub enum Command {
     Policy { which: u64, on: bool }
     Undo
     Redo
+    /// Everything about roads, see `roadkit.blood`.
+    Net(millionfold.roadtool.Deed)
     /// To a building the player placed, see `service_panel.blood`.
     Service(Order)
     /// Of the map editor, see `mapmaker.blood`.
@@ -78,7 +80,7 @@ pub struct Plan {
 
 /// What the last plan answered, so it is worked out again only when something changed.
 @derive(Copy, Eq)
-struct Question { from: u64 = 0, to: u64 = 0, fine: u64 = 0, hand: u64 = 0, down_first: bool = false, tool: Tool = .Inspect, state: u64 = 0, money: i64 = 0 }
+struct Question { from: u64 = 0, to: u64 = 0, hand: u64 = 0, tool: Tool = .Inspect, state: u64 = 0, money: i64 = 0 }
 
 /// Sums the sheets show, taken once a day and after each change.
 @derive(Copy)
@@ -93,8 +95,8 @@ pub struct Watch {
     id: u32
     born: i64
     p: millionfold.world.Resident
-    /// Road tiles from home to work; empty when there is no way or no work.
-    route: Vec<u32>
+    /// The way from home to work along the roads; empty when there is none or no work.
+    route: Vec<millionfold.roads.Point>
     gone: bool = false
 }
 
@@ -132,9 +134,9 @@ pub struct Run { x: f32, y: f32, w: f32, ink: millionfold.ui.Ink }
 @derive(Copy)
 struct Held { left: bool = false, right: bool = false, up: bool = false, down: bool = false, turn_l: bool = false, turn_r: bool = false, shift: bool = false, control: bool = false }
 
-/// A press on the map: where it began and which way it went first.
+/// A press on the map, and where it began.
 @derive(Copy)
-struct Drag { from: (u64, u64), start: millionfold.roads.Point, down_first: bool = false, decided: bool = false }
+struct Drag { from: (u64, u64), start: millionfold.roads.Point }
 
 /// A camera drag with the middle or right button.
 @derive(Copy)
@@ -160,6 +162,8 @@ pub struct App {
     /// What draws visitors, see `visitors.blood`, and the day it was counted.
     sights: Vec<(millionfold.world.Kind, u64, f32)> = []
     sights_of: u64 = 0
+    /// What the road tools remember.
+    pencil: Pencil = Pencil {}
     study: Study = Study {}
     /// The groups of the toolbox. They never change, and making them for every frame would cost more than drawing them.
     chest: Vec<Group>
@@ -482,22 +486,26 @@ pub fn draw_up(w: millionfold.world.World, r: millionfold.rules.Rules, tool: Too
     let p = Plan { tiles: [], patches: [] }
     match tool {
         .Inspect | .Road(_) | .Shape(_) | .Ramp | .Craft { .. } => {}
-        .Zone(kind) => {
+        .Zone(_) => {
             let (x0, x1) = span(from.0, to.0)
             let (y0, y1) = span(from.1, to.1)
             let foreign: u64 = 0
+            // Land is zoned lot by lot, so the picture shows the lots that would take the zone.
+            let lots = millionfold.roadcity.zonable(w, x0, y0, x1, y1)
+            let marked: Vec<u32> = []
+            for id in lots { for i in millionfold.roadcity.tiles_of(w.roads.lots[id]) { marked.push(i.to_u32()) } }
+            marked.sort_unstable()
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let i = millionfold.world.at(x, y)
                     let ours = w.is_ours(x, y)
                     if !ours { foreign += 1 }
-                    let free = ours && w.road[i] == .None && w.plot[i] == 0 && !w.is_claimed(i) && w.height[i] >= millionfold.world.SEA
-                    let good = free && (kind == .None || w.near_road(x, y))
+                    let good = (try marked.binary_search(i.to_u32())).is_ok()
                     if good { p.count += 1 }
                     p.tiles.push((x.to_u16(), y.to_u16(), good))
                 }
             }
-            if p.count == 0 { p.refusal = .Some(if foreign == p.tiles.len() { .NotOurs } else if kind == .None { .Occupied } else { .TooFar }) }
+            if lots.len() == 0 { p.refusal = .Some(if foreign == p.tiles.len() { .NotOurs } else { .TooFar }) }
         }
         .Place(_) | .Design(_) => {
             let .Some(b) = pad(r, tool) else {
@@ -538,29 +546,6 @@ pub fn draw_up(w: millionfold.world.World, r: millionfold.rules.Rules, tool: Too
     p
 }
 
-priv fn draw_road(w: millionfold.world.World, s: millionfold.roadtool.Stroke) -> Plan {
-    let k = millionfold.roadtool.preview(w, s)
-    let p = Plan { tiles: [], patches: std.mem.take(mut k.patches), count: k.metres, cost: k.cost }
-    if k.refusal is .Some(r) {
-        p.refusal = .Some(r.0)
-        if r.0 != .NoMoney { p.at = .Some(r.1) }
-    }
-    p
-}
-
-/// Clears one tile altogether: a building goes whole, with the zone it stood on, so nothing grows back.
-priv fn raze(mut w: millionfold.world.World, x: u64, y: u64) {
-    let i = millionfold.world.at(x, y)
-    if w.plot[i] != 0 {
-        let b = w.buildings[w.plot[i] - 1]
-        for ty in b.y.to_u64()..(b.y.to_u64() + b.size.to_u64()) {
-            for tx in b.x.to_u64()..(b.x.to_u64() + b.size.to_u64()) { w.zone[millionfold.world.at(tx, ty)] = .None }
-        }
-    }
-    if w.plot[i] != 0 || w.road[i] != .None { let _ = try w.bulldoze(x, y) }
-    w.zone[i] = .None
-}
-
 /// What an action is called when it is taken back.
 priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
     match k {
@@ -569,6 +554,7 @@ priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
         .Build { tool, .. } => tool.name()
         .Dab { brush, .. } => Tool.Shape(brush.tool).name()
         .Ramp { .. } => Tool.Ramp.name()
+        .Net(d) => d.name()
         .Service(o) => o.name()
         .Make(m) => m.name()
         .Traffic(o) => o.name()
@@ -583,6 +569,7 @@ priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
 priv fn carry_out(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, k: Command) fails { millionfold.world.Refusal } {
     match k {
         .Road(stroke) => millionfold.roadtool.commit(mut c.w, stroke)?
+        .Net(d) => millionfold.roadtool.perform(mut c.w, d) catch { e => fail millionfold.roadcity.refusal(e) }
         .Build { tool, from, to } => {
             let p = draw_up(c.w, r, tool, from, to)
             if p.refusal is .Some(why) { fail why }
@@ -594,7 +581,7 @@ priv fn carry_out(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, 
                     // The plan has asked about everything a rule could refuse; what is left is a place that is taken.
                     let _ = r.carry_out(mut c, .Place { what: b.what, x, y }) catch { _ => fail millionfold.world.Refusal.Occupied }
                 }
-                .Raze => for t in p.tiles { raze(mut c.w, t.0.to_u64(), t.1.to_u64()) }
+                .Raze => for t in p.tiles { millionfold.roadcity.wipe(mut c.w, t.0.to_u64(), t.1.to_u64()) }
                 _ => {}
             }
         }
@@ -777,7 +764,7 @@ pub fn Report.on(c: millionfold.city.City) -> Report { Report { facts: millionfo
 
 priv fn Stock.of(w: millionfold.world.World) -> Stock {
     let s = Stock {}
-    for r in w.road { s.roads += r.price() / 20 }
+    s.roads = millionfold.roadcity.upkeep(w)
     for b in w.buildings {
         if !b.alive { continue }
         let worth = b.used.to_f32() * (1.0 + 0.25 * b.level.to_f32())
@@ -802,37 +789,20 @@ pub fn App.watch_over(mut a: App, id: u32) {
     a.watch = .Some(Watch { id, born: born(a.city, p), p, route: way(a.city, p) })
 }
 
-/// The shortest way by road from home to work, as tiles.
-pub fn way(c: millionfold.city.City, p: millionfold.world.Resident) -> Vec<u32> {
-    let out: Vec<u32> = []
-    if p.home == 0 || p.work == 0 { return out }
-    let from = c.door(c.w.buildings[p.home - 1])
-    let to = c.door(c.w.buildings[p.work - 1])
-    if from == millionfold.traffic.NONE || to == millionfold.traffic.NONE { return out }
-    let start = c.net.nodes[from]
-    let goal = c.net.nodes[to]
-    // Searching from the goal leaves at every tile the next one on the way there.
-    let next = Vec.filled<u32>(millionfold.world.TILES, millionfold.traffic.NONE)
-    next[goal] = goal
-    let line: Vec<u32> = [goal]
-    let head: u64 = 0
-    while head < line.len() && next[start] == millionfold.traffic.NONE {
-        let i = line[head]
-        head += 1
-        for d in 0u64..4 {
-            let j = millionfold.traffic.beside(i.to_u64(), d)
-            if j == millionfold.traffic.NONE.to_u64() || c.w.road[j] == .None || next[j] != millionfold.traffic.NONE { continue }
-            next[j] = i
-            line.push(j.to_u32())
-        }
+/// The quickest way by road from home to work, as places half a tile apart at most.
+pub fn way(c: millionfold.city.City, p: millionfold.world.Resident) -> Vec<millionfold.roads.Point> {
+    if p.home == 0 || p.work == 0 { return [] }
+    let ends = [c.w.buildings[p.home - 1], c.w.buildings[p.work - 1]]
+    let places = [c.net.nearest_road(millionfold.depots.middle(b), 5.0 + b.size.to_f32() / 2.0) for b in ends]
+    let seeker = millionfold.traffic.Seeker.new()
+    let .Some(steps) = c.net.route(mut seeker, places[0], places[1], .Car) else { return [] }
+    let out: Vec<millionfold.roads.Point> = []
+    for s in steps {
+        let line = c.net.curves[s.edge]
+        let n = std.f32.ceil(c.net.edges[s.edge].tiles * std.f32.abs(s.to - s.from) * 2.0)
+        if out.len() == 0 { out.push(line.at(s.from)) }
+        for i in 1..=n.to_u64() { out.push(line.at(std.f32.lerp(s.from, s.to, i.to_f32() / n))) }
     }
-    if next[start] == millionfold.traffic.NONE { return out }
-    let at = start
-    while at != goal {
-        out.push(at)
-        at = next[at]
-    }
-    out.push(goal)
     out
 }
 
@@ -868,14 +838,12 @@ pub fn middle(b: millionfold.world.Building) -> (f32, f32) {
     (b.x.to_f32() + b.size.to_f32() / 2.0, b.y.to_f32() + b.size.to_f32() / 2.0)
 }
 
-priv fn along(route: Vec<u32>, t: f32) -> (f32, f32) {
+priv fn along(route: Vec<millionfold.roads.Point>, t: f32) -> (f32, f32) {
     let f = std.f32.clamp(t, 0.0, 1.0) * (route.len() - 1).to_f32()
     let i = std.num.min(f.to_u64(), route.len() - 2)
     let k = f - i.to_f32()
-    let p = route[i].to_u64()
-    let q = route[i + 1].to_u64()
-    let n = millionfold.world.N
-    (std.f32.lerp((p % n).to_f32(), (q % n).to_f32(), k) + 0.5, std.f32.lerp((p / n).to_f32(), (q / n).to_f32(), k) + 0.5)
+    let p = route[i].mix(route[i + 1], k)
+    (p.x, p.z)
 }
 
 /// Who lives or works in the chosen building. Waits while the city is away.
@@ -1023,18 +991,67 @@ priv fn Lens.ray(l: Lens, x: f32, y: f32) -> [f32; 3] {
     d
 }
 
-/// The place on the ground under a point of the screen, to a fraction of a tile.
+/// The place on the ground under a point of the screen, to a fraction of a tile. Roads count as they lie: a bridge
+/// is met on its deck, and a road in a cutting past the edge of the land above it.
 pub fn Lens.ground(l: Lens, w: millionfold.world.World, x: f32, y: f32) -> Option<millionfold.roads.Point> {
     let d = l.ray(x, y)
     let t: f32 = 0.0
+    let last: f32 = 0.0
     while t < SIDE * 2.5 {
-        let px = l.e[0] + d[0] * t
-        let pz = l.e[2] + d[2] * t
-        if px >= 0.0 && pz >= 0.0 && px < SIDE && pz < SIDE {
-            let up = l.e[1] + d[1] * t - w.surface(millionfold.world.at(px.to_u64(), pz.to_u64())) / 16.0
-            if up <= 0.0 { return .Some(millionfold.roads.Point { x: px, z: pz }) }
-            t += std.f32.max(up * 0.3, 0.03)
+        let p = l.along(d, t)
+        if p.x >= 0.0 && p.z >= 0.0 && p.x < SIDE && p.z < SIDE {
+            let up = l.e[1] + d[1] * t - w.surface(millionfold.world.at(p.x.to_u64(), p.z.to_u64())) / 16.0
+            if up < BRIDGES && l.over_deck(w, d, last) && l.on_deck(w, d, t) { return .Some(l.deck(w, d, last, t)) }
+            if up <= 0.0 { return .Some(l.past_edge(w, d, t) ?? p) }
+            last = t
+            t += if w.roads.live && up < BRIDGES { std.f32.clamp(up * 0.3, 0.03, 0.2) } else { std.f32.max(up * 0.3, 0.03) }
         } else { t += 1.0 }
+    }
+    .None
+}
+
+/// How high above the ground, in tiles, the pointer starts to look for bridges.
+const BRIDGES: f32 = 2.5
+
+/// The place `t` along a line of sight.
+priv fn Lens.along(l: Lens, d: [f32; 3], t: f32) -> millionfold.roads.Point {
+    millionfold.roads.Point { x: l.e[0] + d[0] * t, z: l.e[2] + d[2] * t }
+}
+
+/// How far above the road there a line of sight is, in tiles, if there is a road under the open sky.
+priv fn Lens.above(l: Lens, w: millionfold.world.World, d: [f32; 3], t: f32) -> Option<f32> {
+    if !w.roads.live { return .None }
+    let y = w.roads.deck_at(l.along(d, t))?
+    .Some(l.e[1] + d[1] * t - y / 16.0)
+}
+
+priv fn Lens.on_deck(l: Lens, w: millionfold.world.World, d: [f32; 3], t: f32) -> bool {
+    if l.above(w, d, t) is .Some(h) { h <= 0.0 } else { false }
+}
+
+/// Not under a bridge: whoever comes in from the side below one sees the land there.
+priv fn Lens.over_deck(l: Lens, w: millionfold.world.World, d: [f32; 3], t: f32) -> bool {
+    if l.above(w, d, t) is .Some(h) { h > 0.0 } else { true }
+}
+
+/// Where between `a` and `b` a line of sight comes down on a road.
+priv fn Lens.deck(l: Lens, w: millionfold.world.World, d: [f32; 3], a: f32, b: f32) -> millionfold.roads.Point {
+    let (lo, hi) = (a, b)
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5
+        if l.on_deck(w, d, mid) { hi = mid } else { lo = mid }
+    }
+    l.along(d, hi)
+}
+
+/// Where a line of sight that met the natural land `t` along comes upon a road that is cut into it, if it does.
+priv fn Lens.past_edge(l: Lens, w: millionfold.world.World, d: [f32; 3], t: f32) -> Option<millionfold.roads.Point> {
+    if !w.roads.live { return .None }
+    for k in 0u64..40 {
+        let a = t + k.to_f32() * 0.05
+        let p = l.along(d, a + 0.05)
+        if p.x < 0.0 || p.z < 0.0 || p.x >= SIDE || p.z >= SIDE { return .None }
+        if l.above(w, d, a) is .Some(h) && h > 0.0 && l.on_deck(w, d, a + 0.05) { return .Some(l.deck(w, d, a, a + 0.05)) }
     }
     .None
 }
@@ -1350,8 +1367,8 @@ pub fn App.perform(mut a: App, act: Act) {
         .Redo => { let _ = a.order(.Redo) }
         .Save => a.save_quickly()
         .Load => a.show_cities(0)
-        .Wider => if !a.easel_step(true) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius * 1.25 + 0.5), 1.0, 40.0) }
-        .Narrower => if !a.easel_step(false) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius / 1.25 - 0.5), 1.0, 40.0) }
+        .Wider => if !a.easel_step(true) && !a.draft_step(true) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius * 1.25 + 0.5), 1.0, 40.0) }
+        .Narrower => if !a.easel_step(false) && !a.draft_step(false) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius / 1.25 - 0.5), 1.0, 40.0) }
         .Photo => a.sit(.Photo)
         .FullScreen => a.settings.full = !a.settings.full
         .Start => {
@@ -1445,36 +1462,18 @@ priv fn App.work(mut a: App, dt: f32) {
         return
     }
     let from = to
-    let start = a.hover_at
-    let down_first = false
-    if a.drag is .Some(d) {
-        // The first step away from the start decides which leg of a bend comes first.
-        from = d.from
-        start = d.start
-        down_first = d.down_first
-        if !d.decided && to != from {
-            down_first = (to.1.to_i64() - from.1.to_i64()).abs() > (to.0.to_i64() - from.0.to_i64()).abs()
-        }
-        a.drag = .Some(Drag { from, start, down_first, decided: to != from })
-    }
-    let end = a.hover_at
-    let stroke: Option<millionfold.roadtool.Stroke> = .None
+    if a.drag is .Some(d) { from = d.from }
     if a.shift(to) { return }
-    if a.tool is .Road(kind) {
-        // Shift keeps a road straight.
-        if a.held.shift { end = if down_first { millionfold.roadtool.point(start.x, end.z) } else { millionfold.roadtool.point(end.x, start.z) } }
-        stroke = .Some(millionfold.roadtool.Stroke { kind, from: start, to: end, down_first })
-    }
     if a.tool is .Place(_) | .Design(_) { from = to }
     let state = a.city.w.build_rev * 1000 + a.city.w.road_rev + a.city.w.day
     let ask = Question {
-        from: millionfold.world.at(from.0, from.1), to: millionfold.world.at(to.0, to.1), down_first, tool: a.tool
+        from: millionfold.world.at(from.0, from.1), to: millionfold.world.at(to.0, to.1), tool: a.tool
         hand: (a.brush.radius * 4.0).to_u64() * 1000 + (a.brush.strength * 100.0).to_u64()
-        fine: if stroke is .Some(_) { (end.x * 8.0).to_u64() * 1000003 + (end.z * 8.0).to_u64() } else { 0 }, state, money: a.city.w.money
+        state, money: a.city.w.money
     }
     if ask != a.plan_for || a.fresh {
         a.plan_for = ask
-        a.plan = match stroke { .Some(s) => draw_road(a.city.w, s), .None => if a.tool is .Shape(_) | .Ramp { a.draw_shape(from, to) } else { draw_up(a.city.w, a.rules, a.tool, from, to) } }
+        a.plan = if a.tool is .Shape(_) | .Ramp { a.draw_shape(from, to) } else { draw_up(a.city.w, a.rules, a.tool, from, to) }
         a.foresee(to)
     }
     if a.tool is .Shape(_) && a.drag is .Some(_) { a.brush_over(to, dt) }
@@ -1498,7 +1497,7 @@ priv fn App.work(mut a: App, dt: f32) {
         }
         return
     }
-    let _ = a.order(match stroke { .Some(s) => .Road(s), .None => .Build { tool: a.tool, from, to } })
+    let _ = a.order(.Build { tool: a.tool, from, to })
 }
 
 pub fn App.open_building(mut a: App, id: u32) {
@@ -1617,7 +1616,7 @@ pub fn show_scars(mut s: millionfold.scene.Scene, c: millionfold.city.City) need
 }
 
 /// Draws one frame of the game into the window's back buffer.
-pub fn App.paint(mut a: App, mut s: millionfold.scene.Scene, width: i32, height: i32, dt: f32) needs { millionfold.gl.G } {
+pub fn App.paint(mut a: App, mut s: millionfold.scene.Scene, width: i32, height: i32, dt: f32) needs { std.tasks.Tasks, millionfold.gl.G } {
     if a.reset {
         a.reset = false
         a.scarred = 0
