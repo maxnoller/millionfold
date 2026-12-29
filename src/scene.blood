@@ -16,7 +16,7 @@ pub struct Camera {
 pub enum Overlay { None, Traffic, Smoke, Noise, Value, Health, Fire, Police, School, Leisure, Transit, Soil, Ore, Oil, Stone, Power, Water, Sewage, Delay }
 
 /// The look of the sky and the year. The default is a clear summer day.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Weather {
     /// 0 and 1 are midwinter, 0.25 spring, 0.5 midsummer and 0.75 autumn.
     season: f32 = 0.5
@@ -107,6 +107,8 @@ pub struct Cost {
     roads: u64 = 0
     chunks: u64 = 0, rebuilt: u64 = 0
     parts: u64 = 0, triangles: u64 = 0, shadow_parts: u64 = 0, shadow_triangles: u64 = 0
+    /// Triangles of the picture and of each shadow picture: simple forms, meshes, plants.
+    picture: [u64; 3] = [0; 3], cast: [[u64; 3]; 3] = [[0; 3]; 3]
 }
 
 /// Pixels along the side of the two pictures of lamplight: around the camera, and of the whole map.
@@ -690,6 +692,20 @@ priv fn daylight(hour: f32, w: Weather, people: u64) -> Light {
     }
 }
 
+/// The matrix of a shadow picture that is not drawn: no point lies in it, so the shader takes the next.
+const ASIDE: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 0.0, 1.0]
+
+/// Which shadow pictures are worth drawing, from their radii and their size, while a pixel of the picture covers `pixel` tiles of the
+/// ground: not one that the next wider one covers as finely as the eye can tell, and no wider one that shows nothing more.
+pub fn shades_wanted(radii: [f32; 3], size: i32, pixel: f32) -> [bool; 3] {
+    let out: [bool; 3] = [true; 3]
+    if radii[2] <= radii[1] { out[2] = false }
+    let dot = 2.0 / size.to_f32()
+    if radii[1] * dot < pixel * 0.8 { out[0] = false }
+    if out[2] && radii[2] * dot < pixel * 0.8 { out[1] = false }
+    out
+}
+
 /// Aims shadow picture `k` at (`x`, `z`) with radius `r`. Its corner moves in whole pixels and its size in
 /// steps, so that shadows stand still while the camera moves.
 priv fn aim(lamp: [f32; 3], x: f32, y: f32, z: f32, r: f32, size: i32) -> [f32; 16] {
@@ -729,9 +745,9 @@ priv fn carry(r: Run) needs { millionfold.gl.G } {
 
 /// Orders of one view of the city: the stand-ins, the stock and the plants.
 @derive(Copy)
-struct Sight { solids: Run = Run {}, stock: Run = Run {}, distant: Run = Run {}, flora: Run = Run {}, parts: u64 = 0, triangles: u64 = 0 }
+struct Sight { solids: Run = Run {}, stock: Run = Run {}, distant: Run = Run {}, flora: Run = Run {}, parts: u64 = 0, triangles: u64 = 0, kinds: [u64; 3] = [0; 3] }
 
-/// How much sooner things get simpler in the shadow picture `k` than in the picture itself.
+/// How much sooner things get simpler in the shadow picture `k` of those that are drawn, from the finest, than in the picture itself.
 priv fn coarser(k: u64) -> f32 { match k { 0 => 1.6, 1 => 3.0, _ => 7.0 } }
 
 priv fn Scene.sight(mut s: Scene, visible: Vec<(u32, f32)>, coarse: f32, stretch: f32, casting: bool) -> Sight {
@@ -747,6 +763,7 @@ priv fn Scene.sight(mut s: Scene, visible: Vec<(u32, f32)>, coarse: f32, stretch
     Sight {
         solids: run(a, b), stock: run(b, c), flora: run(c, d), distant: run(d, e)
         parts: parts + s.stock.parts + s.flora.trees, triangles: triangles + s.stock.triangles + s.flora.triangles
+        kinds: [triangles, s.stock.triangles, s.flora.triangles]
     }
 }
 
@@ -855,13 +872,23 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let stepped = std.f32.exp2(std.f32.ceil(std.f32.log2(near) * 2.0) / 2.0)
     let widest = millionfold.world.N.to_f32() * 0.75
     let radii: [f32; 3] = [stepped, std.f32.min(stepped * 3.0, widest), std.f32.min(stepped * 9.0, widest)]
+    let shown = shades_wanted(radii, grade.shadow, 2.0 * half * cam.dist * v.part[3] / v.height.to_f32())
     let mark = hour + v.sky.season * 6.0
+    // The finest one that is drawn takes the place of the first.
+    let lead: u64 = if shown[0] { 0 } else if shown[1] { 1 } else { 2 }
     let due: [bool; 3] = [false; 3]
     for k in 0u64..3 {
         let was = s.shade_at[k]
-        let moved = std.f32.abs(was[0] - cam.x) + std.f32.abs(was[1] - cam.z) + std.f32.abs(was[4] - cam.y) > radii[k] * 0.10 || was[2] != radii[k] || std.f32.abs(was[3] - mark) > 0.05
+        let moved = std.f32.abs(was[0] - cam.x) + std.f32.abs(was[1] - cam.z) + std.f32.abs(was[4] - cam.y) > radii[k] * 0.10 || was[2] != radii[k] || std.f32.abs(was[3] - mark) > (if k == 0 { 0.05 } else { 0.5 })
         if held { continue }
-        let turn = match k { 0 => true, 1 => s.turn % 3 == 0, _ => s.turn % 7 == 1 }
+        if !shown[k] {
+            // Out of everybody's way, and due as soon as it is wanted again.
+            s.shade[k] = ASIDE
+            s.shade_at[k] = [0.0; 5]
+            continue
+        }
+        // Never both of the wide ones at once. The sun moves on by a few minutes until it is their turn.
+        let turn = match k { 0 => true, 1 => s.turn % 3 == 0, _ => s.turn % 9 == 1 }
         if !moved && !turn { continue }
         due[k] = true
         s.shade_at[k] = [cam.x, cam.z, radii[k], mark, cam.y]
@@ -959,7 +986,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     for k in 0u64..3 {
         if !due[k] { continue }
         let cast = s.look_around(sides(s.shade[k]), seen, scale)
-        let rougher = coarser(k) * rough
+        let rougher = coarser(k - lead) * rough
         shades[k] = s.sight(cast, rougher, scale, true)
         for m in s.stock.fading {
             if m.orders.len() == 0 { continue }
@@ -969,6 +996,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
         }
         s.cost.shadow_parts += shades[k].parts
         s.cost.shadow_triangles += shades[k].triangles
+        s.cost.cast[k] = shades[k].kinds
     }
     let pool_from = s.orders.len()
     if lit { s.stock.plan_lamps(px, pz, span, mut s.orders) }
@@ -981,6 +1009,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     s.stock.muster(planes, seen, scale, mut s.orders)
     let live = run(live_from, s.orders.len())
     s.cost.parts = main.parts
+    s.cost.picture = main.kinds
     s.cost.triangles = main.triangles + (s.ground.count * 640).to_u64()
     millionfold.gl.G.bind_buffer(0x8F3F, s.orders_buffer)
     millionfold.gl.G.orders(0x8F3F, (s.orders.len() * 4).to_i64(), s.orders, 0x88E0)
@@ -1018,7 +1047,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
             millionfold.gl.G.set_i(millionfold.gl.G.uniform(p, c"cascade"), k.to_i32())
         }
         millionfold.gl.G.use_program(s.p.flora_cast)
-        millionfold.gl.G.set_v4(millionfold.gl.G.uniform(s.p.flora_cast, c"ranks"), millionfold.flora.NEAR, millionfold.flora.MIDDLE, scale * coarser(k) * rough, 0.0)
+        millionfold.gl.G.set_v4(millionfold.gl.G.uniform(s.p.flora_cast, c"ranks"), millionfold.flora.NEAR, millionfold.flora.MIDDLE, scale * coarser(k - lead) * rough, millionfold.flora.FAR)
         millionfold.gl.G.bind_vao(s.flora.vao)
         carry(shades[k].flora)
         millionfold.gl.G.use_program(s.p.mesh_cast)
@@ -1085,7 +1114,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     // Leaves fade at their rims by covering fewer samples of a pixel.
     millionfold.gl.G.enable(0x809E)
     millionfold.gl.G.use_program(s.p.flora)
-    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(s.p.flora, c"ranks"), millionfold.flora.NEAR, millionfold.flora.MIDDLE, scale * rough, 0.0)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(s.p.flora, c"ranks"), millionfold.flora.NEAR, millionfold.flora.MIDDLE, scale * rough, millionfold.flora.FAR)
     millionfold.gl.G.bind_vao(s.flora.vao)
     carry(main.flora)
     millionfold.gl.G.disable(0x809E)
