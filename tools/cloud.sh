@@ -3,6 +3,8 @@
 # Twelve machines at most start in a minute, and 200 in a day.
 # usage: tools/cloud.sh base                       makes the machine image, once for each version of Blood
 #        tools/cloud.sh test [MACHINES] [FILE...]  runs the test files spread over so many machines; without files: all
+#        tools/cloud.sh run 'COMMAND' ...          each command in a checkout on a machine of its own, side by side, for
+#                                                  long simulations: 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000'
 # Sends the committed state of this checkout, nothing else; only this address may connect to them. The machines are erased at the end, also after Ctrl-C,
 # and by themselves after 40 minutes. They have no graphics card: pictures and timings stay here.
 cd "$(dirname "$0")/.." || exit 1
@@ -15,6 +17,19 @@ out=$(mktemp -d)
 trap '"$boat" delete --label "$label" --yes > "$out/gone" 2>&1' EXIT
 trap 'exit 130' INT TERM
 
+# The pictures of the documents are large and no test reads them.
+pack() { [ -z "$(git status --porcelain)" ] || echo "note: only what is committed is sent"; mkdir "$out/src"; git archive --format=tar HEAD | tar -x -C "$out/src" --exclude="docs/*.png" --exclude="docs/*.jpg"; }
+# So many machines. The limit of a minute passes by itself; paid extra starts stay off.
+start() {
+  n=0
+  until "$boat" new --from "$base" --type large --no-env --allow-from me --ttl "$2" --count "$1" --label "$label" --json > "$out/new"; do
+    n=$((n + 1))
+    if [ $n -gt 12 ] || ! grep -q rate_limited "$out/new"; then cat "$out/new"; exit 1; fi
+    sleep 10
+  done
+}
+# A fresh machine fetches its disk late, and then the compiler cannot read its own library: every file is read once first.
+warm='find ~/.blood/toolchains/ -type f -exec cat {} + > /dev/null; export PATH=$HOME/.blood/bin:$PATH'
 ids() { grep -oE '"(id|sandboxId|sandbox_id)" *: *"[^"]+"' "$1" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u; }
 ready() { n=0; until "$boat" exec "$1" --timeout 20 -- true > /dev/null 2>&1; do n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 2; done; }
 
@@ -30,20 +45,12 @@ test)
   shift
   machines=${1:-12}
   [ $# -gt 0 ] && shift
-  [ -z "$(git status --porcelain)" ] || echo "note: only what is committed is tested"
-  # The pictures of the documents are large and no test reads them.
-  git archive --format=tar HEAD | (mkdir "$out/src" && tar -x -C "$out/src" --exclude="docs/*.png" --exclude="docs/*.jpg")
+  pack
   files=${*:-$(grep -rlE '^[[:space:]]*test ' src --include='*.blood' | xargs ls -S)}
   parts=$((machines * 2))
   i=0
   for f in $files; do echo "$f" >> "$out/part$((i % parts))"; i=$((i + 1)); done
-  # The limit of a minute passes by itself; paid extra starts stay off.
-  n=0
-  until "$boat" new --from "$base" --type large --no-env --allow-from me --ttl 2400 --count "$machines" --label "$label" --json > "$out/new"; do
-    n=$((n + 1))
-    if [ $n -gt 12 ] || ! grep -q rate_limited "$out/new"; then cat "$out/new"; exit 1; fi
-    sleep 10
-  done
+  start "$machines" 2400
   n=0
   for id in $(ids "$out/new"); do
     a="$out/part$n"; b="$out/part$((n + 1))"; n=$((n + 2))
@@ -56,8 +63,16 @@ test)
       for p in "$a" "$b"; do
         [ -f "$p" ] || continue
         (
-          "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "mkdir -p /tmp/$(basename "$p"); BLOOD_THREADS=4 BLOOD_JOBS=4 ~/.blood/bin/blood test --db /tmp/$(basename "$p")/db --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
-          echo $? > "$p.code"
+          # Once more while the compiler could not start and not a single test was run. A test that failed is never repeated.
+          t=0
+          while :; do
+            "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "$warm; rm -rf /tmp/$(basename "$p"); mkdir -p /tmp/$(basename "$p"); BLOOD_THREADS=4 BLOOD_JOBS=4 blood test --db /tmp/$(basename "$p")/db --release --timeout 300 --slowest 3 $(tr '\n' ' ' < "$p")" > "$p.log" 2>&1
+            echo $? > "$p.code"
+            t=$((t + 1))
+            [ $t -lt 4 ] && grep -q "compiler store could not be read" "$p.log" && grep -q "executed=0 " "$p.log" || break
+            echo "$(basename "$p") on $id: the compiler could not start, once more"
+            sleep 5
+          done
           echo "$(basename "$p") on $id: exit $(cat "$p.code") after $(($(date +%s) - s)) s, $(grep -aoE 'listed=[^\\]*' "$p.log" | head -1)"
         ) &
       done
@@ -73,5 +88,31 @@ test)
   echo "logs in $out"
   exit $bad
   ;;
-*) sed -n 2,6p "$0" ; exit 2 ;;
+run)
+  shift
+  [ $# -gt 0 ] || { sed -n 2,8p "$0"; exit 2; }
+  pack
+  start $# 7200
+  bad=0; n=0; all=""
+  for id in $(ids "$out/new"); do
+    n=$((n + 1)); command=$1; shift
+    (
+      ready "$id" && "$boat" push "$id" "$out/src" --to /home/user/work > "$out/run$n.push" 2>&1 || cat "$out/run$n.push"
+      "$boat" exec "$id" --cwd /home/user/work --timeout 6600 -- sh -c "$warm; $command" > "$out/run$n.log" 2>&1
+      code=$?
+      # The answer comes as lines of JSON with the text in "data".
+      echo "== $command: exit $code"
+      python3 -c 'import json,sys
+for l in open(sys.argv[1], errors="replace"):
+    try: sys.stdout.write(json.loads(l).get("data", ""))
+    except Exception: sys.stdout.write(l)' "$out/run$n.log" | tail -n 200
+      exit $code
+    ) &
+    all="$all $!"
+  done
+  for p in $all; do wait "$p" || bad=1; done
+  echo "logs in $out"
+  exit $bad
+  ;;
+*) sed -n 2,8p "$0" ; exit 2 ;;
 esac
