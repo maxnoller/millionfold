@@ -6,8 +6,8 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 17 | 34 | 11 | 62 |
-| ☐ Partly built: something is missing | 0 | 9 | 2 | 11 |
+| ☑ Built and proven | 17 | 35 | 11 | 63 |
+| ☐ Partly built: something is missing | 0 | 8 | 2 | 10 |
 | ☐ Partly built: there, but the Test is not fully shown | 20 | 20 | 2 | 42 |
 | ☐ Comes with the switch to curved roads | 7 | 5 | 0 | 12 |
 | ☐ Missing | 0 | 0 | 4 | 4 |
@@ -24,18 +24,17 @@ The order is my judgement of how much a player would miss each one, core first. 
 | 1 | F65 | important | Disasters cannot be switched off. | App and interface: a switch in a new city and in the settings for the existing `City.disasters`. | small |
 | 2 | G10 | important | Zones have no brush and no filling of a block, and the other button does not clear. | App and interface with curved roads: two shapes for the zone tool, one on `fill_block`. | medium |
 | 3 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
-| 4 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 5 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
-| 6 | G8 | important | Lanes cannot be given to directions. | Traffic and city transit: a panel on `turns.set_lanes`, after the switch. | medium |
-| 7 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
-| 8 | F61 | important | Water has no flow, so a dam changes nothing below it. | Terraforming: carry an amount along each river, once a day. | large |
-| 9 | F84 | important | The map editor sets no climate and keeps unplayable maps without asking. | Map editor: a climate choice, and a refusal with its reason when playing such a map. | medium |
-| 10 | F82 | extra | No camera flight in photo mode. | Photo mode: a list of key positions on the tested `camera.Path`. | medium |
-| 11 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
-| 12 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
-| 13 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
-| 14 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 15 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 4 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
+| 5 | G8 | important | Lanes cannot be given to directions. | Traffic and city transit: a panel on `turns.set_lanes`, after the switch. | medium |
+| 6 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
+| 7 | F61 | important | Water has no flow, so a dam changes nothing below it. | Terraforming: carry an amount along each river, once a day. | large |
+| 8 | F84 | important | The map editor sets no climate and keeps unplayable maps without asking. | Map editor: a climate choice, and a refusal with its reason when playing such a map. | medium |
+| 9 | F82 | extra | No camera flight in photo mode. | Photo mode: a list of key positions on the tested `camera.Path`. | medium |
+| 10 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
+| 11 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
+| 12 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
+| 13 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 14 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Comes with the switch to curved roads
 
@@ -259,7 +258,7 @@ Written before the work began. For what is open now, see [What is still missing]
 |---|---|---|---|---|---|---|---|
 | ☐ F46 | set taxes by sector and by group, and watch people and firms react | Taxes are free money. | Raising one tax lowers demand of that group only, within a season. | **Partly, proof short.** `ledger` "tax by schooling falls on that group alone, in money and in mood"; `decree` "budgets, fees, taxes by schooling and loans are ordered in the budget". The tax is a term of demand, but no test raises one and watches demand. | core | economy, districts, progression | [S10](#s10) |
 | ☑ F47 | see every income and cost in a budget that adds up, with history | Money comes and goes without explanation. | For 1,000 days, the sum of ledger lines equals the change in the balance, to the last unit. | **Proven.** `stress year 8000 1000` lived through 1,000 days in a row and compared every page with the change in the balance ([scale.md](scale.md)); `stress_year` does the same for five towns of 200 days each, three of them while somebody builds and changes taxes; `ledger` "every page's lines add up to the change in the balance, and pages follow on". | core | economy, districts, progression; app and interface | [S10](#s10) |
-| ☐ F48 | set the budget of each service and see quality follow | Saving has no price. | At half budget, capacity and response fall by the amount shown beforehand. | **Partly, gap.** `ledger` "a smaller budget costs less and serves worse". The budget sheet shows percent and cost, not what the cut will do. | important | economy, districts, progression | [S6](#s6), [S10](#s10) |
+| ☑ F48 | set the budget of each service and see quality follow | Saving has no price. | At half budget, capacity and response fall by the amount shown beforehand. | **Proven.** `ledger` "what the sheet foretells of a cut or a raise is what comes of it: reach, capacity, engines and cost", "a whole day after a cut the reach is still what was foretold"; `decree` "while a budget is pulled the sheet names the work, the reach and the cost it would have". | important | economy, districts, progression | [S6](#s6), [S10](#s10) |
 | ☑ F49 | set fees for power, water, transit and parking | Use cannot be steered. | A higher water fee lowers use and mood, and raises income up to a point. | **Proven.** `ledger` "dear power is used less, and each fee brings its own line in"; `ledger` "a dearer water fee brings in more, but only up to a point, and people mind"; `decree` "budgets, fees, taxes by schooling and loans are ordered in the budget". | important | economy, districts, progression | [S6](#s6) |
 | ☑ F50 | borrow, repay early, and face real trouble when broke | Debt has no meaning. | Interest follows the shown rate, and a city that stays in debt reaches the warning and then the rescue. | **Proven.** `ledger` "a loan is paid back in full with interest, and no further"; `ledger` "an overdrawn city is warned, rescued twice, and then bankrupt"; `decree` "loans are only taken back with money, and given again within the credit". | core | economy, districts, progression | [S10](#s10), [S17](#s17) |
 | ☑ F51 | build production chains from raw material to shop, with imports for what is missing | Industry is one grey box. | Closing the only farm empties local food stocks and raises imports. Goods balance every day. | **Proven.** `economy` "goods are neither made from nothing nor lost, for every good on every day"; `economy` "closing the farms brings more harvest in from outside"; `economy` "closing a supplier shows at its buyers within days, by name, and they recover". | important | economy, districts, progression | [S10](#s10) |
