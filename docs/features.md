@@ -6,9 +6,9 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 25 | 41 | 13 | 79 |
+| ☑ Built and proven | 25 | 43 | 13 | 81 |
 | ☐ Partly built: something is missing | 0 | 6 | 1 | 7 |
-| ☐ Partly built: there, but the Test is not fully shown | 19 | 21 | 2 | 42 |
+| ☐ Partly built: there, but the Test is not fully shown | 19 | 19 | 2 | 40 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
 | ☐ Missing | 0 | 0 | 3 | 3 |
 | All | 44 | 68 | 19 | 131 |
@@ -39,7 +39,7 @@ The branch does not finish all of them by itself. Its tests do not show that a b
 
 ### Built, but the Test is not fully shown
 
-42 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: G1, F3, F5, F6, F7, F9, F10, F11, F15, F25, F33, F34, F35, F37, F41, F46, F56, F63, F66. Important: G11, G26, G30, F4, F12, F26, F27, F31, F32, F36, F38, F40, F42, F44, F45, F52, F53, F57, F64, F67, F68. Extra: G34, G39.
+40 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: G1, F3, F5, F6, F7, F9, F10, F11, F15, F25, F33, F34, F35, F37, F41, F46, F56, F63, F66. Important: G11, G26, G30, F4, F12, F26, F27, F31, F32, F36, F38, F42, F44, F45, F52, F53, F57, F64, F67. Extra: G34, G39.
 
 ### What nobody has measured
 
