@@ -1,0 +1,707 @@
+/// Scripts written in Lua, run in a sandbox: they read the city, hear of events and give the player's orders.
+///
+/// A script has no files, network, clock or processes. Every call has a limit on steps, memory and work on the map.
+/// One that fails is switched off with a message, and the game goes on.
+namespace millionfold.script
+
+@derive(Copy)
+pub struct Limits {
+    /// Lua steps for a file as it loads, for `on_start` and `on_load`.
+    start_steps: u64 = 5_000_000
+    day_steps: u64 = 500_000
+    /// For `on_building` and `on_notice`, which can come many times a day.
+    event_steps: u64 = 50_000
+    memory: u64 = 16_777_216
+    /// Tiles and buildings that one call may look at or change.
+    start_work: u64 = 4_000_000
+    work: u64 = 200_000
+    /// Lines printed, and messages shown to the player, in one call.
+    lines: u64 = 200
+    messages: u64 = 5
+}
+
+/// Buildings a day that `on_building` hears of; in a boom the rest pass unheard.
+pub const MOST_RAISED: u64 = 64
+pub const MOST_MEMORY_TEXT: u64 = 262_144
+priv const MOST_NEWS: u64 = 1000
+
+@derive(Copy, Eq, Show)
+pub enum Manner {
+    /// Printed by a script, for the log.
+    Print
+    /// For the player to see.
+    Good
+    Bad
+    /// A script failed and is off now.
+    Failure
+}
+
+pub struct News { who: str, manner: Manner, text: str }
+
+pub struct Notice { topic: str, text: str }
+
+priv enum Event { Load, Start, Day, Building { id: u64 }, Notice { it: Notice } }
+
+priv const HANDLERS: [str; 5] = ["on_load", "on_start", "on_day", "on_building", "on_notice"]
+
+priv fn Event.index(e: Event) -> u64 {
+    match e { .Load => 0, .Start => 1, .Day => 2, .Building { .. } => 3, .Notice { .. } => 4 }
+}
+
+pub struct Script {
+    id: str
+    vm: lua.Vm
+    on: bool
+    /// Why it is off.
+    why: str
+    hears: [bool; 5]
+    /// Where each handler is written, for messages.
+    places: Vec<str>
+    /// Calls so far on `day`, so that `math.random` differs from call to call and not from run to run.
+    day: u64
+    turn: u64
+}
+
+pub struct Scripts {
+    list: Vec<Script>
+    limits: Limits
+    /// What scripts have said since somebody last took it away.
+    news: Vec<News>
+    /// The seed of every building known, to tell new ones.
+    seen: Vec<u32>
+    seen_rev: u64
+    /// One bit for each trouble that holds now.
+    troubles: u64
+}
+
+// The city is lent to the script for the length of one call. The mutex is never contended: it is what lets the
+// host's functions change something they only borrow.
+
+priv struct Stage {
+    c: millionfold.city.City
+    r: millionfold.rules.Rules
+    news: Vec<News>
+    who: str
+    /// False while a file loads: nothing in the city may be touched yet.
+    open: bool
+    work: u64
+    lines: u64
+    messages: u64
+}
+
+priv layer Bridge(stage: view std.sync.Mutex<Stage>): lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        std.sync.Mutex.with(stage) { mut s => s.answer(name, args)? }
+    }
+    fn print(line: str) {
+        std.sync.Mutex.with(stage) { mut s =>
+            if s.lines > 0 {
+                s.lines -= 1
+                s.tell(.Print, if s.lines == 0 { "(more lines were left out)" } else { line })
+            }
+        }
+    }
+}
+
+priv fn clean(text: str, most: u64) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), most))
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= end { break }
+        std.text.push_scalar(mut out, if c < 32 || c == 127 { 32 } else { c })
+    }
+    out
+}
+
+priv fn Stage.tell(mut s: Stage, manner: Manner, text: str) {
+    s.news.push(News { who: s.who.clone(), manner, text: clean(text, 1000) })
+}
+
+priv fn Stage.charge(mut s: Stage, work: u64) fails { lua.Error } {
+    if work > s.work { fail lua.Error { kind: .Limit, message: "it looked at or changed too much of the city in one call" } }
+    s.work -= work
+}
+
+priv fn number_at(name: str, args: [lua.Value], i: u64) -> f64 fails { lua.Error } {
+    if i < args.len() { if args[i].as_num() is .Some(v) { if std.f64.is_finite(v) { return v } } }
+    fail lua.Error.host("$name: argument ${i + 1} must be a number")
+}
+
+/// A tile coordinate. Anything beyond the map becomes the edge just outside it, which every order refuses.
+priv fn tile_at(name: str, args: [lua.Value], i: u64) -> u64 fails { lua.Error } {
+    let v = number_at(name, args, i)?
+    if std.f64.floor(v) != v { fail lua.Error.host("$name: argument ${i + 1} must be a whole number") }
+    if v < 0.0 || v >= millionfold.world.N.to_f64() { millionfold.world.N } else { v.to_u64() }
+}
+
+priv fn text_at(name: str, args: [lua.Value], i: u64) -> str fails { lua.Error } {
+    if i < args.len() { if args[i] is .Str(_) { if args[i].to_str() is .Some(v) { return v.clone() } } }
+    fail lua.Error.host("$name: argument ${i + 1} must be text")
+}
+
+priv fn one_of(name: str, what: str, word: str, names: [str]) -> u64 fails { lua.Error } {
+    for i in 0..names.len() { if names[i] == word { return i } }
+    fail lua.Error.host("$name: there is no $what '${millionfold.mods.form.clip(word)}'${millionfold.mods.form.nearest(word, names)}")
+}
+
+priv fn num(v: f64) -> lua.Value { .Num(v) }
+priv fn count(v: u64) -> lua.Value { .Num(v.to_f64()) }
+priv fn text(v: str) -> lua.Value { lua.Value.from_str(v) }
+priv fn put(mut t: Vec<lua.Entry>, key: str, move v: lua.Value) { t.push(lua.Entry { key: text(key), value: move v }) }
+priv fn refusal(why: str) -> Vec<lua.Value> { [.Nil, text(why)] }
+
+priv fn grown_name(k: millionfold.world.Kind) -> str {
+    match k { .Homes => "homes", .Shops => "shops", .Works => "works", .Offices => "offices", _ => "other" }
+}
+
+/// The name of a building's kind or catalog entry.
+pub fn name_of(c: millionfold.city.City, r: millionfold.rules.Rules, id: u64) -> str {
+    if r.entry_of(c, id) is .Some(i) { r.cat.buildings[i].id.clone() } else { grown_name(c.w.buildings[id].kind) }
+}
+
+priv fn describe(c: millionfold.city.City, r: millionfold.rules.Rules, id: u64) -> lua.Value {
+    let b = c.w.buildings[id]
+    let t: Vec<lua.Entry> = []
+    put(mut t, "id", count(id))
+    put(mut t, "kind", text(name_of(c, r, id)))
+    put(mut t, "x", count(b.x.to_u64()))
+    put(mut t, "y", count(b.y.to_u64()))
+    put(mut t, "size", count(b.size.to_u64()))
+    put(mut t, "level", count(b.level.to_u64()))
+    put(mut t, "used", count(b.used.to_u64()))
+    put(mut t, "cap", count(b.cap.to_u64()))
+    put(mut t, "power", .Bool((b.flags & 1) != 0))
+    put(mut t, "water", .Bool((b.flags & 2) != 0))
+    put(mut t, "road", .Bool((b.flags & 4) != 0))
+    put(mut t, "burning", .Bool((b.flags & 8) != 0))
+    .Table(move t)
+}
+
+/// The functions scripts find in the table `city`.
+priv const CALLS: [str; 20] = [
+    "size", "seed", "stat", "stats", "tile", "building", "buildings", "designs", "price", "can_place", "find_site"
+    "road", "zone", "place", "clear", "tax", "policy", "has_policy", "say", "warn"
+]
+
+/// Host functions can only be registered as plain globals, so this gathers them.
+priv const PRELUDE: str = """
+city = {}
+memory = {}
+for name, f in pairs(_G) do
+    if name:sub(1, 5) == "city." then city[name:sub(6)] = f end
+end
+for name in pairs(city) do _G["city." .. name] = nil end
+"""
+
+priv fn Stage.order(mut s: Stage, move o: millionfold.rules.Order) -> Vec<lua.Value> fails { lua.Error } {
+    s.charge(o.work())?
+    let gives = match o { .Zone { .. } | .Place { .. } => true, _ => false }
+    match try s.r.carry_out(mut s.c, o) {
+        .Ok(n) => [if gives { count(n) } else { .Bool(true) }]
+        .Err(e) => refusal(e.text)
+    }
+}
+
+priv fn Stage.design(s: Stage, name: str, what: str) -> u64 fails { lua.Error } {
+    if s.r.cat.building(what) is .Some(i) { return i }
+    fail lua.Error.host("$name: there is no building called '${millionfold.mods.form.clip(what)}'")
+}
+
+/// The nearest spot to (`x`, `y`) where a plot is free and a road passes.
+priv fn Stage.find_site(mut s: Stage, x: u64, y: u64, size: u64, reach: u64) -> Option<(u64, u64)> fails { lua.Error } {
+    let n = millionfold.world.N.to_i64()
+    for d in 0i64..(reach.to_i64() + 1) {
+        for dy in -d..=d {
+            // Only the ring at distance `d`: whole rows at its top and bottom, two ends between them.
+            let step: i64 = if dy == -d || dy == d || d == 0 { 1 } else { d * 2 }
+            let dx = -d
+            while dx <= d {
+                s.charge(1)?
+                let ax = x.to_i64() + dx
+                let ay = y.to_i64() + dy
+                if ax >= 0 && ay >= 0 && ax < n && ay < n {
+                    let px = ax.to_u64()
+                    let py = ay.to_u64()
+                    if s.c.w.near_road(px, py) && (try s.c.w.can_place(px, py, size)).is_ok() { return .Some((px, py)) }
+                }
+                dx += step
+            }
+        }
+    }
+    .None
+}
+
+priv fn Stage.answer(mut s: Stage, full: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if !s.open { fail lua.Error.host("$full works only inside on_start, on_day and the other events") }
+    let name: view str = full[5..full.len()]
+    match name {
+        "size" => [count(millionfold.world.N)]
+        "seed" => [count(s.c.w.seed)]
+        "stat" => {
+            let which = text_at(full, args, 0)?
+            let i = one_of(full, "number called", which, millionfold.rules.STATS)?
+            [num(millionfold.rules.stat(s.c, millionfold.rules.STATS[i]) ?? 0.0)]
+        }
+        "stats" => {
+            let t: Vec<lua.Entry> = []
+            for k in millionfold.rules.STATS { put(mut t, k, num(millionfold.rules.stat(s.c, k) ?? 0.0)) }
+            [.Table(move t)]
+        }
+        "tile" => {
+            let x = tile_at(full, args, 0)?
+            let y = tile_at(full, args, 1)?
+            s.charge(1)?
+            if x >= millionfold.world.N || y >= millionfold.world.N { return refusal("that lies off the map") }
+            let i = millionfold.world.at(x, y)
+            let t: Vec<lua.Entry> = []
+            put(mut t, "height", num(s.c.w.height[i].to_f64()))
+            put(mut t, "water", .Bool(s.c.w.height[i] < millionfold.world.SEA))
+            put(mut t, "trees", num(s.c.w.trees[i].to_f64() / 255.0))
+            for k in millionfold.rules.ROADS { if s.c.w.road[i] == k.1 { put(mut t, "road", text(k.0)) } }
+            for k in 1..millionfold.mods.data.ZONES.len() {
+                if s.c.w.zone[i] == millionfold.mods.data.ZONE[k] { put(mut t, "zone", text(millionfold.mods.data.ZONES[k])) }
+            }
+            if s.c.w.plot[i] != 0 { put(mut t, "building", count((s.c.w.plot[i] - 1).to_u64())) }
+            put(mut t, "value", num(s.c.f.value[i].to_f64()))
+            put(mut t, "smoke", num(s.c.f.smoke[i].to_f64()))
+            put(mut t, "noise", num(s.c.f.noise[i].to_f64()))
+            [.Table(move t)]
+        }
+        "building" => {
+            let id = number_at(full, args, 0)?
+            s.charge(1)?
+            if id < 0.0 || std.f64.floor(id) != id || id >= s.c.w.buildings.len().to_f64() { return refusal("there is no such building") }
+            if !s.c.w.buildings[id.to_u64()].alive { return refusal("there is no such building") }
+            [describe(s.c, s.r, id.to_u64())]
+        }
+        "buildings" => {
+            let what = text_at(full, args, 0)?
+            s.charge(s.c.w.buildings.len() / 8 + 1)?
+            let t: Vec<lua.Entry> = []
+            let design = s.r.cat.building(what)
+            if design is .None && what != "homes" && what != "shops" && what != "works" && what != "offices" {
+                fail lua.Error.host("$full: there is no building called '${millionfold.mods.form.clip(what)}'")
+            }
+            for i in 0..s.c.w.buildings.len() {
+                if t.len() >= 1000 { break }
+                if !s.c.w.buildings[i].alive { continue }
+                let hit = match design {
+                    .Some(d) => (s.r.entry_of(s.c, i) ?? std.u64.MAX) == d
+                    .None => grown_name(s.c.w.buildings[i].kind) == what
+                }
+                if !hit { continue }
+                let place = count(t.len() + 1)
+                t.push(lua.Entry { key: move place, value: count(i) })
+            }
+            [.Table(move t)]
+        }
+        "designs" => {
+            let t: Vec<lua.Entry> = []
+            for b in s.r.cat.buildings {
+                let place = count(t.len() + 1)
+                t.push(lua.Entry { key: move place, value: text(b.id) })
+            }
+            [.Table(move t)]
+        }
+        "price" => {
+            let i = s.design(full, text_at(full, args, 0)?)?
+            [num(s.r.price(i).to_f64())]
+        }
+        "can_place" => {
+            let i = s.design(full, text_at(full, args, 0)?)?
+            let x = tile_at(full, args, 1)?
+            let y = tile_at(full, args, 2)?
+            s.charge(8)?
+            match try s.c.w.can_place(x, y, s.r.cat.buildings[i].size) {
+                .Err(e) => refusal(millionfold.rules.sentence(e))
+                .Ok(_) => if !s.c.w.unlimited && s.c.w.money < s.r.price(i) { refusal(millionfold.rules.sentence(.NoMoney)) } else { [.Bool(true)] }
+            }
+        }
+        "find_site" => {
+            let i = s.design(full, text_at(full, args, 0)?)?
+            let x = tile_at(full, args, 1)?
+            let y = tile_at(full, args, 2)?
+            let reach = if args.len() > 3 { std.num.clamp(number_at(full, args, 3)?.to_i64(), 0, 256).to_u64() } else { 32 }
+            let size = s.r.cat.buildings[i].size
+            if s.find_site(x, y, size, reach)? is .Some(p) { [count(p.0), count(p.1)] } else { refusal("there is no room near a road") }
+        }
+        "road" => {
+            let kinds = [k.0.clone() for k in millionfold.rules.ROADS]
+            let kind = one_of(full, "road called", text_at(full, args, 4)?, kinds)?
+            s.order(.Road {
+                x0: tile_at(full, args, 0)?, y0: tile_at(full, args, 1)?, x1: tile_at(full, args, 2)?, y1: tile_at(full, args, 3)?
+                kind: millionfold.rules.ROADS[kind].1
+            })?
+        }
+        "zone" => {
+            let zone = one_of(full, "zone called", text_at(full, args, 4)?, millionfold.mods.data.ZONES)?
+            s.order(.Zone {
+                x0: tile_at(full, args, 0)?, y0: tile_at(full, args, 1)?, x1: tile_at(full, args, 2)?, y1: tile_at(full, args, 3)?
+                zone: millionfold.mods.data.ZONE[zone]
+            })?
+        }
+        "place" => {
+            let what = text_at(full, args, 0)?
+            let _ = s.design(full, what)?
+            s.order(.Place { what: move what, x: tile_at(full, args, 1)?, y: tile_at(full, args, 2)? })?
+        }
+        "clear" => s.order(.Bulldoze { x: tile_at(full, args, 0)?, y: tile_at(full, args, 1)? })?
+        "tax" => {
+            let which = one_of(full, "tax called", text_at(full, args, 0)?, millionfold.rules.TAXES)?
+            s.order(.Tax { which, rate: number_at(full, args, 1)?.to_f32() })?
+        }
+        "policy" => {
+            let id = text_at(full, args, 0)?
+            let on = if args.len() > 1 { args[1].as_bool() ?? true } else { true }
+            s.order(.Policy { id: move id, on })?
+        }
+        "has_policy" => {
+            let id = text_at(full, args, 0)?
+            [.Bool(match s.r.cat.policy(id) { .Some(i) => s.r.active.contains(i), .None => false })]
+        }
+        "say" | "warn" => {
+            let what = text_at(full, args, 0)?
+            if s.messages > 0 {
+                s.messages -= 1
+                let bad = name == "warn"
+                s.tell(if bad { .Bad } else { .Good }, what)
+            }
+            []
+        }
+        _ => fail lua.Error.host("there is no function '$full'")
+    }
+}
+
+/// Runs `chunk`, or the handler of `event`, with the city on loan.
+priv fn perform(
+    mut p: Script, mut c: millionfold.city.City, mut r: millionfold.rules.Rules, mut news: Vec<News>
+    limits: Limits, chunk: Option<lua.Chunk>, event: Event
+) -> Result<lua.Value, lua.Error> {
+    let k = event.index()
+    let start = k <= 1
+    p.vm.set_limits(lua.Limits {
+        max_steps: if start { limits.start_steps } else if k == 2 { limits.day_steps } else { limits.event_steps }
+        max_mem_bytes: limits.memory
+    })
+    if p.day != c.w.day {
+        p.day = c.w.day
+        p.turn = 0
+    }
+    // Loading a save must not shift the numbers that follow, so files and `on_load` do not count as turns.
+    let turn = if k == 0 { std.u64.MAX } else { p.turn }
+    if k > 0 { p.turn += 1 }
+    p.vm.set_seed(std.hash.fnv1a(std.bytes.of_str("${c.w.seed} ${p.id} ${c.w.day} $turn")))
+    let args: Vec<lua.Value> = match event {
+        .Building { id } => [describe(c, r, id)]
+        .Notice { it } => [text(it.topic), text(it.text)]
+        _ => [count(c.w.day)]
+    }
+    let stage = std.sync.Mutex.new(Stage {
+        c: move c, r: move r, news: std.mem.take(mut news), who: p.id.clone(), open: chunk is .None
+        work: if start { limits.start_work } else { limits.work }, lines: limits.lines, messages: limits.messages
+    })
+    let out = provide { Bridge(stage) } {
+        if chunk is .Some(body) { try p.vm.run_with_host(body) } else { try p.vm.call_with_host(HANDLERS[k], args) }
+    }
+    let Stage { c: city, r: rules, news: told, .. } = std.sync.Mutex.into_inner(move stage)
+    c = move city
+    r = move rules
+    news = move told
+    p.vm.collect()
+    out
+}
+
+priv fn Script.stop(mut p: Script, why: str, mut news: Vec<News>) {
+    p.on = false
+    p.why = clean(why, 600)
+    news.push(News { who: p.id.clone(), manner: .Failure, text: "${p.why} -- the script is off now" })
+}
+
+/// Lua calls every file `[string]`; people want its name.
+priv fn with_file(e: lua.Error, file: str) -> str {
+    if e.message.starts_with("[string]:") { "$file:${e.message[9..e.message.len()]}" } else { "$file: ${e.message}" }
+}
+
+/// Finds the line that defines a handler. Lua's own errors carry no line, so this is the nearest hint there is.
+priv fn place_of(sources: [millionfold.mods.Source], handler: str) -> str {
+    for s in sources {
+        let n: u64 = 0
+        for line in s.text.lines() {
+            n += 1
+            let t = line.trim()
+            if t.starts_with("function $handler") || t.starts_with("$handler =") || t.starts_with("$handler=") { return "${s.file}:$n" }
+        }
+    }
+    if sources.len() > 0 { sources[0].file.clone() } else { "" }
+}
+
+priv fn Script.open(
+    id: str, sources: [millionfold.mods.Source], mut c: millionfold.city.City, mut r: millionfold.rules.Rules
+    mut news: Vec<News>, limits: Limits
+) -> Script fails { lua.Error } {
+    let bounds = lua.Limits { max_steps: limits.start_steps, max_mem_bytes: limits.memory }
+    let vm = lua.Vm.with_limits(bounds)?
+    for name in CALLS { vm.register_fn("city.$name")? }
+    let _ = vm.eval(PRELUDE)?
+    let p = Script {
+        id: id.clone(), vm: move vm, on: true, why: "", hears: [false, false, false, false, false], places: [], day: 0, turn: 0
+    }
+    for s in sources {
+        let chunk = try lua.compile(std.bytes.of_str(s.text), bounds)
+        match chunk {
+            .Err(e) => {
+                p.stop(with_file(e, s.file), mut news)
+                return p
+            }
+            .Ok(body) => {
+                let done = perform(mut p, mut c, mut r, mut news, limits, .Some(body.clone()), .Load)
+                if done is .Err(e) {
+                    p.stop(with_file(e, s.file), mut news)
+                    return p
+                }
+            }
+        }
+    }
+    for k in 0..HANDLERS.len() {
+        p.places.push(place_of(sources, HANDLERS[k]))
+        match p.vm.get_global(HANDLERS[k])? {
+            .Function => p.hears[k] = true
+            .Nil => {}
+            v => {
+                p.stop("${p.places[k]}: ${HANDLERS[k]} must be a function, not a ${v.type_name()}", mut news)
+                return p
+            }
+        }
+    }
+    let deaf = true
+    for h in p.hears { if h { deaf = false } }
+    if deaf {
+        news.push(News { who: p.id.clone(), manner: .Print, text: "this script has no on_start, on_day or other event, so it does nothing" })
+    }
+    p
+}
+
+/// Prepares the scripts of all mods in use. Their files run now, and `on_start` or `on_load` comes next.
+pub fn Scripts.open(
+    mods: [millionfold.mods.Mod], mut c: millionfold.city.City, mut r: millionfold.rules.Rules, limits: Limits
+) -> Scripts {
+    let s = Scripts { list: [], limits, news: [], seen: [], seen_rev: 0, troubles: 0 }
+    for m in mods {
+        if m.state != .On || m.scripts.is_empty() { continue }
+        match try Script.open(m.id, m.scripts, mut c, mut r, mut s.news, limits) {
+            .Ok(p) => s.list.push(move p)
+            .Err(e) => s.news.push(News { who: m.id.clone(), manner: .Failure, text: "the script cannot run: ${e.message}" })
+        }
+    }
+    s.look(c)
+    s
+}
+
+priv fn Scripts.raise(mut s: Scripts, mut c: millionfold.city.City, mut r: millionfold.rules.Rules, event: Event) {
+    let k = event.index()
+    for i in 0..s.list.len() {
+        if !s.list[i].on || !s.list[i].hears[k] { continue }
+        if perform(mut s.list[i], mut c, mut r, mut s.news, s.limits, .None, event) is .Err(e) {
+            let why = "${s.list[i].places[k]}: in ${HANDLERS[k]} on day ${c.w.day}: ${e.message}"
+            s.list[i].stop(why, mut s.news)
+        }
+    }
+    if s.news.len() > MOST_NEWS {
+        let extra = s.news.len() - MOST_NEWS
+        let old = std.mem.take(mut s.news)
+        for i in extra..old.len() { s.news.push(old[i].clone()) }
+    }
+}
+
+/// Tells scripts that a new city begins. Call it once, after `open`.
+pub fn Scripts.start(mut s: Scripts, mut c: millionfold.city.City, mut r: millionfold.rules.Rules) { s.raise(mut c, mut r, .Start) }
+
+/// Tells scripts of trouble in the city. The game's own notices go here.
+pub fn Scripts.notice(
+    mut s: Scripts, mut c: millionfold.city.City, mut r: millionfold.rules.Rules, topic: str, words: str
+) {
+    s.raise(mut c, mut r, .Notice { it: Notice { topic: topic.clone(), text: words.clone() } })
+}
+
+/// Takes note of all buildings that stand now.
+priv fn Scripts.look(mut s: Scripts, c: millionfold.city.City) {
+    s.seen = [if b.alive { b.seed } else { 0 } for b in c.w.buildings]
+    s.seen_rev = c.w.build_rev
+}
+
+priv fn Scripts.raised(s: Scripts, c: millionfold.city.City) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.w.buildings.len() {
+        if out.len() >= MOST_RAISED { break }
+        let b = c.w.buildings[i]
+        if b.alive && (i >= s.seen.len() || s.seen[i] != b.seed) { out.push(i) }
+    }
+    out
+}
+
+/// Troubles that can be read from the statistics: (topic, sentence, whether it holds).
+priv fn troubles_of(c: millionfold.city.City) -> [(str, str, bool); 6] {
+    let s = c.stats
+    let lively = s.people > 100
+    [
+        ("no_power", "The city needs more power than it makes.", lively && s.power_made < s.power_need)
+        ("no_water", "The city needs more water than it pumps.", lively && s.water_made < s.water_need)
+        ("jobless", "Many people cannot find work.", lively && (s.workers - s.employed) * 5 > s.workers)
+        ("stranded", "Many commuters cannot get to work.", lively && s.stranded * 10 > s.employed)
+        ("fire", "Buildings are on fire.", s.fires > 0)
+        ("debt", "The treasury is empty.", c.w.money < 0)
+    ]
+}
+
+/// Tells scripts what the day brought: new buildings, new troubles, and that it is over.
+/// Call it after `Rules.after_day`.
+pub fn Scripts.after_day(mut s: Scripts, mut c: millionfold.city.City, mut r: millionfold.rules.Rules) {
+    if s.list.is_empty() { return }
+    if c.w.build_rev != s.seen_rev {
+        let any = false
+        for p in s.list { if p.on && p.hears[3] { any = true } }
+        let fresh = if any { s.raised(c) } else { [] }
+        s.look(c)
+        for id in fresh {
+            // A script may have cleared it since.
+            if c.w.buildings[id].alive { s.raise(mut c, mut r, .Building { id }) }
+        }
+    }
+    let now: u64 = 0
+    let all = troubles_of(c)
+    for i in 0..all.len() {
+        if !all[i].2 { continue }
+        now |= 1u64 << i
+        if (s.troubles & (1u64 << i)) == 0 { s.notice(mut c, mut r, all[i].0, all[i].1) }
+    }
+    s.troubles = now
+    s.raise(mut c, mut r, .Day)
+}
+
+/// Hands over everything said since the last time.
+pub fn Scripts.take_news(mut s: Scripts) -> Vec<News> { std.mem.take(mut s.news) }
+
+/// True when a script was switched off, by a mistake or by hand.
+pub fn Scripts.any_off(s: Scripts) -> bool {
+    for p in s.list { if !p.on { return true } }
+    false
+}
+
+/// Switches one script off by hand.
+pub fn Scripts.stop(mut s: Scripts, id: str) {
+    for p in mut s.list { if p.id == id && p.on { p.on = false; p.why = "switched off by the player" } }
+}
+
+// `memory` is the one table that a save keeps. Its text is a tag and a length for every value, so reading it back
+// never needs to guess, and a damaged save is noticed.
+
+priv fn write_value(mut out: str, v: lua.Value, depth: u64) -> bool {
+    if depth > 16 || out.len() > MOST_MEMORY_TEXT { return false }
+    match v {
+        .Nil => out.push("z")
+        .Bool(b) => out.push(if b { "t" } else { "f" })
+        .Num(x) => out.push("n${x.to_bits()};")
+        .Str(bs) => {
+            if bs.len() * 2 > MOST_MEMORY_TEXT { return false }
+            out.push("s${bs.len()};")
+            out.push(std.text.to_hex(bs))
+        }
+        .Table(entries) => {
+            out.push("m${entries.len()};")
+            for e in entries {
+                if !write_value(mut out, e.key, depth + 1) || !write_value(mut out, e.value, depth + 1) { return false }
+            }
+        }
+        .Function => return false
+    }
+    out.len() <= MOST_MEMORY_TEXT
+}
+
+priv fn read_length(s: str, mut at: u64) -> Option<u64> {
+    let end = s.find_from(";", at) ?? return .None
+    let v = std.num.parse_u64(s[at..end]) ?? return .None
+    at = end + 1
+    .Some(v)
+}
+
+priv fn read_value(s: str, mut at: u64, depth: u64) -> Option<lua.Value> {
+    if depth > 16 || at >= s.len() { return .None }
+    let tag = s.byte(at)
+    at += 1
+    match tag {
+        'z' => .Some(.Nil)
+        't' => .Some(.Bool(true))
+        'f' => .Some(.Bool(false))
+        'n' => {
+            let bits = read_length(s, mut at) ?? return .None
+            .Some(.Num(std.f64.from_bits(bits)))
+        }
+        's' => {
+            let n = read_length(s, mut at) ?? return .None
+            if n > MOST_MEMORY_TEXT || at + n * 2 > s.len() { return .None }
+            let bytes = std.text.from_hex(s[at..(at + n * 2)]) ?? return .None
+            at += n * 2
+            .Some(.Str(move bytes))
+        }
+        'm' => {
+            let n = read_length(s, mut at) ?? return .None
+            let entries: Vec<lua.Entry> = []
+            for i in 0..n {
+                let k = read_value(s, mut at, depth + 1)
+                let v = read_value(s, mut at, depth + 1)
+                let .Some(key) = move k else { return .None }
+                let .Some(value) = move v else { return .None }
+                entries.push(lua.Entry { key: move key, value: move value })
+            }
+            .Some(.Table(move entries))
+        }
+        _ => .None
+    }
+}
+
+/// What a save must keep of the scripts: the table `memory` of each, one line for each script.
+pub fn Scripts.save(mut s: Scripts) -> str {
+    let out = "troubles ${s.troubles}\n"
+    for p in mut s.list {
+        if !p.on { continue }
+        let line = ""
+        let good = match try p.vm.get_global("memory") {
+            .Ok(v) => write_value(mut line, v, 0)
+            .Err(_) => false
+        }
+        if good { out.push("memory ${p.id} $line\n") } else {
+            s.news.push(News {
+                who: p.id.clone(), manner: .Bad
+                text: "'memory' was not saved: it may hold about 100 KiB of numbers, texts and tables, 16 levels deep"
+            })
+        }
+        p.vm.collect()
+    }
+    out
+}
+
+/// Gives scripts their `memory` back and tells them the city was loaded. Call it once, after `open`.
+pub fn Scripts.restore(mut s: Scripts, mut c: millionfold.city.City, mut r: millionfold.rules.Rules, saved: str) {
+    for line in saved.lines() {
+        let w = line.split(" ")
+        if w.len() == 2 && w[0] == "troubles" { s.troubles = std.num.parse_u64(w[1]) ?? 0 }
+        if w.len() != 3 || w[0] != "memory" { continue }
+        for i in 0..s.list.len() {
+            if s.list[i].id != w[1] || !s.list[i].on { continue }
+            let at: u64 = 0
+            let good = false
+            if read_value(w[2], mut at, 0) is .Some(v) {
+                if at == w[2].len() { good = (try s.list[i].vm.set_global("memory", v)).is_ok() }
+            }
+            if !good { s.news.push(News { who: w[1].clone(), manner: .Bad, text: "its saved memory is damaged and was dropped" }) }
+        }
+    }
+    s.raise(mut c, mut r, .Load)
+}
+
+/// One whole day with mods and scripts.
+pub fn pass_day(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, mut s: Scripts) needs { std.tasks.Tasks } {
+    c.pass_day()
+    r.after_day(mut c)
+    s.after_day(mut c, mut r)
+}

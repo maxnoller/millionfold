@@ -1,0 +1,1082 @@
+/// The region around the city: neighbouring towns, the people and goods that go to and fro by road,
+/// rail, water and air, and contracts for power, water and waste water.
+///
+/// `Region` owns every network of this part of the game. The city calls, once a day,
+/// `Region.supply` (grids and contracts) and `Region.day` (travel and trade), and on every frame
+/// `Region.advance` (trains, ships and planes). Everything counted here is a whole number and has a
+/// place at any time: at home, away, waiting or on board. `Region.audit` checks that.
+namespace millionfold.regional
+
+/// Physical goods, by the numbers the economy gives them.
+pub const GOODS: u64 = 16
+/// Goods, then residents of the city, then visitors to it.
+pub const CLASSES: u64 = 18
+pub const RESIDENTS: u64 = 16
+pub const VISITORS: u64 = 17
+/// Seconds of movement in a day of the calendar. Each craft stands for several of its kind.
+pub const DAY: f32 = 60.0
+/// Places in the city are numbered from here, towns from zero.
+pub const TERMINALS: u32 = 1000
+const NONE: u32 = 4294967295
+
+/// People or goods on their way: `to` a town or a terminal, between the city and `town`.
+@derive(Copy)
+pub struct Party { to: u32, town: u32, kind: u8, amount: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Road, Rail, Sea, Air }
+
+pub fn Mode.index(m: Mode) -> u64 { match m { .Road => 0, .Rail => 1, .Sea => 2, .Air => 3 } }
+
+@derive(Copy, Eq, Show)
+pub enum Side { West, North, East, South, Beyond }
+
+pub struct Town {
+    name: str
+    people: u32
+    km: f32
+    side: Side
+    /// Where its road and railway reach the map edge. Towns beyond the horizon have neither.
+    road: millionfold.roads.Point
+    rail: millionfold.roads.Point
+    /// Where its ships come in, when the water reaches that edge.
+    water: Option<millionfold.roads.Point>
+    has_air: bool
+    /// Ends of its power line, water main and sewer near the map edge.
+    bus: u32
+    main: u32
+    drain: u32
+    /// Units of each good it buys and sells in a day.
+    wants: [u32; 16]
+    offers: [u32; 16]
+    road_open: bool = false
+    /// Waiting there for a way to the city, by mode and class.
+    queue: Vec<u32>
+    /// Residents of the city staying there, and its people staying in the city.
+    away: u32 = 0
+    here: u32 = 0
+}
+
+/// A station, harbour or airport of the city, and who and what waits there, by town and class.
+pub struct Terminal {
+    mode: Mode
+    id: u32
+    at: millionfold.roads.Point
+    freight: bool
+    alive: bool
+    queue: Vec<u32>
+    /// How many people or firms live nearby, for sharing out travellers. The city may set it.
+    weight: f32 = 1.0
+    today: Handover
+}
+
+/// What passed between the streets and a terminal in the last day. The traffic part routes it.
+@derive(Copy)
+pub struct Handover {
+    at: millionfold.roads.Point
+    people_in: u32 = 0
+    people_out: u32 = 0
+    goods_in: u32 = 0
+    goods_out: u32 = 0
+}
+
+/// What crossed the map edge by road at one town's gate in the last day. `in` is into the city.
+@derive(Copy)
+pub struct RoadDay { town: u32, gate: millionfold.roads.Point, people_in: u32 = 0, people_out: u32 = 0, goods_in: u32 = 0, goods_out: u32 = 0 }
+
+/// What the city tells the region each day. Goods in the units of the economy.
+@derive(Copy)
+pub struct CityDay {
+    people: u64
+    /// How much there is to see, 0..1.
+    appeal: f32 = 0.3
+    /// Goods ready to leave and goods asked for from outside.
+    sell: [u32; 16]
+    buy: [u32; 16]
+}
+
+/// What the region answers.
+pub struct Outcome {
+    /// Goods collected from firms for export, and imports that have come in since the last day.
+    taken: [u32; 16]
+    landed: [u32; 16]
+    /// Exports that never got away because a line closed. They go back to the firms.
+    returned: [u32; 16]
+    /// Imports that were ordered and are now on their way.
+    ordered: [u32; 16]
+    /// Money of the transport company: tickets, carriage, and all running costs.
+    fares: i64
+    carriage: i64
+    upkeep: i64
+    roads: Vec<RoadDay>
+    terminals: Vec<Handover>
+    residents_away: u32
+    visitors_here: u32
+    /// Noise to add to the city's field, as (place, amount).
+    noise: Vec<(millionfold.roads.Point, f32)>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Utility { Power, Water, Sewage }
+
+/// A contract with a town. When `selling`, the city delivers: power, water, or room in its
+/// treatment works. Otherwise the town does.
+@derive(Copy)
+pub struct Deal {
+    town: u32
+    what: Utility
+    selling: bool
+    /// Units a day, and cents for a thousand of them.
+    amount: u32
+    price: u32
+    until: u64
+    /// Delivered yesterday.
+    moved: u32 = 0
+    alive: bool = true
+}
+
+/// What a town would sign. `most` of zero means it is not interested.
+@derive(Copy)
+pub struct Offer { most: u32, price: u32 }
+
+/// Everything that ever happened to each class. For residents `out` counts trips begun and `back`
+/// trips ended at home; for visitors `out` counts those who set out for the city and `back` those
+/// who got home. For goods `out` is taken from the city and `sent` has reached a town.
+pub struct Ledger { out: [u64; 18], back: [u64; 18], sent: [u64; 18], ordered: [u64; 18], landed: [u64; 18] }
+
+/// One way of getting from a terminal, or by road, to a town.
+@derive(Copy)
+priv struct Link { terminal: u32, town: u32, freight: bool, mode: Mode, room: f32, craft: u32 }
+
+pub struct Region {
+    seed: u64
+    towns: Vec<Town>
+    terminals: Vec<Terminal>
+    land: millionfold.siting.Land
+    grids: millionfold.grids.Grids
+    rail: millionfold.rail.Rail
+    sea: millionfold.sea.Sea
+    air: millionfold.air.Air
+    deals: Vec<Deal>
+    links: Vec<Link>
+    books: Ledger
+    /// Movement time not yet used up by a tick, in milliseconds.
+    spare: u32 = 0
+    today: u64 = 0
+    landed: [u32; 16]
+    returned: [u32; 16]
+    fares: i64 = 0
+    carriage: i64 = 0
+    /// Cents paid for (below zero) and earned by contracts yesterday.
+    bill: i64 = 0
+}
+
+const NAMES: [str; 14] = [
+    "Harrowmere", "Tessbruck", "Oldenfirth", "Quillhaven", "Saltmarrow", "Varnholt", "Eskerby"
+    "Pellworth", "Lindaker", "Corvane", "Marrowick", "Thornlund", "Asterby", "Greywater Cross"
+]
+
+priv fn dice(seed: u64, k: u32) -> u32 { millionfold.world.mix(seed.to_u32() ^ k.wrapping_mul(2654435761)) }
+
+priv fn chance(seed: u64, k: u32) -> f32 { (dice(seed, k) & 65535).to_f32() / 65536.0 }
+
+/// A point on an edge, `k` tiles along it and `depth` tiles in.
+priv fn rim(side: Side, k: f32, depth: f32) -> millionfold.roads.Point {
+    let n = millionfold.world.N.to_f32()
+    match side {
+        .West | .Beyond => millionfold.siting.point(depth, k)
+        .North => millionfold.siting.point(k, depth)
+        .East => millionfold.siting.point(n - depth, k)
+        .South => millionfold.siting.point(k, n - depth)
+    }
+}
+
+/// The dry spot on an edge nearest to `k` that is not high up, for a gate.
+priv fn dry_spot(w: millionfold.world.World, side: Side, k: f32) -> f32 {
+    let n = millionfold.world.N.to_f32()
+    for d in 0..millionfold.world.N {
+        for sign in [1.0f32, -1.0] {
+            let at = k + sign * d.to_f32()
+            if at < 30.0 || at > n - 30.0 { continue }
+            let ok = true
+            for q in [-4.0f32, 0.0, 12.0, 24.0] {
+                let h = millionfold.siting.ground(w, rim(side, at + q, 2.5))
+                if h < 1.0 || h > 60.0 { ok = false }
+            }
+            if ok { return at }
+        }
+    }
+    k
+}
+
+/// The middle of the widest stretch of deep water along an edge.
+priv fn water_gate(w: millionfold.world.World, side: Side) -> Option<millionfold.roads.Point> {
+    let best: u64 = 0
+    let at: u64 = 0
+    let run: u64 = 0
+    for k in 0..millionfold.world.N {
+        let p = rim(side, k.to_f32() + 0.5, 1.0)
+        if millionfold.sea.is_deep(w, p) {
+            run += 1
+            if run > best {
+                best = run
+                at = k + 1 - run / 2
+            }
+        } else { run = 0 }
+    }
+    if best < 9 { .None } else { .Some(rim(side, at.to_f32(), 0.5)) }
+}
+
+/// Six towns around the map, the same for the same seed: one behind each edge, and two far away.
+pub fn Region.new(w: millionfold.world.World, seed: u64) -> Region {
+    let r = Region {
+        seed, towns: [], terminals: [], land: millionfold.siting.Land.new(), grids: millionfold.grids.Grids.new()
+        rail: millionfold.rail.Rail.new(), sea: millionfold.sea.Sea.new(), air: millionfold.air.Air.new()
+        deals: [], links: [], landed: [0u32; 16], returned: [0u32; 16]
+        books: Ledger { out: [0u64; 18], back: [0u64; 18], sent: [0u64; 18], ordered: [0u64; 18], landed: [0u64; 18] }
+    }
+    let first = dice(seed, 1) % 14
+    let sides: [Side; 6] = [.West, .North, .East, .South, .Beyond, .Beyond]
+    let n = millionfold.world.N.to_f32()
+    for i in 0u64..6 {
+        let side = sides[i]
+        let id = i.to_u32()
+        let far = side == .Beyond
+        let k = if far { 0.0 } else { dry_spot(w, side, n * (0.25 + 0.5 * chance(seed, 10 + id))) }
+        let u = chance(seed, 20 + id)
+        // Most neighbours are small, the far cities large.
+        let people = if far { 600_000 + (u * 2_400_000.0).to_u32() } else { 9_000 + (u * u * 330_000.0).to_u32() }
+        let km = if far { 420.0 + 900.0 * chance(seed, 30 + id) } else { 24.0 + 130.0 * chance(seed, 30 + id) }
+        let wants = [0u32; 16]
+        let offers = [0u32; 16]
+        let trade = 3_000.0 + std.f32.min(people.to_f32(), 500_000.0) * 0.16
+        for g in 0..GOODS {
+            let h = dice(seed, 100 + id * 40 + g.to_u32())
+            let amount = (trade * (0.3 + (h & 1023).to_f32() / 1024.0) / 4.0).to_u32()
+            // Every town deals in most goods, one way or the other.
+            match (h >> 12) % 5 { 0 | 1 => wants[g] = amount, 2 | 3 => offers[g] = amount, _ => {} }
+        }
+        let bus = NONE
+        let main = NONE
+        let drain = NONE
+        if !far {
+            let _ = r.rail.add_gate(rim(side, k, 0.05), millionfold.siting.ground(w, rim(side, k, 0.05)), id)
+            bus = r.grids.power.add(millionfold.power.Bus { at: rim(side, k + 12.0, 2.5), role: .Border })
+            main = r.grids.water.add(millionfold.pipes.Knot {
+                at: rim(side, k + 18.0, 2.5), y: millionfold.siting.ground(w, rim(side, k + 18.0, 2.5)), job: .Border
+            })
+            drain = r.grids.sewer.add(millionfold.pipes.Knot {
+                at: rim(side, k + 22.0, 2.5), y: millionfold.siting.ground(w, rim(side, k + 22.0, 2.5)), job: .Border
+            })
+        }
+        r.towns.push(Town {
+            name: NAMES[(first.to_u64() + i * 3) % 14].clone(), people, km, side
+            road: rim(side, k - 6.0, 0.5), rail: rim(side, k, 0.05)
+            water: if far { .None } else { water_gate(w, side) }, has_air: far || km > 90.0
+            bus, main, drain, wants, offers, queue: Vec.filled<u32>(4 * CLASSES, 0)
+        })
+    }
+    r
+}
+
+// ---- Building --------------------------------------------------------------------------------------
+
+priv fn Region.add_terminal(mut r: Region, mode: Mode, id: u32, at: millionfold.roads.Point, freight: bool) -> u32 {
+    r.terminals.push(Terminal {
+        mode, id, at, freight, alive: true, queue: Vec.filled<u32>(r.towns.len() * CLASSES, 0), today: Handover { at }
+    })
+    (r.terminals.len() - 1).to_u32()
+}
+
+/// Terminal of a station, harbour or airport, or `NONE`.
+pub fn Region.terminal_of(r: Region, mode: Mode, id: u32) -> u32 {
+    for i in 0..r.terminals.len() {
+        let t = r.terminals[i]
+        if t.alive && t.mode == mode && t.id == id { return i.to_u32() }
+    }
+    NONE
+}
+
+pub fn Region.lay_track(
+    mut r: Region, mut w: millionfold.world.World, curve: millionfold.roads.Curve, form: millionfold.roads.Form, one_way: bool
+) -> u32 fails { millionfold.siting.Refusal } { r.rail.lay(mut w, mut r.land, curve, form, one_way)? }
+
+pub fn Region.build_station(
+    mut r: Region, mut w: millionfold.world.World, at: millionfold.roads.Point, turn: f32, freight: bool, platforms: u64
+) -> u32 fails { millionfold.siting.Refusal } {
+    let id = r.rail.build_station(mut w, mut r.land, at, turn, freight, platforms)?
+    let _ = r.add_terminal(.Rail, id, at, freight)
+    id
+}
+
+pub fn Region.build_harbour(
+    mut r: Region, mut w: millionfold.world.World, at: millionfold.roads.Point, turn: f32, freight: bool, berths: u64
+) -> u32 fails { millionfold.siting.Refusal } {
+    let id = r.sea.build_harbour(mut w, mut r.land, at, turn, freight, berths)?
+    let _ = r.add_terminal(.Sea, id, at, freight)
+    id
+}
+
+/// An airport takes both people and goods; each route is for one of them.
+pub fn Region.build_airport(
+    mut r: Region, mut w: millionfold.world.World, at: millionfold.roads.Point, turn: f32, size: millionfold.air.Size
+) -> u32 fails { millionfold.siting.Refusal } {
+    let id = r.air.build_airport(mut w, mut r.land, at, turn, size)?
+    let _ = r.add_terminal(.Air, id, at, false)
+    id
+}
+
+/// Takes down a station, harbour or airport. Whoever waits there goes home.
+pub fn Region.remove_terminal(mut r: Region, terminal: u32) fails { millionfold.siting.Refusal } {
+    if terminal.to_u64() >= r.terminals.len() || !r.terminals[terminal].alive { fail millionfold.siting.Refusal.NothingThere }
+    let id = r.terminals[terminal].id
+    match r.terminals[terminal].mode {
+        .Rail => r.rail.remove_station(mut r.land, id)?
+        .Sea => r.sea.remove_harbour(mut r.land, id)?
+        .Air => r.air.remove_airport(mut r.land, id)?
+        .Road => fail millionfold.siting.Refusal.NothingThere
+    }
+    for t in 0..r.towns.len() { r.clear_queue(terminal, t.to_u32()) }
+    r.terminals[terminal].alive = false
+}
+
+pub fn Region.remove_track(mut r: Region, track: u32) fails { millionfold.siting.Refusal } { r.rail.remove_track(mut r.land, track)? }
+
+pub fn Region.open_sea_route(mut r: Region, w: millionfold.world.World, harbour: u32, town: u32) -> u32 fails { millionfold.siting.Refusal } {
+    if town.to_u64() >= r.towns.len() { fail millionfold.siting.Refusal.NothingThere }
+    let .Some(gate) = r.towns[town].water else { fail millionfold.siting.Refusal.Dry }
+    r.sea.open_route(w, harbour, town, gate)?
+}
+
+pub fn Region.open_flights(mut r: Region, airport: u32, town: u32, freight: bool) -> u32 fails { millionfold.siting.Refusal } {
+    if town.to_u64() >= r.towns.len() || !r.towns[town].has_air { fail millionfold.siting.Refusal.NothingThere }
+    r.air.open_route(airport, town, r.towns[town].km, freight)?
+}
+
+pub fn Region.close_train_line(mut r: Region, line: u32) fails { millionfold.siting.Refusal } {
+    let left = r.rail.close_line(line)?
+    for p in left { r.put_down(p) }
+}
+
+pub fn Region.close_sea_route(mut r: Region, route: u32) fails { millionfold.siting.Refusal } {
+    let left = r.sea.close_route(route)?
+    for p in left { r.put_down(p) }
+}
+
+pub fn Region.close_flights(mut r: Region, route: u32) fails { millionfold.siting.Refusal } {
+    let left = r.air.close_route(route)?
+    for p in left { r.put_down(p) }
+}
+
+// ---- People and goods on their way -------------------------------------------------------------------
+
+/// Sends a party back where it came from: its line has closed.
+priv fn Region.put_down(mut r: Region, p: Party) {
+    if p.amount == 0 { return }
+    let k = p.kind.to_u64()
+    let to_city = p.to >= TERMINALS
+    if k < GOODS {
+        if to_city { r.books.ordered[k] -= p.amount.to_u64() } else {
+            r.books.out[k] -= p.amount.to_u64()
+            r.returned[k] += p.amount
+        }
+    } else if (k == RESIDENTS) == to_city {
+        // On the way back: they stay a little longer.
+        if k == RESIDENTS { r.towns[p.town].away += p.amount } else { r.towns[p.town].here += p.amount }
+    } else { r.books.back[k] += p.amount.to_u64() }
+}
+
+priv fn Region.clear_queue(mut r: Region, terminal: u32, town: u32) {
+    for k in 0..CLASSES {
+        let slot = town.to_u64() * CLASSES + k
+        let n = r.terminals[terminal].queue[slot]
+        r.terminals[terminal].queue[slot] = 0
+        r.put_down(Party { to: town, town, kind: k.to_u8(), amount: n })
+    }
+}
+
+/// A party has got where it was going.
+priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) {
+    let k = p.kind.to_u64()
+    let n = p.amount
+    let km = r.towns[p.town].km
+    if k < GOODS {
+        if p.to >= TERMINALS {
+            r.landed[k] += n
+            r.books.landed[k] += n.to_u64()
+        } else { r.books.sent[k] += n.to_u64() }
+        if mode != .Road { r.carriage += n.to_i64() * (30 + (km * 0.1).to_i64()) / 1000 }
+        return
+    }
+    if (k == RESIDENTS) == (p.to >= TERMINALS) { r.books.back[k] += n.to_u64() }
+    else if k == RESIDENTS { r.towns[p.town].away += n } else { r.towns[p.town].here += n }
+    let fare = match mode { .Road => 0.0, .Rail => 2.0 + km * 0.05, .Sea => 1.5 + km * 0.04, .Air => 12.0 + km * 0.06 }
+    r.fares += (n.to_f32() * fare).to_i64()
+}
+
+/// What a craft has room for, split in proportion to who and what is waiting.
+priv fn picked(waiting: [f32], room: u32) -> Vec<u64> {
+    let sum: f32 = 0.0
+    for v in waiting { sum += v }
+    millionfold.siting.share_out(std.num.min(room.to_u64(), sum.to_u64()), waiting)
+}
+
+/// Loads from a terminal's queue for one town.
+priv fn Region.load_out(mut r: Region, mut hold: Vec<Party>, terminal: u32, town: u32, freight: bool, room: u32) {
+    let (lo, hi) = if freight { (0u64, GOODS) } else { (GOODS, CLASSES) }
+    let base = town.to_u64() * CLASSES
+    let waiting = [r.terminals[terminal].queue[base + k].to_f32() for k in lo..hi]
+    let take = picked(waiting, room)
+    for i in 0..take.len() {
+        let n = std.num.min(take[i].to_u32(), r.terminals[terminal].queue[base + lo + i])
+        if n == 0 { continue }
+        r.terminals[terminal].queue[base + lo + i] -= n
+        hold.push(Party { to: town, town, kind: (lo + i).to_u8(), amount: n })
+    }
+}
+
+/// Loads at a town for the terminals a craft will call at, shared out by their weight.
+priv fn Region.load_in(mut r: Region, mut hold: Vec<Party>, town: u32, mode: Mode, stops: [u32], freight: bool, room: u32) {
+    if stops.len() == 0 { return }
+    let (lo, hi) = if freight { (0u64, GOODS) } else { (GOODS, CLASSES) }
+    let base = mode.index() * CLASSES
+    let waiting = [r.towns[town].queue[base + k].to_f32() for k in lo..hi]
+    let take = picked(waiting, room)
+    let weights = [std.f32.max(r.terminals[t].weight, 0.001) for t in stops]
+    for i in 0..take.len() {
+        let n = std.num.min(take[i], r.towns[town].queue[base + lo + i].to_u64())
+        if n == 0 { continue }
+        r.towns[town].queue[base + lo + i] -= n.to_u32()
+        let parts = millionfold.siting.share_out(n, weights)
+        for s in 0..stops.len() {
+            if parts[s] > 0 { hold.push(Party { to: TERMINALS + stops[s], town, kind: (lo + i).to_u8(), amount: parts[s].to_u32() }) }
+        }
+    }
+}
+
+/// Puts down whoever is bound for `place`.
+priv fn Region.unload(mut r: Region, mut hold: Vec<Party>, place: u32, mode: Mode) {
+    for p in hold {
+        if p.to != place { continue }
+        r.deliver(p, mode)
+        if place >= TERMINALS {
+            let t = place - TERMINALS
+            if p.kind < 16 { r.terminals[t].today.goods_in += p.amount } else { r.terminals[t].today.people_in += p.amount }
+        }
+    }
+    hold.retain { p => p.to != place }
+}
+
+priv fn room_in(hold: [Party], most: u32) -> u32 {
+    let sum: u32 = 0
+    for p in hold { sum += p.amount }
+    most - std.num.min(sum, most)
+}
+
+/// Serves every craft that has come in or is about to leave.
+priv fn Region.serve(mut r: Region) {
+    let calls = std.mem.take(mut r.rail.calls)
+    for c in calls {
+        let line = r.rail.trains[c.train].line
+        let freight = r.rail.lines[line].freight
+        let hold = std.mem.take(mut r.rail.trains[c.train].hold)
+        let place = if c.stop.town { c.stop.id } else { TERMINALS + r.terminal_of(.Rail, c.stop.id) }
+        if !c.leaving { r.unload(mut hold, place, .Rail) } else {
+            let most = millionfold.rail.capacity(freight)
+            let stops = r.rail.lines[line].stops.clone()
+            if c.stop.town {
+                let there = [r.terminal_of(.Rail, s.id) for s in stops if !s.town]
+                let room = room_in(hold, most)
+                r.load_in(mut hold, c.stop.id, .Rail, there, freight, room)
+            } else {
+                // The train has its next call already; it is outbound when that lies further on.
+                let n = stops.len().to_u32()
+                let next = r.rail.trains[c.train].call
+                let out = next > 0 && next < n
+                let end = if out { stops[stops.len() - 1] } else { stops[0] }
+                if end.town {
+                    let room = room_in(hold, most)
+                    r.load_out(mut hold, place - TERMINALS, end.id, freight, room)
+                }
+            }
+        }
+        r.rail.trains[c.train].hold = move hold
+    }
+    let calls = std.mem.take(mut r.sea.calls)
+    for c in calls {
+        let route = r.sea.ships[c.ship].route
+        let freight = r.sea.routes[route].freight
+        let town = r.sea.routes[route].town
+        let terminal = r.terminal_of(.Sea, r.sea.routes[route].harbour)
+        let hold = std.mem.take(mut r.sea.ships[c.ship].hold)
+        r.call_at(mut hold, .Sea, town, terminal, freight, millionfold.sea.capacity(freight), c.at_town, c.leaving)
+        r.sea.ships[c.ship].hold = move hold
+    }
+    let calls = std.mem.take(mut r.air.calls)
+    for c in calls {
+        let route = r.air.planes[c.plane].route
+        let freight = r.air.routes[route].freight
+        let town = r.air.routes[route].town
+        let terminal = r.terminal_of(.Air, r.air.routes[route].airport)
+        let hold = std.mem.take(mut r.air.planes[c.plane].hold)
+        r.call_at(mut hold, .Air, town, terminal, freight, millionfold.air.capacity(freight), c.at_town, c.leaving)
+        r.air.planes[c.plane].hold = move hold
+    }
+}
+
+priv fn Region.call_at(
+    mut r: Region, mut hold: Vec<Party>, mode: Mode, town: u32, terminal: u32, freight: bool, most: u32, at_town: bool, leaving: bool
+) {
+    if !leaving {
+        r.unload(mut hold, if at_town { town } else { TERMINALS + terminal }, mode)
+        return
+    }
+    let room = room_in(hold, most)
+    if at_town { r.load_in(mut hold, town, mode, [terminal], freight, room) }
+    else { r.load_out(mut hold, terminal, town, freight, room) }
+}
+
+/// Moves trains, ships and planes on by `ms` milliseconds of the movement clock. In ticks of half
+/// a second inside, so the result does not depend on the frame rate.
+pub fn Region.advance(mut r: Region, ms: u32) {
+    r.spare += ms
+    while r.spare >= 500 {
+        r.spare -= 500
+        r.rail.tick()
+        r.sea.tick()
+        r.air.tick()
+        r.serve()
+    }
+}
+
+// ---- A day of travel and trade -------------------------------------------------------------------------
+
+/// Works out which terminals are served to which towns, and how much a day.
+priv fn Region.survey(mut r: Region) {
+    r.links.clear()
+    for l in r.rail.lines {
+        if !l.alive || l.trains == 0 { continue }
+        let stations = [s.id for s in l.stops if !s.town]
+        let craft = millionfold.rail.capacity(l.freight)
+        for s in l.stops {
+            if !s.town { continue }
+            for id in stations {
+                let terminal = r.terminal_of(.Rail, id)
+                r.links.push(Link {
+                    terminal, town: s.id, freight: l.freight, mode: .Rail, craft
+                    room: craft.to_f32() * DAY / l.headway / stations.len().to_f32()
+                })
+            }
+        }
+    }
+    for l in r.sea.routes {
+        if !l.alive || l.ships == 0 { continue }
+        let craft = millionfold.sea.capacity(l.freight)
+        let terminal = r.terminal_of(.Sea, l.harbour)
+        r.links.push(Link { terminal, town: l.town, freight: l.freight, mode: .Sea, craft, room: craft.to_f32() * DAY / l.headway })
+    }
+    for l in r.air.routes {
+        if !l.alive || l.planes == 0 { continue }
+        let craft = millionfold.air.capacity(l.freight)
+        let terminal = r.terminal_of(.Air, l.airport)
+        r.links.push(Link { terminal, town: l.town, freight: l.freight, mode: .Air, craft, room: craft.to_f32() * DAY / l.headway })
+    }
+    // Queues nobody serves any more break up.
+    for t in 0..r.terminals.len() {
+        if !r.terminals[t].alive { continue }
+        for town in 0..r.towns.len() {
+            for freight in [false, true] {
+                let served = false
+                for l in r.links { if l.terminal.to_u64() == t && l.town.to_u64() == town && l.freight == freight { served = true } }
+                if served { continue }
+                let (lo, hi) = if freight { (0u64, GOODS) } else { (GOODS, CLASSES) }
+                for k in lo..hi {
+                    let n = r.terminals[t].queue[town * CLASSES + k]
+                    r.terminals[t].queue[town * CLASSES + k] = 0
+                    r.put_down(Party { to: town.to_u32(), town: town.to_u32(), kind: k.to_u8(), amount: n })
+                }
+            }
+        }
+    }
+    for town in 0..r.towns.len() {
+        for mode in [Mode.Rail, .Sea, .Air] {
+            for freight in [false, true] {
+                let served = false
+                for l in r.links { if l.mode == mode && l.town.to_u64() == town && l.freight == freight { served = true } }
+                if served { continue }
+                let (lo, hi) = if freight { (0u64, GOODS) } else { (GOODS, CLASSES) }
+                for k in lo..hi {
+                    let n = r.towns[town].queue[mode.index() * CLASSES + k]
+                    r.towns[town].queue[mode.index() * CLASSES + k] = 0
+                    r.put_down(Party { to: TERMINALS, town: town.to_u32(), kind: k.to_u8(), amount: n })
+                }
+            }
+        }
+    }
+}
+
+/// How travellers like a way of getting `km` far, before crowding.
+priv fn liking(mode: Mode, km: f32) -> f32 {
+    match mode {
+        .Road => std.f32.exp(0.0 - km / 90.0)
+        .Rail => 1.3 * std.f32.exp(0.0 - km / 320.0)
+        .Sea => 0.35 * std.f32.exp(0.0 - km / 250.0)
+        .Air => std.f32.smoothstep(60.0, 400.0, km) * 1.5
+    }
+}
+
+/// People and lorry loads a road gate lets through in a day.
+pub const ROAD_PEOPLE: u32 = 24_000
+pub const ROAD_GOODS: u32 = 90_000
+
+/// Sends up to `total` of one class between the city and a town, over every way there is, and
+/// answers how many set out. The rest found every queue full.
+priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: u32, mut roads: Vec<RoadDay>) -> u32 {
+    if total == 0 { return 0 }
+    let freight = class < GOODS
+    let km = r.towns[town].km
+    let ways: Vec<u64> = []
+    let weights: Vec<f32> = []
+    for i in 0..r.links.len() {
+        let l = r.links[i]
+        if l.town != town || l.freight != freight { continue }
+        ways.push(i)
+        let taste = if freight { match l.mode { .Rail => 1.0, .Sea => 1.0, _ => 0.6 } } else { liking(l.mode, km) }
+        weights.push(taste * std.f32.max(r.terminals[l.terminal].weight, 0.001) * std.f32.sqrt(l.room))
+    }
+    let by_road = r.towns[town].road_open
+    if by_road {
+        ways.push(18446744073709551615)
+        let most = if freight { ROAD_GOODS } else { ROAD_PEOPLE }
+        weights.push((if freight { 0.6 } else { liking(.Road, km) }) * std.f32.sqrt(most.to_f32()))
+    }
+    let sent: u32 = 0
+    let shares = millionfold.siting.share_out(total.to_u64(), weights)
+    // What one way has no room for tries the next, and the road last.
+    let over: u32 = 0
+    for i in 0..ways.len() {
+        let want = shares[i].to_u32() + over
+        if want == 0 { continue }
+        let n: u32 = 0
+        if by_road && i + 1 == ways.len() {
+            let d = roads[town]
+            let used = match (freight, to_city) {
+                (true, true) => d.goods_in, (true, false) => d.goods_out, (false, true) => d.people_in, (false, false) => d.people_out
+            }
+            let most = if freight { ROAD_GOODS } else { ROAD_PEOPLE }
+            n = std.num.min(want, most - std.num.min(used, most))
+            match (freight, to_city) {
+                (true, true) => roads[town].goods_in += n
+                (true, false) => roads[town].goods_out += n
+                (false, true) => roads[town].people_in += n
+                (false, false) => roads[town].people_out += n
+            }
+            if n > 0 { r.deliver(Party { to: if to_city { TERMINALS } else { town }, town, kind: class.to_u8(), amount: n }, .Road) }
+        } else {
+            let l = r.links[ways[i]]
+            // A queue is as long as a few departures or a day can clear.
+            let most = std.num.max(l.craft * 3, (l.room * 1.5).to_u32())
+            if to_city {
+                let slot = l.mode.index() * CLASSES
+                let waits: u32 = 0
+                for k in slot + (if freight { 0u64 } else { GOODS })..slot + (if freight { GOODS } else { CLASSES }) { waits += r.towns[town].queue[k] }
+                n = std.num.min(want, most - std.num.min(waits, most))
+                r.towns[town].queue[slot + class] += n
+            } else {
+                let slot = town.to_u64() * CLASSES
+                let waits: u32 = 0
+                for k in slot + (if freight { 0u64 } else { GOODS })..slot + (if freight { GOODS } else { CLASSES }) { waits += r.terminals[l.terminal].queue[k] }
+                n = std.num.min(want, most - std.num.min(waits, most))
+                r.terminals[l.terminal].queue[slot + class] += n
+                if freight { r.terminals[l.terminal].today.goods_out += n } else { r.terminals[l.terminal].today.people_out += n }
+            }
+        }
+        sent += n
+        over = want - n
+    }
+    sent
+}
+
+/// Looks along the map edge for a road that leads out to each town.
+pub fn Region.find_roads(mut r: Region, w: millionfold.world.World) {
+    for t in mut r.towns {
+        if t.side == .Beyond { continue }
+        t.road_open = false
+        for k in -8i64..9 {
+            let p = match t.side {
+                .West | .East => millionfold.siting.point(t.road.x, t.road.z + k.to_f32())
+                _ => millionfold.siting.point(t.road.x + k.to_f32(), t.road.z)
+            }
+            if millionfold.siting.tile(p) is .Some(i) { if w.road[i] != .None { t.road_open = true } }
+        }
+    }
+}
+
+/// One day: who travels, what is shipped, what it earns and costs. Set `road_open` of the towns
+/// first, by `find_roads` or by hand.
+pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
+    r.survey()
+    let roads = [RoadDay { town: i.to_u32(), gate: r.towns[i].road } for i in 0..r.towns.len()]
+    let taken = [0u32; 16]
+    let ordered = [0u32; 16]
+    for t in mut r.terminals { t.today.people_out = 0 }
+    let people = c.people.to_f32()
+    // Small cities have little to go away from and little to come for.
+    let pull = people / (people + 60_000.0)
+    for i in 0..r.towns.len() {
+        let town = i.to_u32()
+        let size = r.towns[i].people.to_f32()
+        let near = 1.0 / (1.0 + r.towns[i].km / 120.0)
+        // Those who have stayed long enough go home first; they take seats before new travellers.
+        let back = r.send(town, RESIDENTS, true, (r.towns[i].away + 2) / 3, mut roads)
+        r.towns[i].away -= back
+        let home = r.send(town, VISITORS, false, (r.towns[i].here + 3) / 4, mut roads)
+        r.towns[i].here -= home
+        let leave = (people * 0.0022 * near * std.f32.sqrt(size / (size + 200_000.0))).to_u32()
+        let left = r.send(town, RESIDENTS, false, leave, mut roads)
+        r.books.out[RESIDENTS] += left.to_u64()
+        let come = (std.f32.sqrt(size * 40.0) * near * pull * (0.2 + 1.8 * std.f32.clamp(c.appeal, 0.0, 1.0))).to_u32()
+        let came = r.send(town, VISITORS, true, come, mut roads)
+        r.books.out[VISITORS] += came.to_u64()
+    }
+    for g in 0..GOODS {
+        let wants = [t.wants[g].to_f32() for t in r.towns]
+        let offers = [t.offers[g].to_f32() for t in r.towns]
+        let left = c.sell[g]
+        let split = millionfold.siting.share_out(left.to_u64(), wants)
+        for pass in 0u64..2 {
+            for i in 0..r.towns.len() {
+                // First what each town should get, then the rest wherever there is a way.
+                let ask = if pass == 0 { std.num.min(split[i].to_u32(), r.towns[i].wants[g]) } else if wants[i] > 0.0 { std.num.min(left, r.towns[i].wants[g] / 2) } else { 0 }
+                let n = r.send(i.to_u32(), g, false, std.num.min(ask, left), mut roads)
+                left -= n
+                taken[g] += n
+            }
+        }
+        r.books.out[g] += taken[g].to_u64()
+        let lack = c.buy[g]
+        let split = millionfold.siting.share_out(lack.to_u64(), offers)
+        for pass in 0u64..2 {
+            for i in 0..r.towns.len() {
+                let ask = if pass == 0 { std.num.min(split[i].to_u32(), r.towns[i].offers[g]) } else if offers[i] > 0.0 { std.num.min(lack, r.towns[i].offers[g] / 2) } else { 0 }
+                // Booked before it is sent: what comes by road lands at once.
+                let n = r.send(i.to_u32(), g, true, std.num.min(ask, lack), mut roads)
+                lack -= n
+                ordered[g] += n
+            }
+        }
+        r.books.ordered[g] += ordered[g].to_u64()
+    }
+    r.today += 1
+    let noise = r.noises()
+    let out = Outcome {
+        taken, ordered, landed: r.landed, returned: r.returned, fares: r.fares, carriage: r.carriage
+        upkeep: r.rail.upkeep() + r.sea.upkeep() + r.air.upkeep() + r.grids.upkeep()
+        terminals: [t.today for t in r.terminals if t.alive], noise: move noise
+        residents_away: 0, visitors_here: 0, roads: move roads
+    }
+    for t in r.towns {
+        out.residents_away += t.away
+        out.visitors_here += t.here
+    }
+    for t in mut r.terminals { t.today = Handover { at: t.at } }
+    r.landed = [0u32; 16]
+    r.returned = [0u32; 16]
+    r.fares = 0
+    r.carriage = 0
+    out
+}
+
+/// Noise of a day of trains, ships and planes. Tunnels are silent.
+priv fn Region.noises(mut r: Region) -> Vec<(millionfold.roads.Point, f32)> {
+    let out: Vec<(millionfold.roads.Point, f32)> = []
+    let runs = r.rail.take_runs()
+    for (id, n) in runs {
+        let t = r.rail.tracks[id]
+        if t.form == .Tunnel { continue }
+        let steps = (t.length / 6.0).to_u64() + 1
+        for k in 0..steps { out.push((t.curve.at((k.to_f32() + 0.5) / steps.to_f32()), n.to_f32() * 0.12)) }
+    }
+    for h in mut r.sea.harbours {
+        if h.alive && h.calls > 0 { out.push((h.at, h.calls.to_f32() * 0.8)) }
+        h.calls = 0
+    }
+    for p in mut r.air.airports {
+        if p.alive && p.flights > 0 {
+            // Loudest beyond both ends of the runway.
+            let half = p.size.figures().0 / 2.0
+            for k in -4i64..5 {
+                let q = millionfold.siting.beside(p.at, p.along, half * k.to_f32() / 2.0, -5.5)
+                if millionfold.siting.tile(q).is_some() { out.push((q, p.flights.to_f32() * 0.7)) }
+            }
+        }
+        p.flights = 0
+    }
+    out
+}
+
+/// Everyone and everything waiting or on board, by class: (away from the city, towards it).
+pub fn Region.on_the_way(r: Region) -> ([u64; 18], [u64; 18]) {
+    let out = [0u64; 18]
+    let into = [0u64; 18]
+    for t in r.terminals { for i in 0..t.queue.len() { out[i % CLASSES] += t.queue[i].to_u64() } }
+    for t in r.towns { for i in 0..t.queue.len() { into[i % CLASSES] += t.queue[i].to_u64() } }
+    for t in r.rail.trains { for p in t.hold { if p.to < TERMINALS { out[p.kind] += p.amount.to_u64() } else { into[p.kind] += p.amount.to_u64() } } }
+    for t in r.sea.ships { for p in t.hold { if p.to < TERMINALS { out[p.kind] += p.amount.to_u64() } else { into[p.kind] += p.amount.to_u64() } } }
+    for t in r.air.planes { for p in t.hold { if p.to < TERMINALS { out[p.kind] += p.amount.to_u64() } else { into[p.kind] += p.amount.to_u64() } } }
+    (out, into)
+}
+
+/// True when nobody and nothing has been lost or made up since the city was founded.
+pub fn Region.audit(r: Region) -> bool {
+    let (out, into) = r.on_the_way()
+    let away: u64 = 0
+    let here: u64 = 0
+    for t in r.towns {
+        away += t.away.to_u64()
+        here += t.here.to_u64()
+    }
+    let b = r.books
+    for g in 0..GOODS {
+        if b.out[g] != b.sent[g] + out[g] || b.ordered[g] != b.landed[g] + into[g] { return false }
+    }
+    b.out[RESIDENTS] == b.back[RESIDENTS] + away + out[RESIDENTS] + into[RESIDENTS]
+        && b.out[VISITORS] == b.back[VISITORS] + here + out[VISITORS] + into[VISITORS]
+}
+
+/// Units of goods all freight trains, ships and planes can carry over the map edge in a day.
+pub fn Region.freight_room(r: Region) -> i64 {
+    let sum: f32 = 0.0
+    for l in r.links { if l.freight { sum += l.room * 2.0 } }
+    sum.to_i64()
+}
+
+// ---- Contracts -------------------------------------------------------------------------------------------
+
+/// What a town would agree to today. Prices are in cents for a thousand units a day.
+pub fn Region.offer(r: Region, town: u32, what: Utility, selling: bool) -> Offer {
+    if town.to_u64() >= r.towns.len() || r.towns[town].side == .Beyond { return Offer { most: 0, price: 0 } }
+    let k = match what { .Power => 0u32, .Water => 1, .Sewage => 2 } * 2 + (if selling { 1 } else { 0 })
+    let luck = chance(r.seed, 500 + town * 8 + k)
+    // Not every town has something to spare.
+    if luck < 0.2 { return Offer { most: 0, price: 0 } }
+    let size = r.towns[town].people.to_f32()
+    let most = (8_000.0 + size * (if selling { 0.35 } else { 0.5 })) * (0.5 + luck)
+    let base: f32 = match (what, selling) {
+        (.Power, false) => 1_700.0, (.Power, true) => 1_000.0, (.Water, false) => 2_400.0
+        (.Water, true) => 1_300.0, (.Sewage, false) => 2_900.0, (.Sewage, true) => 1_600.0
+    }
+    Offer { most: most.to_u32(), price: (base * (1.25 - 0.4 * luck)).to_u32() }
+}
+
+/// Signs a contract for `days`. There is one per town and utility, and its line, main or sewer
+/// must already reach the border.
+pub fn Region.sign(
+    mut r: Region, town: u32, what: Utility, selling: bool, amount: u32, days: u64
+) -> u32 fails { millionfold.siting.Refusal } {
+    let o = r.offer(town, what, selling)
+    if o.most == 0 || amount == 0 || days == 0 { fail millionfold.siting.Refusal.NothingThere }
+    if amount > o.most { fail millionfold.siting.Refusal.Full }
+    for d in r.deals { if d.alive && d.town == town && d.what == what { fail millionfold.siting.Refusal.InUse } }
+    let joined = false
+    match what {
+        .Power => for l in r.grids.power.lines { if l.alive && (l.a == r.towns[town].bus || l.b == r.towns[town].bus) { joined = true } }
+        .Water => for p in r.grids.water.pipes { if p.alive && (p.a == r.towns[town].main || p.b == r.towns[town].main) { joined = true } }
+        .Sewage => for p in r.grids.sewer.pipes { if p.alive && (p.a == r.towns[town].drain || p.b == r.towns[town].drain) { joined = true } }
+    }
+    if !joined { fail millionfold.siting.Refusal.NoWay }
+    r.deals.push(Deal { town, what, selling, amount, price: o.price, until: r.today + days })
+    (r.deals.len() - 1).to_u32()
+}
+
+/// Ends a contract early, for ten days' worth of it.
+pub fn Region.cancel(mut r: Region, mut w: millionfold.world.World, deal: u32) fails { millionfold.siting.Refusal } {
+    if deal.to_u64() >= r.deals.len() || !r.deals[deal].alive { fail millionfold.siting.Refusal.NothingThere }
+    let d = r.deals[deal]
+    let days = std.num.min(d.until - std.num.min(r.today, d.until), 10)
+    millionfold.siting.pay(mut w, d.amount.to_i64() * d.price.to_i64() * days.to_i64() / 100_000)?
+    r.deals[deal].alive = false
+}
+
+/// A day of power, water and sewers with the contracts in force. Answers the bill in cents: above
+/// zero what the towns pay, below zero what the city owes. Fuel is in `grids.power.report.fuel`.
+pub fn Region.supply(mut r: Region, w: millionfold.world.World, sky: millionfold.grids.Sky) -> i64 needs { std.tasks.Tasks } {
+    let price_changed = false
+    for t in r.towns {
+        if t.side == .Beyond { continue }
+        r.grids.power.buses[t.bus].make = 0
+        r.grids.power.buses[t.bus].want = 0
+        r.grids.water.knots[t.main].room = 0
+        r.grids.water.knots[t.main].stored = 0
+        r.grids.sewer.knots[t.drain].room = 0
+        r.grids.sewer.knots[t.drain].stored = 0
+    }
+    for i in 0..r.deals.len() {
+        if r.deals[i].alive && r.today >= r.deals[i].until { r.deals[i].alive = false }
+        let d = r.deals[i]
+        if !d.alive { continue }
+        let t = r.towns[d.town]
+        let (bus, main, drain) = (t.bus, t.main, t.drain)
+        match (d.what, d.selling) {
+            (.Power, false) => {
+                r.grids.power.buses[bus].make = d.amount
+                if r.grids.power.buses[bus].price != d.price { price_changed = true }
+                r.grids.power.buses[bus].price = d.price
+            }
+            (.Power, true) => r.grids.power.buses[bus].want = d.amount
+            (.Water, false) => r.grids.water.knots[main].room = d.amount
+            (.Water, true) => r.grids.water.knots[main].stored = d.amount
+            // Selling treatment means their waste water comes here.
+            (.Sewage, true) => r.grids.sewer.knots[drain].room = d.amount
+            (.Sewage, false) => r.grids.sewer.knots[drain].stored = d.amount
+        }
+    }
+    if price_changed { r.grids.power.rev += 1 }
+    r.grids.step(w, sky)
+    r.bill = 0
+    for i in 0..r.deals.len() {
+        let d = r.deals[i]
+        if !d.alive { continue }
+        let t = r.towns[d.town]
+        let net: i64 = match d.what {
+            .Power => r.grids.power.buses[t.bus].made
+            .Water => r.grids.water.knots[t.main].made
+            .Sewage => r.grids.sewer.knots[t.drain].made
+        }
+        // Water and power come in as positive amounts, waste water leaves as a negative one.
+        let moved = std.num.min((if net < 0 { 0 - net } else { net }).to_u32(), d.amount)
+        r.deals[i].moved = moved
+        let cents = moved.to_i64() * d.price.to_i64() / 1000
+        if d.selling {
+            // Half the price is the fine for whatever was promised and did not come.
+            r.bill += cents - (d.amount - moved).to_i64() * d.price.to_i64() / 2000
+        } else { r.bill -= cents }
+    }
+    r.bill
+}
+
+// ---- For the renderer ------------------------------------------------------------------------------------
+
+/// Every train car, ship and plane on the map right now.
+pub fn Region.crafts(r: Region) -> Vec<millionfold.craft.Placed> {
+    let out: Vec<millionfold.craft.Placed> = []
+    let ahead = r.spare.to_f32() / 1000.0
+    r.rail.place_all(ahead, mut out)
+    r.sea.place_all(ahead, mut out)
+    r.air.place_all(ahead, mut out)
+    out
+}
+
+/// Every track, wire, pipe, quay, lane and runway.
+pub fn Region.strands(r: Region, w: millionfold.world.World) -> Vec<millionfold.craft.Drawn> {
+    let out: Vec<millionfold.craft.Drawn> = []
+    r.rail.draw(mut out)
+    r.sea.draw(mut out)
+    r.air.draw(mut out)
+    for i in 0..r.grids.power.lines.len() {
+        let l = r.grids.power.lines[i]
+        if !l.alive { continue }
+        let a = r.grids.power.buses[l.a].at
+        let b = r.grids.power.buses[l.b].at
+        let buried = l.wire == .Buried
+        let sink: f32 = if buried { 1.5 } else { 0.0 }
+        out.push(millionfold.craft.Drawn {
+            curve: millionfold.roads.straight(a, b), y0: millionfold.siting.ground(w, a) - sink, y1: millionfold.siting.ground(w, b) - sink
+            kind: match l.wire { .Overhead => .Wires, .Trunk => .HighWires, .Buried => .Cable }, underground: buried, width: 0.2
+            load: l.flow / l.wire.figures().0.to_f32(), live: l.out == 0, id: i.to_u32()
+        })
+    }
+    draw_pipes(r.grids.water, mut out)
+    draw_pipes(r.grids.sewer, mut out)
+    out
+}
+
+priv fn draw_pipes(n: millionfold.pipes.Net, mut out: Vec<millionfold.craft.Drawn>) {
+    for i in 0..n.pipes.len() {
+        let p = n.pipes[i]
+        if !p.alive { continue }
+        let a = n.knots[p.a]
+        let b = n.knots[p.b]
+        // Sewers lie at the depth their fall gives them, mains two metres down.
+        let ya = if n.drain { std.f32.clamp(a.head, a.y - 14.0, a.y - 2.0) } else { a.y - 2.0 }
+        let yb = if n.drain { std.f32.clamp(b.head, b.y - 14.0, b.y - 2.0) } else { b.y - 2.0 }
+        out.push(millionfold.craft.Drawn {
+            curve: millionfold.roads.straight(a.at, b.at), y0: ya, y1: yb, underground: true
+            kind: if n.drain { .Sewer } else { .WaterMain }
+            width: match p.bore { .Narrow => 0.06, .Wide => 0.12, .Tunnel => 0.25 }
+            load: p.flow.to_f32() / p.bore.figures().0.to_f32(), live: p.flow != 0, id: i.to_u32()
+        })
+    }
+}
+
+/// Every station, harbour, airport, gate, and all works of the three grids that are not buildings.
+pub fn Region.posts(r: Region, w: millionfold.world.World) -> Vec<millionfold.craft.Placement> {
+    let out: Vec<millionfold.craft.Placement> = []
+    let east = millionfold.siting.point(1.0, 0.0)
+    for i in 0..r.rail.stations.len() {
+        let s = r.rail.stations[i]
+        if !s.alive { continue }
+        let (length, width) = millionfold.rail.station_size(s.freight, s.tracks.len())
+        let busy: f32 = 0.0
+        for t in s.tracks { if r.rail.is_busy(t) { busy += 1.0 / s.tracks.len().to_f32() } }
+        out.push(millionfold.craft.Placement {
+            at: s.at, y: s.y, heading: s.along, length, width, id: i.to_u32(), level: busy
+            kind: if s.freight { .FreightYard } else { .Station }
+        })
+    }
+    for i in 0..r.sea.harbours.len() {
+        let h = r.sea.harbours[i]
+        if h.alive {
+            let length = (if h.freight { 13.0f32 } else { 6.0 }) * h.berths.len().to_f32()
+            out.push(millionfold.craft.Placement { at: h.at, y: h.y, heading: h.along, length, width: if h.freight { 6.0 } else { 5.0 }, kind: .Harbour, id: i.to_u32() })
+        }
+    }
+    for i in 0..r.air.airports.len() {
+        let p = r.air.airports[i]
+        if p.alive {
+            out.push(millionfold.craft.Placement {
+                at: p.at, y: p.y, heading: p.along, length: p.size.figures().0 + 4.0, width: millionfold.air.WIDTH, kind: .Airfield, id: i.to_u32()
+            })
+        }
+    }
+    for i in 0..r.grids.power.buses.len() {
+        let b = r.grids.power.buses[i]
+        if !b.alive || b.role == .Plant { continue }
+        let kind: millionfold.craft.Post = match b.role {
+            .Pylon => .Mast, .Battery => .Battery, .Border => .PowerBorder
+            _ => if b.rating >= 300_000 { .Major } else if b.rating >= 90_000 { .District } else { .Kiosk }
+        }
+        let size: f32 = if b.role == .Pylon || b.role == .Border { 1.0 } else { 2.0 }
+        out.push(millionfold.craft.Placement {
+            at: b.at, y: millionfold.siting.ground(w, b.at), heading: east, length: size, width: size, kind, id: i.to_u32()
+            level: if b.role == .Battery { b.charge.to_f32() / millionfold.power.BATTERY_ROOM.to_f32() } else if b.rating > 0 { b.served.to_f32() / b.rating.to_f32() } else { 0.0 }
+            live: b.out == 0
+        })
+    }
+    for n in [0u64, 1] {
+        let net = if n == 0 { r.grids.water.knots.view_of() } else { r.grids.sewer.knots.view_of() }
+        for i in 0..net.len() {
+            let k = net[i]
+            if !k.alive || k.job == .Works { continue }
+            let kind: millionfold.craft.Post = match k.job {
+                .Hub => if n == 0 { .WaterHub } else { .SewerHub }
+                .Pump => if n == 0 { .WaterPump } else { .SewerLift }
+                .Tower => .WaterTower
+                .Outfall => .Outfall
+                .Border => if n == 0 { .WaterBorder } else { .SewerBorder }
+                _ => if n == 0 { .WaterJoint } else { .SewerJoint }
+            }
+            out.push(millionfold.craft.Placement {
+                at: k.at, y: k.y, heading: east, length: 1.0, width: 1.0, kind, id: i.to_u32(), live: k.powered
+                level: if k.job == .Tower { k.stored.to_f32() / millionfold.pipes.TOWER_ROOM.to_f32() } else { 0.0 }
+            })
+        }
+    }
+    for i in 0..r.towns.len() {
+        let t = r.towns[i]
+        if t.side == .Beyond { continue }
+        out.push(millionfold.craft.Placement { at: t.rail, y: millionfold.siting.ground(w, t.rail), heading: east, length: 1.0, width: 1.0, kind: .RailGate, id: i.to_u32() })
+        if t.water is .Some(p) { out.push(millionfold.craft.Placement { at: p, y: 0.0, heading: east, length: 1.0, width: 1.0, kind: .SeaGate, id: i.to_u32() }) }
+    }
+    out
+}

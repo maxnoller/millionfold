@@ -1,0 +1,615 @@
+/// The electricity grid: stations and lines with ratings, a load flow over them, protection that
+/// trips what is overloaded, and blackouts by district.
+///
+/// Energy is counted in whole kilowatts over a day, so what is made always equals what is used:
+/// `made + imported + discharged == served + exported + charged + lost`, exactly and on every island
+/// of the grid. Only the split of the flow over parallel lines is worked out in floating point.
+namespace millionfold.power
+
+pub const NONE: u32 = 4294967295
+/// Feeders leaving a station, one for each eighth of the compass around it.
+pub const FEEDERS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Role { Plant, Station, Pylon, Battery, Border }
+
+@derive(Copy, Eq, Show)
+pub enum Size { Kiosk, District, Major }
+
+/// Rating in kW, reach in tiles, price.
+pub fn Size.figures(s: Size) -> (u32, f32, i64) {
+    match s { .Kiosk => (20_000, 18.0, 3_000), .District => (90_000, 32.0, 14_000), .Major => (300_000, 46.0, 45_000) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wire { Overhead, Buried, Trunk }
+
+/// Rating in kW, longest span between stations in tiles, price of a tile.
+pub fn Wire.figures(k: Wire) -> (u32, f32, i64) {
+    match k { .Overhead => (60_000, 60.0, 25), .Buried => (120_000, 40.0, 110), .Trunk => (400_000, 110.0, 70) }
+}
+
+pub const PYLON_PRICE: i64 = 300
+pub const BATTERY_PRICE: i64 = 24_000
+/// Kilowatts a battery takes or gives, and what it holds, in kilowatts for a day.
+pub const BATTERY_RATE: u32 = 30_000
+pub const BATTERY_ROOM: u32 = 45_000
+/// Reach and rating of the small station every power plant comes with.
+pub const YARD: (u32, f32) = (20_000, 16.0)
+
+/// A place where lines meet.
+@derive(Copy)
+pub struct Bus {
+    at: millionfold.roads.Point
+    role: Role
+    /// The most its transformers pass to its district for long, in kW. Zero serves no district.
+    rating: u32 = 0
+    reach: f32 = 0.0
+    /// What a plant can make today, or what the contract at a border lets in.
+    make: u32 = 0
+    /// What the contract at a border takes out.
+    want: u32 = 0
+    /// Cents for a thousand kW through a day.
+    price: u32 = 0
+    /// Building index plus one, when a building of `World` is behind it.
+    owner: u32 = 0
+    charge: u32 = 0
+    alive: bool = true
+    /// Wear of the overload so far; at 1 the breaker opens.
+    heat: f32 = 0.0
+    /// Days until a tripped transformer is back.
+    out: u8 = 0
+    trips: u8 = 0
+    /// Bit per feeder that is switched off.
+    dark: u8 = 0
+    /// Hospitals, pumps and the like have power.
+    first: bool = false
+    /// Today: asked for and delivered in the district; made here, below zero when taken from the grid.
+    need: u32 = 0
+    served: u32 = 0
+    made: i64 = 0
+    /// What today's flow loses on the way, worked out from yesterday's, and what tomorrow's will.
+    lost: u32 = 0
+    leak: u32 = 0
+    /// Connected piece of the grid.
+    island: u32 = NONE
+    angle: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Line {
+    a: u32
+    b: u32
+    wire: Wire
+    tiles: f32
+    alive: bool = true
+    /// kW from `a` to `b`, below zero the other way.
+    flow: f32 = 0.0
+    heat: f32 = 0.0
+    out: u8 = 0
+    trips: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Report {
+    made: i64 = 0
+    imported: i64 = 0
+    discharged: i64 = 0
+    served: i64 = 0
+    exported: i64 = 0
+    charged: i64 = 0
+    lost: i64 = 0
+    /// Asked for by addresses in some district, and by those out of reach of any.
+    asked: i64 = 0
+    unreached: i64 = 0
+    /// Cents spent on fuel; imports and exports are billed by their contracts.
+    fuel: i64 = 0
+    trips: u32 = 0
+    dark: u32 = 0
+    islands: u32 = 0
+}
+
+pub struct Grid {
+    buses: Vec<Bus>
+    lines: Vec<Line>
+    /// For each cell of the map, bus times eight plus feeder plus one, or zero.
+    area: Vec<u32>
+    /// Asked for by feeder, and the part that goes first.
+    need: Vec<u32>
+    vital: Vec<u32>
+    unreached: u64 = 0
+    /// Bumped by every change to what stands where.
+    rev: u64 = 1
+    seen: u64 = 0
+    first: Vec<u32>
+    ends: Vec<u32>
+    order: Vec<u32>
+    day: u64 = 0
+    report: Report = Report {}
+}
+
+pub fn Grid.new() -> Grid {
+    Grid { buses: [], lines: [], area: [], need: [], vital: [], first: [], ends: [], order: [] }
+}
+
+pub fn Grid.has(g: Grid, bus: u32) -> bool { bus.to_u64() < g.buses.len() && g.buses[bus].alive }
+
+/// Puts a bus on the map without checks or charges.
+pub fn Grid.add(mut g: Grid, bus: Bus) -> u32 {
+    g.rev += 1
+    for i in 0..g.buses.len() {
+        if !g.buses[i].alive {
+            g.buses[i] = bus
+            return i.to_u32()
+        }
+    }
+    g.buses.push(bus)
+    (g.buses.len() - 1).to_u32()
+}
+
+/// Links a power plant of `World`; `make` is what it can make today in kW.
+pub fn Grid.add_plant(mut g: Grid, at: millionfold.roads.Point, make: u32, price: u32, owner: u32) -> u32 {
+    g.add(Bus { at, role: .Plant, make, price, owner, rating: YARD.0, reach: YARD.1 })
+}
+
+priv fn middle(x: u64, y: u64, size: u64) -> millionfold.roads.Point {
+    let half = size.to_f32() / 2.0
+    millionfold.siting.point(x.to_f32() + half, y.to_f32() + half)
+}
+
+priv fn side_of(role: Role) -> u64 { if role == .Pylon { 1 } else { 2 } }
+
+priv fn Grid.put(
+    mut g: Grid, mut w: millionfold.world.World, mut land: millionfold.siting.Land
+    x: u64, y: u64, price: i64, bus: Bus
+) -> u32 fails { millionfold.siting.Refusal } {
+    let size = side_of(bus.role)
+    let tiles = land.square(w, x, y, size)?
+    millionfold.siting.pay(mut w, price)?
+    land.take(mut w, tiles, .Utility)
+    g.add(Bus { at: middle(x, y, size), ..bus })
+}
+
+/// A transformer station on two by two tiles that feeds the district around it.
+pub fn Grid.build_station(
+    mut g: Grid, mut w: millionfold.world.World, mut land: millionfold.siting.Land, x: u64, y: u64, size: Size
+) -> u32 fails { millionfold.siting.Refusal } {
+    let (rating, reach, price) = size.figures()
+    g.put(mut w, mut land, x, y, price, Bus { at: middle(x, y, 2), role: .Station, rating, reach })?
+}
+
+pub fn Grid.build_battery(
+    mut g: Grid, mut w: millionfold.world.World, mut land: millionfold.siting.Land, x: u64, y: u64
+) -> u32 fails { millionfold.siting.Refusal } {
+    g.put(mut w, mut land, x, y, BATTERY_PRICE, Bus { at: middle(x, y, 2), role: .Battery })?
+}
+
+/// A mast where lines bend or branch.
+pub fn Grid.build_pylon(
+    mut g: Grid, mut w: millionfold.world.World, mut land: millionfold.siting.Land, x: u64, y: u64
+) -> u32 fails { millionfold.siting.Refusal } {
+    g.put(mut w, mut land, x, y, PYLON_PRICE, Bus { at: middle(x, y, 1), role: .Pylon })?
+}
+
+/// What `connect` would charge.
+pub fn Grid.quote(g: Grid, a: u32, b: u32, wire: Wire) -> i64 fails { millionfold.siting.Refusal } {
+    if a == b || !g.has(a) || !g.has(b) { fail millionfold.siting.Refusal.NothingThere }
+    let (_, span, price) = wire.figures()
+    let d = millionfold.siting.distance(g.buses[a].at, g.buses[b].at)
+    if d > span { fail millionfold.siting.Refusal.TooFar }
+    (d * price.to_f32()).to_i64() + 1
+}
+
+/// Strings a line between two buses. A second line beside the first shares its load.
+pub fn Grid.connect(
+    mut g: Grid, mut w: millionfold.world.World, a: u32, b: u32, wire: Wire
+) -> u32 fails { millionfold.siting.Refusal } {
+    let price = g.quote(a, b, wire)?
+    millionfold.siting.pay(mut w, price)?
+    let line = Line { a, b, wire, tiles: std.f32.max(millionfold.siting.distance(g.buses[a].at, g.buses[b].at), 1.0) }
+    g.rev += 1
+    for i in 0..g.lines.len() {
+        if !g.lines[i].alive {
+            g.lines[i] = line
+            return i.to_u32()
+        }
+    }
+    g.lines.push(line)
+    (g.lines.len() - 1).to_u32()
+}
+
+pub fn Grid.cut_line(mut g: Grid, line: u32) fails { millionfold.siting.Refusal } {
+    if line.to_u64() >= g.lines.len() || !g.lines[line].alive { fail millionfold.siting.Refusal.NothingThere }
+    g.lines[line].alive = false
+    g.rev += 1
+}
+
+/// Takes a bus out with every line on it. Plants go with their building, borders stay.
+pub fn Grid.remove(mut g: Grid, mut land: millionfold.siting.Land, bus: u32) fails { millionfold.siting.Refusal } {
+    if !g.has(bus) { fail millionfold.siting.Refusal.NothingThere }
+    let b = g.buses[bus]
+    if b.role == .Border { fail millionfold.siting.Refusal.InUse }
+    if b.role != .Plant {
+        let size = side_of(b.role)
+        let half = size.to_f32() / 2.0
+        let tiles: Vec<u32> = []
+        for y in 0..size {
+            for x in 0..size {
+                tiles.push(millionfold.world.at((b.at.x - half).to_u64() + x, (b.at.z - half).to_u64() + y).to_u32())
+            }
+        }
+        land.give_back(tiles)
+    }
+    g.buses[bus].alive = false
+    for l in mut g.lines { if l.a == bus || l.b == bus { l.alive = false } }
+    g.rev += 1
+}
+
+/// Which eighth of the compass `p` lies in, seen from `from`.
+pub fn feeder(from: millionfold.roads.Point, p: millionfold.roads.Point) -> u32 {
+    let dx = p.x - from.x
+    let dz = p.z - from.z
+    let steep = std.f32.abs(dz) > std.f32.abs(dx)
+    (if dx < 0.0 { 1u32 } else { 0 }) + (if dz < 0.0 { 2u32 } else { 0 }) + (if steep { 4u32 } else { 0 })
+}
+
+/// Works out again who serves whom, if anything was built or removed since the last look.
+pub fn Grid.refresh(mut g: Grid) {
+    if g.seen == g.rev { return }
+    g.seen = g.rev
+    let servers: Vec<millionfold.siting.Server> = []
+    for i in 0..g.buses.len() {
+        let b = g.buses[i]
+        if b.alive && b.rating > 0 { servers.push(millionfold.siting.Server { at: b.at, radius: b.reach, id: i.to_u32() }) }
+    }
+    let area = millionfold.siting.areas(servers)
+    for c in 0..area.len() {
+        if area[c] != 0 {
+            let bus = area[c] - 1
+            area[c] = bus * 8 + feeder(g.buses[bus].at, millionfold.siting.cell_centre(c)) + 1
+        }
+    }
+    g.area = move area
+    let n = g.buses.len()
+    let first = Vec.filled<u32>(n + 1, 0)
+    for l in g.lines {
+        if l.alive {
+            first[l.a.to_u64() + 1] += 1
+            first[l.b.to_u64() + 1] += 1
+        }
+    }
+    for i in 0..n { first[i + 1] += first[i] }
+    let fill = first.clone()
+    let ends = Vec.filled<u32>(first[n].to_u64(), 0)
+    for i in 0..g.lines.len() {
+        let l = g.lines[i]
+        if l.alive {
+            ends[fill[l.a]] = i.to_u32()
+            fill[l.a] += 1
+            ends[fill[l.b]] = i.to_u32()
+            fill[l.b] += 1
+        }
+    }
+    g.first = move first
+    g.ends = move ends
+    let order: Vec<u32> = []
+    for i in 0..n { if g.buses[i].alive && (g.buses[i].role == .Plant || g.buses[i].role == .Border) { order.push(i.to_u32()) } }
+    let buses = g.buses.view_of()
+    order.sort_by { a, b => if buses[a].price == buses[b].price { a.cmp(b) } else { buses[a].price.cmp(buses[b].price) } }
+    g.order = move order
+}
+
+/// Labels the connected pieces that lines in service hold together, and answers how many there are.
+priv fn Grid.label(mut g: Grid) -> u32 {
+    for b in mut g.buses { b.island = NONE }
+    let count: u32 = 0
+    let stack: Vec<u32> = []
+    for i in 0..g.buses.len() {
+        if !g.buses[i].alive || g.buses[i].island != NONE { continue }
+        g.buses[i].island = count
+        stack.push(i.to_u32())
+        while (try stack.pop()).ok() is .Some(a) {
+            for k in g.first[a]..g.first[a.to_u64() + 1] {
+                let l = g.lines[g.ends[k]]
+                if l.out > 0 { continue }
+                let b = if l.a == a { l.b } else { l.a }
+                if g.buses[b].island == NONE {
+                    g.buses[b].island = count
+                    stack.push(b)
+                }
+            }
+        }
+        count += 1
+    }
+    count
+}
+
+/// What stands ready and what is wanted on one island.
+@derive(Copy)
+priv struct Island { plants: i64 = 0, stored: i64 = 0, lost: i64 = 0, left: i64 = 0, first: i64 = 0, load: i64 = 0, spare: i64 = 0 }
+
+/// One day of the grid. `need` and `vital` must have been filled by `millionfold.grids.gather`.
+pub fn Grid.step(mut g: Grid) {
+    g.refresh()
+    g.day += 1
+    let n = g.buses.len()
+    let r = Report { unreached: g.unreached.to_i64() }
+    for b in mut g.buses {
+        b.need = 0
+        b.served = 0
+        b.made = 0
+        b.first = false
+        b.dark = 0
+        b.lost = b.leak
+        if b.out > 0 { b.out -= 1 }
+        else if b.trips > 0 && b.heat <= 0.0 && g.day % 12 == 0 { b.trips -= 1 }
+    }
+    for l in mut g.lines {
+        if l.out > 0 { l.out -= 1 }
+        else if l.trips > 0 && l.heat <= 0.0 && g.day % 12 == 0 { l.trips -= 1 }
+    }
+    let count = g.label()
+    r.islands = count
+    let isles = Vec.filled<Island>(count.to_u64(), Island {})
+    for i in 0..n {
+        let b = g.buses[i]
+        if !b.alive { continue }
+        let k = b.island
+        if b.role == .Plant || b.role == .Border { isles[k].plants += b.make.to_i64() }
+        if b.role == .Battery { isles[k].stored += std.num.min(b.charge, BATTERY_RATE).to_i64() }
+        isles[k].lost += b.lost.to_i64()
+        if i * FEEDERS >= g.need.len() { continue }
+        for f in 0..FEEDERS { g.buses[i].need += g.need[i * FEEDERS + f] }
+        r.asked += g.buses[i].need.to_i64()
+    }
+    for k in mut isles {
+        k.left = k.plants + k.stored - k.lost
+        if k.left <= 0 {
+            k.left = 0
+            k.lost = 0
+        }
+    }
+    for b in mut g.buses { if b.alive && isles[b.island].lost == 0 { b.lost = 0 } }
+    g.switch(mut isles)
+    g.dispatch(mut isles, mut r)
+    g.solve()
+    g.protect(mut r)
+    for b in g.buses { if b.alive { r.served += b.served.to_i64() } }
+    g.report = r
+}
+
+/// Decides which feeders are on. Hospitals and pumps go first; then the rest in an order that
+/// moves on every day, so a shortage makes the rounds of the city.
+priv fn Grid.switch(mut g: Grid, mut isles: Vec<Island>) {
+    let n = std.num.min(g.buses.len(), g.need.len() / FEEDERS)
+    for i in 0..n {
+        let b = g.buses[i]
+        if !b.alive || b.rating == 0 || b.out > 0 { continue }
+        let sum: u32 = 0
+        for f in 0..FEEDERS { sum += g.vital[i * FEEDERS + f] }
+        if isles[b.island].left > 0 && sum.to_i64() <= isles[b.island].left {
+            isles[b.island].left -= sum.to_i64()
+            isles[b.island].load += sum.to_i64()
+            g.buses[i].served = sum
+            g.buses[i].first = true
+        }
+    }
+    let all = n * FEEDERS
+    if all == 0 { return }
+    let start = g.day * 37 % all
+    for step in 0..all {
+        let slot = (start + step) % all
+        let i = slot / FEEDERS
+        let b = g.buses[i]
+        if !b.alive || b.rating == 0 { continue }
+        let rest = g.need[slot] - g.vital[slot]
+        // After a trip the operators keep a transformer within its rating.
+        let held = b.trips > 0 && b.served + rest > b.rating
+        if b.out > 0 || held || isles[b.island].left <= 0 || rest.to_i64() > isles[b.island].left {
+            g.buses[i].dark = b.dark | (1u8 << (slot % FEEDERS).to_u8())
+            continue
+        }
+        isles[b.island].left -= rest.to_i64()
+        isles[b.island].load += rest.to_i64()
+        g.buses[i].served += rest
+    }
+}
+
+/// Runs the cheapest plants first, then batteries; charges batteries and exports from what is spare.
+priv fn Grid.dispatch(mut g: Grid, mut isles: Vec<Island>, mut r: Report) {
+    for k in mut isles {
+        k.load += k.lost
+        r.lost += k.lost
+        k.spare = std.num.max(k.plants - k.load, 0)
+    }
+    // Power bought in is not stored or sold on.
+    for b in g.buses {
+        if b.alive && b.role == .Border { isles[b.island].spare -= b.make.to_i64() }
+    }
+    for i in 0..g.buses.len() {
+        let b = g.buses[i]
+        if !b.alive || b.role != .Battery || isles[b.island].spare <= 0 { continue }
+        let room = std.num.min(BATTERY_ROOM - b.charge, BATTERY_RATE).to_i64()
+        let into = std.num.min(room, isles[b.island].spare)
+        g.buses[i].charge += into.to_u32()
+        g.buses[i].made -= into
+        isles[b.island].spare -= into
+        isles[b.island].load += into
+        r.charged += into
+    }
+    for i in g.order {
+        let b = g.buses[i]
+        if b.role != .Border || b.want == 0 || isles[b.island].spare <= 0 { continue }
+        let away = std.num.min(b.want.to_i64(), isles[b.island].spare)
+        g.buses[i].made -= away
+        isles[b.island].spare -= away
+        isles[b.island].load += away
+        r.exported += away
+    }
+    for i in g.order {
+        let b = g.buses[i]
+        let made = std.num.min(b.make.to_i64(), isles[b.island].load)
+        if made <= 0 { continue }
+        g.buses[i].made += made
+        isles[b.island].load -= made
+        if b.role == .Border { r.imported += made } else {
+            r.made += made
+            r.fuel += made * b.price.to_i64() / 1000
+        }
+    }
+    for i in 0..g.buses.len() {
+        let b = g.buses[i]
+        if !b.alive || b.role != .Battery || isles[b.island].load <= 0 { continue }
+        let give = std.num.min(std.num.min(b.charge, BATTERY_RATE).to_i64(), isles[b.island].load)
+        g.buses[i].charge -= give.to_u32()
+        g.buses[i].made += give
+        isles[b.island].load -= give
+        r.discharged += give
+    }
+}
+
+/// kW that leave a bus into the lines, below zero when they arrive.
+pub fn Bus.surplus(b: Bus) -> i64 { b.made - b.served.to_i64() - b.lost.to_i64() }
+
+/// How readily a line carries power; long lines carry less of it.
+priv fn Line.ease(l: Line) -> f64 { l.wire.figures().0.to_f64() / (20.0 + l.tiles.to_f64()) }
+
+/// Splits the flow over the lines by conjugate gradients, starting from yesterday's answer.
+priv fn Grid.solve(mut g: Grid) {
+    let n = g.buses.len()
+    let live: Vec<(u32, u32, f64)> = []
+    let diag = Vec.filled<f64>(n, 0.0)
+    for l in g.lines {
+        if !l.alive || l.out > 0 { continue }
+        let e = l.ease()
+        live.push((l.a, l.b, e))
+        diag[l.a] += e
+        diag[l.b] += e
+    }
+    let x = [b.angle for b in g.buses]
+    let r = Vec.filled<f64>(n, 0.0)
+    let scale: f64 = 0.0
+    for i in 0..n {
+        if !g.buses[i].alive || diag[i] == 0.0 {
+            x[i] = 0.0
+            continue
+        }
+        r[i] = g.buses[i].surplus().to_f64()
+        scale = std.f64.max(scale, std.f64.abs(r[i]))
+    }
+    for l in live {
+        let f = l.2 * (x[l.0] - x[l.1])
+        r[l.0] -= f
+        r[l.1] += f
+    }
+    let p = Vec.filled<f64>(n, 0.0)
+    let q = Vec.filled<f64>(n, 0.0)
+    let old: f64 = 0.0
+    for round in 0..(n * 2 + 10) {
+        let rz: f64 = 0.0
+        let worst: f64 = 0.0
+        for i in 0..n {
+            if diag[i] > 0.0 {
+                rz += r[i] * r[i] / diag[i]
+                worst = std.f64.max(worst, std.f64.abs(r[i]))
+            }
+        }
+        if worst <= scale * 0.0001 + 0.01 { break }
+        let beta = if round == 0 || old <= 0.0 { 0.0 } else { rz / old }
+        old = rz
+        for i in 0..n {
+            p[i] = (if diag[i] > 0.0 { r[i] / diag[i] } else { 0.0 }) + beta * p[i]
+            q[i] = 0.0
+        }
+        for l in live {
+            let f = l.2 * (p[l.0] - p[l.1])
+            q[l.0] += f
+            q[l.1] -= f
+        }
+        let pq: f64 = 0.0
+        for i in 0..n { pq += p[i] * q[i] }
+        if pq <= 0.0 { break }
+        let step = rz / pq
+        for i in 0..n {
+            x[i] += step * p[i]
+            r[i] -= step * q[i]
+        }
+    }
+    for i in 0..n { g.buses[i].angle = x[i] }
+    for l in mut g.lines {
+        l.flow = if l.alive && l.out == 0 { (l.ease() * (x[l.a] - x[l.b])).to_f32() } else { 0.0 }
+    }
+}
+
+/// Wear of a day at `load` times the rating: nothing up to 1, a trip within a day from about 1.4.
+priv fn wear(heat: f32, load: f32) -> f32 {
+    if load <= 1.0 { return std.f32.max(heat - 0.5, 0.0) }
+    heat + (load * load - 1.0) + 0.05
+}
+
+/// Days a breaker stays open: longer each time it has to open again.
+priv fn rest(trips: u8) -> u8 { std.num.min(1 + trips * 2, 9) }
+
+/// Losses in the lines, and breakers that open where something has been overloaded for too long.
+priv fn Grid.protect(mut g: Grid, mut r: Report) {
+    for b in mut g.buses { b.leak = 0 }
+    for k in 0..g.lines.len() {
+        let l = g.lines[k]
+        if !l.alive || l.out > 0 { continue }
+        let rating = l.wire.figures().0.to_f32()
+        let load = std.f32.abs(l.flow) / rating
+        // Lost on the way tomorrow: about two per cent over a hundred tiles at full load.
+        g.buses[l.a].leak += (rating * 0.0002 * l.tiles * load * load).to_u32()
+        g.lines[k].heat = wear(l.heat, load)
+        if g.lines[k].heat >= 1.0 {
+            g.lines[k].heat = 0.0
+            g.lines[k].out = rest(l.trips)
+            g.lines[k].trips = std.num.min(l.trips + 1, 8)
+            r.trips += 1
+        }
+    }
+    for b in mut g.buses {
+        if !b.alive || b.rating == 0 { continue }
+        if b.dark != 0 || b.out > 0 { r.dark += 1 }
+        if b.out > 0 { continue }
+        b.heat = wear(b.heat, b.served.to_f32() / b.rating.to_f32())
+        if b.heat >= 1.0 {
+            b.heat = 0.0
+            b.out = rest(b.trips)
+            b.trips = std.num.min(b.trips + 1, 8)
+            r.trips += 1
+        }
+    }
+}
+
+/// True when ordinary buildings at `p` have power today.
+pub fn Grid.lit(g: Grid, p: millionfold.roads.Point) -> bool {
+    if g.area.len() == 0 { return false }
+    let slot = g.area[millionfold.siting.cell(p)]
+    if slot == 0 { return false }
+    (g.buses[(slot - 1) / 8].dark >> ((slot - 1) % 8).to_u8()) & 1 == 0
+}
+
+/// True when hospitals, pumps and other buildings that go first have power at `p`.
+pub fn Grid.lit_first(g: Grid, p: millionfold.roads.Point) -> bool {
+    if g.area.len() == 0 { return false }
+    let slot = g.area[millionfold.siting.cell(p)]
+    slot != 0 && g.buses[(slot - 1) / 8].first
+}
+
+/// What the grid costs to look after for a day, plants apart.
+pub fn Grid.upkeep(g: Grid) -> i64 {
+    let sum: i64 = 0
+    for b in g.buses {
+        if !b.alive { continue }
+        sum += match b.role {
+            .Station => b.rating.to_i64() / 1500
+            .Battery => BATTERY_PRICE / 90
+            .Pylon => 1
+            _ => 0
+        }
+    }
+    let wires: f32 = 0.0
+    for l in g.lines { if l.alive { wires += l.tiles * l.wire.figures().2.to_f32() / 90.0 } }
+    sum + wires.to_i64()
+}
