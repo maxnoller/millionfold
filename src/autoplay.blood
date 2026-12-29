@@ -6,7 +6,14 @@ pub struct Builder {
     /// Zones it paints for homes, and in turn for work.
     homes: millionfold.world.Zone = .HomesMid
     work: Vec<millionfold.world.Zone>
-    power: millionfold.world.Kind = .WindFarm
+    /// Gas power once the town is big enough for it; otherwise sun.
+    gas: bool = true
+    /// Lays a lane to the nearest water for its pumps, whatever stands in the way.
+    river: bool = true
+    /// Leaves out what a town can do without, until the money is there.
+    thrift: bool = false
+    /// A tile beside the water that a lane leads to.
+    bank: Option<u64> = .None
     road: millionfold.world.Road = .Street
     /// Services it adds as the town grows, with the residents each one waits for.
     wishes: Vec<(millionfold.world.Kind, u64)>
@@ -111,11 +118,58 @@ pub fn Builder.build(mut b: Builder, mut c: millionfold.city.City, kind: million
     }
     let from = if far_off { b.right.len() } else { b.left.len() }
     if from == 0 { return false }
-    let skip = std.num.min(from - 1, if far_off { 30 } else { 0 })
+    let skip = std.num.min(from - 1, if !far_off { 0 } else if b.woods < 100.0 { 8 } else { 30 })
     let at = if far_off { b.right[skip] } else { b.left[skip] }
     if far_off { let _ = try b.right.remove(skip) } else { let _ = try b.left.remove(skip) }
     b.settle(mut c, at, .None)
     (try c.w.place(at.0 + 1, at.1 + 1, kind, 20)).is_ok() || size > 7
+}
+
+/// Leads a lane to the nearest water where a pump can stand, and puts one there.
+priv fn Builder.lift(mut b: Builder, mut c: millionfold.city.City) -> bool {
+    let n = millionfold.world.N
+    if c.w.money - 12_000 < b.reserve && !c.w.unlimited { return false }
+    if b.bank is .None {
+        let (hx, hy) = b.open[0]
+        let best: f32 = 1.0e9
+        for y in 4..n - 4 {
+            for x in 4..n - 4 {
+                let d = far((x, y), hx.to_f32(), hy.to_f32())
+                let i = millionfold.world.at(x, y)
+                if d >= best || c.w.wet(i) || c.w.plot[i] != 0 || c.w.zone[i] != .None || c.w.shore(i, 3) == millionfold.world.TILES { continue }
+                best = d
+                b.bank = .Some(i)
+            }
+        }
+        let .Some(at) = b.bank else { return false }
+        let near = b.open[0]
+        for p in b.open { if far(p, (at % n).to_f32(), (at / n).to_f32()) < far(near, (at % n).to_f32(), (at / n).to_f32()) { near = p } }
+        let _ = try c.w.lay_line(near.0, near.1, at % n, at / n, .Lane)
+    }
+    let .Some(at) = b.bank else { return false }
+    match millionfold.steward.site(c.w, at, 1, true) {
+        .Some(i) => (try c.w.place(i % n, i / n, .Pump, 2)).is_ok()
+        .None => false
+    }
+}
+
+/// What a town needs as it grows: the service, how it shows, from how many residents, and how many share one at least.
+priv const NEEDS: [(millionfold.world.Kind, u64, u64, u64); 12] = [
+    (.Park, millionfold.city.LEISURE, 120, 300), (.Clinic, millionfold.city.HEALTH, 350, 700), (.School, millionfold.city.SCHOOL, 450, 1500)
+    (.Recycler, millionfold.city.WASTE, 900, 20000), (.FireHouse, millionfold.city.FIRE, 700, 3000), (.Police, millionfold.city.POLICE, 1000, 3000)
+    (.PhoneMast, millionfold.city.PHONE, 1200, 3000), (.Cemetery, millionfold.city.FAREWELL, 1500, 5000), (.Plaza, millionfold.city.LEISURE, 2000, 1500)
+    (.PostOffice, millionfold.city.MAIL, 2500, 5000), (.College, millionfold.city.COLLEGE, 3000, 6000), (.BusDepot, millionfold.city.TRANSIT, 4000, 8000)
+]
+
+/// Builds the first service that too many people go without.
+priv fn Builder.care(mut b: Builder, mut c: millionfold.city.City, f: millionfold.facts.Facts) {
+    let people = f.stats.people
+    for n in NEEDS {
+        if b.thrift && n.0 is .FireHouse | .Police | .PhoneMast | .Cemetery | .PostOffice | .College | .BusDepot { continue }
+        if people < n.2 || f.count(n.0) >= 1 + people / n.3 { continue }
+        let short = if n.1 == millionfold.city.TRANSIT { true } else { millionfold.steward.gap(c, n.1).1 > 0.15 }
+        if short && b.build(mut c, n.0) { return }
+    }
 }
 
 /// Moves on to the nearest land across the water. The next blocks are joined to the old town by bridges.
@@ -154,24 +208,40 @@ pub fn Builder.cross(mut b: Builder, w: millionfold.world.World) {
     b.right.retain({ p => !own[millionfold.world.at(p.0 + 4, p.1 + 4)] })
 }
 
-/// Puts the run-down town of the inheritance in order: more turbines, the pumps joined to the town, parks, a clinic,
-/// and a tax people can bear.
+/// Puts the run-down town of the inheritance in order: the road to the pumps, more turbines, a tax people can bear,
+/// a clinic, a school, parks, and places for the refuse and the dead. The town hall and the college, too dear for so few people, have to go.
 pub fn mend(mut c: millionfold.city.City, day: u64) {
     let .Some(p) = millionfold.scenario.clearing(c.w, 48, 40) else { return }
     let (x, y) = p
-    if day == 0 {
-        c.taxes.homes = 0.09
-        let _ = try c.w.lay_line(x + 14, y + 26, x + 14, y + 34, .Street)
+    // Free ground along the lane to the pumps and south of the last street.
+    let spare = x + 3 + day % 34
+    match day {
+        0 => {
+            c.taxes.homes = 0.09
+            let _ = try c.w.lay_line(x + 14, y + 26, x + 14, y + 34, .Street)
+            // No new houses before the old ones are well.
+            let _ = c.w.paint_zone(x + 3, y + 3, x + 37, y + 13, .None)
+            let _ = try c.w.bulldoze(x + 27, y + 15)
+            let _ = try c.w.bulldoze(x + 31, y + 15)
+            for k in 0u64..3 { let _ = try c.w.place(x + 16 + k, y + 27, .WindFarm, 4) }
+        }
+        1 => { let _ = try c.w.place(x + 27, y + 15, .Clinic, 20) }
+        2 => { for k in 0u64..2 { let _ = try c.w.place(x + 27 + k * 5, y + 1, .Park, 4) } }
+        3 => { let _ = try c.w.place(x + 5, y + 30, .Landfill, 20) }
+        4 => { let _ = try c.w.place(x + 10, y + 31, .Cemetery, 8) }
+        _ => {}
     }
-    if day == 1 { for k in 0u64..3 { let _ = try c.w.place(x + 16 + k, y + 27, .WindFarm, 4) } }
-    if day == 4 { for k in 0u64..3 { let _ = try c.w.place(x + 27 + k, y + 1, .Park, 4) } }
-    if day == 30 { let _ = try c.w.place(x + 4, y, .Clinic, 20) }
+    if c.w.money < 9_000 { return }
     // The town grows once it is well again, and the mains have to keep ahead of it.
-    if day > 6 && c.w.money > 12_000 {
-        if c.stats.power_made < c.stats.power_need * 1.25 { let _ = try c.w.place(x + 3 + day % 34, y + 27, .WindFarm, 4) }
-        if c.stats.water_made < c.stats.water_need * 1.25 { let _ = try c.w.place(x + 3 + day % 34, y + 27, .Pump, 4) }
-    }
-    if day > 30 && day % 6 == 0 && day < 90 && c.w.money > 20_000 { let _ = try c.w.place(x + 3 + day / 6, y + 1, .Park, 4) }
+    if c.stats.power_made < c.stats.power_need * 1.2 { let _ = try c.w.place(spare, y + 27, .WindFarm, 4) }
+    if c.stats.water_made < c.stats.water_need * 1.3 { let _ = try c.w.place(spare, y + 28, .Pump, 4) }
+    if c.stats.drained < 0.95 { let _ = try c.w.place(spare, y + 27, .Treatment, 20) }
+    if day < 5 || c.w.money < 18_000 { return }
+    if c.stats.unschooled > 50 { let _ = try c.w.place(x + 30, y + 15, .School, 20) }
+    if day == 12 { let _ = try c.w.place(x + 27, y + 18, .FireHouse, 20) }
+    if day > 14 && c.stats.crimes > 0.0 { let _ = try c.w.place(x + 30, y + 18, .Police, 20) }
+    if day > 16 { let _ = try c.w.place(x + 33, y + 15, .PhoneMast, 2) }
+    if day > 12 && day % 6 == 0 && day < 60 { let _ = try c.w.place(x + 3 + day / 2, y + 1, .Park, 4) }
 }
 
 /// What it does before a day: one look, a few orders.
@@ -179,17 +249,32 @@ pub fn Builder.act(mut b: Builder, mut c: millionfold.city.City, f: millionfold.
     let s = f.stats
     let purse = if f.unlimited { 1_000_000_000 } else { f.money - b.reserve }
     // Supplies first: never let the town outgrow them.
-    let soon = std.num.max(s.beds, s.people).to_f32() * 1.7 + 100.0
     if b.open.len() == 0 {
         b.settle(mut c, first(mut b.left), b.homes)
         b.settle(mut c, first(mut b.right), b.work[0])
         b.turn = 1
-        let _ = b.build(mut c, b.power)
+        let _ = b.build(mut c, .WindFarm)
         let _ = b.build(mut c, .Pump)
         return
     }
-    if s.power_made < soon { let _ = b.build(mut c, b.power) }
-    if s.water_made < soon { let _ = b.build(mut c, .Pump) }
+    let beds = std.num.max(s.beds, s.people).to_f32()
+    // What the stations make on an ordinary day, whatever the wind does today.
+    let firm = f.count(.WindFarm).to_f32() * 600.0 + f.count(.SolarField).to_f32() * 4000.0 + f.count(.GasPlant).to_f32() * 28000.0
+    let large = s.people > 1500
+    // Once it is large enough, a thrifty town only mends what runs short.
+    let saving = b.thrift && s.people > b.enough
+    if firm < std.f32.max(beds * 1.2, s.power_need * 1.2) + 200.0 && !(saving && s.lit > 0.97) {
+        // A big station if the money is there, and a turbine rather than nothing.
+        if !large || !b.build(mut c, if b.gas { .GasPlant } else { .SolarField }) { let _ = b.build(mut c, .WindFarm) }
+    }
+    let thirst = std.f32.max(beds * 1.2, s.water_need * 1.3) + 200.0
+    if s.water_made < thirst && !(saving && s.watered > 0.97) {
+        // Save up for the lane to the river while the wells still do.
+        let lifted = b.river && s.people > 700 && b.lift(mut c)
+        if !lifted && (!b.river || s.people <= 700 || s.water_made < s.water_need * 1.1) { let _ = b.build(mut c, .Pump) }
+    }
+    if beds > 1800.0 && s.sewer_room < thirst { let _ = b.build(mut c, .Treatment) }
+    if !saving { b.care(mut c, f) }
     for k in 0..b.wishes.len() {
         if s.people >= b.wishes[k].1 {
             let kind = b.wishes[k].0
@@ -210,25 +295,28 @@ pub fn Builder.act(mut b: Builder, mut c: millionfold.city.City, f: millionfold.
 /// A builder who plays a scenario the way its goals ask.
 pub fn suited(s: millionfold.scenario.Scenario, w: millionfold.world.World) -> Builder {
     let b = Builder.new(w, if s == .RoomForWoods { 12.0 } else { 1000.0 })
-    b.wishes = [
-        (.Park, 150), (.Clinic, 400), (.School, 600), (.FireHouse, 800), (.Park, 1_000), (.Police, 1_400), (.Park, 1_800)
-        (.Plaza, 2_000), (.College, 2_500), (.Recycler, 3_000), (.Plaza, 3_500), (.BusDepot, 4_000)
-    ]
     match s {
-        .ThinPurse => b.wishes = [(.Park, 200), (.Clinic, 700), (.School, 1_000)]
+        .ThinPurse => {
+            b.enough = 1_700
+            b.thrift = true
+        }
         .LowRoofs => {
-            b.homes = .HomesLow
+            // Low houses in rows: more people on the land than cottages, under the same low roofs.
+            b.homes = .Terrace
             b.ahead = 400
         }
         .FreshAir => {
             b.work = [.Offices, .ShopsLow, .ShopsHigh]
-            b.wishes.push((.SolarField, 4_500))
+            b.gas = false
         }
-        .RoomForWoods => b.homes = .HomesHigh
+        .RoomForWoods => {
+            b.homes = .HomesHigh
+            b.river = false
+        }
         .FullShifts => b.work = [.Offices, .Industry, .ShopsHigh]
         .BrightMinds => {
             b.enough = 4_300
-            b.wishes = [(.College, 0), (.University, 0), (.Park, 150), (.School, 300), (.Clinic, 400), (.Park, 900), (.FireHouse, 1_000), (.Police, 1_500), (.Plaza, 2_000), (.School, 2_500), (.University, 3_000), (.Park, 3_500)]
+            b.wishes = [(.College, 0), (.University, 0), (.University, 3_000)]
         }
         .Millionfold => {
             b.homes = .HomesHigh
