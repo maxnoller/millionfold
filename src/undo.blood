@@ -80,6 +80,8 @@ struct Step {
     crafts: Vec<Change<millionfold.economy.Craft>> = []
     /// Orders about money and rules, see `dials.blood`.
     memos: Vec<millionfold.dials.Memo> = []
+    /// Whether ground went down under roads, or water came to them: a river of the map editor.
+    dug: bool = false
 }
 
 pub struct History {
@@ -291,11 +293,31 @@ priv fn History.record(mut h: History, w: millionfold.world.World, desks: Vec<mi
         if old != new && old.sort != .None && old.sort == new.sort && old.tag == new.tag { s.desks.push(Change<millionfold.facilities.Facility> { slot: k.to_u32(), old, new }) }
     }
     if s.size() == 0 { return false }
+    s.dug = s.joints.len() + s.built.len() + s.razed.len() + s.moved.len() + s.deeds.len() == 0 && under_roads(w, s)
     h.future.clear()
     let top = h.past.len()
     if stroke != 0 && top > 0 && h.past[top - 1].stroke == stroke { join(mut h.past[top - 1], s) } else { h.past.push(move s) }
     h.trim()
     true
+}
+
+/// Whether a step moved ground where roads run, which only digging a river or a lake does.
+priv fn under_roads(w: millionfold.world.World, s: Step) -> bool {
+    let n = millionfold.world.N
+    let (x0, y0, x1, y1) = (n, n, 0u64, 0u64)
+    for c in s.tiles {
+        if c.old.height == c.new.height { continue }
+        let (x, y) = (c.slot.to_u64() % n, c.slot.to_u64() / n)
+        x0 = std.num.min(x0, x)
+        y0 = std.num.min(y0, y)
+        x1 = std.num.max(x1, x + 1)
+        y1 = std.num.max(y1, y + 1)
+    }
+    if x0 >= x1 { return false }
+    for c in s.segments { if c.old.alive && c.new.alive && c.old.form != c.new.form { return true } }
+    let m = millionfold.terraform.built(w, x0, y0, x1, y1)
+    for c in s.tiles { if c.old.height != c.new.height && m.has(c.slot.to_u64() % n, c.slot.to_u64() / n) { return true } }
+    false
 }
 
 priv fn History.trim(mut h: History) {
@@ -408,6 +430,7 @@ priv fn join(mut a: Step, b: Step) {
     a.quarters = merged(a.quarters, b.quarters)
     a.lodes = merged(a.lodes, b.lodes)
     a.crafts = merged(a.crafts, b.crafts)
+    a.dug = a.dug || b.dug
 }
 
 /// Takes back the last step. Fails with `NothingThere` when there is none, and with `NoMoney` when
@@ -535,6 +558,7 @@ priv fn History.step(mut h: History, mut w: millionfold.world.World, mut fs: mil
 priv fn turn(mut w: millionfold.world.World, mut fs: millionfold.facilities.Facilities, mut plan: millionfold.transit.Plan, mut s: Step, back: bool) -> Outcome fails { millionfold.world.Refusal } {
     let whole = if back { s.cost } else { -s.cost }
     if !w.unlimited && whole < 0 && w.money + whole < 0 { fail millionfold.world.Refusal.NoMoney }
+    if s.dug { return refill(mut w, mut plan, s, back) }
     let o = Outcome { label: s.label.clone(), money: 0, done: s.styled() + s.deeds.len() + s.quarters.len() + s.lodes.len() + s.crafts.len() + s.memos.len(), kept: 0 }
     // The last order goes first, whichever way we turn, and leaves its opposite in reverse order.
     let style = std.mem.take(mut s.style)
@@ -566,7 +590,9 @@ priv fn turn(mut w: millionfold.world.World, mut fs: millionfold.facilities.Faci
     if heights.len() > 0 {
         let n = millionfold.world.N
         let m = millionfold.terraform.built(w, 0, 0, n, n)
-        heights.retain { p => !m.has(p.0.to_u64() % n, p.0.to_u64() / n) }
+        // Roads and bridges that were built since keep the ground and the room they need.
+        let limits = millionfold.terraform.leeway(w, 0, 0, n, n)
+        heights.retain { p => !m.has(p.0.to_u64() % n, p.0.to_u64() / n) && limits.held(p.0.to_u64(), w.height[p.0], p.1) == p.1 }
         let r = millionfold.terraform.Report {}
         // Refused as a whole if water would now stand in someone's living room.
         if (try millionfold.terraform.pour(mut w, mut heights, mut r)).is_ok() {
@@ -609,6 +635,60 @@ priv fn turn(mut w: millionfold.world.World, mut fs: millionfold.facilities.Faci
     if !w.unlimited {
         let all = (o.done + o.kept).to_i64()
         o.money = if o.kept == 0 { whole } else if all == 0 { 0 } else { whole * o.done.to_i64() / all }
+        w.money += o.money
+    }
+    w.build_rev += 1
+    o
+}
+
+/// Fills up a river that was dug through roads, or digs it again, and makes roads of its bridges or bridges of its
+/// roads. That goes as a whole or not at all: half of it would leave a road over a hole, or a dam under a bridge.
+priv fn refill(mut w: millionfold.world.World, mut plan: millionfold.transit.Plan, s: Step, back: bool) -> Outcome {
+    let whole = if back { s.cost } else { -s.cost }
+    let o = Outcome { label: s.label.clone(), money: 0, done: s.styled() + s.quarters.len() + s.lodes.len() + s.crafts.len() + s.memos.len(), kept: 0 }
+    millionfold.roadcity.ensure(mut w)
+    let as_left = true
+    let segments = w.roads.segments.clone()
+    for c in s.segments {
+        let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
+        let slot = c.slot.to_u64()
+        if slot >= segments.len() || segments[slot] != (millionfold.roads.Segment { condition: segments[slot].condition, ..from }) {
+            as_left = false
+            continue
+        }
+        segments[slot] = millionfold.roads.Segment { condition: segments[slot].condition, ..to }
+    }
+    let heights: Vec<(u32, f32)> = []
+    for c in s.tiles {
+        let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
+        if from.height == to.height { continue }
+        if w.height[c.slot] != from.height || w.plot[c.slot] != 0 { as_left = false }
+        heights.push((c.slot, to.height))
+    }
+    let many = heights.len()
+    let r = millionfold.terraform.Report {}
+    let sunk: Option<(Vec<u32>, Vec<u32>)> = if as_left { (try millionfold.terraform.sink(mut w, mut heights, mut r, segments)).ok() } else { .None }
+    let .Some((lifted, moved)) = sunk else {
+        o.kept = s.tiles.len() + s.segments.len()
+        return o
+    }
+    o.done += many
+    millionfold.turns.settle(mut w.roads, mut plan)
+    let faded = roads(mut w, s, back, mut o)
+    millionfold.turns.settle(mut w.roads, mut plan)
+    // A bridge that could not come back as it was still has to be one.
+    for c in s.segments { if (if back { c.old } else { c.new }).form == .Bridge { lifted.push(c.slot) } }
+    millionfold.roadcity.undermine(mut w, lifted)
+    readdress(mut w, s, back, faded)
+    millionfold.roadcity.renew(mut w, moved)
+    for c in s.tiles {
+        let i = c.slot.to_u64()
+        let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
+        if w.plot[i] != 0 || from.trees == to.trees || w.trees[i] != from.trees { continue }
+        if to.trees < from.trees || (w.road[i] == .None && !w.is_claimed(i) && !w.wet(i)) { w.trees[i] = to.trees }
+    }
+    if !w.unlimited {
+        o.money = whole * o.done.to_i64() / (o.done + o.kept).to_i64()
         w.money += o.money
     }
     w.build_rev += 1
