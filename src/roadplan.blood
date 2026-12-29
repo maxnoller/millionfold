@@ -3,7 +3,7 @@
 namespace millionfold.roads
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere }
+pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere, TooNarrow }
 
 /// Why a command cannot be carried out, and the place to point at.
 @derive(Copy)
@@ -21,7 +21,14 @@ pub struct Order {
     one_way: bool = false
     /// Pull down buildings that are in the way instead of refusing.
     clear: bool = false
+    /// A footpath instead of a road; `kind` no longer matters.
+    foot: bool = false
+    /// Side options of the new segments, sums of the `SIDE_` bits.
+    right: u16 = 0
+    left: u16 = 0
 }
+
+priv fn Order.spec(o: Order) -> Spec { if o.foot { foot() } else { spec(o.kind) } }
 
 /// Metres two roads must keep between them where one passes over the other.
 pub const CLEARANCE: f32 = 5.0
@@ -35,7 +42,11 @@ pub const ACUTE: f32 = 0.45
 
 /// A joint of the plan: one that exists, a new one on a segment that is split there, or a new one.
 @derive(Copy)
-pub struct Stop { at: Point, y: f32, joint: u32 = NONE, segment: u32 = NONE, along: f32 = 0.0 }
+pub struct Stop {
+    at: Point, y: f32, joint: u32 = NONE, segment: u32 = NONE, along: f32 = 0.0
+    /// The joint only divides a long road and moves here.
+    slides: bool = false
+}
 
 /// A segment of the plan, between two of its stops.
 @derive(Copy)
@@ -48,6 +59,8 @@ pub struct Plan {
     ahead: u8
     back: u8
     width: f32
+    right: u16
+    left: u16
     cost: i64 = 0
     tiles: f32 = 0.0
     /// Lots the road takes, and the buildings on them.
@@ -224,8 +237,9 @@ struct Draft { stops: Vec<Stop>, traces: Vec<Trace>, half: f32 }
 priv fn Draft.split(mut d: Draft, r: Roads, segment: u32, along: f32) -> u32 {
     let s = r.segments[segment]
     let long = r.length(segment)
-    if along < WELD && along * 2.0 <= long { return d.at_joint(r, s.from) }
-    if long - along < WELD { return d.at_joint(r, s.to) }
+    let want = s.curve.at(r.index.tracks[segment].t_at(along))
+    if along < WELD && along * 2.0 <= long { return d.at_joint(r, s.from, want) }
+    if long - along < WELD { return d.at_joint(r, s.to, want) }
     for i in 0..d.stops.len() {
         if d.stops[i].segment == segment && std.f32.abs(d.stops[i].along - along) < WELD { return i.to_u32() }
     }
@@ -234,8 +248,19 @@ priv fn Draft.split(mut d: Draft, r: Roads, segment: u32, along: f32) -> u32 {
     (d.stops.len() - 1).to_u32()
 }
 
-priv fn Draft.at_joint(mut d: Draft, r: Roads, joint: u32) -> u32 {
+/// The stop at a joint. One that merely divides a long road moves towards `want` instead of pulling at
+/// the new road.
+priv fn Draft.at_joint(mut d: Draft, r: Roads, joint: u32, want: Point) -> u32 {
     for i in 0..d.stops.len() { if d.stops[i].joint == joint { return i.to_u32() } }
+    if r.joints[joint].at.gap(want) > 0.02 && r.fused(joint, LONGEST * 3.0, false) is .Some(s) {
+        let k = Track.new(s.curve)
+        let (t, _) = k.near(want)
+        let along = k.along_at(t)
+        if along >= SHORTEST && k.length() - along >= SHORTEST {
+            d.stops.push(Stop { at: s.curve.at(t), y: s.height(r.joints[s.from].y, r.joints[s.to].y, t), joint, slides: true })
+            return (d.stops.len() - 1).to_u32()
+        }
+    }
     d.stops.push(Stop { at: r.joints[joint].at, y: r.joints[joint].y, joint })
     (d.stops.len() - 1).to_u32()
 }
@@ -275,7 +300,7 @@ priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u3
             best = j
         }
     }
-    if best != NONE { return d.at_joint(r, best) }
+    if best != NONE { return d.at_joint(r, best, p) }
     for i in 0..d.stops.len() {
         let o = d.stops[i].at.gap(p)
         if o < gap && o < WELD && level_with(o, y, d.stops[i].y) {
@@ -324,7 +349,8 @@ priv fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<(f32, f32)> {
     let v = b.minus(a)
     let w = d.minus(c)
     let q = v.cross(w)
-    if std.f32.abs(q) < 0.0000001 { return .None }
+    // Pieces that nearly run in one line cross nowhere that rounding would let us find.
+    if std.f32.abs(q) <= 0.0004 * v.size() * w.size() { return .None }
     let e = c.minus(a)
     let f = e.cross(w) / q
     let h = e.cross(v) / q
@@ -343,7 +369,7 @@ priv fn fork(a: f32, both: f32) -> f32 {
 }
 
 /// Finds every place where a path meets the roads that exist and the paths before it.
-priv fn Draft.meet(mut d: Draft, r: Roads, g: Land, mut k: Trace, slope: f32) fails { Refused } {
+priv fn Draft.meet(mut d: Draft, r: Roads, mut k: Trace) {
     let n = k.s.len()
     let first = d.stops[k.cuts[0].stop]
     let last = d.stops[k.cuts[1].stop]
@@ -358,6 +384,8 @@ priv fn Draft.meet(mut d: Draft, r: Roads, g: Land, mut k: Trace, slope: f32) fa
         let b = Bounds.around(k.p[i], 0.0)
         for q in i..=to { b = b.with(k.p[q]) }
         for j in r.index.joints.find(b.grown(WELD)) {
+            // Joints that can slide come to the path, not the path to them.
+            if !seen.contains(j) && r.fused(j, LONGEST * 3.0, false) is .Some(_) { continue }
             for q in i..to {
                 let (o, f) = piece_gap(k.p[q], k.p[q + 1], r.joints[j].at)
                 if o >= WELD { continue }
@@ -374,7 +402,7 @@ priv fn Draft.meet(mut d: Draft, r: Roads, g: Land, mut k: Trace, slope: f32) fa
                     }
                     seen.push(j)
                     if r.joints[j].at.gap(first.at) < WELD || r.joints[j].at.gap(last.at) < WELD { continue }
-                    k.cuts.push(Cut { s, stop: d.at_joint(r, j) })
+                    k.cuts.push(Cut { s, stop: d.at_joint(r, j, r.joints[j].at) })
                 }
             }
         }
@@ -439,7 +467,7 @@ priv fn Draft.meet(mut d: Draft, r: Roads, g: Land, mut k: Trace, slope: f32) fa
 }
 
 /// Keeps a path clear of the roads it passes over or under.
-priv fn Draft.dodge(d: Draft, r: Roads, mut k: Trace, slope: f32) {
+priv fn Draft.dodge(d: Draft, r: Roads, mut k: Trace) {
     let n = k.s.len()
     k.lo = Vec.filled<f32>(n, -1.0e9)
     k.hi = Vec.filled<f32>(n, 1.0e9)
@@ -753,14 +781,19 @@ priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track]
 }
 
 /// What a tile of road costs on the ground, on a bridge or in a tunnel.
-pub fn price(kind: millionfold.world.Road, form: Form) -> i64 {
-    kind.price() * (match form { .Ground => 1, .Bridge => 4, .Tunnel => 6 })
+pub fn price(kind: millionfold.world.Road, on_foot: bool, form: Form) -> i64 {
+    (if on_foot { 6 } else { kind.price() }) * (match form { .Ground => 1, .Bridge => 4, .Tunnel => 6 })
 }
 
 /// Works out an order in full, or says why and where it cannot be done. The roads must be fresh.
 pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
-    let s = spec(o.kind)
-    if o.paths.len() == 0 || o.kind == .None { fail Refused { why: .NothingThere, at: ORIGIN } }
+    let s = o.spec()
+    if o.paths.len() == 0 || (o.kind == .None && !o.foot) { fail Refused { why: .NothingThere, at: ORIGIN } }
+    let like = Segment {
+        from: 0, to: 0, curve: o.paths[0].curve, kind: o.kind, width: s.width
+        ahead: if o.one_way { s.lanes * 2 } else { s.lanes }, back: if o.one_way { 0 } else { s.lanes }
+    }
+    if !like.has_room(o.right) || !like.has_room(o.left) { fail Refused { why: .TooNarrow, at: like.curve.a } }
     let d = Draft { stops: [], traces: [], half: s.width / 2.0 }
     for path in o.paths {
         let c = path.curve
@@ -778,21 +811,21 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
         k.cuts.push(Cut { s: 0.0, stop: a })
         k.cuts.push(Cut { s: k.length(), stop: b })
         k.solve(g, d.stops, s.slope)?
-        d.meet(r, g, mut k, s.slope)?
+        d.meet(r, mut k)
         for i in 2..k.cuts.len() {
             let at = k.cuts[i].s
             k.mark(at)
         }
-        d.dodge(r, mut k, s.slope)
+        d.dodge(r, mut k)
         k.solve(g, d.stops, s.slope)?
         d.traces.push(move k)
     }
     let pieces: Vec<Piece> = []
     for j in 0..d.traces.len() { d.emit(g, j, s, mut pieces)? }
     let p = Plan {
-        stops: std.mem.take(mut d.stops), pieces: move pieces, kind: o.kind, width: s.width
-        ahead: if o.one_way { s.lanes * 2 } else { s.lanes }, back: if o.one_way { 0 } else { s.lanes }
-        cleared: [], displaced: []
+        stops: std.mem.take(mut d.stops), pieces: move pieces, kind: if o.foot { .Lane } else { o.kind }, width: s.width
+        ahead: like.ahead, back: like.back
+        right: o.right, left: o.left, cleared: [], displaced: []
     }
     let meet: Vec<Vec<Arm>> = []
     for i in 0..p.stops.len() { meet.push(arms(r, p.stops, p.pieces, p.width / 2.0, i.to_u32())) }
@@ -811,7 +844,7 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
         let q = p.pieces[k]
         let long = tracks[k].length()
         p.tiles += long
-        p.cost += (long * price(o.kind, q.form).to_f32() + 0.5).to_i64()
+        p.cost += (long * (price(o.kind, o.foot, q.form) + option_price(o.right) + option_price(o.left)).to_f32() + 0.5).to_i64()
         if q.form == .Tunnel { continue }
         for id in r.index.lots.find(boxes[k]) {
             if tracks[k].lot_gap(r.lots[id]) >= p.width / 2.0 - 0.004 || p.cleared.contains(id) { continue }

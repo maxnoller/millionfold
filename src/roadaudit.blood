@@ -1,0 +1,133 @@
+/// Checks that a road network keeps every promise the other parts rely on. For tests and for loading.
+namespace millionfold.roads
+
+/// Everything that is wrong, in words; empty when all is well. Slow: it looks at every pair of neighbours.
+pub fn Roads.audit(r: Roads, g: Land) -> Vec<str> {
+    let bad: Vec<str> = []
+    if r.index.rev != r.rev {
+        bad.push("the index is stale")
+        return bad
+    }
+    for i in 0..r.joints.len() {
+        let j = r.joints[i]
+        if !j.alive { continue }
+        if r.index.links[i].len() == 0 { bad.push("joint $i has no road") }
+        for id in r.index.links[i] {
+            let s = r.segments[id]
+            if !s.alive || (s.from.to_u64() != i && s.to.to_u64() != i) { bad.push("joint $i lists segment $id") }
+        }
+    }
+    for i in 0..r.segments.len() {
+        let s = r.segments[i]
+        if !s.alive {
+            if r.index.fronts[i].len() > 0 { bad.push("dead segment $i has lots") }
+            continue
+        }
+        let id = i.to_u32()
+        if !r.joints[s.from].alive || !r.joints[s.to].alive {
+            bad.push("segment $i hangs on a dead joint")
+            continue
+        }
+        if s.curve.a != r.joints[s.from].at || s.curve.d != r.joints[s.to].at { bad.push("segment $i does not end in its joints") }
+        if !r.index.links[s.from].contains(id) || !r.index.links[s.to].contains(id) { bad.push("segment $i is missing at a joint") }
+        let sp = s.spec()
+        if r.length(id) < SHORTEST - 0.05 { bad.push("segment $i is ${r.length(id)} tiles short") }
+        if r.length(id) > LONGEST * 1.1 { bad.push("segment $i is ${r.length(id)} tiles long") }
+        if r.steepest(id) > sp.slope * 1.02 { bad.push("segment $i climbs ${r.steepest(id)}") }
+        if s.curve.tightest() < sp.radius * 0.55 { bad.push("segment $i bends in ${s.curve.tightest()} tiles") }
+        // Two roads cross only at joints or with room between them.
+        let k = r.index.tracks[i]
+        for o in r.index.segments.find(k.bounds()) {
+            if o <= id { continue }
+            let q = r.segments[o]
+            let track = r.index.tracks[o]
+            for a in 0..k.n {
+                for b in 0..track.n {
+                    let .Some(x) = crossing(k.points[a], k.points[a + 1], track.points[b], track.points[b + 1]) else { continue }
+                    let at = k.points[a].mix(k.points[a + 1], x.0)
+                    let shared = false
+                    for j in [s.from, s.to] { if (j == q.from || j == q.to) && r.joints[j].at.gap(at) < 0.1 { shared = true } }
+                    if shared { continue }
+                    let ya = r.height_at(id, (a.to_f32() + x.0) / k.n.to_f32())
+                    let yb = r.height_at(o, (b.to_f32() + x.1) / track.n.to_f32())
+                    if std.f32.abs(ya - yb) < CLEARANCE - 1.0 { bad.push("segments $i and $o cross at ${at.x} ${at.z}, ${ya - yb} m apart; ${s.from}-${s.to} at ${r.joints[s.from].at.gap(at)} ${r.joints[s.to].at.gap(at)}, ${q.from}-${q.to} at ${r.joints[q.from].at.gap(at)} ${r.joints[q.to].at.gap(at)}; ${s.kind} ${q.kind} ${k.n} ${track.n}") }
+                }
+            }
+        }
+    }
+    for i in 0..r.lots.len() {
+        let l = r.lots[i]
+        if !l.alive { continue }
+        let id = i.to_u32()
+        if !r.segments[l.segment].alive {
+            bad.push("lot $i lies on a dead segment")
+            continue
+        }
+        if !r.index.fronts[l.segment].contains(id) { bad.push("lot $i is missing on its segment") }
+        for p in l.corners() { if !g.holds(p) { bad.push("lot $i leaves the map") } }
+        if l.building == 0 && g.wet(l.middle()) { bad.push("lot $i is under water") }
+        let b = l.bounds()
+        for o in r.index.lots.find(b) { if o > id && r.lots[o].overlaps(l) { bad.push("lots $i and $o overlap") } }
+        for o in r.index.segments.find(b) {
+            let s = r.segments[o]
+            let gap = r.index.tracks[o].lot_gap(l)
+            if s.form != .Tunnel && gap < s.half() - 0.02 { bad.push("segment $o runs ${s.half() - gap} into lot $i (${l.width} by ${l.depth}, on ${l.segment})") }
+        }
+        // The front is where `segment`, `side` and `along` say it is.
+        let k = r.index.tracks[l.segment]
+        let s = r.segments[l.segment]
+        let t = k.t_at(l.along)
+        let v = l.at.minus(s.curve.at(t))
+        if v.dot(s.curve.heading(t).right()) * l.side.to_f32() <= 0.0 { bad.push("lot $i is on the wrong side") }
+        if std.f32.abs(v.dot(s.curve.heading(t))) > 1.5 { bad.push("lot $i lies ${v.dot(s.curve.heading(t))} tiles from its place along the road") }
+    }
+    // The index is exactly what the arrays say.
+    let twin = Roads {
+        joints: r.joints.clone(), segments: r.segments.clone(), lots: r.lots.clone(), rev: r.rev, index: Index { side: r.side() }
+    }
+    twin.refresh()
+    if twin.index.links != r.index.links { bad.push("links differ from the arrays") }
+    if twin.index.fronts != r.index.fronts { bad.push("fronts differ from the arrays") }
+    for i in 0..r.joints.len() { if twin.joints[i].alive != r.joints[i].alive { bad.push("joint $i is dead or alive by mistake") } }
+    if !same_set(twin.index.spare_joints, r.index.spare_joints) || !same_set(twin.index.spare_segments, r.index.spare_segments)
+        || !same_set(twin.index.spare_lots, r.index.spare_lots) { bad.push("spare slots differ from the arrays") }
+    let whole = Bounds { x0: 0.0, z0: 0.0, x1: r.side().to_f32(), z1: r.side().to_f32() }
+    if twin.index.segments.find(whole) != r.index.segments.find(whole) || twin.index.lots.find(whole) != r.index.lots.find(whole)
+        || twin.index.joints.find(whole) != r.index.joints.find(whole) { bad.push("the grids differ from the arrays") }
+    bad
+}
+
+priv fn same_set(a: Vec<u32>, b: Vec<u32>) -> bool {
+    let p = a.clone()
+    let q = b.clone()
+    p.sort_unstable()
+    q.sort_unstable()
+    p == q
+}
+
+/// A number that differs when anything about the network differs.
+pub fn Roads.digest(r: Roads) -> u64 {
+    let h: u64 = 14695981039346656037
+    for j in r.joints { if j.alive { h = stir(stir(stir(h, j.at.x), j.at.z), j.y) } else { h = stir(h, 1.0) } }
+    for s in r.segments {
+        if !s.alive {
+            h = stir(h, 2.0)
+            continue
+        }
+        for p in [s.curve.b, s.curve.c] { h = stir(stir(h, p.x), p.z) }
+        h = stir(stir(stir(h, s.from.to_f32()), s.to.to_f32()), s.width)
+        h = stir(stir(h, s.rise_b), (s.ahead * 16 + s.back).to_f32())
+    }
+    for l in r.lots {
+        if !l.alive {
+            h = stir(h, 3.0)
+            continue
+        }
+        h = stir(stir(stir(stir(stir(stir(h, l.at.x), l.at.z), l.turn), l.width), l.depth), l.segment.to_f32())
+        h = stir(h, (l.building * 8).to_f32() + (if l.zone == .None { 0.0 } else { 1.0 }))
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn stir(h: u64, v: f32) -> u64 { (h ^ v.to_bits().to_u64()) * 1099511628211 }
