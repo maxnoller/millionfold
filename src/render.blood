@@ -85,14 +85,15 @@ pub fn Pool.write(p: Pool, at: u64, data: Vec<f32>) needs { millionfold.gl.G } {
 struct Span { at: u64 = 0, count: u64 = 0 }
 
 /// One copy of a library model. `tint` is added to the tint of walls, roof tiles and paint; `glow` scales what
-/// shines; `pitch` tips the nose up, in radians; `sway` is how much it moves in the wind.
+/// shines; `pitch` tips the nose up, in radians; `sway` is how much it moves in the wind. `look` is 0 for plain
+/// meshes; for buildings it is 1 plus wear (0 sound, 1 derelict, 2 burnt out) plus 0.99 times a seed from 0 to 1.
 @derive(Copy)
 pub struct Piece {
     model: u32
     x: f32, y: f32, z: f32
     turn: f32 = 0.0
     sx: f32 = 1.0, sy: f32 = 1.0, sz: f32 = 1.0
-    tint: f32 = 0.0, glow: f32 = 1.0, pitch: f32 = 0.0, sway: f32 = 0.0
+    tint: f32 = 0.0, glow: f32 = 1.0, pitch: f32 = 0.0, sway: f32 = 0.0, look: f32 = 0.0
 }
 
 /// A light over the ground. `reach` is in tiles. With a `cone` it shines ahead along `turn`, like headlights.
@@ -124,6 +125,8 @@ pub struct Stock {
     vao: u32 = 0, live_vao: u32 = 0, lamp_vao: u32 = 0
     live_buffer: u32, live_room: i64 = 0
     models: Vec<Vec<Level>>
+    /// How high each model rises above its origin, and how far any corner is from it.
+    tops: Vec<f32>, reach: Vec<f32>
     layers: Vec<Layer>
     low: Vec<f32>, high: Vec<f32>
     /// Copies and lamps for the coming frame.
@@ -136,7 +139,7 @@ pub struct Stock {
 pub fn Stock.new() -> Stock needs { millionfold.gl.G } {
     let s = Stock {
         vertices: Pool.new(100_000, BYTES), pieces: Pool.new(20_000, BYTES), lamps: Pool.new(20_000, BYTES)
-        live_buffer: millionfold.gl.buffer(0), models: [], layers: []
+        live_buffer: millionfold.gl.buffer(0), models: [], tops: [], reach: [], layers: []
         low: Vec.filled<f32>(CHUNKS, 0.0), high: Vec.filled<f32>(CHUNKS, 0.0), live: [], shining: [], live_data: []
     }
     // The first piece stands still at the origin: chunk meshes are drawn as one copy of themselves.
@@ -148,7 +151,7 @@ pub fn Stock.new() -> Stock needs { millionfold.gl.G } {
 }
 
 priv fn lay(mut v: Vec<f32>, p: Piece) {
-    let item: [f32; 12] = [p.x, p.y, p.z, p.turn, p.sx, p.sy, p.sz, p.tint, p.glow, p.pitch, p.sway, 0.0]
+    let item: [f32; 12] = [p.x, p.y, p.z, p.turn, p.sx, p.sy, p.sz, p.tint, p.glow, p.pitch, p.sway, p.look]
     for f in item { v.push(f) }
 }
 
@@ -186,14 +189,35 @@ pub fn Stock.put(mut s: Stock, layer: u64, chunk: u64, level: u64, m: millionfol
 /// Adds a model to the library: meshes from fine to coarse, each with the distance it is good for.
 pub fn Stock.model(mut s: Stock, levels: Vec<(millionfold.mesh.Mesh, f32)>) -> u32 needs { millionfold.gl.G } {
     let list: Vec<Level> = []
+    let top: f32 = 0.0
+    let reach: f32 = 0.0
     for l in levels {
+        let i: u64 = 0
+        while i < l.0.data.len() {
+            let (x, y, z) = (l.0.data[i], l.0.data[i + 1], l.0.data[i + 2])
+            top = std.f32.max(top, y)
+            reach = std.f32.max(reach, x * x + y * y + z * z)
+            i += PER
+        }
         let count = l.0.vertices()
-        let at = s.vertices.claim(std.num.max(count, 1))
+        let at = if count == 0 { 0 } else { s.vertices.claim(count) }
         s.vertices.write(at, l.0.data)
         list.push(Level { at, count, far: l.1 })
     }
     s.models.push(move list)
+    s.tops.push(top)
+    s.reach.push(std.f32.sqrt(reach))
     (s.models.len() - 1).to_u32()
+}
+
+/// Replaces one level of a library model. While a level is empty, the next one shows in its place.
+pub fn Stock.refine(mut s: Stock, model: u32, level: u64, m: millionfold.mesh.Mesh) needs { millionfold.gl.G } {
+    let old = s.models[model][level]
+    s.vertices.release(old.at, old.count)
+    let count = m.vertices()
+    let at = if count == 0 { 0 } else { s.vertices.claim(count) }
+    s.vertices.write(at, m.data)
+    s.models[model][level] = Level { at, count, far: old.far }
 }
 
 /// Replaces the library copies standing in a chunk.
@@ -212,7 +236,7 @@ pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) nee
         let p = sorted[k]
         lay(mut data, p)
         s.low[chunk] = std.f32.min(s.low[chunk], p.y - 0.5)
-        s.high[chunk] = std.f32.max(s.high[chunk], p.y + 2.0 * p.sy)
+        s.high[chunk] = std.f32.max(s.high[chunk], p.y + s.tops[p.model] * p.sy)
         if k == 0 || sorted[k - 1].model != p.model { runs.push((p.model, (old.at + k).to_u32(), 1)) } else {
             let last = runs.len() - 1
             runs[last].2 += 1
@@ -325,12 +349,10 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, casting: 
             }
             for r in l.runs[id] {
                 for q in s.models[r.0] {
-                    if d >= q.far { continue }
-                    if q.count > 0 {
-                        order(mut orders, q.count, r.2.to_u64(), q.at, r.1.to_u64())
-                        s.parts += r.2.to_u64()
-                        s.triangles += r.2.to_u64() * q.count / 3
-                    }
+                    if d >= q.far || q.count == 0 { continue }
+                    order(mut orders, q.count, r.2.to_u64(), q.at, r.1.to_u64())
+                    s.parts += r.2.to_u64()
+                    s.triangles += r.2.to_u64() * q.count / 3
                     break
                 }
             }
@@ -347,7 +369,7 @@ pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: 
     let picks: Vec<(u32, u32)> = []
     for i in 0..s.live.len() {
         let p = s.live[i]
-        let r = 1.0 + std.f32.max(p.sx, std.f32.max(p.sy, p.sz))
+        let r = s.reach[p.model] * std.f32.max(p.sx, std.f32.max(p.sy, p.sz))
         let hidden = false
         for q in planes { if q[0] * p.x + q[1] * p.y + q[2] * p.z + q[3] < - r { hidden = true } }
         if hidden { continue }
@@ -357,7 +379,7 @@ pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: 
         let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz) * coarse
         let m = p.model.to_u64()
         for k in 0..s.models[m].len() {
-            if d >= s.models[m][k].far { continue }
+            if d >= s.models[m][k].far || s.models[m][k].count == 0 { continue }
             let bin = m * most + k
             bins[bin + 1] += 1
             picks.push((i.to_u32(), bin.to_u32()))
@@ -384,7 +406,7 @@ pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: 
         let q = s.live[p.0]
         let at = bins[p.1].to_u64() * PER
         bins[p.1] += 1
-        let item: [f32; 12] = [q.x, q.y, q.z, q.turn, q.sx, q.sy, q.sz, q.tint, q.glow, q.pitch, q.sway, 0.0]
+        let item: [f32; 12] = [q.x, q.y, q.z, q.turn, q.sx, q.sy, q.sz, q.tint, q.glow, q.pitch, q.sway, q.look]
         for f in 0u64..12 { data[at + f] = item[f] }
     }
     let bytes = (need * 4).to_i64()
