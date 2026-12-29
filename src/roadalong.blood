@@ -1,0 +1,321 @@
+/// Orders along a line where there may be roads already: what lies there is upgraded, turned one way or
+/// equipped, and only what is missing is laid. Also taking out a short piece of a road.
+namespace millionfold.roads
+
+/// What lies along a straight line: roads that run with it, and the stretches without one, in tiles from its start.
+struct Along { ids: Vec<u32>, spans: Vec<(f32, f32)>, gaps: Vec<(f32, f32)> }
+
+/// Whether a road runs along direction `h` at `p`: how far along itself.
+priv fn Roads.runs(r: Roads, id: u32, p: Point, h: Point) -> Option<f32> {
+    let s = r.segments[id]
+    if s.form == .Tunnel || s.is_foot() { return .None }
+    let (t, gap) = r.index.tracks[id].near(p)
+    if gap > 0.3 || std.f32.abs(h.cross(s.curve.heading(t))) > 0.12 { return .None }
+    .Some(r.index.tracks[id].along_at(t))
+}
+
+fn Roads.along(r: Roads, a: Point, b: Point) -> Along {
+    let long = b.gap(a)
+    let h = b.minus(a).unit()
+    let n = std.f32.ceil(long * 4.0).to_u64()
+    let seen: Vec<u32> = []
+    for i in 0..=n {
+        let p = a.beyond(h, long * i.to_f32() / std.num.max(n, 1).to_f32())
+        for id in r.index.segments.find(Bounds.around(p, 0.0)) { if !seen.contains(id) && r.runs(id, p, h) is .Some(_) { seen.push(id) } }
+    }
+    let over: Vec<(u32, f32, f32)> = []
+    for id in seen {
+        let c = r.segments[id].curve
+        let s = c.a.minus(a).dot(h)
+        let e = c.d.minus(a).dot(h)
+        let from = std.f32.clamp(std.f32.min(s, e), 0.0, long)
+        let to = std.f32.clamp(std.f32.max(s, e), 0.0, long)
+        if to - from >= 0.3 { over.push((id, from, to)) }
+    }
+    over.sort_by { x, y => if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else { .Equal } }
+    let out = Along { ids: [], spans: [], gaps: [] }
+    let at: f32 = 0.0
+    for q in over {
+        if q.1 - at >= 0.3 { out.gaps.push((at, q.1)) }
+        at = std.f32.max(at, q.2)
+        out.ids.push(q.0)
+        out.spans.push((q.1, q.2))
+    }
+    if long - at >= 0.3 { out.gaps.push((at, long)) }
+    out
+}
+
+/// The piece of a straight stroke between two distances from its start; `lifts` are those at the ends of the whole.
+priv fn stretch(q: (Point, Point), lifts: (f32, f32), s: (f32, f32)) -> Path {
+    let long = std.f32.max(q.1.gap(q.0), 0.001)
+    let h = q.1.minus(q.0).unit()
+    let rise = lifts.1 - lifts.0
+    Path { curve: straight(q.0.beyond(h, s.0), q.0.beyond(h, s.1)), lift_a: lifts.0 + rise * s.0 / long, lift_b: lifts.0 + rise * s.1 / long }
+}
+
+/// The roads along a line, cut at its ends, so that an order for them reaches no further. Notes the new joints.
+fn Roads.trim(mut r: Roads, a: Point, b: Point, mut cuts: Vec<u32>) -> Along {
+    let h = b.minus(a).unit()
+    for p in [a, b] {
+        // Half a tile beyond an end is not worth a joint of its own.
+        for id in r.index.segments.find(Bounds.around(p, 0.0)) {
+            let .Some(along) = r.runs(id, p, h) else { continue }
+            if along < SHORTEST || r.length(id) - along < SHORTEST { continue }
+            let fresh: Vec<u32> = []
+            cuts.append_move(r.sever(id, [along], mut fresh))
+            break
+        }
+    }
+    r.along(a, b)
+}
+
+/// Closes cuts that nobody needed after all.
+fn Roads.heal(mut r: Roads, cuts: [u32]) { for j in cuts { if r.joints[j].alive { let _ = r.mend(j) } } }
+
+pub fn Edit.join(mut e: Edit, o: Edit) {
+    e.joints.append_copy(o.joints)
+    e.segments.append_copy(o.segments)
+    e.lots.append_copy(o.lots)
+    e.displaced.append_copy(o.displaced)
+    e.stranded.append_copy(o.stranded)
+    e.areas.append_copy(o.areas)
+    e.cost += o.cost
+}
+
+/// Makes straight stretches roads of the order's kind: roads that run there become it, and what is missing is
+/// laid. `o.paths` are the stretches. Nothing changes unless all of it can be done.
+pub fn Roads.overlay(mut r: Roads, g: Land, move o: Order) -> Edit fails { Refused } {
+    r.refresh()
+    let legs: Vec<(Point, Point)> = [(p.curve.a, p.curve.d) for p in o.paths]
+    let lifts: Vec<(f32, f32)> = [(p.lift_a, p.lift_b) for p in o.paths]
+    let paths: Vec<Path> = []
+    let other = false
+    let seams: Vec<Point> = []
+    for j in 0..legs.len() {
+        let q = legs[j]
+        seams.append_copy([q.0, q.1])
+        let l = r.along(q.0, q.1)
+        for id in l.ids { if r.segments[id].kind != o.kind { other = true } }
+        let h = q.1.minus(q.0).unit()
+        for s in l.gaps { seams.append_copy([q.0.beyond(h, s.0), q.0.beyond(h, s.1)]) }
+        for s in l.gaps { paths.push(stretch(q, lifts[j], s)) }
+    }
+    o.paths = move paths
+    let cuts: Vec<u32> = []
+    let ids: Vec<u32> = []
+    if other { for q in legs { for id in r.trim(q.0, q.1, mut cuts).ids { if r.segments[id].kind != o.kind && !ids.contains(id) { ids.push(id) } } } }
+    let u = Upgrade { kind: o.kind, clear: o.clear }
+    let cost: i64 = 0
+    let went = try {
+        if ids.len() > 0 { cost = r.plan_upgrade(g, ids, u)?.cost }
+        if o.paths.len() > 0 { let _ = r.plan(Land { purse: g.purse - cost, ..g }, o)? }
+    }
+    if went is .Err(e) {
+        r.heal(cuts)
+        let _ = r.finish([], 0)
+        fail e
+    }
+    let done = if ids.len() > 0 { r.upgrade(g, ids, u)? } else { r.finish([], 0) }
+    if o.paths.len() > 0 { done.join(r.build(Land { purse: g.purse - cost, ..g }, o)?) }
+    // Roads laid bit by bit become one road.
+    for p in seams { if r.nearest_joint(p, 0.1) is .Some(j) { r.heal([j]) } }
+    done.join(r.finish([], 0))
+    done
+}
+
+/// What `overlay` would build along straight stretches, and its price, or why not. Changes nothing.
+pub fn Roads.quote(r: Roads, g: Land, move o: Order) -> (f32, i64) fails { Refused } {
+    let legs: Vec<(Point, Point)> = [(p.curve.a, p.curve.d) for p in o.paths]
+    let lifts: Vec<(f32, f32)> = [(p.lift_a, p.lift_b) for p in o.paths]
+    let paths: Vec<Path> = []
+    let ids: Vec<u32> = []
+    let cost: i64 = 0
+    let tiles: f32 = 0.0
+    for j in 0..legs.len() {
+        let q = legs[j]
+        let l = r.along(q.0, q.1)
+        for k in 0..l.ids.len() {
+            let s = r.segments[l.ids[k]]
+            if s.kind == o.kind { continue }
+            // An end that is too short to cut off comes along.
+            let rest = r.length(l.ids[k]) - (l.spans[k].1 - l.spans[k].0)
+            let long = l.spans[k].1 - l.spans[k].0 + (if rest < SHORTEST { rest } else { 0.0 })
+            tiles += long
+            cost += (std.num.max(price(o.kind, false, s.form) - price(s.kind, false, s.form), 0).to_f32() * long + 0.5).to_i64()
+            if !ids.contains(l.ids[k]) { ids.push(l.ids[k]) }
+        }
+        for s in l.gaps { paths.push(stretch(q, lifts[j], s)) }
+    }
+    let rich = Land { purse: 1_000_000_000_000, ..g }
+    if ids.len() > 0 { let _ = r.plan_upgrade(rich, ids, Upgrade { kind: o.kind, clear: o.clear })? }
+    if paths.len() > 0 {
+        o.paths = move paths
+        let p = r.plan(rich, o)?
+        cost += p.cost
+        tiles += p.tiles
+    }
+    if cost > g.purse { fail Refused { why: .NoMoney, at: legs[legs.len() - 1].1 } }
+    (tiles, cost)
+}
+
+/// What is left of straight paths where roads run along them already.
+pub fn Roads.missing(r: Roads, paths: Vec<Path>) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for p in paths {
+        let h = p.curve.d.minus(p.curve.a).unit()
+        for s in r.along(p.curve.a, p.curve.d).gaps { if s.1 - s.0 >= SHORTEST { out.push(Path { curve: straight(p.curve.a.beyond(h, s.0), p.curve.a.beyond(h, s.1)) }) } }
+    }
+    out
+}
+
+/// The roads that cover a straight stretch without a gap, cut at its ends.
+pub fn Roads.stretch(mut r: Roads, a: Point, b: Point) -> Vec<u32> fails { Refused } {
+    r.refresh()
+    let l = r.along(a, b)
+    if l.gaps.len() > 0 || l.ids.len() == 0 { fail Refused { why: .NothingThere, at: a } }
+    let cuts: Vec<u32> = []
+    let ids = r.trim(a, b, mut cuts).ids
+    let _ = r.finish([], 0)
+    ids
+}
+
+/// Lets traffic through segments in one direction only, or in both again when there is none.
+pub fn Roads.one_way(mut r: Roads, ids: [u32], h: Option<Point>) -> Edit fails { Refused } {
+    r.refresh()
+    for id in r.whole(ids)? {
+        let s = r.segments[id]
+        let n = s.spec().lanes
+        if s.is_foot() { continue }
+        let (ahead, back) = match h {
+            .None => (n, n)
+            .Some(d) => if d.dot(s.curve.heading(0.5)) >= 0.0 { (n * 2, 0u8) } else { (0u8, n * 2) }
+        }
+        r.change_segment(id, Segment { ahead, back, ..s })
+    }
+    r.finish([], 0)
+}
+
+/// Takes out about a tile of the road nearest to a place, with whatever would be too short to stay.
+pub fn Roads.nibble(mut r: Roads, g: Land, p: Point) -> Edit fails { Refused } {
+    r.refresh()
+    let id = NONE
+    let near: f32 = 1.0
+    for k in r.index.segments.find(Bounds.around(p, 0.5)) {
+        let (_, gap) = r.index.tracks[k].near(p)
+        if r.segments[k].form == .Tunnel || r.segments[k].is_foot() || gap >= near { continue }
+        near = gap
+        id = k
+    }
+    if id == NONE { fail Refused { why: .NothingThere, at: p } }
+    let k = r.index.tracks[id]
+    let at = k.along_at(k.near(p).0)
+    let long = r.length(id)
+    let cuts: Vec<f32> = []
+    if at - 0.5 >= SHORTEST { cuts.push(at - 0.5) }
+    if long - at - 0.5 >= SHORTEST { cuts.push(at + 0.5) }
+    let fresh: Vec<u32> = [id]
+    if cuts.len() > 0 {
+        fresh.clear()
+        let _ = r.sever(id, cuts, mut fresh)
+    }
+    r.remove(g, [fresh[if at - 0.5 >= SHORTEST { 1 } else { 0 }]])?
+}
+
+/// Drops free lots whose ground will not carry them any more, and divides anew what has become free, inside some boxes.
+pub fn Roads.renew(mut r: Roads, g: Land, boxes: [Bounds]) -> Edit {
+    r.refresh()
+    let faded: Vec<Lot> = []
+    let near: Vec<Bounds> = []
+    for b in boxes {
+        if r.index.segments.find(b.grown(DEEP + 1.0)).len() == 0 { continue }
+        near.push(b.grown(DEEP + 1.0))
+        let bad: Vec<u32> = [id for id in r.index.lots.find(b) if r.lots[id].building == 0 && !r.sound(g, r.lots[id])]
+        r.fell(bad, mut faded)
+    }
+    if near.len() > 0 { r.regrow(g, [], near, faded) }
+    r.finish([], 0)
+}
+
+/// The tunnels that can be entered at a joint, with the ramps that lead down to them: every segment on the way from
+/// here to where a road comes up again.
+pub fn Roads.sunken(r: Roads, g: Land, joint: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = [joint]
+    let head: u64 = 0
+    while head < todo.len() {
+        let j = todo[head]
+        head += 1
+        for id in r.index.links[j] {
+            if out.contains(id) { continue }
+            let s = r.segments[id]
+            let k = if s.from == j { s.to } else { s.from }
+            let deep = r.joints[k].y < g.at(r.joints[k].at) - 2.0
+            if s.form != .Tunnel && !deep && r.joints[j].y > g.at(r.joints[j].at) - 2.0 { continue }
+            out.push(id)
+            if deep && !todo.contains(k) { todo.push(k) }
+        }
+    }
+    // Low ground beside a cutting is no tunnel.
+    if [id for id in out if r.segments[id].form == .Tunnel].len() == 0 { return [] }
+    out
+}
+
+/// The tunnels, each as the numbers of its segments; the smallest comes first and stands for the tunnel.
+pub fn Roads.bores(r: Roads) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let seen: Set<u32> = Set.new()
+    for i in 0..r.segments.len() {
+        let id = i.to_u32()
+        if !r.segments[i].alive || r.segments[i].form != .Tunnel || seen.contains(id) { continue }
+        seen.insert(id)
+        let all: Vec<u32> = [id]
+        let head: u64 = 0
+        while head < all.len() {
+            let s = r.segments[all[head]]
+            head += 1
+            for j in [s.from, s.to] {
+                for k in r.index.links[j] {
+                    if r.segments[k].form != .Tunnel || seen.contains(k) { continue }
+                    seen.insert(k)
+                    all.push(k)
+                }
+            }
+        }
+        out.push(move all)
+    }
+    out
+}
+
+/// Makes bridges of the roads in some boxes whose ground has sunk below them, or under water. Their free
+/// lots go; buildings stay without one.
+pub fn Roads.undermine(mut r: Roads, g: Land, boxes: [Bounds]) -> Edit {
+    r.refresh()
+    let ids: Vec<u32> = []
+    for b in boxes { ids.append_copy(r.index.segments.find(b)) }
+    ids.sort_unstable()
+    ids.dedup()
+    let near: Vec<Bounds> = []
+    let stranded: Vec<u32> = []
+    let faded: Vec<Lot> = []
+    for id in ids {
+        let s = r.segments[id]
+        if s.form != .Ground { continue }
+        let over = false
+        for i in 0u64..=16 {
+            let t = i.to_f32() / 16.0
+            let p = s.curve.at(t)
+            if g.wet(p) || r.height_at(id, t) - g.at(p) > 4.6 { over = true }
+        }
+        if !over { continue }
+        stranded.append_move(r.homeless([id]))
+        near.push(r.index.segments.boxes[id].grown(DEEP))
+        let lots = r.index.fronts[id].clone()
+        r.fell(lots, mut faded)
+        r.change_segment(id, Segment { form: .Bridge, ..s })
+    }
+    for id in stranded { r.stand_free(id + 1) }
+    r.regrow(g, [], near, faded)
+    let e = r.finish([], 0)
+    e.stranded = move stranded
+    e
+}

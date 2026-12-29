@@ -26,8 +26,9 @@ pub fn Segment.reversed(s: Segment) -> Segment {
 }
 
 /// Closes a command: marks the roads as changed and gathers what it touched.
+/// Lots alone do not count as a change of the roads.
 pub fn Roads.finish(mut r: Roads, move displaced: Vec<u32>, cost: i64) -> Edit {
-    r.rev += 1
+    if r.index.touched_segments.len() + r.index.touched_joints.len() > 0 { r.rev += 1 }
     r.index.rev = r.rev
     let e = Edit {
         joints: std.mem.take(mut r.index.touched_joints), segments: std.mem.take(mut r.index.touched_segments)
@@ -73,7 +74,7 @@ priv fn distinct(v: [u32]) -> Vec<u32> {
 }
 
 /// Splits a segment at the given distances and answers the joints made there, in the same order.
-priv fn Roads.sever(mut r: Roads, segment: u32, at: [f32], mut fresh: Vec<u32>) -> Vec<u32> {
+fn Roads.sever(mut r: Roads, segment: u32, at: [f32], mut fresh: Vec<u32>) -> Vec<u32> {
     let s = r.segments[segment]
     let k = r.index.tracks[segment]
     let y0 = r.joints[s.from].y
@@ -101,7 +102,7 @@ priv fn Roads.sever(mut r: Roads, segment: u32, at: [f32], mut fresh: Vec<u32>) 
         for p in parts { if p.1 <= l.along { home = p } }
         r.move_lot(id, Lot { segment: home.0, along: l.along - home.1, ..l })
     }
-    r.drop_segment(segment)
+    r.pass_segment(Passing { id: segment, head: parts[0].0 * 2, tail: parts[parts.len() - 1].0 * 2 })
     out
 }
 
@@ -110,6 +111,7 @@ priv fn Roads.apply(mut r: Roads, g: Land, move p: Plan) -> Edit {
     let faded: Vec<Lot> = []
     let near: Vec<Bounds> = [r.lots[id].bounds().grown(0.3) for id in p.cleared]
     r.fell(p.cleared, mut faded)
+    for id in p.displaced { r.index.settle(id + 1, GONE) }
     let fresh: Vec<u32> = []
     let ids = Vec.filled<u32>(p.stops.len(), NONE)
     let ends: Vec<u32> = []
@@ -177,7 +179,7 @@ pub fn Roads.build(mut r: Roads, g: Land, o: Order) -> Edit fails { Refused } {
     r.apply(g, move p)
 }
 
-priv fn Roads.whole(r: Roads, ids: [u32]) -> Vec<u32> fails { Refused } {
+fn Roads.whole(r: Roads, ids: [u32]) -> Vec<u32> fails { Refused } {
     let out: Vec<u32> = []
     for id in ids {
         if id.to_u64() >= r.segments.len() || !r.segments[id].alive { fail Refused { why: .NothingThere, at: Point { x: 0.0, z: 0.0 } } }
@@ -189,18 +191,19 @@ priv fn Roads.whole(r: Roads, ids: [u32]) -> Vec<u32> fails { Refused } {
     out
 }
 
-/// The buildings (not plus one) that would lose their land with these segments.
+/// The buildings (not plus one) that front these segments.
 pub fn Roads.homeless(r: Roads, ids: [u32]) -> Vec<u32> {
     let out: Vec<u32> = []
     for id in ids { for l in r.index.fronts[id] { if r.lots[l].building != 0 { out.push(r.lots[l].building - 1) } } }
     out
 }
 
-/// Removes segments with their lots. Joints left between two pieces of one road close up again.
+/// Removes segments with their lots. Joints left between two pieces of one road close up again. The
+/// buildings stay where they are, without a lot; `Edit.stranded` names them.
 pub fn Roads.remove(mut r: Roads, g: Land, ids: [u32]) -> Edit fails { Refused } {
     r.refresh()
     let gone = r.whole(ids)?
-    let displaced = r.homeless(gone)
+    let stranded = r.homeless(gone)
     let faded: Vec<Lot> = []
     let near: Vec<Bounds> = []
     let ends: Vec<u32> = []
@@ -213,13 +216,16 @@ pub fn Roads.remove(mut r: Roads, g: Land, ids: [u32]) -> Edit fails { Refused }
         ends.push(s.from)
         ends.push(s.to)
     }
+    for id in stranded { r.stand_free(id + 1) }
     ends.sort_unstable()
     ends.dedup()
     for j in ends {
         if r.index.links[j].len() == 0 { r.drop_joint(j) } else { let _ = r.mend(j) }
     }
     r.regrow(g, [], near, faded)
-    r.finish(move displaced, 0)
+    let e = r.finish([], 0)
+    e.stranded = move stranded
+    e
 }
 
 /// The two segments at a joint, turned so that the first ends there and the second begins there.
@@ -289,14 +295,16 @@ priv fn Roads.fuse(mut r: Roads, joint: u32, s: Segment) -> u32 {
             let along = (if turned { long - l.along } else { l.along }) + before
             r.move_lot(k, Lot { segment: id, side: if turned { 0 - l.side } else { l.side }, along: along * scale, ..l })
         }
-        r.drop_segment(old)
+        // Only the ends away from the joint live on.
+        r.pass_segment(if old == ia { if turned { Passing { id: old, tail: id * 2 + 1 } } else { Passing { id: old, head: id * 2 } } }
+            else if turned { Passing { id: old, head: id * 2 + 1 } } else { Passing { id: old, tail: id * 2 } })
     }
     r.drop_joint(joint)
     id
 }
 
 /// Closes a joint between two pieces of one road and answers the segment that takes their place.
-priv fn Roads.mend(mut r: Roads, joint: u32) -> Option<u32> {
+fn Roads.mend(mut r: Roads, joint: u32) -> Option<u32> {
     let .Some(s) = r.fused(joint, LONGEST + 0.1, false) else { return .None }
     .Some(r.fuse(joint, s))
 }
@@ -329,6 +337,7 @@ pub fn Roads.reverse(mut r: Roads, ids: [u32]) -> Edit fails { Refused } {
         let long = r.length(id)
         let s = r.segments[id].reversed()
         r.change_segment(id, s)
+        r.index.gone.push(Passing { id, head: id * 2 + 1, tail: id * 2 + 1 })
         for k in 0..r.index.fronts[id].len() {
             let l = r.lots[r.index.fronts[id][k]]
             r.move_lot(r.index.fronts[id][k], Lot { side: 0 - l.side, along: long - l.along, ..l })
@@ -347,7 +356,7 @@ pub fn Roads.govern(mut r: Roads, joint: u32, control: Control) -> Edit fails { 
 }
 
 /// Replaces a segment by one with the same joints.
-priv fn Roads.change_segment(mut r: Roads, id: u32, s: Segment) {
+fn Roads.change_segment(mut r: Roads, id: u32, s: Segment) {
     r.index.left_areas.push(r.index.segments.boxes[id])
     r.index.segments.drop(id)
     r.segments[id] = s
@@ -441,7 +450,7 @@ pub fn Roads.equip(mut r: Roads, g: Land, ids: [u32], right: u16, left: u16) -> 
 }
 
 /// Another kind of road in the same place.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Upgrade {
     kind: millionfold.world.Road
     one_way: bool = false
@@ -487,8 +496,8 @@ pub fn Roads.plan_upgrade(r: Roads, g: Land, ids: [u32], u: Upgrade) -> Change f
         }
         if !now.has_room(now.right) { now.right &= SIDE_BARE }
         if !now.has_room(now.left) { now.left &= SIDE_BARE }
-        // Half of the old road's price is saved.
-        let each = price(u.kind, false, s.form) - price(s.kind, s.is_foot(), s.form) / 2
+        // Only the difference is paid; a smaller road costs nothing and gives nothing back.
+        let each = price(u.kind, false, s.form) - price(s.kind, s.is_foot(), s.form)
         if s.kind != u.kind || s.is_foot() { c.cost += (std.num.max(each, 0).to_f32() * r.length(id) + 0.5).to_i64() }
         c.segments.push(now)
     }
@@ -498,6 +507,7 @@ pub fn Roads.plan_upgrade(r: Roads, g: Land, ids: [u32], u: Upgrade) -> Change f
         let now = c.segments[k]
         if now.width <= r.segments[id].width { continue }
         r.scrape(id, now, mine, c.segments)?
+        r.tread(g, r.index.tracks[id], now, (r.joints[now.from].y, r.joints[now.to].y), u.clear, mut c.displaced)?
     }
     for k in 0..mine.len() {
         let id = mine[k]
@@ -507,19 +517,15 @@ pub fn Roads.plan_upgrade(r: Roads, g: Land, ids: [u32], u: Upgrade) -> Change f
             if sp.lots && step == 0.0 { continue }
             if sp.lots && step < 0.0 {
                 // Land that the road gives back goes to the lots in front of it, where it can.
-                let near = Lot { at: l.at.beyond(l.facing(), 0.0 - step), depth: if l.building == 0 { std.f32.min(l.depth - step, DEEP) } else { l.depth }, ..l }
+                let near = Lot { at: l.at.beyond(l.facing(), 0.0 - step), depth: std.f32.min(l.depth - step, if l.building == 0 { DEEP } else { std.f32.max(std.f32.round(l.depth), l.depth) }), ..l }
                 if r.apart(near, i, c.moved) && off_roads(r, near, mine, c.segments) { c.moved.push((i, near)) }
                 continue
             }
-            let back = l.at.beyond(l.facing(), 0.0 - step - VERGE_MORE)
-            let same = Lot { at: back, ..l }
-            let less = Lot { at: back, depth: l.depth - step - VERGE_MORE, ..l }
-            if sp.lots && l.building == 0 && less.depth >= SHALLOW && off_roads(r, less, mine, c.segments) {
-                c.moved.push((i, less))
-            } else if sp.lots && r.apart(same, i, c.moved) && off_roads(r, same, mine, c.segments) && r.sound(g, same) {
-                c.moved.push((i, same))
-            } else {
-                c.cleared.push(i)
+            // Houses and land that stand back are not reached.
+            if sp.lots && off_roads(r, l, mine, c.segments) { continue }
+            match if sp.lots { r.stand_back(g, i, step, mine, c) } else { Option<Lot>.None } {
+                .Some(n) => c.moved.push((i, n))
+                .None => c.cleared.push(i)
             }
         }
     }
@@ -529,7 +535,14 @@ pub fn Roads.plan_upgrade(r: Roads, g: Land, ids: [u32], u: Upgrade) -> Change f
         let half = c.segments[k].half()
         for i in r.index.lots.find(r.index.tracks[mine[k]].bounds().grown(half)) {
             if mine.contains(r.lots[i].segment) || c.cleared.contains(i) { continue }
-            if r.index.tracks[mine[k]].lot_gap(r.lots[i]) < half - 0.004 { c.cleared.push(i) }
+            let l = now_of(r, i, c.moved)
+            let gap = r.index.tracks[mine[k]].lot_gap(l)
+            if gap >= half - 0.004 { continue }
+            c.moved.retain { m => m.0 != i }
+            match r.move_over(i, l, half - gap, mine, c) {
+                .Some(n) => c.moved.push((i, n))
+                .None => c.cleared.push(i)
+            }
         }
     }
     for i in c.cleared {
@@ -543,6 +556,45 @@ pub fn Roads.plan_upgrade(r: Roads, g: Land, ids: [u32], u: Upgrade) -> Change f
 
 /// A little more than the road grew, because on bends the edges do not move back evenly.
 priv const VERGE_MORE: f32 = 0.012
+
+/// How much of its front garden or its side a house can do without.
+priv const SPARE: f32 = 0.5
+
+/// A lot in front of which the road grows by `step`: the same lot further back if the ground behind it is free, or
+/// else one that gives up a strip at the front.
+priv fn Roads.stand_back(r: Roads, g: Land, lot: u32, step: f32, ids: [u32], c: Change) -> Option<Lot> {
+    let l = r.lots[lot]
+    let least = if l.building == 0 { SHALLOW } else { std.f32.round(l.depth) - SPARE }
+    for k in 0u64..4 {
+        // Free land rather gives up a strip, a house rather keeps its garden.
+        let whole = (k < 2) == (l.building != 0)
+        let away = step + (if k % 2 == 0 { 0.0 } else { VERGE_MORE })
+        let n = Lot { at: l.at.beyond(l.facing(), 0.0 - away), depth: if whole { l.depth } else { l.depth - away }, ..l }
+        if n.depth < least || !off_roads(r, n, ids, c.segments) { continue }
+        if !whole || (r.apart(n, lot, c.moved) && r.sound(g, n)) { return .Some(n) }
+    }
+    .None
+}
+
+/// A lot beside which a road of another name grows by `step`: the same without a strip on that side.
+priv fn Roads.move_over(r: Roads, lot: u32, l: Lot, step: f32, ids: [u32], c: Change) -> Option<Lot> {
+    let width = l.width - step - VERGE_MORE
+    let least = if l.building == 0 { NARROW } else { std.f32.round(l.width) - SPARE }
+    if width < least { return .None }
+    for way in [1.0f32, -1.0] {
+        let at = l.at.beyond(l.facing().right(), way * (step + VERGE_MORE) / 2.0)
+        let k: view Track = r.index.tracks[l.segment]
+        let n = Lot { at, width, along: k.along_at(k.near(at).0), ..l }
+        if off_roads(r, n, ids, c.segments) { return .Some(n) }
+    }
+    .None
+}
+
+/// A lot as the upgrade leaves it so far.
+priv fn now_of(r: Roads, lot: u32, moved: [(u32, Lot)]) -> Lot {
+    for m in moved { if m.0 == lot { return m.1 } }
+    r.lots[lot]
+}
 
 /// Whether a lot in a new place shares no ground with others, some of which move as well.
 priv fn Roads.apart(r: Roads, l: Lot, but: u32, moved: [(u32, Lot)]) -> bool {
@@ -591,6 +643,7 @@ pub fn Roads.upgrade(mut r: Roads, g: Land, ids: [u32], u: Upgrade) -> Edit fail
     let faded: Vec<Lot> = []
     let near: Vec<Bounds> = [r.lots[id].bounds().grown(0.3) for id in c.cleared]
     r.fell(c.cleared, mut faded)
+    for id in c.displaced { r.index.settle(id + 1, GONE) }
     for k in 0..mine.len() { r.change_segment(mine[k], c.segments[k]) }
     for m in c.moved { r.move_lot(m.0, m.1) }
     r.regrow(g, move mine, near, faded)
