@@ -1,0 +1,339 @@
+/// Buildings generated in code. `build` turns a plan and a level of detail into a mesh; the same plan always
+/// gives the same mesh. Designs are written in metres in the frame of the lot: the origin is the middle of the
+/// lot, the front (the road) is at +z, and a lot of `size` tiles spans `-8 * size .. 8 * size`.
+/// Meshes come out in tiles, as `millionfold.mesh` asks.
+namespace millionfold.architecture
+
+/// Metres along one side of a tile.
+pub const TILE: f32 = 16.0
+
+/// How much is modelled: everything, a few dozen triangles, or plain boxes.
+@derive(Copy, Eq, Show)
+pub enum Detail { Near, Mid, Far }
+
+/// Three stages of construction, the finished building, and what neglect or fire leave of it.
+@derive(Copy, Eq, Show)
+pub enum State { Footings, Frame, Shell, Standing, Derelict, Burnt }
+
+/// Families of original architecture. Quay: brick, steep gables, stepped fronts. Vale: rendered walls, shutters, tiled
+/// hips and mansards. Alder: timber and glass, mono-pitch and planted roofs. Plate: concrete grids, metal and flat roofs.
+@derive(Copy, Eq, Show)
+pub enum Family { Quay, Vale, Alder, Plate }
+
+/// All that decides a building's design.
+@derive(Copy)
+pub struct Plan {
+    kind: millionfold.world.Kind
+    zone: millionfold.world.Zone = .None
+    level: u8 = 1
+    /// Tiles along each side of the lot, 1 to 4.
+    size: u8 = 1
+    family: Family = .Quay
+    seed: u32 = 0
+    state: State = .Standing
+}
+
+/// A material, its colour, its brightness at night, and the pattern of windows painted on it (see `pattern`).
+@derive(Copy)
+pub struct Paint { m: millionfold.mesh.Material, t: f32 = 0.5, g: f32 = 0.0, code: f32 = 0.0 }
+
+@derive(Copy)
+pub struct P { x: f32, y: f32, z: f32 }
+
+/// Where the parts being drawn stand: an offset in metres and a turn about the vertical.
+@derive(Copy)
+pub struct Frame { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, c: f32 = 1.0, s: f32 = 0.0 }
+
+/// A coarse volume, from which the distant model and the building site are made.
+@derive(Copy)
+pub struct Mass { at: Frame, w: f32, d: f32, h: f32, rise: f32, wall: Paint, top: Paint }
+
+/// The builder every design draws with.
+pub struct Kit {
+    mesh: millionfold.mesh.Mesh
+    detail: Detail
+    state: State
+    seed: u32
+    at: Frame = Frame { x: 0.0 }
+    masses: Vec<Mass>
+    /// What covers the lot, kept for the distant model.
+    floor: Option<Paint> = .None
+    /// While true nothing is drawn; only the masses are noted.
+    mute: bool = false
+    /// Half the width of the lot in metres.
+    half: f32
+}
+
+pub fn pt(x: f32, y: f32, z: f32) -> P { P { x, y, z } }
+
+/// Colour `i` of the eight a material has.
+pub fn of(m: millionfold.mesh.Material, i: u64) -> Paint { Paint { m, t: ((i % 8).to_f32() + 0.5) / 8.0 } }
+
+pub fn Paint.lit(p: Paint, g: f32) -> Paint { Paint { g, ..p } }
+
+@overflow(wrap)
+pub fn hash(seed: u32, salt: u32) -> u32 { millionfold.world.mix(seed * 2654435761 + salt * 40503 + 77) }
+
+pub fn Kit.new(seed: u32, size: u8, detail: Detail, state: State) -> Kit {
+    Kit { mesh: millionfold.mesh.Mesh.new(), detail, state, seed, masses: [], half: size.to_f32() * 8.0, mute: detail == .Far }
+}
+
+/// A number in 0..1 that depends only on the seed and `salt`, never on the order of calls or the detail.
+pub fn Kit.r(k: Kit, salt: u32) -> f32 { (hash(k.seed, salt) & 65535).to_f32() / 65536.0 }
+
+/// One of `n` choices.
+pub fn Kit.pick(k: Kit, salt: u32, n: u64) -> u64 { (hash(k.seed, salt) >> 8).to_u64() % n }
+
+pub fn Kit.near(k: Kit) -> bool { k.detail == .Near && !k.mute }
+
+/// Moves the frame and answers the old one, which the caller puts back into `k.at`.
+pub fn Kit.shift(mut k: Kit, x: f32, y: f32, z: f32, turn: f32) -> Frame {
+    let o = k.at
+    let c: f32 = if turn == 0.0 { 1.0 } else { std.f32.cos(turn) }
+    let s: f32 = if turn == 0.0 { 0.0 } else { std.f32.sin(turn) }
+    k.at = Frame {
+        x: o.x + o.c * x + o.s * z
+        y: o.y + y
+        z: o.z - o.s * x + o.c * z
+        c: o.c * c - o.s * s
+        s: o.s * c + o.c * s
+    }
+    o
+}
+
+pub fn Frame.place(f: Frame, p: P) -> P {
+    pt(f.x + f.c * p.x + f.s * p.z, f.y + p.y, f.z - f.s * p.x + f.c * p.z)
+}
+
+pub fn less(a: P, b: P) -> P { pt(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn add(a: P, b: P) -> P { pt(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn cross(a: P, b: P) -> P { pt(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+pub fn dot(a: P, b: P) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn long(a: P) -> f32 { std.f32.sqrt(dot(a, a)) }
+pub fn unit(a: P) -> P {
+    let l = std.f32.max(long(a), 0.000001)
+    pt(a.x / l, a.y / l, a.z / l)
+}
+
+/// Pushes one corner. `n` is in the frame of the part, like `p`.
+priv fn Kit.corner(mut k: Kit, p: P, n: P, u: f32, v: f32, c: Paint) {
+    let q = k.at.place(p)
+    let f = k.at
+    let item: [f32; 12] = [
+        q.x / TILE, q.y / TILE, q.z / TILE, c.m.id(), f.c * n.x + f.s * n.z, n.y, f.c * n.z - f.s * n.x, c.g, u, v, c.t, c.code
+    ]
+    for x in item { k.mesh.data.push(x) }
+}
+
+/// A triangle with a normal at each corner. Slivers are left out.
+pub fn Kit.smooth(mut k: Kit, a: P, b: P, c: P, na: P, nb: P, nc: P, paint: Paint) {
+    if k.mute || long(cross(less(b, a), less(c, a))) < 0.0006 { return }
+    k.corner(a, na, a.x + a.z, a.y, paint)
+    k.corner(b, nb, b.x + b.z, b.y, paint)
+    k.corner(c, nc, c.x + c.z, c.y, paint)
+}
+
+/// A flat four-sided face, counter-clockwise from outside. `a` to `b` is the direction of `u`, which starts at `u0`.
+/// Two corners may coincide, which makes a triangle.
+pub fn Kit.quad_uv(mut k: Kit, a: P, b: P, c: P, d: P, paint: Paint, u0: f32, v0: f32) {
+    if k.mute { return }
+    let n = unit(cross(less(c, a), less(d, b)))
+    let run = less(b, a)
+    let t = if long(run) > 0.001 { unit(run) } else { unit(less(c, d)) }
+    let up = cross(n, t)
+    let first = long(cross(less(b, a), less(c, a))) > 0.0006
+    let second = long(cross(less(c, a), less(d, a))) > 0.0006
+    let pb = less(b, a)
+    let pc = less(c, a)
+    let pd = less(d, a)
+    if first {
+        k.corner(a, n, u0, v0, paint)
+        k.corner(b, n, u0 + dot(pb, t), v0 + dot(pb, up), paint)
+        k.corner(c, n, u0 + dot(pc, t), v0 + dot(pc, up), paint)
+    }
+    if second {
+        k.corner(a, n, u0, v0, paint)
+        k.corner(c, n, u0 + dot(pc, t), v0 + dot(pc, up), paint)
+        k.corner(d, n, u0 + dot(pd, t), v0 + dot(pd, up), paint)
+    }
+}
+
+pub fn Kit.quad(mut k: Kit, a: P, b: P, c: P, d: P, paint: Paint) { k.quad_uv(a, b, c, d, paint, 0.0, 0.0) }
+
+/// A level rectangle that faces up.
+pub fn Kit.level(mut k: Kit, x0: f32, x1: f32, z0: f32, z1: f32, y: f32, paint: Paint) {
+    k.quad_uv(pt(x0, y, z1), pt(x1, y, z1), pt(x1, y, z0), pt(x0, y, z0), paint, x0, - z1)
+}
+
+/// A level rectangle that faces down, for undersides that can be seen.
+pub fn Kit.under(mut k: Kit, x0: f32, x1: f32, z0: f32, z1: f32, y: f32, paint: Paint) {
+    k.quad(pt(x0, y, z0), pt(x1, y, z0), pt(x1, y, z1), pt(x0, y, z1), paint)
+}
+
+/// A box without an underside.
+pub fn Kit.slab(mut k: Kit, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32, side: Paint, top: Paint) {
+    k.quad(pt(x0, y0, z1), pt(x1, y0, z1), pt(x1, y1, z1), pt(x0, y1, z1), side)
+    k.quad(pt(x1, y0, z1), pt(x1, y0, z0), pt(x1, y1, z0), pt(x1, y1, z1), side)
+    k.quad(pt(x1, y0, z0), pt(x0, y0, z0), pt(x0, y1, z0), pt(x1, y1, z0), side)
+    k.quad(pt(x0, y0, z0), pt(x0, y0, z1), pt(x0, y1, z1), pt(x0, y1, z0), side)
+    k.level(x0, x1, z0, z1, y1, top)
+}
+
+/// A box given by the middle of its base.
+pub fn Kit.crate(mut k: Kit, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, paint: Paint) {
+    k.slab(x - w / 2.0, x + w / 2.0, y, y + h, z - d / 2.0, z + d / 2.0, paint, paint)
+}
+
+/// A round (or many-sided) drum or cone from radius `r0` to `r1`, with a lid when `r1` is not zero.
+pub fn Kit.drum(mut k: Kit, x: f32, z: f32, y0: f32, y1: f32, r0: f32, r1: f32, sides: u64, wall: Paint, lid: Paint) {
+    if k.mute { return }
+    let n = if k.detail == .Near { sides } else { std.num.min(sides, 6) }
+    let step = 6.2831853 / n.to_f32()
+    let rise = std.f32.max(y1 - y0, 0.001)
+    for i in 0..n {
+        let t0 = step * i.to_f32()
+        let t1 = step * (i + 1).to_f32()
+        let (s0, c0) = std.f32.sin_cos(t0)
+        let (s1, c1) = std.f32.sin_cos(t1)
+        let n0 = unit(pt(c0 * rise, r0 - r1, s0 * rise))
+        let n1 = unit(pt(c1 * rise, r0 - r1, s1 * rise))
+        let a = pt(x + c1 * r0, y0, z + s1 * r0)
+        let b = pt(x + c0 * r0, y0, z + s0 * r0)
+        let c = pt(x + c0 * r1, y1, z + s0 * r1)
+        let d = pt(x + c1 * r1, y1, z + s1 * r1)
+        // Many-sided towers keep crisp edges; anything rounder is shaded smoothly.
+        if n <= 8 && sides <= 8 {
+            k.quad_uv(a, b, c, d, wall, 0.0, 0.0)
+        } else {
+            k.smooth_quad(a, b, c, d, n1, n0, wall, (n - i).to_f32() * step * r0)
+        }
+        if r1 > 0.05 { k.quad(pt(x, y1, z), d, c, c, lid) }
+    }
+}
+
+/// Side of a drum: `na` belongs to `a` and `d`, `nb` to `b` and `c`; `u` starts at `u0`.
+priv fn Kit.smooth_quad(mut k: Kit, a: P, b: P, c: P, d: P, na: P, nb: P, paint: Paint, u0: f32) {
+    let w = long(less(b, a))
+    let h = long(less(d, a))
+    if w * h < 0.0006 { return }
+    k.corner(a, na, u0, 0.0, paint)
+    k.corner(b, nb, u0 + w, 0.0, paint)
+    k.corner(c, nb, u0 + w, h, paint)
+    if long(less(c, d)) < 0.001 { return }
+    k.corner(a, na, u0, 0.0, paint)
+    k.corner(c, nb, u0 + w, h, paint)
+    k.corner(d, na, u0, h, paint)
+}
+
+/// A square bar between two points.
+pub fn Kit.beam(mut k: Kit, a: P, b: P, thick: f32, paint: Paint) {
+    if k.mute { return }
+    let f = unit(less(b, a))
+    let g = if std.f32.abs(f.y) > 0.9 { pt(1.0, 0.0, 0.0) } else { pt(0.0, 1.0, 0.0) }
+    let s = unit(cross(f, g))
+    let u = cross(s, f)
+    let h = thick / 2.0
+    let ring: [(f32, f32); 5] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)]
+    for i in 0u64..4 {
+        let p = ring[i]
+        let q = ring[i + 1]
+        let o = pt((s.x * p.0 + u.x * p.1) * h, (s.y * p.0 + u.y * p.1) * h, (s.z * p.0 + u.z * p.1) * h)
+        let e = pt((s.x * q.0 + u.x * q.1) * h, (s.y * q.0 + u.y * q.1) * h, (s.z * q.0 + u.z * q.1) * h)
+        k.quad(add(a, o), add(b, o), add(b, e), add(a, e), paint)
+    }
+}
+
+@derive(Copy)
+priv struct Ball { x: f32, y: f32, z: f32, r: f32, h: f32, sides: u64, bands: u64, salt: u32 }
+
+priv fn Ball.at(b: Ball, i: u64, j: u64) -> P {
+    let a = 3.1415927 * j.to_f32() / b.bands.to_f32()
+    let t = 6.2831853 * ((i % b.sides).to_f32() + 0.5 * (j % 2).to_f32()) / b.sides.to_f32()
+    let wob = 0.84 + 0.3 * (hash(b.salt, (i % b.sides).to_u32() * 7 + j.to_u32() * 31) & 255).to_f32() / 255.0
+    let ring = std.f32.sin(a) * b.r * wob
+    pt(b.x + std.f32.cos(t) * ring, b.y - std.f32.cos(a) * b.h * 0.5, b.z + std.f32.sin(t) * ring)
+}
+
+priv fn Ball.out(b: Ball, p: P) -> P {
+    unit(pt((p.x - b.x) / b.r, (p.y - b.y) / (b.h * 0.5) + 0.15, (p.z - b.z) / b.r))
+}
+
+/// A lumpy ball around (`x`, `y`, `z`), for crowns of trees and bushes: `bands` rows of `sides` faces.
+pub fn Kit.blob(mut k: Kit, x: f32, y: f32, z: f32, r: f32, h: f32, sides: u64, bands: u64, paint: Paint, salt: u32) {
+    if k.mute { return }
+    let o = Ball { x, y, z, r, h, sides, bands, salt }
+    for j in 0..bands {
+        for i in 0..sides {
+            // Rings are turned by half a face, so each cell splits into two leaning triangles.
+            let even = j % 2 == 0
+            let a = o.at(i, j)
+            let b = o.at(i + 1, j)
+            let c = o.at(i, j + 1)
+            let d = o.at(i + 1, j + 1)
+            if even {
+                if j > 0 { k.smooth(b, a, c, o.out(b), o.out(a), o.out(c), paint) }
+                if j + 1 < bands { k.smooth(b, c, d, o.out(b), o.out(c), o.out(d), paint) }
+            } else {
+                if j > 0 { k.smooth(b, a, d, o.out(b), o.out(a), o.out(d), paint) }
+                if j + 1 < bands { k.smooth(a, c, d, o.out(a), o.out(c), o.out(d), paint) }
+            }
+        }
+    }
+}
+
+/// Notes a volume for the distant model.
+pub fn Kit.mass(mut k: Kit, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, rise: f32, wall: Paint, top: Paint) {
+    let old = k.shift(x, y, z, 0.0)
+    k.masses.push(Mass { at: k.at, w, d, h, rise, wall, top })
+    k.at = old
+}
+
+/// The volumes that matter most, largest first, no more than `most`.
+pub fn Kit.bulk(k: Kit, most: u64) -> Vec<Mass> {
+    let list = k.masses.clone()
+    list.sort_by({ (a: Mass, b: Mass) -> Ordering =>
+        let va = a.w * a.d * (a.h + a.rise * 0.5)
+        let vb = b.w * b.d * (b.h + b.rise * 0.5)
+        if va > vb { .Less } else if va < vb { .Greater } else { .Equal }
+    })
+    let out: Vec<Mass> = []
+    let best: f32 = 0.0
+    for m in list {
+        let v = m.w * m.d * (m.h + m.rise * 0.5)
+        if out.is_empty() { best = v }
+        if out.len() < most && v > best * 0.12 { out.push(m) }
+    }
+    out
+}
+
+/// The far model: a box for each main volume, with a sloping lid where the roof has one.
+pub fn Kit.boxes(mut k: Kit, most: u64) {
+    k.mute = false
+    let list = k.bulk(most)
+    if k.floor is .Some(p) {
+        let h = k.half - 0.05
+        k.level(- h, h, - h, h, 0.12, p)
+    }
+    let old = k.at
+    for m in list {
+        k.at = m.at
+        let x = m.w / 2.0
+        let z = m.d / 2.0
+        k.quad(pt(- x, 0.0, z), pt(x, 0.0, z), pt(x, m.h, z), pt(- x, m.h, z), m.wall)
+        k.quad(pt(x, 0.0, z), pt(x, 0.0, - z), pt(x, m.h, - z), pt(x, m.h, z), m.wall)
+        k.quad(pt(x, 0.0, - z), pt(- x, 0.0, - z), pt(- x, m.h, - z), pt(x, m.h, - z), m.wall)
+        k.quad(pt(- x, 0.0, - z), pt(- x, 0.0, z), pt(- x, m.h, z), pt(- x, m.h, - z), m.wall)
+        if m.rise > 0.3 {
+            let rx = std.f32.max(x - z * 0.7, 0.0)
+            let rz = std.f32.max(z - x * 0.7, 0.0)
+            let y = m.h + m.rise
+            k.quad(pt(- x, m.h, z), pt(x, m.h, z), pt(rx, y, rz), pt(- rx, y, rz), m.top)
+            k.quad(pt(x, m.h, z), pt(x, m.h, - z), pt(rx, y, - rz), pt(rx, y, rz), m.top)
+            k.quad(pt(x, m.h, - z), pt(- x, m.h, - z), pt(- rx, y, - rz), pt(rx, y, - rz), m.top)
+            k.quad(pt(- x, m.h, - z), pt(- x, m.h, z), pt(- rx, y, rz), pt(- rx, y, - rz), m.top)
+        } else {
+            k.level(- x, x, - z, z, m.h, m.top)
+        }
+    }
+    k.at = old
+}

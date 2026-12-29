@@ -1,0 +1,247 @@
+/// A stock of finished meshes, the rule that picks one for a building, and the numbers each building on the map needs.
+///
+/// Drawing it: put `Library.vertices` (12 floats each, as in `millionfold.mesh`) into one buffer, and one record of
+/// twelve floats per building into another that advances per instance. Sort records by model and level of detail, and
+/// draw each group with its `Span`. In the vertex stage, with the record as `ia`, `ib`, `ic`:
+/// position = `ia.xyz + R * (p * ib.xyz)`, normal = `R * (n / ib.xyz)`, where `R` turns by `ia.w` about y:
+/// x' = cos x + sin z, z' = cos z - sin x. `surface_glsl` colours the fragment.
+namespace millionfold.architecture
+
+/// A run of vertices in `Library.vertices`.
+@derive(Copy)
+pub struct Span { first: u32 = 0, count: u32 = 0 }
+
+/// One design at its three levels of detail; `height` is in tiles.
+@derive(Copy)
+pub struct Model {
+    plan: Plan
+    near: Span
+    mid: Span
+    far: Span
+    /// Close-up ruins, empty unless the stock was built with `ruins`.
+    derelict: Span = Span { first: 0 }
+    burnt: Span = Span { first: 0 }
+    height: f32
+}
+
+pub fn Model.span(m: Model, d: Detail) -> Span { match d { .Near => m.near, .Mid => m.mid, .Far => m.far } }
+
+/// The vertices to draw for a building in `state`. Without close-up ruins the sound mesh serves, and the shader
+/// ages it by the `wear` of the instance.
+pub fn Model.span_in(m: Model, d: Detail, state: State) -> Span {
+    let own = match state { .Derelict => m.derelict, .Burnt => m.burnt, _ => Span { first: 0 } }
+    if d == .Near && own.count > 0 { own } else { m.span(d) }
+}
+
+/// How many designs to keep for each zone, level and lot size: `common` for the sizes a growing city uses most,
+/// `rare` for the others, `public` for each kind the player places. `ruins` adds a derelict and a burnt-out close-up
+/// of every design.
+@derive(Copy)
+pub struct Stock { common: u8 = 12, rare: u8 = 4, public: u8 = 4, ruins: bool = false }
+
+pub struct Library {
+    vertices: Vec<f32>
+    models: Vec<Model>
+    /// First model and number of models for each case, by `case_of`.
+    cases: Vec<Span>
+}
+
+/// What the map knows about a building.
+@derive(Copy)
+pub struct Site {
+    kind: millionfold.world.Kind
+    zone: millionfold.world.Zone = .None
+    level: u8 = 1
+    size: u8 = 1
+    seed: u32 = 0
+    state: State = .Standing
+    /// The family a district prefers; most of its buildings follow it.
+    family: Option<Family> = .None
+    /// Middle of the lot at ground level, in tiles.
+    x: f32
+    y: f32
+    z: f32
+    /// Turn about the vertical: 0 faces +z, a quarter turn faces +x.
+    turn: f32 = 0.0
+    /// Real width and depth of the lot in tiles; 0 means `size`.
+    width: f32 = 0.0
+    depth: f32 = 0.0
+    /// 0 to 1: how many lights are on. No power or nobody in means 0.
+    light: f32 = 1.0
+}
+
+/// One building to draw: its model and the record for the instance buffer, in the order
+/// x, y, z, turn | scale x, y, z, tone | light, wear, seed, 0. `tone` shifts the colours a little (0.5 leaves them),
+/// `wear` is 0 for sound, 1 for derelict and 2 for burnt-out buildings.
+@derive(Copy)
+pub struct Instance { model: u32, data: [f32; 12] }
+
+const ZONES: u64 = 7
+const KINDS: u64 = 20
+/// Kinds that grow on zones come first in the enum.
+const GROWN: u64 = 4
+const FAMILIES: u64 = 4
+/// Building sites: three stages by four sizes by three heights.
+const SITES: u64 = 36
+
+priv fn zone_index(z: millionfold.world.Zone) -> u64 {
+    match z { .HomesLow | .None => 0, .HomesMid => 1, .HomesHigh => 2, .ShopsLow => 3, .ShopsHigh => 4, .Industry => 5, .Offices => 6 }
+}
+
+priv fn family(i: u64) -> Family { match i % FAMILIES { 0 => .Quay, 1 => .Vale, 2 => .Alder, _ => .Plate } }
+
+priv fn Family.index(f: Family) -> u64 { match f { .Quay => 0, .Vale => 1, .Alder => 2, .Plate => 3 } }
+
+/// Lot sizes that zones grow on by themselves.
+priv fn usual(zone: u64, size: u64) -> bool {
+    size <= match zone { 0 | 3 => 1, 1 | 4 => 2, _ => 3 }
+}
+
+/// Every plan of the stock in order, with the cases they belong to.
+pub fn plans(s: Stock) -> (Vec<Plan>, Vec<Span>) {
+    let list: Vec<Plan> = []
+    let cases: Vec<Span> = []
+    let zones: [millionfold.world.Zone; 7] = [.HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+    for z in 0..ZONES {
+        for level in 1u64..=5 {
+            for size in 1u64..=4 {
+                let n = std.num.max(if usual(z, size) { s.common } else { s.rare }, 1).to_u64()
+                cases.push(Span { first: list.len().to_u32(), count: n.to_u32() })
+                // The seed leaves the level out, so a building that improves keeps its form.
+                for i in 0..n {
+                    list.push(Plan { kind: kind_of(zones[z]), zone: zones[z], level: level.to_u8(), size: size.to_u8(), family: family(i), seed: (z * 1000 + size * 100 + i).to_u32() })
+                }
+            }
+        }
+    }
+    for kind in services() {
+        let n = std.num.max(s.public, 1).to_u64()
+        cases.push(Span { first: list.len().to_u32(), count: n.to_u32() })
+        for i in 0..n { list.push(Plan { kind, size: kind.footprint().to_u8(), family: family(i), seed: (9000 + i).to_u32() }) }
+    }
+    let stages: [State; 3] = [.Footings, .Frame, .Shell]
+    for state in stages {
+        for size in 1u64..=4 {
+            for tall in 0u64..3 {
+                let zone: millionfold.world.Zone = match tall { 0 => if size == 1 { .HomesLow } else { .Industry }, 1 => .HomesMid, _ => .HomesHigh }
+                cases.push(Span { first: list.len().to_u32(), count: 2 })
+                for i in 0u64..2 { list.push(Plan { kind: kind_of(zone), zone, level: 3, size: size.to_u8(), family: family(i * 3 + tall), seed: (9500 + i).to_u32(), state }) }
+            }
+        }
+    }
+    (move list, move cases)
+}
+
+struct Built { plan: Plan, near: Vec<f32>, mid: Vec<f32>, far: Vec<f32>, derelict: Vec<f32>, burnt: Vec<f32> }
+
+/// Builds the whole stock on all threads. The result does not depend on how many there are.
+pub fn Library.new(s: Stock) -> Library needs { std.tasks.Tasks } {
+    let (list, cases) = plans(s)
+    let parts = std.tasks.par_map_dynamic(list.view_of(), 4) { p =>
+        let near = build(p, .Near)
+        let mid = build(p, .Mid)
+        let far = build(p, .Far)
+        let ruins = s.ruins && p.state == .Standing
+        let derelict = if ruins { build(Plan { state: .Derelict, ..p }, .Near) } else { millionfold.mesh.Mesh.new() }
+        let burnt = if ruins { build(Plan { state: .Burnt, ..p }, .Near) } else { millionfold.mesh.Mesh.new() }
+        Built { plan: p, near: move near.data, mid: move mid.data, far: move far.data, derelict: move derelict.data, burnt: move burnt.data }
+    }
+    let total: u64 = 0
+    for b in parts { total += b.near.len() + b.mid.len() + b.far.len() + b.derelict.len() + b.burnt.len() }
+    let vertices = Vec.with_capacity<f32>(total)
+    let models = Vec.with_capacity<Model>(parts.len())
+    for b in parts {
+        let height: f32 = 0.0
+        let i: u64 = 1
+        while i < b.far.len() {
+            height = std.f32.max(height, b.far[i])
+            i += millionfold.mesh.FLOATS
+        }
+        let near = stow(mut vertices, b.near)
+        let mid = stow(mut vertices, b.mid)
+        let far = stow(mut vertices, b.far)
+        let derelict = stow(mut vertices, b.derelict)
+        let burnt = stow(mut vertices, b.burnt)
+        models.push(Model { plan: b.plan, near, mid, far, derelict, burnt, height })
+    }
+    Library { vertices: move vertices, models: move models, cases: move cases }
+}
+
+priv fn stow(mut all: Vec<f32>, part: Vec<f32>) -> Span {
+    let first = (all.len() / millionfold.mesh.FLOATS).to_u32()
+    all.append_copy(part)
+    Span { first, count: (part.len() / millionfold.mesh.FLOATS).to_u32() }
+}
+
+/// The row of `Library.cases` for a building.
+pub fn case_of(s: Site) -> u64 {
+    let size = std.num.clamp(s.size, 1, 4).to_u64()
+    let level = std.num.clamp(s.level, 1, 5).to_u64()
+    let stage: u64 = match s.state { .Footings => 0, .Frame => 1, .Shell => 2, _ => 3 }
+    if stage < 3 {
+        let tall: u64 = match s.zone { .HomesMid | .ShopsHigh => 1, .HomesHigh | .Offices => 2, _ => 0 }
+        return ZONES * 20 + KINDS + stage * 12 + (size - 1) * 3 + tall
+    }
+    let k = s.kind.index()
+    if k >= GROWN { ZONES * 20 + k - GROWN } else { zone_index(s.zone) * 20 + (level - 1) * 4 + size - 1 }
+}
+
+/// Which model stands for a building. The same seed keeps its variant from level to level.
+pub fn Library.choose(l: Library, s: Site) -> u32 {
+    let c = l.cases[case_of(s)]
+    let n = c.count.to_u64()
+    let h = hash(s.seed, 5)
+    let i = (h >> 4).to_u64() % n
+    if s.family is .Some(f) {
+        // Three buildings in four follow the district. Variants take turns through the families.
+        if h % 4 != 0 && n >= FAMILIES && s.state == .Standing {
+            let rows = n / FAMILIES
+            i = (i / FAMILIES % rows) * FAMILIES + f.index()
+        }
+    }
+    c.first + i.to_u32()
+}
+
+/// The model and instance record of a building.
+pub fn Library.instance(l: Library, s: Site) -> Instance {
+    let model = l.choose(s)
+    let size = std.num.clamp(s.size, 1, 4).to_f32()
+    let sx = if s.width > 0.0 { s.width / size } else { 1.0 }
+    let sz = if s.depth > 0.0 { s.depth / size } else { 1.0 }
+    let grown = s.kind.index() < GROWN
+    let h = hash(s.seed, 6)
+    // Repeated designs differ a little in height and colour; public buildings do not.
+    let sy: f32 = if grown && s.zone != .HomesLow { 0.95 + 0.10 * (h & 255).to_f32() / 255.0 } else { 1.0 }
+    let tone: f32 = if grown { (h >> 8 & 255).to_f32() / 255.0 } else { 0.5 }
+    let wear: f32 = match s.state { .Derelict => 1.0, .Burnt => 2.0, _ => 0.0 }
+    let light = if wear > 0.0 || case_of(s) >= ZONES * 20 + KINDS { 0.0 } else { std.f32.clamp(s.light, 0.0, 1.0) }
+    Instance { model, data: [s.x, s.y, s.z, s.turn, sx, sy, sz, tone, light, wear, (h >> 16 & 255).to_f32() / 255.0, 0.0] }
+}
+
+/// A building of the tile map as a site. `ground` is the height under it in tiles, `turn` where its front looks.
+pub fn Site.of_building(b: millionfold.world.Building, ground: f32, turn: f32) -> Site {
+    let s = b.size.to_f32()
+    let on = (b.flags & 1) != 0 && b.used > 0
+    Site {
+        kind: b.kind, zone: b.zone, level: b.level, size: b.size, seed: b.seed
+        state: if (b.flags & 16) != 0 { .Derelict } else { .Standing }
+        x: b.x.to_f32() + s / 2.0, y: ground, z: b.y.to_f32() + s / 2.0, turn
+        light: if !on { 0.0 } else { 0.35 + 0.65 * std.f32.min(b.used.to_f32() / std.f32.max(b.cap.to_f32(), 1.0), 1.0) }
+    }
+}
+
+/// A site on a lot beside a free-form road: the lot's front edge is centred on `at` and looks along `turn`.
+pub fn Site.on_lot(l: millionfold.roads.Lot, ground: f32, s: Site) -> Site {
+    let size = std.num.clamp(std.f32.round(std.f32.max(l.width, l.depth)).to_u64(), 1, 4).to_u8()
+    Site {
+        x: l.at.x - std.f32.sin(l.turn) * l.depth / 2.0, y: ground, z: l.at.z - std.f32.cos(l.turn) * l.depth / 2.0
+        turn: l.turn, width: l.width, depth: l.depth, size, ..s
+    }
+}
+
+/// How closely to look at a building `distance` tiles from the eye. `zoom` is the height of the picture in pixels
+/// over 900, `height` the height of the building in tiles; tall buildings keep their detail further out.
+pub fn detail_at(distance: f32, height: f32, zoom: f32) -> Detail {
+    let d = distance / std.f32.max(zoom, 0.1) / (1.0 + 0.12 * height)
+    if d < 26.0 { .Near } else if d < 110.0 { .Mid } else { .Far }
+}
