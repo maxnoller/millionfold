@@ -24,6 +24,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - 12 cores are shared by about sixteen agents: `BLOOD_THREADS=2 BLOOD_JOBS=2` for builds, tests and runs.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
+- Whoever needs both locks takes the bench lock first, then the card, never the other way round:
+  `flock /tmp/millionfold-bench.lock flock /tmp/millionfold-gpu.lock ...`. Otherwise two runs wait for each other for good.
 - Never open a window on the user's display and never play sound on the user's speakers. Unset `DISPLAY` and
   `WAYLAND_DISPLAY` in your shell. Software rendering takes every core it finds, so always limit it, one run at a time:
   `flock /tmp/millionfold-render.lock env LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
@@ -35,7 +37,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`.
 - The whole suite runs on rented machines, not here: `tools/cloud.sh test 2` tests the committed state in about ten minutes
   and costs this computer nothing. Once before you report is enough. Machine starts are scarce (60 an hour and 200 a day for
-  all of us together), hours are not: two machines at a time, and one longer run rather than several short ones.
+  all of us together), hours are not, so machines are shared: a run takes over free ones (`tools/cloud.sh pool` shows them).
+  Two machines at a time, and one longer run rather than several short ones; single files run here.
 - Long simulations and soak runs go there, too. A program is built there only when this computer is crowded (load over 14):
   `tools/cloud.sh run 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000 jobs=2'` and
   `tools/cloud.sh build millionfold.main PROGRAM`, which brings the program here.
