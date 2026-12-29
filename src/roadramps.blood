@@ -1,0 +1,236 @@
+/// The ramps of an interchange, laid onto two roads that cross. Both roads are looked for on the map, whether one road
+/// carries both directions or each has a carriageway of its own, straight or bent, square or askew: every ramp then ends
+/// on the carriageway whose traffic it takes.
+namespace millionfold.roads
+
+/// A place on a road, and whether its traffic runs along the segment or against it.
+@derive(Copy)
+struct Strand { segment: u32, along: f32, ahead: bool }
+
+/// Where the traffic of one direction passes over or under that of another road.
+@derive(Copy)
+struct Meeting { one: Strand, two: Strand, at: Point }
+
+/// Two roads may cross as askew as this, in radians (60 degrees); sharper corners leave no room for ramps.
+priv const ASKEW: f32 = 1.04
+/// How far from the pointer the roads may cross, and how far from there their other carriageways, in tiles.
+priv const NEAR: f32 = 5.0
+priv const BESIDE: f32 = 8.0
+/// A loop leaves and enters at about this angle, so that it does not graze the road.
+priv const GRAZE: f32 = 0.5586
+
+fn Roads.spot(r: Roads, s: Strand) -> Point { r.segments[s.segment].curve.at(r.index.tracks[s.segment].t_at(s.along)) }
+
+fn Roads.course(r: Roads, s: Strand) -> Point {
+    let h = r.segments[s.segment].curve.heading(r.index.tracks[s.segment].t_at(s.along))
+    if s.ahead { h } else { h.times(-1.0) }
+}
+
+/// Metres of the road above the ground.
+priv fn Roads.lift_of(r: Roads, g: Land, s: Strand) -> f32 { r.height_at(s.segment, r.index.tracks[s.segment].t_at(s.along)) - g.at(r.spot(s)) }
+
+priv fn Segment.carries(s: Segment, ahead: bool) -> bool { !s.is_foot() && (if ahead { s.ahead } else { s.back }) > 0 }
+
+/// The place `far` tiles on with the traffic, or back against it when negative. A road goes on at a junction with the one
+/// that bends least; nothing where it ends or turns off.
+fn Roads.walk(r: Roads, from: Strand, far: f32) -> Option<Strand> {
+    let segment = from.segment
+    let along = from.along
+    let on = far >= 0.0
+    let up = from.ahead == on
+    let rest = std.f32.abs(far)
+    for _ in 0..64 {
+        let long = r.length(segment)
+        let room = if up { long - along } else { along }
+        if rest <= room { return .Some(Strand { segment, along: if up { along + rest } else { along - rest }, ahead: up == on }) }
+        rest -= room
+        let joint = if up { r.segments[segment].to } else { r.segments[segment].from }
+        let heading = r.segments[segment].leaving(joint).times(-1.0)
+        let next = NONE
+        let least: f32 = 0.6
+        for id in r.index.links[joint] {
+            let s = r.segments[id]
+            if id == segment || !s.carries((s.from == joint) == on) { continue }
+            let turn = angle(heading, s.leaving(joint))
+            if turn < least {
+                least = turn
+                next = id
+            }
+        }
+        if next == NONE { return .None }
+        segment = next
+        up = r.segments[next].from == joint
+        along = if up { 0.0 } else { r.length(next) }
+    }
+    .None
+}
+
+/// Every place near `at` where one road crosses another, on whichever level, the nearest first.
+priv fn Roads.crossings(r: Roads, at: Point) -> Vec<Meeting> {
+    let out: Vec<Meeting> = []
+    let ids = r.index.segments.find(Bounds.around(at, NEAR + BESIDE))
+    ids.retain { id => !r.segments[id].is_foot() }
+    ids.sort_unstable()
+    for i in 0..ids.len() {
+        let a = r.index.tracks[ids[i]]
+        let box = a.bounds()
+        for k in i + 1..ids.len() {
+            let b = r.index.tracks[ids[k]]
+            if !box.meets(b.bounds()) { continue }
+            for v in 0..a.n {
+                for w in 0..b.n {
+                    let .Some(x) = crossing(a.points[v], a.points[v + 1], b.points[w], b.points[w + 1]) else { continue }
+                    let turn = angle(a.points[v + 1].minus(a.points[v]), b.points[w + 1].minus(b.points[w]))
+                    if turn < ASKEW || turn > std.f32.PI - ASKEW { continue }
+                    let p = a.points[v].mix(a.points[v + 1], x.0)
+                    if out.any({ m => m.at.gap(p) < 0.05 && m.one.segment == ids[i] && m.two.segment == ids[k] }) { continue }
+                    out.push(Meeting {
+                        one: Strand { segment: ids[i], along: a.far[v] + (a.far[v + 1] - a.far[v]) * x.0, ahead: true }
+                        two: Strand { segment: ids[k], along: b.far[w] + (b.far[w + 1] - b.far[w]) * x.1, ahead: true }, at: p
+                    })
+                }
+            }
+        }
+    }
+    out.sort_by { m, n => if m.at.gap(at) < n.at.gap(at) { .Less } else if m.at.gap(at) > n.at.gap(at) { .Greater } else { .Equal } }
+    out
+}
+
+priv fn Meeting.turned(m: Meeting) -> Meeting { Meeting { one: m.two, two: m.one, at: m.at } }
+
+/// Where the traffic of a road that heads along `e` meets that of the other which heads along `f`, nearest to `mid`.
+priv fn Roads.meeting(r: Roads, all: [Meeting], mid: Point, e: Point, f: Point) -> Option<Meeting> {
+    let best: Option<Meeting> = .None
+    let near = BESIDE
+    for q in all {
+        for m in [q, q.turned()] {
+            let o = m.at.gap(mid)
+            if o >= near { continue }
+            let one = Strand { ahead: r.course(m.one).dot(e) > 0.0, ..m.one }
+            let two = Strand { ahead: r.course(m.two).dot(f) > 0.0, ..m.two }
+            // Each belongs to the road that it runs beside.
+            if angle(r.course(one), e) > 0.5 || angle(r.course(two), f) > 0.5 { continue }
+            if !r.segments[one.segment].carries(one.ahead) || !r.segments[two.segment].carries(two.ahead) { continue }
+            near = o
+            best = .Some(Meeting { one, two, at: m.at })
+        }
+    }
+    best
+}
+
+/// An arc that turns by `turn` on the way from `a` to `b`, to the right when positive, as paths one after the other.
+priv fn bow(a: Point, b: Point, turn: f32, lift_a: f32, lift_b: f32) -> Vec<Path> {
+    if std.f32.abs(turn) < 0.02 { return [ruler(a, b).lifted(lift_a, lift_b)] }
+    let out: Vec<Path> = []
+    let n = std.f32.ceil(std.f32.abs(turn) / 1.6)
+    let step = turn / n
+    let radius = a.gap(b) / (2.0 * std.f32.sin(turn / 2.0))
+    let k = radius * 4.0 / 3.0 * std.f32.tan(step / 4.0)
+    // The arc begins half its turn to the other side of the straight line.
+    let heading = b.minus(a).unit().spun(turn / -2.0)
+    let middle = a.beyond(heading.right(), radius)
+    let p = a
+    for i in 0..n.to_u64() {
+        let next = if i + 1 == n.to_u64() { b } else { middle.plus(p.minus(middle).spun(step)) }
+        let on = heading.spun(step)
+        let f = i.to_f32() / n
+        out.push(Path {
+            curve: Curve { a: p, b: p.beyond(heading, k), c: next.beyond(on, 0.0 - k), d: next }
+            lift_a: lift_a + (lift_b - lift_a) * f, lift_b: lift_a + (lift_b - lift_a) * (f + 1.0 / n)
+        })
+        p = next
+        heading = on
+    }
+    out
+}
+
+/// Turned to the right by an angle.
+fn Point.spun(p: Point, by: f32) -> Point {
+    let (s, c) = std.f32.sin_cos(by)
+    Point { x: p.x * c - p.z * s, z: p.x * s + p.z * c }
+}
+
+/// How much of a claim a road has to be the main one of an interchange.
+priv fn Roads.standing(r: Roads, a: Strand, dir: Point) -> u8 {
+    let s = r.segments[a.segment]
+    (if s.kind == .Highway { 4u8 } else { 0 }) + (if s.ahead == 0 || s.back == 0 { 2u8 } else { 0 }) + (if std.f32.abs(r.course(a).dot(dir.unit())) > 0.7 { 1u8 } else { 0 })
+}
+
+/// How far from its middle the ramps of an interchange may reach.
+fn Stamp.span(s: Stamp) -> f32 { NEAR + BESIDE + if s.shape == .Cloverleaf { (s.radius * 2.0 + 0.9) * 2.0 } else { 12.0 } }
+
+/// The ramps for the two roads that cross at a stamp, as orders to be laid one after the other. The index must be fresh.
+fn Roads.ramps(r: Roads, g: Land, s: Stamp) -> Vec<Order> fails { Refused } {
+    let all = r.crossings(s.at)
+    if all.len() == 0 || all[0].at.gap(s.at) > NEAR { fail Refused { why: .NoCrossing, at: s.at } }
+    let first = all[0]
+    if r.standing(first.two, s.dir) > r.standing(first.one, s.dir) { first = first.turned() }
+    let mid = first.at
+    // The main road one way and the other, and the crossing road to the right and to the left of the first.
+    let e = r.course(first.one)
+    let f = r.course(first.two)
+    if e.right().dot(f) < 0.0 { f = f.times(-1.0) }
+    let (back, down) = (e.times(-1.0), f.times(-1.0))
+    // In each of the four corners the traffic of `one` turns right into `two`.
+    let corners: Vec<Option<Meeting>> = [r.meeting(all, mid, q.0, q.1) for q in [(e, f), (f, back), (back, down), (down, e)]]
+    // A road whose carriageways lie on the wrong side of each other leaves no corner free.
+    for a in corners {
+        for b in corners {
+            let (.Some(m), .Some(n)) = (a, b) else { continue }
+            let h = r.course(m.one)
+            if h.dot(r.course(n.one)) < -0.5 && h.right().dot(m.at.minus(n.at)) < -0.3 { fail Refused { why: .Blocked, at: mid } }
+        }
+    }
+    let clover = s.shape == .Cloverleaf
+    let bare = Order { paths: [], kind: .Lane, one_way: true, right: SIDE_BARE, left: SIDE_BARE, clear: s.clear }
+    let straight: Vec<Path> = []
+    let loops: Vec<Order> = []
+    let ends: Vec<Option<(Strand, Strand)>> = [.None, .None, .None, .None]
+    for i in 0u64..4 {
+        let .Some(m) = corners[i] else { continue }
+        let wide = angle(r.course(m.one).times(-1.0), r.course(m.two))
+        let (sin, cos) = std.f32.sin_cos(wide / 2.0)
+        // From the middle of a loop square to either road, and along the road from the crossing to its ends.
+        let aside = s.radius * std.f32.cos(GRAZE)
+        let far = aside * cos / sin + s.radius * std.f32.sin(GRAZE)
+        // A plain interchange gives its ramps more room on the main road, and takes less where a road ends.
+        let l = (s.radius + 0.9 + aside / sin) / cos
+        let tries: [(f32, f32); 3] = if clover { [(l, l), (l, l), (l, l)] } else { [(12.0, 9.0), (10.0, 8.0), (8.0, 7.0)] }
+        for t in tries {
+            let (there, here) = if i % 2 == 0 { t } else { (t.1, t.0) }
+            if r.walk(m.one, 0.0 - there) is .Some(a) && r.walk(m.two, here) is .Some(b) {
+                ends[i] = .Some((a, b))
+                break
+            }
+        }
+        let .Some((a, b)) = ends[i] else { fail Refused { why: .NoCrossing, at: m.at } }
+        straight.push(ruler(r.spot(a), r.spot(b)).lifted(r.lift_of(g, a), r.lift_of(g, b)))
+        if !clover { continue }
+        // The loop leaves the second road and comes round to the first, which is how one turns left here.
+        let (.Some(c), .Some(d)) = (r.walk(m.two, far), r.walk(m.one, 0.0 - far)) else { fail Refused { why: .NoCrossing, at: m.at } }
+        loops.push(Order { paths: bow(r.spot(c), r.spot(d), std.f32.PI + wide - 2.0 * GRAZE, r.lift_of(g, c), r.lift_of(g, d)), ..bare.clone() })
+    }
+    if straight.len() == 0 { fail Refused { why: .NoCrossing, at: mid } }
+    if !clover {
+        // Between the carriageways of the crossing road, so that a ramp serves both.
+        for q in [(0u64, 3u64), (2, 1)] {
+            let (.Some(a), .Some(b)) = (ends[q.0], ends[q.1]) else { continue }
+            let (p, o) = (r.spot(a.1), r.spot(b.0))
+            if p.gap(o) > 0.05 { straight.push(ruler(p, o).lifted(r.lift_of(g, a.1), r.lift_of(g, b.0))) }
+        }
+    }
+    let out: Vec<Order> = [Order { paths: move straight, ..bare }]
+    out.append(loops)
+    out
+}
+
+/// The end of a ramp that found no road, if there is one.
+fn Roads.loose(r: Roads, ramps: [Order]) -> Option<Point> {
+    for o in ramps {
+        for p in [o.paths[0].curve.a, o.paths[o.paths.len() - 1].curve.d] {
+            let near = r.nearest_joint(p, 1.0)
+            if near is .None || near is .Some(j) && r.index.links[j].len() < 3 { return .Some(p) }
+        }
+    }
+    .None
+}
