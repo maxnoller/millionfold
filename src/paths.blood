@@ -431,6 +431,10 @@ pub struct Sweep {
     above: Vec<bool>
     chain: Vec<u32>
     goals: Vec<u32>
+    /// How far `descend` and `send` have come, in ranks.
+    at: u64 = 0
+    /// Travellers who have reached a goal since the sweep was made.
+    landed: u64 = 0
 }
 
 priv const HERE: i32 = -2
@@ -443,8 +447,19 @@ pub fn Sweep.new(n: u64) -> Sweep {
     }
 }
 
-/// Fills `dist` for up to sixteen goals, given as ranks. Goals of similar rank go faster together.
+/// Finds the cost from everywhere to up to sixteen goals, given as ranks. Goals of similar rank go
+/// faster together.
 pub fn Sweep.search(mut s: Sweep, l: Ladder, t: Tariff, goals: [u32]) {
+    s.aim(l, t, goals)
+    let _ = s.descend(l, t, 18446744073709551615)
+}
+
+/// Whether to go on after `left` more ranks. Looks at the clock now and then.
+@inline
+priv fn time_up(left: u64, deadline: u64) -> bool { left % 512 == 0 && std.perf.now_ns() > deadline }
+
+/// The short first part of `search`: prices the arcs that lead down to the goals.
+pub fn Sweep.aim(mut s: Sweep, l: Ladder, t: Tariff, goals: [u32]) {
     for v in s.chain { s.above[v] = false }
     s.chain.clear()
     s.goals.clear()
@@ -479,7 +494,13 @@ pub fn Sweep.search(mut s: Sweep, l: Ladder, t: Tariff, goals: [u32]) {
             }
         }
     }
-    let v = l.n
+    s.at = l.n
+}
+
+/// The long second part of `search`. Works until done, which it answers, or the clock passes `deadline`.
+pub fn Sweep.descend(mut s: Sweep, l: Ladder, t: Tariff, deadline: u64) -> bool {
+    let climb = std.simd.i32x16.splat(CLIMB)
+    let v = s.at
     while v > 0 {
         v -= 1
         let start = std.simd.i32x16.load_slice(s.dist, v * LANES)
@@ -493,7 +514,13 @@ pub fn Sweep.search(mut s: Sweep, l: Ladder, t: Tariff, goals: [u32]) {
             let hop = std.simd.i32x16.load_slice(s.hop, v * LANES)
             std.simd.i32x16.store_slice(std.simd.i32x16.select(d < start, climb, hop), mut s.hop, v * LANES)
         }
+        if v > 0 && time_up(v, deadline) {
+            s.at = v
+            return false
+        }
     }
+    s.at = 0
+    true
 }
 
 /// Cost from rank `v` to the goal in `lane`, or `FAR`.
@@ -504,41 +531,15 @@ pub fn Sweep.cost(s: Sweep, v: u32, lane: u64) -> i32 { s.dist[v.to_u64() * LANE
 @inline
 pub fn Sweep.board(mut s: Sweep, v: u32, lane: u64, n: i32) { s.load[v.to_u64() * LANES + lane] += n }
 
-/// Sends everyone who boarded to their goals, and answers how many got there.
-pub fn Sweep.send(mut s: Sweep, l: Ladder, t: Tariff, mut out: Loads) -> u64 {
-    let there: u64 = 0
+/// Sends everyone who boarded to their goals and counts them in `landed`. Works until done, which
+/// it answers, or the clock passes `deadline`.
+pub fn Sweep.send(mut s: Sweep, l: Ladder, t: Tariff, mut out: Loads, deadline: u64) -> bool {
     let none = std.simd.i32x16.splat(0)
     let climb = std.simd.i32x16.splat(CLIMB)
-    for v in 0..l.n {
-        let at = v * LANES
-        let load = std.simd.i32x16.load_slice(s.load, at)
-        let left = std.simd.boolx16.bitmask(load > none)
-        if left == 0 { continue }
-        if s.above[v] {
-            let climbs = std.simd.i32x16.load_slice(s.hop, at) == climb
-            load = std.simd.i32x16.select(climbs, load, none)
-            left = std.simd.boolx16.bitmask(load > none)
-            std.simd.i32x16.store_slice(std.simd.i32x16.select(climbs, none, std.simd.i32x16.load_slice(s.load, at)), mut s.load, at)
-        } else {
-            std.simd.i32x16.store_slice(none, mut s.load, at)
-        }
-        let d = std.simd.i32x16.load_slice(s.dist, at)
-        let k = l.up[v].to_u64()
-        let end = l.up[v + 1].to_u64()
-        while left != 0 && k < end {
-            let to = l.head[k].to_u64() * LANES
-            let through = std.simd.i32x16.wrapping_add(std.simd.i32x16.load_slice(s.dist, to), std.simd.i32x16.splat(t.rise[k])) == d
-            let hits = std.simd.boolx16.bitmask(through) & left
-            if hits != 0 {
-                let part = std.simd.i32x16.select(through, load, none)
-                std.simd.i32x16.store_slice(std.simd.i32x16.wrapping_add(std.simd.i32x16.load_slice(s.load, to), part), mut s.load, to)
-                out.rise[k] += std.simd.i32x16.reduce_add(part).to_u32()
-                // Whoever has left must not leave again by a second arc of the same cost.
-                load = std.simd.i32x16.select(through, none, load)
-                left = left & (hits ^ 65535)
-            }
-            k += 1
-        }
+    while s.at < l.n {
+        s.pass_up(l, t, mut out, s.at, none, climb)
+        s.at += 1
+        if s.at < l.n && time_up(s.at, deadline) { return false }
     }
     let c = s.chain.len()
     while c > 0 {
@@ -549,14 +550,49 @@ pub fn Sweep.send(mut s: Sweep, l: Ladder, t: Tariff, mut out: Loads) -> u64 {
             if load == 0 { continue }
             s.load[at + lane] = 0
             let hop = s.hop[at + lane]
-            if hop == HERE { there += load.to_u64() }
+            if hop == HERE { s.landed += load.to_u64() }
             else if hop >= 0 {
                 out.fall[hop.to_u64()] += load.to_u32()
                 s.load[l.tail[hop.to_u64()].to_u64() * LANES + lane] += load
             }
         }
     }
-    there
+    s.at = 0
+    true
+}
+
+/// Moves the travellers at rank `v` up their next arc; those who go down from here stay for later.
+@inline
+priv fn Sweep.pass_up(mut s: Sweep, l: Ladder, t: Tariff, mut out: Loads, v: u64, none: simd<i32, 16>, climb: simd<i32, 16>) {
+    let at = v * LANES
+    let load = std.simd.i32x16.load_slice(s.load, at)
+    let left = std.simd.boolx16.bitmask(load > none)
+    if left == 0 { return }
+    if s.above[v] {
+        let climbs = std.simd.i32x16.load_slice(s.hop, at) == climb
+        load = std.simd.i32x16.select(climbs, load, none)
+        left = std.simd.boolx16.bitmask(load > none)
+        std.simd.i32x16.store_slice(std.simd.i32x16.select(climbs, none, std.simd.i32x16.load_slice(s.load, at)), mut s.load, at)
+    } else {
+        std.simd.i32x16.store_slice(none, mut s.load, at)
+    }
+    let d = std.simd.i32x16.load_slice(s.dist, at)
+    let k = l.up[v].to_u64()
+    let end = l.up[v + 1].to_u64()
+    while left != 0 && k < end {
+        let to = l.head[k].to_u64() * LANES
+        let through = std.simd.i32x16.wrapping_add(std.simd.i32x16.load_slice(s.dist, to), std.simd.i32x16.splat(t.rise[k])) == d
+        let hits = std.simd.boolx16.bitmask(through) & left
+        if hits != 0 {
+            let part = std.simd.i32x16.select(through, load, none)
+            std.simd.i32x16.store_slice(std.simd.i32x16.wrapping_add(std.simd.i32x16.load_slice(s.load, to), part), mut s.load, to)
+            out.rise[k] += std.simd.i32x16.reduce_add(part).to_u32()
+            // Whoever has left must not leave again by a second arc of the same cost.
+            load = std.simd.i32x16.select(through, none, load)
+            left = left & (hits ^ 65535)
+        }
+        k += 1
+    }
 }
 
 /// Scratch space for single questions.
