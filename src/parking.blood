@@ -39,7 +39,7 @@ pub struct Tally {
 
 /// Garages each joint knows, and tiles people walk back to where they were going.
 priv const KNOWN: u64 = 4
-priv const CHUNK: u64 = 2048
+priv const CHUNK: u64 = 512
 pub const WALK: f32 = 28.0
 /// Cars that fit along one side of a tile of road.
 pub const KERB: f32 = 2.6
@@ -60,6 +60,9 @@ pub struct Parking {
     /// The garages and roads `near` was worked out for.
     joints: Vec<u32>
     rev: u64 = 0
+    /// The garages have been listed, and `near` is being worked out anew.
+    listed: bool = false
+    priv searching: bool = false
     /// For each joint: minutes to find a space, and what the average driver paid, in cents.
     search: Vec<f32>
     paid: Vec<f32>
@@ -86,46 +89,80 @@ pub fn set_price(mut fs: millionfold.facilities.Facilities, w: millionfold.world
 
 /// Half of each road's kerb for each of its ends, where the player allows parking.
 priv fn kerb(g: millionfold.reach.Graph, r: millionfold.roads.Roads) -> Vec<u32> {
-    let out = Vec.filled<u32>(r.joints.len(), 0)
-    for i in 0..r.segments.len() {
+    let out = Vec.filled<u32>(g.first.len() - 1, 0)
+    for i in 0..g.segments.len() {
+        let way = g.segments[i]
+        if !way.stands() { continue }
         let s = r.segments[i]
-        if !s.alive { continue }
         let sides: f32 = (if (s.right & millionfold.roads.SIDE_PARKING) != 0 { 1.0 } else { 0.0 })
             + (if (s.left & millionfold.roads.SIDE_PARKING) != 0 { 1.0 } else { 0.0 })
         if sides == 0.0 { continue }
-        let n = (g.tiles[i] * KERB * sides).to_u32()
-        out[s.from] += n / 2
-        out[s.to] += n - n / 2
+        let n = (way.tiles * KERB * sides).to_u32()
+        out[way.from] += n / 2
+        out[way.to] += n - n / 2
     }
     out
 }
 
-/// Lists the open garages, and works out which joints each serves when one was opened, moved or closed.
+/// Lists the open garages, and works out which joints each serves when one was opened, moved or closed. The first
+/// is quick, and `search` does the rest in parts.
 pub fn Parking.muster(mut p: Parking, w: millionfold.world.World, fs: millionfold.facilities.Facilities, g: millionfold.reach.Graph, r: millionfold.roads.Roads) needs { std.tasks.Tasks } {
+    p.list(w, fs, g, r)
+    for k in 0..SEARCHES { p.search_part(g, k) }
+}
+
+/// The first part: the garages as they are this morning.
+pub fn Parking.list(mut p: Parking, w: millionfold.world.World, fs: millionfold.facilities.Facilities, g: millionfold.reach.Graph, r: millionfold.roads.Roads) {
     p.parks.clear()
+    p.listed = true
     for id in fs.list {
-        let f = fs.items[id]
-        if !is_park(f.sort) || !f.on { continue }
+        if !is_park(fs.items[id].sort) { continue }
         let b = w.buildings[id]
-        let does = f.working()
-        if does.share <= 0.0 { continue }
         let joint = g.nearest(millionfold.depots.middle(b), 5.0 + b.size.to_f32() / 2.0)
         if joint == millionfold.reach.NOWHERE { continue }
-        p.parks.push(Park {
-            building: id, joint, spaces: (f.sort.model().places.to_f32() * does.room).to_u32(), price: f.fee, skill: does.skill, keen: willing(f.fee)
-        })
+        let k = brief(blank_park(id, joint), w, fs)
+        if k.spaces > 0 { p.parks.push(k) }
     }
-    let now = [k.joint for k in p.parks]
-    let joints = g.first.len() - 1
-    if p.rev == g.rev && std.slice.eq(now, p.joints) { return }
     if p.rev != g.rev { p.kerb = kerb(g, r) }
+    let now = [k.joint for k in p.parks]
+    p.searching = p.rev != g.rev || !std.slice.eq(now, p.joints)
     p.rev = g.rev
-    let index = millionfold.reach.Index.build([g.joints.at[j] for j in now], WALK)
-    p.near = Vec.filled<Near>(joints, Near {})
-    std.tasks.par_for_chunks_mut(mut p.near, CHUNK) { ci, mut out =>
+    p.joints = move now
+}
+
+/// A garage known only by its building and its joint. `Parking.brief` finds the rest.
+pub fn blank_park(building: u32, joint: u32) -> Park { Park { building, joint, spaces: 0, price: 0, skill: 1.0, keen: 0.0 } }
+
+/// Spaces and price as they are now. A garage that was closed or demolished since the morning has no space.
+priv fn brief(k: Park, w: millionfold.world.World, fs: millionfold.facilities.Facilities) -> Park {
+    let f = fs.items[k.building]
+    let b = w.buildings[k.building]
+    let does = f.working()
+    if !b.alive || f.tag != b.seed || !is_park(f.sort) || does.share <= 0.0 { return blank_park(k.building, k.joint) }
+    Park {
+        spaces: (f.sort.model().places.to_f32() * does.room).to_u32(), price: f.fee, skill: does.skill, keen: willing(f.fee)
+        ..blank_park(k.building, k.joint)
+    }
+}
+
+pub fn Parking.brief(mut p: Parking, w: millionfold.world.World, fs: millionfold.facilities.Facilities) {
+    for k in mut p.parks { k = brief(k, w, fs) }
+}
+
+/// Parts of the search for the garages near every joint.
+pub const SEARCHES: u64 = 4
+
+pub fn Parking.search_part(mut p: Parking, g: millionfold.reach.Graph, part: u64) needs { std.tasks.Tasks } {
+    if !p.searching { return }
+    let joints = g.first.len() - 1
+    if part == 0 { p.near = Vec.filled<Near>(joints, Near {}) }
+    let index = millionfold.reach.Index.build([g.joints.at[j] for j in p.joints], WALK)
+    let from = joints * part / SEARCHES
+    let to = joints * (part + 1) / SEARCHES
+    std.tasks.par_for_chunks_mut(mut p.near.items.slice_mut(from, to), CHUNK) { ci, mut out =>
         for k in 0..out.len() {
-            let n = out[k]
-            index.each_within(g.joints.at[ci * CHUNK + k], WALK) { who, d =>
+            let n = Near {}
+            index.each_within(g.joints.at[from + ci * CHUNK + k], WALK) { who, d =>
                 // The list stays sorted by distance; the lower number wins a tie.
                 let at = KNOWN
                 while at > 0 && (d < n.walk[at - 1] || (d == n.walk[at - 1] && who < n.who[at - 1])) {
@@ -143,7 +180,21 @@ pub fn Parking.muster(mut p: Parking, w: millionfold.world.World, fs: millionfol
             out[k] = n
         }
     }
-    p.joints = move now
+    if part + 1 >= SEARCHES { p.searching = false }
+}
+
+/// Makes up for what a new or a loaded city lacks, all at once.
+pub fn Parking.catch_up(mut p: Parking, w: millionfold.world.World, fs: millionfold.facilities.Facilities, g: millionfold.reach.Graph, r: millionfold.roads.Roads) needs { std.tasks.Tasks } {
+    if !p.listed {
+        p.muster(w, fs, g, r)
+        return
+    }
+    if p.near.len() == g.first.len() - 1 && !p.searching { return }
+    if p.kerb.len() != g.first.len() - 1 { p.kerb = kerb(g, r) }
+    p.rev = g.rev
+    p.joints = [k.joint for k in p.parks]
+    p.searching = true
+    for k in 0..SEARCHES { p.search_part(g, k) }
 }
 
 /// The share of drivers who would rather pay this than leave the car at home.

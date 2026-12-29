@@ -36,36 +36,66 @@ pub fn Bureau.close(mut b: Bureau, mut w: millionfold.world.World, purse: millio
     for k in 0..millionfold.purse.LINES { b.lines[k] += purse.lines[k] }
 }
 
-/// The first thing each day: records of new and demolished buildings, wear of add-ons, and upkeep.
-pub fn Bureau.morning(mut b: Bureau, mut w: millionfold.world.World) {
+/// The first thing each day: records of new and demolished buildings, and wear of add-ons. What the
+/// buildings cost is on no line here: the city's own books ask `Facilities.cost_of` and take it once.
+pub fn Bureau.morning(mut b: Bureau, w: millionfold.world.World) {
     b.lines = [0; 12]
-    let purse = b.open(w)
     b.facilities.sync(w)
-    let _ = b.facilities.pass_day(w, w.day, mut purse)
-    b.close(mut w, purse)
+    b.facilities.pass_day(w, w.day)
 }
 
-/// Steps of the roads' day, each short enough for a phase: wear, mending, ploughing, towing, and writing back.
-pub const ROAD_STEPS: u64 = 5
+/// Steps of the roads' day, each short enough for a phase with 50,000 segments and 5,000 buildings. The first
+/// `NETWORK_STEPS` take in what was built and find the ways to depots and garages; they cost next to nothing on a
+/// day when nothing has changed. Then come wear, mending, ploughing, towing, and writing back.
+pub const ROAD_STEPS: u64 = 38
+pub const NETWORK_STEPS: u64 = 15
 
-/// `flow` has the cars an hour and `district` the district of each segment; either may be empty.
+/// `flow` has the cars an hour and `district` the district of each segment; either may be empty. Every step of a day
+/// has to be run, in order.
 pub fn Bureau.roads(mut b: Bureau, mut w: millionfold.world.World, step: u64, flow: [f32], district: [u8], sky: millionfold.depots.Frost) needs { std.tasks.Tasks } {
-    let _ = b.care.graph.refresh(w.roads)
-    match step {
-        0 => b.care.age(mut w.roads, flow, sky)
-        1 => b.crews(mut w, .Mend, district)
-        2 => b.crews(mut w, .Plough, district)
-        3 => b.crews(mut w, .Tow, district)
-        _ => b.care.finish(mut w.roads)
+    if step < NETWORK_STEPS {
+        b.network(w, step)
+        return
     }
+    b.care.catch_up(w.roads, w, b.facilities)
+    let k = step - NETWORK_STEPS
+    if k == 0 {
+        b.care.age(mut w.roads, flow, sky)
+        return
+    }
+    let all = millionfold.depots.WORK_STEPS
+    if k > 3 * all {
+        b.care.finish(mut w.roads)
+        return
+    }
+    let task: millionfold.depots.Task = match (k - 1) / all { 0 => .Mend, 1 => .Plough, _ => .Tow }
+    let purse = b.open(w)
+    b.care.brief(w, b.facilities)
+    b.care.work(task, (k - 1) % all, w.roads, district, mut purse)
+    b.close(mut w, purse)
 }
 
-priv fn Bureau.crews(mut b: Bureau, mut w: millionfold.world.World, task: millionfold.depots.Task, district: [u8]) needs { std.tasks.Tasks } {
-    let purse = b.open(w)
-    b.care.muster(w, b.facilities)
-    b.care.plan(task, w.roads, district)
-    b.care.send(task, w.roads, mut purse)
-    b.close(mut w, purse)
+priv fn Bureau.network(mut b: Bureau, w: millionfold.world.World, step: u64) needs { std.tasks.Tasks } {
+    let at = step
+    if at < millionfold.reach.PARTS {
+        b.care.graph.part(w.roads, at)
+        return
+    }
+    b.care.graph.catch_up(w.roads)
+    at -= millionfold.reach.PARTS
+    if at == 0 {
+        b.care.muster(w, b.facilities)
+        return
+    }
+    at -= 1
+    if at < millionfold.depots.SCOUTINGS {
+        b.care.scouting(at)
+        return
+    }
+    at -= millionfold.depots.SCOUTINGS
+    if at == 0 {
+        b.parking.list(w, b.facilities, b.care.graph, w.roads)
+    } else { b.parking.search_part(b.care.graph, at - 1) }
 }
 
 /// Fuel, weather and rules of the power stations, up to what they offer the grid. Then run `Grids.step`, and after
@@ -87,10 +117,33 @@ pub fn Bureau.burn(mut b: Bureau, grids: millionfold.grids.Grids, air: millionfo
 
 /// Finds the cars that arrive at each joint a space.
 pub fn Bureau.cars(mut b: Bureau, mut w: millionfold.world.World, cars: [u32], yards: [u32]) needs { std.tasks.Tasks } {
+    b.care.graph.catch_up(w.roads)
+    b.parking.catch_up(w, b.facilities, b.care.graph, w.roads)
+    b.parking.brief(w, b.facilities)
     let purse = b.open(w)
-    let _ = b.care.graph.refresh(w.roads)
-    b.parking.muster(w, b.facilities, b.care.graph, w.roads)
     b.parking.settle(cars, yards, mut purse)
+    b.close(mut w, purse)
+}
+
+/// Opens shelters and offices for the day, and finds everyone without a home a bed. The city carries out
+/// `welfare.nights` in the same phase.
+pub fn Bureau.shelter(mut b: Bureau, w: millionfold.world.World, cases: [millionfold.welfare.Case]) {
+    b.welfare.muster(w, b.facilities)
+    b.welfare.shelter(cases)
+}
+
+/// One of the day's `millionfold.welfare.SITTINGS`. The city carries out `welfare.placings` in the same phase.
+pub fn Bureau.homes(mut b: Bureau, mut w: millionfold.world.World, cases: [millionfold.welfare.Case], mut rooms: Vec<millionfold.welfare.Room>, sitting: u64) needs { std.tasks.Tasks } {
+    b.welfare.catch_up(w, b.facilities)
+    let purse = b.open(w)
+    b.welfare.place(cases, mut rooms, sitting, millionfold.welfare.SITTINGS, w.day, mut purse)
+    b.close(mut w, purse)
+}
+
+/// Pays rent support to every household for which `still` holds.
+pub fn Bureau.rents(mut b: Bureau, mut w: millionfold.world.World, still: u32 -> bool) {
+    let purse = b.open(w)
+    b.welfare.pay_day(w.day, mut purse, still)
     b.close(mut w, purse)
 }
 
@@ -102,6 +155,26 @@ pub fn Bureau.sound(b: Bureau, w: millionfold.world.World) -> bool {
         if f.limits.to_u64() > millionfold.facilities.SLOTS || f.budget < 50 || f.budget > 150 || f.warm > 100 { return false }
         if f.fee.to_u64() > millionfold.parking.DEAREST { return false }
         for a in f.addons { if a != millionfold.catalogue.NIL && millionfold.catalogue.addon(a) is .None { return false } }
+    }
+    // The network of the morning and the depots, garages and offices that were open then.
+    let g = b.care.graph
+    let joints = if g.rev == 0 { w.roads.joints.len() } else { g.joints.at.len() }
+    if b.care.ways.len() > w.roads.segments.len() || (g.rev != 0 && b.care.ways.len() > g.segments.len()) { return false }
+    if g.segments.len() > w.roads.segments.len() || (g.rev != 0 && b.parking.kerb.len() != joints) { return false }
+    for s in g.segments {
+        if s.stands() && (s.from.to_u64() >= joints || s.to.to_u64() >= joints || s.drive < 2 || s.drive > 1000) { return false }
+        if !within(s.tiles, 0.0, 1.0e5) || !within(s.middle.x, -1.0e5, 1.0e5) || !within(s.middle.z, -1.0e5, 1.0e5) { return false }
+    }
+    for p in g.joints.at { if !within(p.x, -1.0e5, 1.0e5) || !within(p.z, -1.0e5, 1.0e5) { return false } }
+    for n in b.parking.kerb { if n > 1_000_000 { return false } }
+    let places: Vec<(u32, u32)> = []
+    for k in 0u64..3 { for y in b.care.yards[k] { places.push((y.building, y.joint)) } }
+    for k in b.parking.parks { places.push((k.building, k.joint)) }
+    for h in b.welfare.offices {
+        if h.building.to_u64() >= houses || h.building.to_u64() >= fs.items.len() || h.left > 1_000_000 { return false }
+    }
+    for (building, joint) in places {
+        if building.to_u64() >= houses || building.to_u64() >= fs.items.len() || joint.to_u64() >= joints { return false }
     }
     let last: i64 = -1
     for id in fs.list {

@@ -1,0 +1,142 @@
+/// What one large power grid costs, every station on it joined to every other: a net of district stations over the
+/// whole map with loops everywhere, power stations of every sort, batteries, and homes for a million people.
+///
+/// Run `millionfold.grid_bench.main`. For each size it prints the day the grid is first switched on, an ordinary
+/// day, and a day on which the largest line has just been cut, and it checks that no power appears or vanishes.
+namespace millionfold.grid_bench
+
+const SOURCES: [millionfold.catalogue.Sort; 8] = [.WindFarm, .GasPlant, .HeatWell, .WoodPlant, .OilPlant, .RefusePlant, .Reactor, .SolarField]
+
+priv struct Town {
+    w: millionfold.world.World
+    fs: millionfold.facilities.Facilities
+    energy: millionfold.energy.Energy
+    grids: millionfold.grids.Grids
+    /// Lines that could not be laid; there must be none.
+    loose: u64 = 0
+}
+
+/// `side` by `side` district stations with a line to each neighbour, and a power station beside every third.
+priv fn town(side: u64) -> Town {
+    let w = millionfold.service_bench.meadow()
+    w.unlimited = true
+    let fs = millionfold.facilities.Facilities.new()
+    let n = millionfold.world.N
+    let gap = (n - 24) / side
+    let hubs: Vec<u32> = []
+    let grids = millionfold.grids.Grids.new()
+    for k in 0..side * side {
+        let x = 12 + k % side * gap
+        let y = 12 + k / side * gap
+        hubs.push(grids.power.add(millionfold.power.Bus { at: millionfold.siting.point(x.to_f32(), y.to_f32()), role: .Station, rating: 300_000, reach: std.f32.max(gap.to_f32(), 14.0) }))
+        if k % 3 == 0 {
+            let sort = SOURCES[k / 3 % 8]
+            let _ = millionfold.service_bench.found(mut fs, mut w, sort, .GasPlant, x + 3, y + 3)
+        }
+        if k % 40 == 7 { hubs.push(grids.power.add(millionfold.power.Bus { at: millionfold.siting.point(x.to_f32() + 1.0, y.to_f32() + 6.0), role: .Battery })) }
+    }
+    // A million residents in as many houses as the map has room for.
+    let across: u64 = 300
+    for k in 0..across * across {
+        let x = 8 + k % across * (n - 16) / across
+        let y = 8 + k / across * (n - 16) / across
+        w.buildings.push(millionfold.world.Building { x: x.to_u16(), y: y.to_u16(), kind: .Homes, zone: .HomesHigh, size: 1, level: 1, cap: 12, used: 12, seed: k.to_u32() })
+    }
+    let t = Town { w: move w, fs: move fs, energy: millionfold.energy.Energy.new(), grids: move grids }
+    t.morning(1)
+    t.join_up()
+    t
+}
+
+/// Everything the city does before the grid works out its flows.
+priv fn Town.morning(mut t: Town, day: u64) {
+    let purse = millionfold.purse.Purse.open(1_000_000_000, true)
+    t.fs.sync(t.w)
+    t.energy.muster(t.w, t.fs)
+    t.energy.deliver(t.w, t.fs, [], millionfold.energy.Market {}, day, mut purse)
+    let _ = t.energy.feed(t.fs, [], 90_000_000)
+    t.energy.look(t.w, t.fs, millionfold.energy.Air {}, day, mut purse)
+    t.grids.offer(t.energy.offers(t.fs, millionfold.energy.Market {}))
+    t.grids.ready(t.w, millionfold.grids.Sky {})
+}
+
+/// Lines between everything that stands close together: each bus to its nearest neighbours east and south, and
+/// every power station and battery to the district station beside it.
+priv fn Town.join_up(mut t: Town) {
+    let hubs: Vec<u32> = []
+    for i in 0..t.grids.power.buses.len() { if t.grids.power.buses[i].role == .Station { hubs.push(i.to_u32()) } }
+    let side = std.f64.sqrt(hubs.len().to_f64()).to_u64()
+    for k in 0..hubs.len() {
+        if k % side > 0 { t.wire(hubs[k - 1], hubs[k]) }
+        if k >= side { t.wire(hubs[k - side], hubs[k]) }
+    }
+    for i in 0..t.grids.power.buses.len() {
+        let b = t.grids.power.buses[i]
+        if b.role == .Station { continue }
+        let best = hubs[0]
+        let near: f32 = 1.0e9
+        for h in hubs {
+            let q = t.grids.power.buses[h].at
+            let far = (q.x - b.at.x) * (q.x - b.at.x) + (q.z - b.at.z) * (q.z - b.at.z)
+            if far < near {
+                near = far
+                best = h
+            }
+        }
+        t.wire(best, i.to_u32())
+    }
+}
+
+priv fn Town.wire(mut t: Town, a: u32, b: u32) { if (try t.grids.power.connect(mut t.w, a, b, .Trunk)).is_err() { t.loose += 1 } }
+
+/// Nothing appears and nothing vanishes.
+priv fn balanced(r: millionfold.power.Report) -> bool {
+    r.made + r.imported + r.discharged == r.served + r.exported + r.charged + r.lost
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let good = true
+        for side in [10u64, 20, 30, 40] {
+            let t = town(side)
+            good = good && t.loose == 0 && t.energy.plants.len() == (side * side + 2) / 3
+            let sum: [u64; 3] = [0, 0, 0]
+            let best: [u64; 3] = [std.u64.MAX, std.u64.MAX, std.u64.MAX]
+            let first: u64 = 0
+            let days: u64 = 20
+            for day in 0..days {
+                let a = std.perf.now_ns()
+                t.morning(day + 2)
+                let b = std.perf.now_ns()
+                t.grids.gather(t.w.buildings, 1.0 + (day % 5).to_f32() * 0.05)
+                let c = std.perf.now_ns()
+                t.grids.power.step()
+                let d = std.perf.now_ns()
+                t.energy.settle(t.fs, millionfold.energy.Air {}, t.grids.power)
+                good = good && balanced(t.grids.power.report)
+                if day == 0 {
+                    first = d - c
+                    continue
+                }
+                for k in [(0u64, b - a), (1, c - b), (2, d - c)] {
+                    sum[k.0] += k.1
+                    best[k.0] = std.num.min(best[k.0], k.1)
+                }
+            }
+            // The line that carries most goes down.
+            let top: u64 = 0
+            for i in 0..t.grids.power.lines.len() { if std.f32.abs(t.grids.power.lines[i].flow) > std.f32.abs(t.grids.power.lines[top].flow) { top = i } }
+            t.grids.power.cut_line(top.to_u32()) ?? ()
+            let e = std.perf.now_ns()
+            t.grids.power.step()
+            let cut = std.perf.now_ns() - e
+            good = good && balanced(t.grids.power.report)
+            let r = t.grids.power.report
+            std.sys.Stdio.eprintln("${t.grids.power.buses.len()} buses, ${t.grids.power.lines.len()} lines, ${t.energy.plants.len()} power stations, ${r.islands} islands: served ${r.served} of ${r.asked} kW")
+            std.sys.Stdio.eprintln("  flows: first day ${first / 1000} us, mean ${sum[2] / (days - 1) / 1000} us, best ${best[2] / 1000} us, after a cut ${cut / 1000} us")
+            std.sys.Stdio.eprintln("  stations' morning best ${best[0] / 1000} us, demand of ${t.w.buildings.len()} buildings best ${best[1] / 1000} us")
+        }
+        std.sys.Stdio.eprintln(if good { "power balanced on every day" } else { "POWER APPEARED OR VANISHED" })
+        if good { 0 } else { 1 }
+    }
+}
