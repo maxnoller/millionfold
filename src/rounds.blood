@@ -1,0 +1,468 @@
+/// The bureau's part in the day of a living city: fuel for the power stations in the morning, prices of the car
+/// parks for the traffic, and in the evening the rounds of shelters, welfare offices, crews and road depots.
+///
+/// The rounds are one phase of the day in `STEPS` short steps, so that `step` can spread them over frames. A city
+/// may be saved between any two of them. Every coin goes through `bureau_day.booked`.
+namespace millionfold.rounds
+
+// ---- Weather ----
+
+/// What today's weather does to the roads.
+pub fn frost(c: millionfold.city.City) -> millionfold.depots.Frost {
+    let cold = c.weather.temperature < 1.0
+    millionfold.depots.Frost {
+        temperature: c.weather.temperature, snowfall: if cold { c.weather.rain * SNOW } else { 0.0 }, rain: if cold { 0.0 } else { c.weather.rain }
+    }
+}
+
+/// What today's weather does to the power stations. `Bureau.lying` is the snow there was this time yesterday.
+pub fn air(c: millionfold.city.City) -> millionfold.energy.Air {
+    let sky = frost(c)
+    millionfold.energy.Air {
+        wind: c.weather.wind, sun: c.weather.sun_share(c.w.day), rain: sky.rain, dry: c.weather.dry
+        thaw: std.f32.max(c.bureau.lying + sky.snowfall - c.weather.snow, 0.0)
+    }
+}
+
+/// Centimetres of snow in the heaviest rain, as in `Weather.next`.
+priv const SNOW: f32 = 26.0
+
+/// What rain alone leaves of the pace of traffic.
+priv fn in_rain(c: millionfold.city.City) -> f32 { millionfold.weather.Weather { snow: 0.0, ..c.weather }.road_pace() }
+
+/// How much slower than in dry weather people get to work, beyond what `Resident.commute` says. Where the road
+/// depots know the snow on every road, `pave` has slowed the trips themselves, and it must not count twice.
+pub fn commute_pace(c: millionfold.city.City) -> f32 { if snow_known(c) { in_rain(c) } else { c.weather.road_pace() } }
+
+/// How fast crews get through today, next to a dry day: on roads as the ploughs have left them.
+pub fn crew_pace(c: millionfold.city.City) -> f32 {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for s in 0..c.w.roads.segments.len() {
+        if way_of(c, s) is .Some(w) {
+            sum += millionfold.depots.pace_of(255.0, w.snow, false).to_f64()
+            n += 1
+        }
+    }
+    if n == 0 { c.weather.road_pace() } else { in_rain(c) * (sum / n.to_f64()).to_f32() }
+}
+
+priv fn snow_known(c: millionfold.city.City) -> bool {
+    for s in 0..c.w.roads.segments.len() { if way_of(c, s).is_some() { return true } }
+    false
+}
+
+// ---- Morning: power stations ----
+
+/// Fuel, refuse and rules of the power stations, and what they offer the grid today. Run it right before the
+/// grids, and `burn` right after.
+pub fn stoke(mut c: millionfold.city.City) {
+    let was = c.bureau.lines
+    let linked = [d != millionfold.traffic.NONE for d in c.doors]
+    c.bureau.energy.care = millionfold.ledger.quality(c, millionfold.ledger.POWER)
+    let burners = false
+    for id in c.bureau.facilities.list { if c.bureau.facilities.items[id].sort == .RefusePlant { burners = true } }
+    let waiting = if burners { heaps(c) } else { 0 }
+    let air = air(c)
+    let gone = c.bureau.stations(mut c.w, mut c.province.grids, linked, waiting, millionfold.energy.Market {}, air)
+    if gone > 0 { sweep(mut c, gone, waiting) }
+    millionfold.bureau_day.booked(mut c, was)
+}
+
+pub fn burn(mut c: millionfold.city.City) {
+    let air = air(c)
+    c.bureau.burn(c.province.grids, air)
+    c.bureau.lying = c.weather.snow
+    // What is left of burnt refuse goes to the first landfill with room.
+    if c.bureau.energy.ash > 0 {
+        for b in mut c.w.buildings {
+            if !b.alive || b.kind != .Landfill || b.stock >= millionfold.services.LANDFILL { continue }
+            b.stock += c.bureau.energy.take_ash().to_u32()
+            break
+        }
+    }
+    for e in c.bureau.energy.events { if e.what == .Leak { fall_out(mut c, e.building) } }
+}
+
+/// Fallout of a reactor on the ground around it. The soil recovers in years, like that of an old dump.
+priv fn fall_out(mut c: millionfold.city.City, building: u32) {
+    let at = millionfold.services.cell_of(millionfold.ground.centre(c.w.buildings[building]))
+    let side = millionfold.services.SIDE.to_i64()
+    let x = at.to_i64() % side
+    let y = at.to_i64() / side
+    for v in std.num.max(y - FALLOUT, 0)..std.num.min(y + FALLOUT + 1, side) {
+        for u in std.num.max(x - FALLOUT, 0)..std.num.min(x + FALLOUT + 1, side) {
+            let far = std.f32.sqrt(((u - x) * (u - x) + (v - y) * (v - y)).to_f32()) / FALLOUT.to_f32()
+            if far >= 1.0 { continue }
+            let cell = (v * side + u).to_u64()
+            c.grid.soil[cell] = std.f32.min(c.grid.soil[cell] + 0.8 * (1.0 - far), 1.0)
+        }
+    }
+}
+
+/// Cells of the services' map that the fallout of a leak reaches.
+priv const FALLOUT: i64 = 6
+
+/// Whether refuse waits at the door of a building; works of the services keep other things in `stock`.
+priv fn has_heap(b: millionfold.world.Building) -> bool {
+    b.alive && b.stock > 0 && b.kind != .Battery && millionfold.services.duty(b.kind).is_none()
+}
+
+/// The refuse waiting at all doors.
+priv fn heaps(c: millionfold.city.City) -> u64 {
+    let sum: u64 = 0
+    for b in c.w.buildings { if has_heap(b) { sum += b.stock.to_u64() } }
+    sum
+}
+
+/// Takes `gone` of the `all` that wait, the same share from every door, to the last bag.
+priv fn sweep(mut c: millionfold.city.City, gone: u64, all: u64) {
+    let rest: u64 = 0
+    for b in mut c.w.buildings {
+        if !has_heap(b) { continue }
+        rest += b.stock.to_u64() * gone
+        b.stock -= (rest / all).to_u32()
+        rest %= all
+    }
+}
+
+// ---- Traffic: car parks and the state of the roads ----
+
+/// Tells the traffic what parking was like yesterday. Run it before the trips.
+pub fn meters(mut c: millionfold.city.City) {
+    c.travel.burden.clear()
+    // On its first day a city goes by the estimate of the traffic itself.
+    if c.bureau.parking.search.len() == 0 { return }
+    for s in c.net.spots { c.travel.burden.push(c.bureau.parking.burden(s.key)) }
+}
+
+/// Finds the cars of the day a space and takes the price. `cars` and `rooms` go by the junctions of the traffic;
+/// `rooms` are the spaces in the yards of buildings; the bureau knows the kerb.
+pub fn park(mut c: millionfold.city.City, rooms: [f32]) needs { std.tasks.Tasks } {
+    let was = c.bureau.lines
+    let joints = c.w.roads.joints.len()
+    let cars = Vec.filled<u32>(joints, 0)
+    let yards = Vec.filled<u32>(joints, 0)
+    for i in 0..std.num.min(c.net.spots.len(), c.travel.arrivals.len()) {
+        let k = c.net.spots[i].key.to_u64()
+        if k >= joints { continue }
+        cars[k] = c.travel.arrivals[i]
+        if i < rooms.len { yards[k] = std.f32.max(rooms[i], 0.0).to_u32() }
+    }
+    c.bureau.cars(mut c.w, cars, yards)
+    millionfold.bureau_day.booked(mut c, was)
+}
+
+/// What is known of a segment, unless somebody has relaid it since.
+priv fn way_of(c: millionfold.city.City, segment: u64) -> Option<millionfold.depots.Way> {
+    if segment >= c.bureau.care.ways.len() || segment >= c.w.roads.segments.len() { return .None }
+    let w = c.bureau.care.ways[segment]
+    let s = c.w.roads.segments[segment]
+    if !w.known || !s.alive || (w.sound + 0.5).to_u8() != s.condition { .None } else { .Some(w) }
+}
+
+/// Slows traffic down where the road is worn or lies under snow. The traffic asks for it whenever it has built its
+/// network anew, and the rounds do when the crews are home. A closed lane is the traffic's own affair.
+pub fn pave(mut c: millionfold.city.City) {
+    let net = std.mem.take(mut c.net.edges)
+    for e in mut net {
+        if way_of(c, e.key.to_u64() / 2) is .Some(w) { e.speed = e.road.speed() * millionfold.depots.pace_of(w.sound, w.snow, false) }
+    }
+    c.net.edges = move net
+}
+
+/// How much more likely an accident is on this edge than on a sound, dry road.
+pub fn slippery(c: millionfold.city.City, key: u32) -> f32 {
+    let .Some(w) = way_of(c, key.to_u64() / 2) else { return 1.0 }
+    (2.0 - w.sound / 255.0) * (1.0 + std.f32.min(w.snow / 6.0, 2.0))
+}
+
+// ---- Evening: the rounds ----
+
+priv const SHELTER: u64 = 0
+priv const HOMES: u64 = 1
+priv const RENTS: u64 = HOMES + millionfold.welfare.SITTINGS
+priv const HELP: u64 = RENTS + 1
+priv const ROADS: u64 = HELP + 1
+pub const STEPS: u64 = ROADS + millionfold.bureau.ROAD_STEPS
+
+/// Runs the rounds for about `budget` nanoseconds. Answers whether they are done; if not, call it again.
+pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks.Tasks } {
+    let begun = std.perf.now_ns()
+    while c.bureau.round < STEPS {
+        one(mut c, c.bureau.round)
+        c.bureau.round += 1
+        if c.bureau.round < STEPS && std.perf.now_ns() - begun >= budget { return false }
+    }
+    c.bureau.round = 0
+    true
+}
+
+/// One step of the rounds, for those who measure them.
+pub fn one(mut c: millionfold.city.City, k: u64) needs { std.tasks.Tasks } {
+    let was = c.bureau.lines
+    if k == SHELTER { shelter(mut c) } else if k < RENTS { homes(mut c, k - HOMES) } else if k == RENTS { rents(mut c) }
+    else if k == HELP { help(mut c) } else { roads(mut c, k - ROADS) }
+    millionfold.bureau_day.booked(mut c, was)
+}
+
+// ---- People without a home ----
+
+/// The household resident `who` speaks for, as the welfare offices see it.
+priv fn case_of(c: millionfold.city.City, who: u32) -> millionfold.welfare.Case {
+    let h = c.household(who, false)
+    let home = c.w.residents[who].home
+    let tile = if home != 0 { millionfold.ground.centre(c.w.buildings[home - 1]) } else { c.camp_of(who) }
+    millionfold.welfare.Case {
+        who, size: std.num.min(h.size, 250).to_u8(), payers: std.num.min(h.adults + h.seniors, 250).to_u8(), income: h.income
+        at: millionfold.roads.Point { x: (tile % millionfold.world.N).to_f32() + 0.5, z: (tile / millionfold.world.N).to_f32() + 0.5 }
+        district: c.dist.of[tile]
+    }
+}
+
+/// Everyone who has no home tonight, one case for each household.
+priv fn cases(mut c: millionfold.city.City) -> Vec<millionfold.welfare.Case> {
+    let heads = [i for i in c.todo.homeless if c.w.residents[i].alive && c.w.residents[i].home == 0]
+    heads.sort()
+    let out: Vec<millionfold.welfare.Case> = []
+    let last = millionfold.traffic.NONE
+    for i in heads {
+        if i == last { continue }
+        last = i
+        out.push(case_of(c, i))
+    }
+    c.bureau.welfare.count_days(mut out, c.w.day)
+    out
+}
+
+/// A bed for the night, and what it does for body and mind next to a night in the street.
+priv fn shelter(mut c: millionfold.city.City) {
+    let all = cases(mut c)
+    c.bureau.shelter(c.w, all)
+    let street = c.street()
+    for n in c.bureau.welfare.nights {
+        if n.shelter == millionfold.welfare.ROUGH { continue }
+        let (mood, health) = n.effect()
+        let mind = (std.f32.max(mood - street.want, 0.0) * 0.15 + 0.5).to_u32()
+        let body = (std.f32.max(health - street.goal, 0.0) * 0.08 + 0.5).to_u32()
+        let cell = millionfold.services.cell_of(c.camp_of(n.who))
+        for i in c.kin_of(n.who) {
+            c.w.residents[i].mood = std.num.min(c.w.residents[i].mood.to_u32() + mind, 100).to_u8()
+            c.w.residents[i].health = std.num.min(c.w.residents[i].health.to_u32() + body, 100).to_u8()
+            // Whoever has a bed does not wait at a corner for trouble.
+            c.grid.rough[cell] = std.f32.max(c.grid.rough[cell] - 1.0, 0.0)
+        }
+    }
+}
+
+/// One sitting of the offices, and the moves they have arranged.
+priv fn homes(mut c: millionfold.city.City, sitting: u64) needs { std.tasks.Tasks } {
+    if c.bureau.welfare.offices.len() == 0 { return }
+    let all = cases(mut c)
+    if all.len() == 0 { return }
+    let rooms: Vec<millionfold.welfare.Room> = []
+    for i in c.rooms() {
+        let b = c.w.buildings[i]
+        rooms.push(millionfold.welfare.Room { home: i, free: b.cap - b.used, rent: c.places[i].rent.to_i32(), at: millionfold.depots.middle(b) })
+    }
+    c.bureau.homes(mut c.w, all, mut rooms, sitting)
+    for p in c.bureau.welfare.placings.clone() {
+        let n = c.kin_of(p.who).len()
+        c.move_house(p.who, p.home)
+        c.stats.homeless -= std.num.min(n, c.stats.homeless)
+    }
+}
+
+/// Rent support, for as long as the household needs it.
+priv fn rents(mut c: millionfold.city.City) {
+    if c.bureau.welfare.supports.len() == 0 { return }
+    let needy: std.Map<u32, bool> = std.Map.new()
+    for s in c.bureau.welfare.supports {
+        let p = c.w.residents[s.who]
+        needy.insert(s.who, p.alive && p.home != 0 && {
+            let k = case_of(c, s.who)
+            c.places[p.home - 1].rent.to_i32() * k.payers.to_i32() > millionfold.welfare.affordable(k.income)
+        })
+    }
+    c.bureau.rents(mut c.w) { who => needy.lookup(who) ?? false }
+    for s in c.bureau.welfare.supports {
+        let cash = c.w.residents[s.who].cash.to_i32() + s.coins
+        c.w.residents[s.who].cash = std.num.min(cash, 30000).to_i16()
+    }
+}
+
+/// Which of the households about to lose their home for debt an office can still help. They stay, and get
+/// support; the offices work on them with the time they had left yesterday.
+pub fn spared(mut c: millionfold.city.City, heads: [u32]) -> Vec<bool> {
+    let none = Vec.filled<bool>(heads.len, false)
+    if heads.len == 0 || c.bureau.welfare.offices.len() == 0 { return none }
+    let all: Vec<millionfold.welfare.Case> = []
+    let rent: Vec<i32> = []
+    let index: Vec<u64> = []
+    for i in 0..heads.len {
+        let p = c.w.residents[heads[i]]
+        if !p.alive || p.home == 0 { continue }
+        let k = case_of(c, heads[i])
+        rent.push(c.places[p.home - 1].rent.to_i32() * k.payers.to_i32())
+        all.push(k)
+        index.push(i)
+    }
+    c.bureau.welfare.catch_up(c.w, c.bureau.facilities)
+    let kept = c.bureau.welfare.keep(all, rent, c.w.day)
+    for k in 0..kept.len() {
+        if !kept[k] { continue }
+        none[index[k]] = true
+        // The office settles the old debt with the landlord.
+        for j in c.kin_of(all[k].who) { c.w.residents[j].cash = std.num.max(c.w.residents[j].cash, 0) }
+    }
+    none
+}
+
+// ---- Calls for help ----
+
+/// One in so many of the ill needs an ambulance today.
+priv const GRAVE: u32 = 12
+
+/// The census tells about each person who is ill at home.
+pub fn ail(mut c: millionfold.city.City, who: u32) {
+    if millionfold.world.mix(who ^ c.w.day.to_u32().wrapping_mul(2246822519)) % GRAVE == 0 { c.bureau.dispatch.ill.push(who) }
+}
+
+/// Where neighbours come in.
+pub fn find_gates(mut c: millionfold.city.City) {
+    c.bureau.dispatch.gates = [c.net.spots[g].at for g in c.net.gates()]
+}
+
+/// Sends crews to the ill, to fires and to crimes, and carries out what comes of it.
+priv fn help(mut c: millionfold.city.City) {
+    find_gates(mut c)
+    let houses = c.w.buildings.len()
+    let piece = [c.piece_of(i) for i in 0..houses]
+    c.bureau.dispatch.muster(c.w, c.bureau.facilities, piece)
+    let calls: Vec<millionfold.dispatch.Call> = []
+    let ill = std.mem.take(mut c.bureau.dispatch.ill)
+    ill.retain { i => c.w.residents[i].alive && c.w.residents[i].home != 0 }
+    for i in ill {
+        let home = c.w.residents[i].home - 1
+        let b = c.w.buildings[home]
+        calls.push(millionfold.dispatch.Call {
+            crew: .Ambulance, at: millionfold.depots.middle(b), district: c.dist.of[millionfold.ground.centre(b)], piece: piece[home]
+            urgent: 100 - std.num.min(c.w.residents[i].health, 100)
+        })
+    }
+    let fires: Vec<u32> = []
+    for i in 0..houses {
+        let b = c.w.buildings[i]
+        if !b.alive || (b.flags & millionfold.world.BURNING) == 0 { continue }
+        fires.push(i.to_u32())
+        calls.push(millionfold.dispatch.Call {
+            crew: .FireEngine, at: millionfold.depots.middle(b), district: c.dist.of[millionfold.ground.centre(b)], piece: piece[i], urgent: 200
+        })
+    }
+    let thefts: Vec<u32> = []
+    for cell in 0..millionfold.services.CELLS {
+        if c.grid.people[cell] <= 0.0 || c.grid.piece[cell] == millionfold.traffic.NONE { continue }
+        let luck = millionfold.world.mix(cell.to_u32() ^ c.w.day.to_u32().wrapping_mul(3266489917)) & 65535
+        let n = (c.grid.crime[cell] * c.grid.people[cell] * 0.004 + luck.to_f32() / 65536.0).to_u64()
+        let half = millionfold.services.CELL / 2
+        let x = cell % millionfold.services.SIDE * millionfold.services.CELL + half
+        let y = cell / millionfold.services.SIDE * millionfold.services.CELL + half
+        for _ in 0..n {
+            thefts.push(cell.to_u32())
+            calls.push(millionfold.dispatch.Call {
+                crew: .Patrol, at: millionfold.roads.Point { x: x.to_f32(), z: y.to_f32() }, district: c.dist.of[millionfold.world.at(x, y)], piece: c.grid.piece[cell], urgent: 50
+            })
+        }
+    }
+    let purse = c.bureau.open(c.w)
+    c.bureau.dispatch.answer(calls, c.travel.stats.fluency * crew_pace(c), mut purse)
+    let waiting = if c.bureau.dispatch.aid.on[millionfold.dispatch.Crew.RefuseLorry.index()] { heaps(c) } else { 0 }
+    let gone = c.bureau.dispatch.haul(waiting, mut purse)
+    c.bureau.close(mut c.w, purse)
+    if gone > 0 { sweep(mut c, gone, waiting) }
+    let answers = std.mem.take(mut c.bureau.dispatch.answers)
+    for k in 0..ill.len() {
+        let p = c.w.residents[ill[k]]
+        let luck = (millionfold.world.mix(ill[k] ^ c.w.day.to_u32()) & 65535).to_f32() / 65536.0
+        if luck < answers[k].odds(.Ambulance) {
+            p.ill = false
+            p.health = std.num.min(p.health + 6, 100)
+        } else { p.health -= std.num.min(p.health, 9) }
+        c.w.residents[ill[k]] = p
+    }
+    c.bureau.dispatch.lent.clear()
+    for k in 0..fires.len() {
+        let a = answers[ill.len() + k]
+        if a.by == millionfold.dispatch.NEIGHBOURS { c.bureau.dispatch.lent.push(millionfold.dispatch.Lent { building: fires[k], odds: a.odds(.FireEngine) }) }
+    }
+    // A patrol that comes soon keeps the next one from trying.
+    for k in 0..thefts.len() {
+        let caught = answers[ill.len() + fires.len() + k].odds(.Patrol)
+        let cell = thefts[k].to_u64()
+        c.grid.crime[cell] = std.f32.clamp(c.grid.crime[cell] + 0.004 - 0.012 * caught, 0.0, 1.0)
+    }
+    c.bureau.dispatch.answers = move answers
+}
+
+/// The chance that engines from the next town put out the fire in a building, if they were called there today.
+pub fn lent(c: millionfold.city.City, building: u32) -> Option<f32> {
+    for l in c.bureau.dispatch.lent { if l.building == building { return .Some(l.odds) } }
+    .None
+}
+
+// ---- Roads ----
+
+/// Contractors paid from the road budget keep every road passable, up to this condition at the usual budget.
+priv const PASSABLE: f32 = 165.0
+
+priv fn roads(mut c: millionfold.city.City, k: u64) needs { std.tasks.Tasks } {
+    let network = millionfold.bureau.NETWORK_STEPS
+    let flow: Vec<f32> = []
+    if k == network {
+        for x in c.travel.crashes {
+            let s = x.key.to_u64() / 2
+            // `age` takes a day off right away.
+            if x.until > c.w.day && s < c.bureau.care.ways.len() { c.bureau.care.ways[s].wreck = (std.num.min(x.until - c.w.day, 8) + 1).to_u8() }
+        }
+        flow = Vec.filled<f32>(c.w.roads.segments.len(), 0.0)
+        for e in c.net.edges {
+            let s = e.key.to_u64() / 2
+            if s < flow.len() { flow[s] += e.flow }
+        }
+    }
+    let district: Vec<u8> = []
+    if k > network && limited(c) { district = [c.dist.of[tile_at(s.middle)] for s in c.bureau.care.graph.segments] }
+    let sky = frost(c)
+    c.bureau.roads(mut c.w, k, flow, district, sky)
+    if k == network { contractors(mut c) }
+    if k + 1 < millionfold.bureau.ROAD_STEPS { return }
+    // The crews are home: free lanes and better roads from tomorrow on.
+    for x in mut c.travel.crashes {
+        let s = x.key.to_u64() / 2
+        if s < c.bureau.care.ways.len() && c.bureau.care.ways[s].wreck == 0 { x.until = std.num.min(x.until, c.w.day) }
+    }
+    pave(mut c)
+}
+
+priv fn tile_at(p: millionfold.roads.Point) -> u64 {
+    let most = (millionfold.world.N - 1).to_f32()
+    millionfold.world.at(std.f32.clamp(p.x, 0.0, most).to_u64(), std.f32.clamp(p.z, 0.0, most).to_u64())
+}
+
+/// Whether some building only works for certain districts.
+priv fn limited(c: millionfold.city.City) -> bool {
+    for id in c.bureau.facilities.list { if c.bureau.facilities.items[id].limits > 0 { return true } }
+    false
+}
+
+priv fn contractors(mut c: millionfold.city.City) {
+    let floor = PASSABLE * std.f32.min(millionfold.ledger.quality(c, millionfold.ledger.ROADS), 1.15)
+    for i in 0..std.num.min(c.bureau.care.ways.len(), c.w.roads.segments.len()) {
+        let w = c.bureau.care.ways[i]
+        if !w.known { continue }
+        if w.sound < floor { w.sound = std.f32.min(w.sound + 9.0, floor) }
+        // Without a winter yard they clear main roads first; in the others people help themselves.
+        if w.snow > 0.0 { w.snow *= if c.w.roads.segments[i].kind is .Avenue | .Highway { 0.5 } else { 0.8 } }
+        c.bureau.care.ways[i] = w
+    }
+}
