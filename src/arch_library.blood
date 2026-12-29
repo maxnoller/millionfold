@@ -1,0 +1,305 @@
+/// A stock of finished designs, the rule that picks one for a building, and the numbers each building on the map needs.
+///
+/// The middle and far meshes of every design are small and stay loaded, in `Library.vertices` (12 floats each, as in
+/// `millionfold.mesh`). Close-ups are a hundred times larger, and only the few buildings around the eye need them, so
+/// `Library.mesh` builds one in a few milliseconds when it is wanted and `Shelf` keeps count of those that are loaded.
+/// Each building on the map is one `Instance`. In the vertex stage, with its record as `ia`, `ib`, `ic`:
+/// position = `ia.xyz + R * (p * ib.xyz)`, normal = `R * (n / ib.xyz)`, where `R` turns by `ia.w` about y:
+/// x' = cos x + sin z, z' = cos z - sin x. `surface_glsl` colours the fragment.
+namespace millionfold.architecture
+
+/// A run of vertices in `Library.vertices`.
+@derive(Copy)
+pub struct Span { first: u32 = 0, count: u32 = 0 }
+
+/// One design; `height` is in tiles.
+@derive(Copy)
+pub struct Model { plan: Plan, mid: Span, far: Span, height: f32 }
+
+/// How many designs to keep for each zone, level and lot size: `common` for the sizes a growing city uses most,
+/// `rare` for the others, `public` for each kind the player places. `ruins` adds every design as a derelict and as a
+/// burnt-out building; without them the shader ages the sound ones by the `wear` of the instance.
+@derive(Copy)
+pub struct Stock { common: u8 = 12, rare: u8 = 4, public: u8 = 4, ruins: bool = true }
+
+pub struct Library {
+    vertices: Vec<f32>
+    models: Vec<Model>
+    /// Where each model lets out smoke; empty for most.
+    vents: Vec<Vec<Vent>>
+    /// First model and number of models for each case, by `case_of`.
+    cases: Vec<Span>
+    /// How many designs come before the building sites, and where their ruins begin; 0 when there are none.
+    sound: u32
+    ruins: u32 = 0
+}
+
+/// What the map knows about a building.
+@derive(Copy)
+pub struct Site {
+    kind: millionfold.world.Kind
+    zone: millionfold.world.Zone = .None
+    level: u8 = 1
+    size: u8 = 1
+    seed: u32 = 0
+    state: State = .Standing
+    /// The family a district prefers; most of its buildings follow it.
+    family: Option<Family> = .None
+    /// Middle of the lot at ground level, in tiles.
+    x: f32
+    y: f32
+    z: f32
+    /// Turn about the vertical: 0 faces +z, a quarter turn faces +x.
+    turn: f32 = 0.0
+    /// Real width and depth of the lot in tiles; 0 means `size`.
+    width: f32 = 0.0
+    depth: f32 = 0.0
+    /// 0 to 1: how many of the windows are lit. No power or nobody in means 0.
+    light: f32 = 1.0
+}
+
+/// One building to draw: its model and the record for the instance buffer, in the order
+/// x, y, z, turn | scale x, y, z, tone | light, wear, seed, 0. `tone` shifts the colours a little (0.5 leaves them),
+/// `wear` is 0 for sound, 1 for derelict and 2 for burnt-out buildings.
+@derive(Copy)
+pub struct Instance { model: u32, data: [f32; 12] }
+
+const ZONES: u64 = 7
+const KINDS: u64 = 20
+/// Kinds that grow on zones come first in the enum.
+const GROWN: u64 = 4
+const FAMILIES: u64 = 4
+/// Building sites: three stages by four sizes by three heights.
+const SITES: u64 = 36
+
+priv fn zone_index(z: millionfold.world.Zone) -> u64 {
+    match z { .HomesLow | .None => 0, .HomesMid => 1, .HomesHigh => 2, .ShopsLow => 3, .ShopsHigh => 4, .Industry => 5, .Offices => 6, .Terrace | .Mixed => 1, .LowCost => 2 }
+}
+
+/// Kinds without a design of their own borrow one with the same lot size. Replace a line here once a design exists.
+priv fn stand_in(k: millionfold.world.Kind) -> millionfold.world.Kind {
+    match k {
+        .Reactor => .University, .Arena => .University, .Museum => .TownHall, .Battery => .Treatment, .Crematorium => .Clinic
+        .PostOffice => .Police, .Shelter => .School, .Outfall | .PhoneMast => .Pump, .Hotel => .Offices, _ => k
+    }
+}
+
+priv fn family(i: u64) -> Family { match i % FAMILIES { 0 => .Quay, 1 => .Vale, 2 => .Alder, _ => .Plate } }
+
+priv fn Family.index(f: Family) -> u64 { match f { .Quay => 0, .Vale => 1, .Alder => 2, .Plate => 3 } }
+
+/// Lot sizes that zones grow on by themselves.
+priv fn usual(zone: u64, size: u64) -> bool {
+    size <= match zone { 0 | 3 => 1, 1 | 4 => 2, _ => 3 }
+}
+
+/// Every plan of the stock in order, with the cases they belong to.
+pub fn plans(s: Stock) -> (Vec<Plan>, Vec<Span>) {
+    let list: Vec<Plan> = []
+    let cases: Vec<Span> = []
+    let zones: [millionfold.world.Zone; 7] = [.HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+    for z in 0..ZONES {
+        for level in 1u64..=5 {
+            for size in 1u64..=4 {
+                let n = std.num.max(if usual(z, size) { s.common } else { s.rare }, 1).to_u64()
+                cases.push(Span { first: list.len().to_u32(), count: n.to_u32() })
+                // The seed leaves the level out, so a building that improves keeps its form.
+                for i in 0..n {
+                    list.push(Plan { kind: kind_of(zones[z]), zone: zones[z], level: level.to_u8(), size: size.to_u8(), family: family(i), seed: (z * 1000 + size * 100 + i).to_u32() })
+                }
+            }
+        }
+    }
+    for kind in services() {
+        let n = std.num.max(s.public, 1).to_u64()
+        cases.push(Span { first: list.len().to_u32(), count: n.to_u32() })
+        for i in 0..n { list.push(Plan { kind, size: kind.footprint().to_u8(), family: family(i), seed: (9000 + i).to_u32() }) }
+    }
+    let stages: [State; 3] = [.Footings, .Frame, .Shell]
+    for state in stages {
+        for size in 1u64..=4 {
+            for tall in 0u64..3 {
+                let zone: millionfold.world.Zone = match tall { 0 => if size == 1 { .HomesLow } else { .Industry }, 1 => .HomesMid, _ => .HomesHigh }
+                cases.push(Span { first: list.len().to_u32(), count: 2 })
+                for i in 0u64..2 { list.push(Plan { kind: kind_of(zone), zone, level: 3, size: size.to_u8(), family: family(i * 3 + tall), seed: (9500 + i).to_u32(), state }) }
+            }
+        }
+    }
+    (move list, move cases)
+}
+
+/// Builds the whole stock on all threads. The result does not depend on how many there are.
+pub fn Library.new(s: Stock) -> Library needs { std.tasks.Tasks } {
+    let (list, cases) = plans(s)
+    let sound = cases[ZONES * 20 + KINDS].first
+    let ruins: u32 = if s.ruins { list.len().to_u32() } else { 0 }
+    if s.ruins {
+        for state in [State.Derelict, State.Burnt] {
+            for i in 0..sound.to_u64() { list.push(Plan { state, ..list[i] }) }
+        }
+    }
+    let parts = std.tasks.par_map_dynamic(list.view_of(), 16) { p => (build(p, .Mid), build(p, .Far), vents(p)) }
+    let total: u64 = 0
+    for b in parts { total += b.0.data.len() + b.1.data.len() }
+    let vertices = Vec.with_capacity<f32>(total)
+    let models = Vec.with_capacity<Model>(parts.len())
+    let smoke: Vec<Vec<Vent>> = []
+    for k in 0..parts.len() {
+        smoke.push(parts[k].2.clone())
+        let height: f32 = 0.0
+        let i: u64 = 1
+        while i < parts[k].1.data.len() {
+            height = std.f32.max(height, parts[k].1.data[i])
+            i += millionfold.mesh.FLOATS
+        }
+        let mid = stow(mut vertices, parts[k].0.data)
+        let far = stow(mut vertices, parts[k].1.data)
+        models.push(Model { plan: list[k], mid, far, height })
+    }
+    Library { vertices: move vertices, models: move models, vents: move smoke, cases: move cases, sound, ruins }
+}
+
+priv fn stow(mut all: Vec<f32>, part: Vec<f32>) -> Span {
+    let first = (all.len() / millionfold.mesh.FLOATS).to_u32()
+    all.append_copy(part)
+    Span { first, count: (part.len() / millionfold.mesh.FLOATS).to_u32() }
+}
+
+/// The mesh of a model at a level of detail. `Near` is built afresh, the others are copies.
+pub fn Library.mesh(l: Library, model: u32, d: Detail) -> millionfold.mesh.Mesh {
+    let m = l.models[model]
+    let s = match d { .Near => { return build(m.plan, .Near) }, .Mid => m.mid, .Far => m.far }
+    let n = millionfold.mesh.FLOATS
+    let out = Vec.with_capacity<f32>(s.count.to_u64() * n)
+    for i in (s.first.to_u64() * n)..((s.first + s.count).to_u64() * n) { out.push(l.vertices[i]) }
+    millionfold.mesh.Mesh { data: move out }
+}
+
+/// Keeps count of the close-ups that are loaded. Each frame, `want` the models near the eye, build those it answers
+/// with `Library.mesh` (a few a frame, or on other threads), `put` them, and unload what `put` answers.
+pub struct Shelf {
+    /// Vertices there is room for, and vertices loaded.
+    room: u64
+    full: u64 = 0
+    /// Vertices of each loaded close-up, 0 for the others, and when it was last wanted.
+    held: Vec<u32>
+    used: Vec<u64>
+}
+
+pub fn Shelf.new(l: Library, room: u64) -> Shelf {
+    Shelf { room, held: Vec.filled<u32>(l.models.len(), 0), used: Vec.filled<u64>(l.models.len(), 0) }
+}
+
+/// The wanted models whose close-ups are missing, each once, in the order they were asked for.
+pub fn Shelf.want(mut s: Shelf, models: Vec<u32>, frame: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in models {
+        if s.held[m] == 0 && s.used[m] != frame { out.push(m) }
+        s.used[m] = frame
+    }
+    out
+}
+
+/// Notes a close-up as loaded. Answers which ones to unload to stay within the room, longest unused first; never one
+/// that is wanted in this frame.
+pub fn Shelf.put(mut s: Shelf, model: u32, vertices: u32, frame: u64) -> Vec<u32> {
+    s.full = s.full + vertices.to_u64() - s.held[model].to_u64()
+    s.held[model] = vertices
+    s.used[model] = frame
+    let out: Vec<u32> = []
+    while s.full > s.room {
+        let oldest = frame
+        let at: u64 = 0
+        for i in 0..s.held.len() {
+            if s.held[i] > 0 && s.used[i] < oldest {
+                oldest = s.used[i]
+                at = i
+            }
+        }
+        if oldest == frame { break }
+        s.full -= s.held[at].to_u64()
+        s.held[at] = 0
+        out.push(at.to_u32())
+    }
+    out
+}
+
+/// The row of `Library.cases` for a building.
+pub fn case_of(s: Site) -> u64 {
+    let size = std.num.clamp(s.size, 1, 4).to_u64()
+    let level = std.num.clamp(s.level, 1, 5).to_u64()
+    let stage: u64 = match s.state { .Footings => 0, .Frame => 1, .Shell => 2, _ => 3 }
+    if stage < 3 {
+        let tall: u64 = match s.zone { .HomesMid | .ShopsHigh => 1, .HomesHigh | .Offices => 2, _ => 0 }
+        return ZONES * 20 + KINDS + stage * 12 + (size - 1) * 3 + tall
+    }
+    let k = stand_in(s.kind).index()
+    // Hotels placed by hand have no zone and look like offices.
+    let zone = if s.kind == .Hotel && s.zone == .None { millionfold.world.Zone.Offices } else { s.zone }
+    if k >= GROWN { ZONES * 20 + k - GROWN } else { zone_index(zone) * 20 + (level - 1) * 4 + size - 1 }
+}
+
+/// Which model stands for a building. The same seed keeps its variant from level to level.
+pub fn Library.choose(l: Library, s: Site) -> u32 {
+    let c = l.cases[case_of(s)]
+    let n = c.count.to_u64()
+    let h = hash(s.seed, 5)
+    let i = (h >> 4).to_u64() % n
+    if s.family is .Some(f) {
+        // Three buildings in four follow the district. Variants take turns through the families.
+        if h % 4 != 0 && n >= FAMILIES && s.state == .Standing {
+            let rows = n / FAMILIES
+            i = (i / FAMILIES % rows) * FAMILIES + f.index()
+        }
+    }
+    let model = c.first + i.to_u32()
+    match s.state {
+        .Derelict => if l.ruins > 0 { model + l.ruins } else { model }
+        .Burnt => if l.ruins > 0 { model + l.ruins + l.sound } else { model }
+        _ => model
+    }
+}
+
+/// The model and instance record of a building.
+pub fn Library.instance(l: Library, s: Site) -> Instance {
+    let model = l.choose(s)
+    let size = std.num.clamp(s.size, 1, 4).to_f32()
+    let sx = if s.width > 0.0 { s.width / size } else { 1.0 }
+    let sz = if s.depth > 0.0 { s.depth / size } else { 1.0 }
+    let grown = s.kind.index() < GROWN
+    let h = hash(s.seed, 6)
+    // Repeated designs differ a little in height and colour; public buildings do not.
+    let sy: f32 = if grown && s.zone != .HomesLow { 0.95 + 0.10 * (h & 255).to_f32() / 255.0 } else { 1.0 }
+    let tone: f32 = if grown { (h >> 8 & 255).to_f32() / 255.0 } else { 0.5 }
+    let wear: f32 = match s.state { .Derelict => 1.0, .Burnt => 2.0, _ => 0.0 }
+    let light = if wear > 0.0 || case_of(s) >= ZONES * 20 + KINDS { 0.0 } else { std.f32.clamp(s.light, 0.0, 1.0) }
+    Instance { model, data: [s.x, s.y, s.z, s.turn, sx, sy, sz, tone, light, wear, (h >> 16 & 255).to_f32() / 255.0, 0.0] }
+}
+
+/// A building of the tile map as a site; bit 32 of its flags marks one that is still being built. `ground` is the height under it in tiles, `turn` where its front looks.
+pub fn Site.of_building(b: millionfold.world.Building, ground: f32, turn: f32) -> Site {
+    let s = b.size.to_f32()
+    let on = (b.flags & 1) != 0 && b.used > 0
+    Site {
+        kind: b.kind, zone: b.zone, level: b.level, size: b.size, seed: b.seed
+        state: if (b.flags & 16) != 0 { .Derelict } else if (b.flags & 32) != 0 { .Frame } else { .Standing }
+        x: b.x.to_f32() + s / 2.0, y: ground, z: b.y.to_f32() + s / 2.0, turn
+        light: if !on { 0.0 } else { 0.35 + 0.65 * std.f32.min(b.used.to_f32() / std.f32.max(b.cap.to_f32(), 1.0), 1.0) }
+    }
+}
+
+/// A site on a lot beside a free-form road: the lot's front edge is centred on `at` and looks along `turn`.
+pub fn Site.on_lot(l: millionfold.roads.Lot, ground: f32, s: Site) -> Site {
+    let size = std.num.clamp(std.f32.round(std.f32.max(l.width, l.depth)).to_u64(), 1, 4).to_u8()
+    Site {
+        x: l.at.x - std.f32.sin(l.turn) * l.depth / 2.0, y: ground, z: l.at.z - std.f32.cos(l.turn) * l.depth / 2.0
+        turn: l.turn, width: l.width, depth: l.depth, size, ..s
+    }
+}
+
+/// How closely to look at a building `distance` tiles from the eye. `zoom` is the height of the picture in pixels
+/// over 900, `height` the height of the building in tiles; tall buildings keep their detail further out.
+pub fn detail_at(distance: f32, height: f32, zoom: f32) -> Detail {
+    let d = distance / std.f32.max(zoom, 0.1) / (1.0 + 0.12 * height)
+    if d < 26.0 { .Near } else if d < 110.0 { .Mid } else { .Far }
+}
