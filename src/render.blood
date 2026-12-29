@@ -1,0 +1,441 @@
+/// The store of everything that is drawn as triangles, for the parts of the game that model things.
+///
+/// Four ways in, all through `scene.stock`:
+/// - `layer` reserves a kind of thing (roads, houses) with levels of detail; `put` hands over the mesh of one
+///   chunk of the map for one level, in world coordinates. An empty mesh takes it away.
+/// - `model` adds a mesh to the library, with its levels; `stand` places copies of library models in a chunk.
+/// - `show` draws one copy for the next frame only: vehicles, people.
+/// - `light` gives a chunk its lamps, and `shine` is a lamp for the next frame only, such as headlights.
+/// Culling, levels of detail, sun shadows, night light, weather and map overlays then work by themselves.
+/// Meshes use the vertex of `millionfold.mesh`; positions are in tiles.
+namespace millionfold.render
+
+/// Tiles along one side of a chunk.
+pub const SIDE: u64 = 16
+/// Chunks along one side of the map, and in all.
+pub const ACROSS: u64 = millionfold.world.N / SIDE
+pub const CHUNKS: u64 = ACROSS * ACROSS
+const PER: u64 = 12
+const BYTES: u64 = 48
+
+/// The chunk a place on the map belongs to.
+pub fn chunk_at(x: f32, z: f32) -> u64 {
+    let n = ACROSS.to_f32() - 1.0
+    std.f32.clamp(z / SIDE.to_f32(), 0.0, n).to_u64() * ACROSS + std.f32.clamp(x / SIDE.to_f32(), 0.0, n).to_u64()
+}
+
+/// A buffer on the graphics card that hands out stretches of items, `bytes` each, and takes them back.
+pub struct Pool { buffer: u32, bytes: u64, room: u64, end: u64 = 0, gaps: Vec<(u64, u64)>, moved: bool = true }
+
+pub fn Pool.new(room: u64, bytes: u64) -> Pool needs { millionfold.gl.G } {
+    Pool { buffer: millionfold.gl.buffer((room * bytes).to_i64()), bytes, room, gaps: [] }
+}
+
+pub fn Pool.claim(mut p: Pool, want: u64) -> u64 needs { millionfold.gl.G } {
+    for g in 0..p.gaps.len() {
+        let (at, size) = p.gaps[g]
+        if size >= want {
+            if size == want { let _ = try p.gaps.remove(g) } else { p.gaps[g] = (at + want, size - want) }
+            return at
+        }
+    }
+    if p.end + want > p.room {
+        let room = std.num.max(p.room * 3 / 2, p.end + want)
+        let bigger = millionfold.gl.buffer((room * p.bytes).to_i64())
+        millionfold.gl.G.bind_buffer(0x8F36, p.buffer)
+        millionfold.gl.G.bind_buffer(0x8F37, bigger)
+        millionfold.gl.G.copy_data(0x8F36, 0x8F37, 0, 0, (p.end * p.bytes).to_i64())
+        let old: [u32; 1] = [p.buffer]
+        millionfold.gl.G.free_buffers(1, old)
+        p.buffer = bigger
+        p.room = room
+        p.moved = true
+    }
+    let at = p.end
+    p.end += want
+    at
+}
+
+/// Gives a stretch back and joins it with the gaps on either side.
+pub fn Pool.release(mut p: Pool, at: u64, size: u64) {
+    if size == 0 { return }
+    let k: u64 = 0
+    while k < p.gaps.len() && p.gaps[k].0 < at { k += 1 }
+    let from = at
+    let to = at + size
+    if k < p.gaps.len() && p.gaps[k].0 == to {
+        to += p.gaps[k].1
+        let _ = try p.gaps.remove(k)
+    }
+    if k > 0 && p.gaps[k - 1].0 + p.gaps[k - 1].1 == from {
+        k -= 1
+        from = p.gaps[k].0
+        let _ = try p.gaps.remove(k)
+    }
+    if to == p.end { p.end = from } else { let _ = try p.gaps.insert(k, (from, to - from)) }
+}
+
+pub fn Pool.write(p: Pool, at: u64, data: Vec<f32>) needs { millionfold.gl.G } {
+    if data.len() == 0 { return }
+    millionfold.gl.G.bind_buffer(0x8892, p.buffer)
+    millionfold.gl.G.sub_data(0x8892, (at * p.bytes).to_i64(), (data.len() * 4).to_i64(), data)
+}
+
+@derive(Copy)
+struct Span { at: u64 = 0, count: u64 = 0 }
+
+/// One copy of a library model. `tint` is added to the tint of walls, roof tiles and paint; `glow` scales what
+/// shines; `pitch` tips the nose up, in radians; `sway` is how much it moves in the wind. `look` is 0 for plain
+/// meshes; for buildings it is 1 plus wear (0 sound, 1 derelict, 2 burnt out) plus 0.99 times a seed from 0 to 1.
+@derive(Copy)
+pub struct Piece {
+    model: u32
+    x: f32, y: f32, z: f32
+    turn: f32 = 0.0
+    sx: f32 = 1.0, sy: f32 = 1.0, sz: f32 = 1.0
+    tint: f32 = 0.0, glow: f32 = 1.0, pitch: f32 = 0.0, sway: f32 = 0.0, look: f32 = 0.0
+}
+
+/// A light over the ground. `reach` is in tiles. With a `cone` it shines ahead along `turn`, like headlights.
+@derive(Copy)
+pub struct Lamp {
+    x: f32, y: f32, z: f32
+    red: f32 = 1.0, green: f32 = 0.64, blue: f32 = 0.32
+    power: f32 = 1.0, reach: f32 = 1.1
+    turn: f32 = 0.0, cone: bool = false
+}
+
+/// A level of detail in the library: which vertices, and up to what distance.
+@derive(Copy)
+struct Level { at: u64, count: u64, far: f32 }
+
+struct Layer {
+    /// How far each level of the chunk meshes shows.
+    far: Vec<f32>
+    casts: bool
+    meshes: Vec<Span>
+    /// Pieces of each chunk, sorted by model, and the runs of equal models: model, first, how many.
+    stands: Vec<Span>
+    runs: Vec<Vec<(u32, u32, u32)>>
+    lamps: Vec<Span>
+}
+
+pub struct Stock {
+    vertices: Pool, pieces: Pool, lamps: Pool
+    vao: u32 = 0, live_vao: u32 = 0, lamp_vao: u32 = 0
+    live_buffer: u32, live_room: i64 = 0
+    models: Vec<Vec<Level>>
+    /// How high each model rises above its origin, and how far any corner is from it.
+    tops: Vec<f32>, reach: Vec<f32>
+    layers: Vec<Layer>
+    low: Vec<f32>, high: Vec<f32>
+    /// Copies and lamps for the coming frame.
+    live: Vec<Piece>, shining: Vec<Lamp>
+    live_data: Vec<f32>
+    lamps_rev: u64 = 1
+    parts: u64 = 0, triangles: u64 = 0
+}
+
+pub fn Stock.new() -> Stock needs { millionfold.gl.G } {
+    let s = Stock {
+        vertices: Pool.new(100_000, BYTES), pieces: Pool.new(20_000, BYTES), lamps: Pool.new(20_000, BYTES)
+        live_buffer: millionfold.gl.buffer(0), models: [], tops: [], reach: [], layers: []
+        low: Vec.filled<f32>(CHUNKS, 0.0), high: Vec.filled<f32>(CHUNKS, 0.0), live: [], shining: [], live_data: []
+    }
+    // The first piece stands still at the origin: chunk meshes are drawn as one copy of themselves.
+    let at = s.pieces.claim(1)
+    let one: Vec<f32> = []
+    lay(mut one, Piece { model: 0, x: 0.0, y: 0.0, z: 0.0 })
+    s.pieces.write(at, one)
+    s
+}
+
+priv fn lay(mut v: Vec<f32>, p: Piece) {
+    let item: [f32; 12] = [p.x, p.y, p.z, p.turn, p.sx, p.sy, p.sz, p.tint, p.glow, p.pitch, p.sway, p.look]
+    for f in item { v.push(f) }
+}
+
+/// Reserves a layer whose chunk meshes come in as many levels as `far` has distances (in tiles, rising).
+pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
+    let runs: Vec<Vec<(u32, u32, u32)>> = []
+    for i in 0..CHUNKS { runs.push([]) }
+    s.layers.push(Layer {
+        far: far.clone(), casts
+        meshes: Vec.filled<Span>(CHUNKS * far.len(), Span {}), stands: Vec.filled<Span>(CHUNKS, Span {})
+        runs: move runs, lamps: Vec.filled<Span>(CHUNKS, Span {})
+    })
+    s.layers.len() - 1
+}
+
+/// Replaces one level of a chunk's mesh. `Mesh` positions are in world coordinates.
+pub fn Stock.put(mut s: Stock, layer: u64, chunk: u64, level: u64, m: millionfold.mesh.Mesh) needs { millionfold.gl.G } {
+    let k = chunk * s.layers[layer].far.len() + level
+    let old = s.layers[layer].meshes[k]
+    let count = m.vertices()
+    if count != old.count {
+        s.vertices.release(old.at, old.count)
+        old = if count == 0 { Span {} } else { Span { at: s.vertices.claim(count), count } }
+        s.layers[layer].meshes[k] = old
+    }
+    s.vertices.write(old.at, m.data)
+    let i: u64 = 1
+    while i < m.data.len() {
+        s.low[chunk] = std.f32.min(s.low[chunk], m.data[i])
+        s.high[chunk] = std.f32.max(s.high[chunk], m.data[i])
+        i += PER
+    }
+}
+
+/// Adds a model to the library: meshes from fine to coarse, each with the distance it is good for.
+pub fn Stock.model(mut s: Stock, levels: Vec<(millionfold.mesh.Mesh, f32)>) -> u32 needs { millionfold.gl.G } {
+    let list: Vec<Level> = []
+    let top: f32 = 0.0
+    let reach: f32 = 0.0
+    for l in levels {
+        let i: u64 = 0
+        while i < l.0.data.len() {
+            let (x, y, z) = (l.0.data[i], l.0.data[i + 1], l.0.data[i + 2])
+            top = std.f32.max(top, y)
+            reach = std.f32.max(reach, x * x + y * y + z * z)
+            i += PER
+        }
+        let count = l.0.vertices()
+        let at = if count == 0 { 0 } else { s.vertices.claim(count) }
+        s.vertices.write(at, l.0.data)
+        list.push(Level { at, count, far: l.1 })
+    }
+    s.models.push(move list)
+    s.tops.push(top)
+    s.reach.push(std.f32.sqrt(reach))
+    (s.models.len() - 1).to_u32()
+}
+
+/// Replaces one level of a library model. While a level is empty, the next one shows in its place.
+pub fn Stock.refine(mut s: Stock, model: u32, level: u64, m: millionfold.mesh.Mesh) needs { millionfold.gl.G } {
+    let old = s.models[model][level]
+    s.vertices.release(old.at, old.count)
+    let count = m.vertices()
+    let at = if count == 0 { 0 } else { s.vertices.claim(count) }
+    s.vertices.write(at, m.data)
+    s.models[model][level] = Level { at, count, far: old.far }
+}
+
+/// Replaces the library copies standing in a chunk.
+pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) needs { millionfold.gl.G } {
+    let sorted = pieces.clone()
+    sorted.sort_by { (a: Piece, b: Piece) -> Ordering => a.model.cmp(b.model) }
+    let old = s.layers[layer].stands[chunk]
+    if sorted.len() != old.count {
+        s.pieces.release(old.at, old.count)
+        old = if sorted.len() == 0 { Span {} } else { Span { at: s.pieces.claim(sorted.len()), count: sorted.len() } }
+        s.layers[layer].stands[chunk] = old
+    }
+    let data: Vec<f32> = []
+    let runs: Vec<(u32, u32, u32)> = []
+    for k in 0..sorted.len() {
+        let p = sorted[k]
+        lay(mut data, p)
+        s.low[chunk] = std.f32.min(s.low[chunk], p.y - 0.5)
+        s.high[chunk] = std.f32.max(s.high[chunk], p.y + s.tops[p.model] * p.sy)
+        if k == 0 || sorted[k - 1].model != p.model { runs.push((p.model, (old.at + k).to_u32(), 1)) } else {
+            let last = runs.len() - 1
+            runs[last].2 += 1
+        }
+    }
+    s.pieces.write(old.at, data)
+    s.layers[layer].runs[chunk] = move runs
+}
+
+/// Replaces the lamps of a chunk.
+pub fn Stock.light(mut s: Stock, layer: u64, chunk: u64, lamps: Vec<Lamp>) needs { millionfold.gl.G } {
+    let old = s.layers[layer].lamps[chunk]
+    if lamps.len() == 0 && old.count == 0 { return }
+    if lamps.len() != old.count {
+        s.lamps.release(old.at, old.count)
+        old = if lamps.len() == 0 { Span {} } else { Span { at: s.lamps.claim(lamps.len()), count: lamps.len() } }
+        s.layers[layer].lamps[chunk] = old
+    }
+    let data: Vec<f32> = []
+    for l in lamps { lay_lamp(mut data, l) }
+    s.lamps.write(old.at, data)
+    s.lamps_rev += 1
+}
+
+priv fn lay_lamp(mut v: Vec<f32>, l: Lamp) {
+    let item: [f32; 12] = [l.x, l.y, l.z, l.reach, l.red * l.power, l.green * l.power, l.blue * l.power, if l.cone { 1.0 } else { 0.0 }, l.turn, 0.0, 0.0, 0.0]
+    for f in item { v.push(f) }
+}
+
+/// Draws one copy in the next frame only.
+pub fn Stock.show(mut s: Stock, p: Piece) { s.live.push(p) }
+
+/// Lights one lamp in the next frame only.
+pub fn Stock.shine(mut s: Stock, l: Lamp) { s.shining.push(l) }
+
+/// Vertex arrays follow their buffers when those move to a larger place.
+pub fn Stock.settle(mut s: Stock) needs { millionfold.gl.G } {
+    if s.vertices.moved || s.pieces.moved {
+        s.vertices.moved = false
+        s.pieces.moved = false
+        let old: [u32; 2] = [s.vao, s.live_vao]
+        millionfold.gl.G.free_vaos(2, old)
+        s.vao = join(s.vertices.buffer, s.pieces.buffer)
+        s.live_vao = join(s.vertices.buffer, s.live_buffer)
+    }
+    if s.lamps.moved {
+        s.lamps.moved = false
+        let old: [u32; 1] = [s.lamp_vao]
+        millionfold.gl.G.free_vaos(1, old)
+        s.lamp_vao = join(s.lamps.buffer, s.lamps.buffer)
+    }
+}
+
+/// Attributes 0 to 2 come from `corners`, once a vertex, and 3 to 5 from `copies`, once a copy.
+priv fn join(corners: u32, copies: u32) -> u32 needs { millionfold.gl.G } {
+    let vao: u32 = 0
+    millionfold.gl.G.gen_vaos(1, mut vao)
+    millionfold.gl.G.bind_vao(vao)
+    millionfold.gl.G.bind_buffer(0x8892, corners)
+    for i in 0u32..3 {
+        millionfold.gl.G.attrib(i)
+        millionfold.gl.G.pointer(i, 4, 0x1406, 0, 48, i.to_u64() * 16)
+    }
+    millionfold.gl.G.bind_buffer(0x8892, copies)
+    for i in 0u32..3 {
+        millionfold.gl.G.attrib(i + 3)
+        millionfold.gl.G.pointer(i + 3, 4, 0x1406, 0, 48, i.to_u64() * 16)
+        millionfold.gl.G.divisor(i + 3, 1)
+    }
+    vao
+}
+
+/// Whether a box shows between planes that look inwards.
+pub fn shows(planes: [[f32; 4]; 5], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    for p in planes {
+        let x = if p[0] > 0.0 { hi[0] } else { lo[0] }
+        let y = if p[1] > 0.0 { hi[1] } else { lo[1] }
+        let z = if p[2] > 0.0 { hi[2] } else { lo[2] }
+        if p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0 { return false }
+    }
+    true
+}
+
+pub fn order(mut o: Vec<u32>, count: u64, many: u64, first: u64, from: u64) {
+    o.push(count.to_u32())
+    o.push(many.to_u32())
+    o.push(first.to_u32())
+    o.push(from.to_u32())
+}
+
+/// Orders for the chunks whose boxes show. `visible` lists chunk and distance; `coarse` stretches distances.
+pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, casting: bool, mut orders: Vec<u32>) {
+    s.parts = 0
+    s.triangles = 0
+    for l in s.layers {
+        if casting && !l.casts { continue }
+        let levels = l.far.len()
+        for v in visible {
+            let id = v.0.to_u64()
+            let d = v.1 * coarse
+            for k in 0..levels {
+                if d >= l.far[k] { continue }
+                let m = l.meshes[id * levels + k]
+                if m.count > 0 {
+                    order(mut orders, m.count, 1, m.at, 0)
+                    s.parts += 1
+                    s.triangles += m.count / 3
+                }
+                break
+            }
+            for r in l.runs[id] {
+                for q in s.models[r.0] {
+                    if d >= q.far || q.count == 0 { continue }
+                    order(mut orders, q.count, r.2.to_u64(), q.at, r.1.to_u64())
+                    s.parts += r.2.to_u64()
+                    s.triangles += r.2.to_u64() * q.count / 3
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Sorts the copies of this frame by model and level, sends them to the card and orders them drawn.
+pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: f32, mut orders: Vec<u32>) needs { millionfold.gl.G } {
+    s.live_data.clear()
+    let most: u64 = 1
+    for m in s.models { most = std.num.max(most, m.len()) }
+    let bins = Vec.filled<u32>(s.models.len() * most + 1, 0)
+    let picks: Vec<(u32, u32)> = []
+    for i in 0..s.live.len() {
+        let p = s.live[i]
+        let r = s.reach[p.model] * std.f32.max(p.sx, std.f32.max(p.sy, p.sz))
+        let hidden = false
+        for q in planes { if q[0] * p.x + q[1] * p.y + q[2] * p.z + q[3] < - r { hidden = true } }
+        if hidden { continue }
+        let dx = p.x - eye[0]
+        let dy = p.y - eye[1]
+        let dz = p.z - eye[2]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz) * coarse
+        let m = p.model.to_u64()
+        for k in 0..s.models[m].len() {
+            if d >= s.models[m][k].far || s.models[m][k].count == 0 { continue }
+            let bin = m * most + k
+            bins[bin + 1] += 1
+            picks.push((i.to_u32(), bin.to_u32()))
+            break
+        }
+    }
+    for k in 1..bins.len() { bins[k] += bins[k - 1] }
+    for m in 0..s.models.len() {
+        for k in 0..s.models[m].len() {
+            let from = bins[m * most + k].to_u64()
+            let many = bins[m * most + k + 1].to_u64() - from
+            let q = s.models[m][k]
+            if many > 0 && q.count > 0 {
+                order(mut orders, q.count, many, q.at, from)
+                s.parts += many
+                s.triangles += many * q.count / 3
+            }
+        }
+    }
+    let data = std.mem.take(mut s.live_data)
+    let need = picks.len() * PER
+    if data.len() < need { data = Vec.filled<f32>(need, 0.0) }
+    for p in picks {
+        let q = s.live[p.0]
+        let at = bins[p.1].to_u64() * PER
+        bins[p.1] += 1
+        let item: [f32; 12] = [q.x, q.y, q.z, q.turn, q.sx, q.sy, q.sz, q.tint, q.glow, q.pitch, q.sway, q.look]
+        for f in 0u64..12 { data[at + f] = item[f] }
+    }
+    let bytes = (need * 4).to_i64()
+    millionfold.gl.G.bind_buffer(0x8892, s.live_buffer)
+    if bytes > s.live_room { s.live_room = bytes * 3 / 2 + 4096 }
+    if s.live_room > 0 { millionfold.gl.G.reserve(0x8892, s.live_room, 0, 0x88E0) }
+    if bytes > 0 { millionfold.gl.G.sub_data(0x8892, 0, bytes, data) }
+    s.live_data = move data
+}
+
+/// Orders for the lamps of chunks within a square of the map.
+pub fn Stock.plan_lamps(s: Stock, x: f32, z: f32, size: f32, mut orders: Vec<u32>) {
+    let side = SIDE.to_f32()
+    let last = ACROSS.to_f32() - 1.0
+    let x0 = std.f32.clamp((x - 3.0) / side, 0.0, last).to_u64()
+    let x1 = std.f32.clamp((x + size + 3.0) / side, 0.0, last).to_u64()
+    let z0 = std.f32.clamp((z - 3.0) / side, 0.0, last).to_u64()
+    let z1 = std.f32.clamp((z + size + 3.0) / side, 0.0, last).to_u64()
+    for l in s.layers {
+        for j in z0..=z1 { for i in x0..=x1 {
+            let k = l.lamps[j * ACROSS + i]
+            if k.count > 0 { order(mut orders, 6, k.count, 0, k.at) }
+        } }
+    }
+}
+
+/// The lamps of this frame as instances.
+pub fn Stock.shining_data(s: Stock) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(s.shining.len() * PER)
+    for l in s.shining { lay_lamp(mut v, l) }
+    v
+}
