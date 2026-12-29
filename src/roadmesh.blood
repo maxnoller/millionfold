@@ -1,0 +1,1041 @@
+/// Turns a road network into triangles, chunk by chunk: carriageways, pavements, markings, junctions and the banks
+/// beside them. Bridges, tunnels and street furniture have files of their own.
+namespace millionfold.roadmesh
+
+/// Levels of detail: 0 is everything, 1 leaves out small things, 2 is only surfaces and the bulk of structures.
+pub const LEVELS: u64 = 3
+
+/// A street light, in tiles. `reach` is how far it lights the ground.
+@derive(Copy)
+pub struct Lamp { x: f32, y: f32, z: f32, reach: f32 }
+
+/// A traffic light head facing the traffic of one arm, in tiles. `end` is twice the segment, plus one at its far end.
+@derive(Copy)
+pub struct Signal { x: f32, y: f32, z: f32, dx: f32, dz: f32, joint: u32, end: u32 }
+
+/// A bus shelter, in tiles; (`dx`, `dz`) points at the road.
+@derive(Copy)
+pub struct Shelter { x: f32, y: f32, z: f32, dx: f32, dz: f32, segment: u32 }
+
+/// Everything modelled for one chunk at one level of detail. The bounds are in tiles.
+pub struct Piece {
+    chunk: u32
+    level: u64
+    rev: u64
+    mesh: millionfold.mesh.Mesh
+    lamps: Vec<Lamp>
+    signals: Vec<Signal>
+    shelters: Vec<Shelter>
+    lo: [f32; 3]
+    hi: [f32; 3]
+}
+
+pub fn Piece.triangles(p: Piece) -> u64 { p.mesh.vertices() / 3 }
+
+/// Collects a chunk's triangles; places are given in metres and stored in tiles.
+priv struct Pen { m: millionfold.mesh.Mesh, lamps: Vec<Lamp>, signals: Vec<Signal>, shelters: Vec<Shelter> }
+
+/// What a triangle is made of.
+@derive(Copy)
+priv struct Skin { of: millionfold.mesh.Material, tint: f32 = 0.5, glow: f32 = 0.0 }
+
+priv fn spot(x: f32, y: f32, z: f32) -> Spot { Spot { x, y, z } }
+priv fn mix_spot(a: Spot, b: Spot, t: f32) -> Spot { Spot { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+priv fn up_by(a: Spot, h: f32) -> Spot { Spot { y: a.y + h, ..a } }
+priv fn less(a: Spot, b: Spot) -> Spot { Spot { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn dot(a: Spot, b: Spot) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn cross(a: Spot, b: Spot) -> Spot { Spot { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+priv fn size(a: Spot) -> f32 { std.f32.sqrt(dot(a, a)) }
+priv fn unit(a: Spot) -> Spot {
+    let l = std.f32.max(size(a), 0.0000001)
+    Spot { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+priv fn Pen.vertex(mut o: Pen, p: Spot, n: Spot, skin: Skin) {
+    let ax = std.f32.abs(n.x)
+    let az = std.f32.abs(n.z)
+    let flat = std.f32.abs(n.y) > 0.6
+    let u = if flat || az >= ax { p.x } else { p.z }
+    let v = if flat { p.z } else { p.y }
+    let item: [f32; 12] = [p.x / TILE, p.y / TILE, p.z / TILE, skin.of.id(), n.x, n.y, n.z, skin.glow, u, v, skin.tint, 0.0]
+    o.m.data.append_copy(item)
+}
+
+/// A flat triangle, wound counter-clockwise from outside. Slivers with no area are left out.
+priv fn Pen.tri(mut o: Pen, a: Spot, b: Spot, c: Spot, skin: Skin) {
+    let n = cross(less(b, a), less(c, a))
+    let l = size(n)
+    if l < 0.0004 { return }
+    let f = Spot { x: n.x / l, y: n.y / l, z: n.z / l }
+    o.vertex(a, f, skin)
+    o.vertex(b, f, skin)
+    o.vertex(c, f, skin)
+}
+
+priv fn Pen.quad(mut o: Pen, a: Spot, b: Spot, c: Spot, d: Spot, skin: Skin) {
+    o.tri(a, b, c, skin)
+    o.tri(a, c, d, skin)
+}
+
+/// A flat triangle turned to face `way`.
+priv fn Pen.facing(mut o: Pen, a: Spot, b: Spot, c: Spot, way: Spot, skin: Skin) {
+    if dot(cross(less(b, a), less(c, a)), way) >= 0.0 { o.tri(a, b, c, skin) } else { o.tri(a, c, b, skin) }
+}
+
+/// A triangle with a normal of its own at each corner, for round things.
+priv fn Pen.round(mut o: Pen, a: Spot, na: Spot, b: Spot, nb: Spot, c: Spot, nc: Spot, skin: Skin) {
+    if size(cross(less(b, a), less(c, a))) < 0.0004 { return }
+    o.vertex(a, na, skin)
+    o.vertex(b, nb, skin)
+    o.vertex(c, nc, skin)
+}
+
+/// The stations a segment needs so that chords stay close to its curve, always with one at each of `marks`.
+priv fn stations(t: Track, p: Span, marks: Vec<f32>, level: u64) -> Vec<Station> {
+    let list: Vec<Station> = []
+    let wide: f32 = match level { 0 => 0.035, 1 => 0.2, _ => 0.8 }
+    let tall: f32 = match level { 0 => 0.01, 1 => 0.05, _ => 0.25 }
+    let straight: f32 = match level { 0 => 0.9976, 1 => 0.985, _ => 0.93 }
+    let longest: f32 = match level { 0 => 16.0, 1 => 32.0, _ => 64.0 }
+    let first = station(t, p, marks[0])
+    list.push(first)
+    for k in 1..marks.len() {
+        if marks[k] - marks[k - 1] < 0.02 { continue }
+        let a = list[list.len() - 1]
+        let ends: Vec<Station> = [station(t, p, marks[k])]
+        while ends.len() > 0 {
+            let b = ends[ends.len() - 1]
+            let m = station(t, p, (a.s + b.s) * 0.5)
+            let dx = m.x - (a.x + b.x) * 0.5
+            let dz = m.z - (a.z + b.z) * 0.5
+            let dy = std.f32.abs(m.y - (a.y + b.y) * 0.5)
+            let same = a.hx * m.hx + a.hz * m.hz > straight && b.hx * m.hx + b.hz * m.hz > straight
+            if b.s - a.s < 0.4 || (b.s - a.s <= longest && same && dx * dx + dz * dz < wide * wide && dy < tall) {
+                list.push(b)
+                a = b
+                ends.truncate(ends.len() - 1)
+            } else {
+                ends.push(m)
+            }
+        }
+    }
+    list
+}
+
+/// The station at `s`, taken from the straight pieces between stations so that things lie flat on the surface.
+priv fn on(st: Vec<Station>, s: f32) -> Station {
+    let lo: u64 = 0
+    let hi = st.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if st[mid].s <= s { lo = mid } else { hi = mid }
+    }
+    blend(st[lo], st[hi], s)
+}
+
+priv fn blend(a: Station, b: Station, s: f32) -> Station {
+    let f = std.f32.clamp((s - a.s) / std.f32.max(b.s - a.s, 0.0001), 0.0, 1.0)
+    if f == 0.0 { return a }
+    if f == 1.0 { return b }
+    Station {
+        s, x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f
+        hx: a.hx + (b.hx - a.hx) * f, hz: a.hz + (b.hz - a.hz) * f, grade: a.grade + (b.grade - a.grade) * f
+        l: a.l + (b.l - a.l) * f, r: a.r + (b.r - a.r) * f
+    }
+}
+
+/// The stations from `s0` to `s1`, with new ones at both ends.
+priv fn part(st: Vec<Station>, s0: f32, s1: f32) -> Vec<Station> {
+    let list: Vec<Station> = [on(st, s0)]
+    for p in st { if p.s > s0 + 0.01 && p.s < s1 - 0.01 { list.push(p) } }
+    list.push(on(st, s1))
+    list
+}
+
+/// A point of a cross-section and what the strip from it to the next one is made of.
+@derive(Copy)
+priv struct Rib { off: f32, up: f32, skin: Skin }
+
+/// Draws a cross-section out along stations. Its points run from left to right over the top, and back underneath.
+priv fn Pen.sweep(mut o: Pen, st: [Station], ribs: [Rib]) {
+    for k in 0..(st.len() - 1) {
+        let a = st[k]
+        let b = st[k + 1]
+        for i in 0..(ribs.len() - 1) {
+            let p = ribs[i]
+            let q = ribs[i + 1]
+            o.quad(a.at(p.off, p.up), a.at(q.off, q.up), b.at(q.off, q.up), b.at(p.off, p.up), p.skin)
+        }
+    }
+}
+
+/// Closes the end of a swept convex shape; `front` is the far end.
+priv fn Pen.cap(mut o: Pen, p: Station, ribs: [Rib], front: bool) {
+    let way = if front { Spot { x: p.hx, y: 0.0, z: p.hz } } else { Spot { x: - p.hx, y: 0.0, z: - p.hz } }
+    for i in 1..(ribs.len() - 1) {
+        o.facing(p.at(ribs[0].off, ribs[0].up), p.at(ribs[i].off, ribs[i].up), p.at(ribs[i + 1].off, ribs[i + 1].up), way, ribs[0].skin)
+    }
+}
+
+/// A flat stripe a little above the surface.
+priv fn Pen.ribbon(mut o: Pen, st: Vec<Station>, s0: f32, s1: f32, left: f32, right: f32, lift: f32, skin: Skin) {
+    if s1 - s0 < 0.05 || right - left < 0.01 { return }
+    let ribs: [Rib; 2] = [Rib { off: left, up: lift, skin }, Rib { off: right, up: lift, skin }]
+    o.sweep(part(st, s0, s1), ribs)
+}
+
+const LIFT: f32 = 0.02
+
+priv fn white() -> Skin { Skin { of: .Marking, tint: 0.0 } }
+
+priv fn asphalt(k: millionfold.world.Road) -> Skin {
+    Skin { of: .Asphalt, tint: match k { .None | .Lane => 0.85, .Street => 0.45, .Avenue => 0.35, .Highway => 0.2 } }
+}
+
+/// The road's surface between stations `a` and `b`, all the way across.
+priv fn Pen.surface(mut o: Pen, st: [Station], p: Profile, level: u64, verge: Skin, path: Skin) {
+    let kerb = if p.k > 0.0 { Skin { of: .Concrete, tint: 0.7 } } else { verge }
+    let tar = asphalt(p.kind)
+    if level >= 2 {
+        let ribs: [Rib; 4] = [
+            Rib { off: - p.w, up: p.edge, skin: path }, Rib { off: - p.c, up: 0.0, skin: tar }
+            Rib { off: p.c, up: 0.0, skin: path }, Rib { off: p.w, up: p.edge, skin: path }
+        ]
+        o.sweep(st, ribs)
+        return
+    }
+    let (o1, u1) = step(p, 1)
+    let (o2, u2) = step(p, 2)
+    let (o3, u3) = step(p, 3)
+    let ribs: [Rib; 10] = [
+        Rib { off: - p.w, up: p.edge, skin: path }, Rib { off: - o3, up: u3, skin: verge }
+        Rib { off: - o2, up: u2, skin: kerb }, Rib { off: - o1, up: u1, skin: kerb }
+        Rib { off: - p.c, up: 0.0, skin: tar }, Rib { off: p.c, up: 0.0, skin: kerb }
+        Rib { off: o1, up: u1, skin: kerb }, Rib { off: o2, up: u2, skin: verge }
+        Rib { off: o3, up: u3, skin: path }, Rib { off: p.w, up: p.edge, skin: path }
+    ]
+    o.sweep(st, ribs)
+}
+
+/// A point on the outer edge of a road, with the way out. `calm` is 0 where cuttings must stay shallow.
+@derive(Copy)
+priv struct Edge { p: Spot, nx: f32, nz: f32, calm: f32 }
+
+priv fn Edge.out(e: Edge, d: f32, y: f32) -> Spot { Spot { x: e.p.x + e.nx * d, y, z: e.p.z + e.nz * d } }
+
+/// What the land beside an edge asks for: a slope down to `toe`, or a wall `wall` high holding back a cutting.
+@derive(Copy)
+priv struct Bank { ext: f32, toe: f32, wall: f32, deep: f32 }
+
+/// How far out the ground is pulled to the road's own height; past this the land is left to rise or fall.
+const CORE: f32 = 23.0
+/// The ground lies this far under a road.
+const BED: f32 = 0.35
+/// The most by which the ground is raised to meet a road; higher roads stand on banks and walls.
+const RAISE: f32 = 1.65
+
+priv fn deepness(cut: f32) -> f32 { std.f32.smoothstep(1.8, 3.4, cut) }
+
+priv fn bank(e: Edge, reach: f32, land: [f32], n: u64) -> Bank {
+    let g0 = ground(land, n, e.p.x, e.p.z)
+    let g1 = ground(land, n, e.p.x + e.nx * 8.0, e.p.z + e.nz * 8.0)
+    let g2 = ground(land, n, e.p.x + e.nx * 16.0, e.p.z + e.nz * 16.0)
+    let cut = (std.f32.max(g0, g1) - e.p.y) * e.calm
+    let deep = deepness(cut)
+    let base = std.f32.min(g0, std.f32.min(g1, g2))
+    let toe = std.f32.min(e.p.y - 0.9, std.f32.min(e.p.y - BED, base + RAISE) - 0.6)
+    let h = e.p.y - toe
+    let slope = std.f32.min(h, 4.2) * 1.5
+    let ext = slope + (0.35 - slope) * std.f32.smoothstep(4.2, 5.6, h)
+    Bank { ext: std.f32.min(ext, reach), toe, wall: deep * (cut + 0.4), deep }
+}
+
+/// Slopes, retaining walls and cuttings along an outer edge. The land lies to the right of the direction of the list.
+priv fn Pen.banks(mut o: Pen, edges: Vec<Edge>, land: [f32], n: u64, level: u64) {
+    if edges.len() < 2 { return }
+    let reach = Vec.filled<f32>(edges.len(), 200.0)
+    for k in 0..(edges.len() - 1) {
+        let a = edges[k]
+        let b = edges[k + 1]
+        let dx = b.p.x - a.p.x
+        let dz = b.p.z - a.p.z
+        let l2 = dx * dx + dz * dz
+        if l2 < 0.0004 { continue }
+        let closing = - ((b.nx - a.nx) * dx + (b.nz - a.nz) * dz) / l2
+        if closing > 0.004 {
+            let r = 0.85 / closing
+            if k > 0 { reach[k] = std.f32.min(reach[k], r) }
+            if k + 2 < edges.len() { reach[k + 1] = std.f32.min(reach[k + 1], r) }
+        }
+    }
+    let last = bank(edges[0], reach[0], land, n)
+    for k in 1..edges.len() {
+        let a = edges[k - 1]
+        let b = edges[k]
+        let q = bank(b, reach[k], land, n)
+        if last.wall > 0.02 || q.wall > 0.02 {
+            let stone = Skin { of: .Concrete, tint: 0.35 }
+            let ta = a.out(0.12, a.p.y + last.wall)
+            let tb = b.out(0.12, b.p.y + q.wall)
+            let ca = a.out(0.6, a.p.y + last.wall)
+            let cb = b.out(0.6, b.p.y + q.wall)
+            o.quad(a.p, ta, tb, b.p, stone)
+            o.quad(ta, ca, cb, tb, Skin { of: .Concrete, tint: 0.75 })
+            let fa = std.f32.min(1.0, reach[k - 1] / 30.0)
+            let fb = std.f32.min(1.0, reach[k] / 30.0)
+            let pa = ca
+            let pb = cb
+            for d in [9.0f32, 18.0f32, CORE + 3.0, CORE + 5.0] {
+                let xa = a.out(d * fa, 0.0)
+                let xb = b.out(d * fb, 0.0)
+                xa.y = shelf(ground(land, n, xa.x, xa.z), a.p.y, last.deep, d)
+                xb.y = shelf(ground(land, n, xb.x, xb.z), b.p.y, q.deep, d)
+                o.quad(pa, xa, xb, pb, Skin { of: .Grass, tint: 0.5 })
+                pa = xa
+                pb = xb
+            }
+        } else {
+            let h = (last.ext + q.ext) * 0.5
+            let steep = a.p.y - last.toe > 4.9 || b.p.y - q.toe > 4.9
+            let _ = h
+            o.quad(a.p, a.out(last.ext, last.toe), b.out(q.ext, q.toe), b.p, if steep { Skin { of: .Concrete, tint: 0.35 } } else { Skin { of: .Grass, tint: 0.5 } })
+        }
+        last = q
+    }
+}
+
+/// Height of the land put back behind a cutting's wall.
+priv fn shelf(natural: f32, road: f32, deep: f32, d: f32) -> f32 {
+    let low = std.f32.min(natural, road - BED + std.f32.max(d - CORE, 0.0) * 0.7)
+    let y = low + (natural - low) * deep
+    if d > CORE + 4.0 { y - 1.2 } else { y + 0.06 }
+}
+
+/// Closes the open end of a bank where a bridge begins. `way` looks out over the drop.
+priv fn Pen.bank_end(mut o: Pen, e: Edge, land: [f32], n: u64, way: Spot) {
+    let q = bank(e, 200.0, land, n)
+    if q.wall > 0.02 { return }
+    let skin = if q.ext < 1.0 { Skin { of: .Concrete, tint: 0.35 } } else { Skin { of: .Grass, tint: 0.4 } }
+    o.facing(e.p, e.out(q.ext, q.toe), Spot { y: q.toe, ..e.p }, way, skin)
+}
+
+/// One end of a segment, for marking it out from the joint backwards.
+@derive(Copy)
+priv struct Gate {
+    /// Where the joint begins, and -1 if distances from it grow with `s`... or 1 if they shrink it.
+    s: f32
+    far: bool
+    /// Nothing but plain road carries on here.
+    open: bool
+    crossing: bool
+    line: Line
+    /// Distance from the joint to where lane lines may begin.
+    clear: f32
+}
+
+@derive(Copy, Eq, Show)
+priv enum Line { None, Stop, Yield }
+
+/// A patch between distances `d0` < `d1` from the joint and offsets to the right of the way in.
+priv fn Pen.patch(mut o: Pen, st: Vec<Station>, g: Gate, d0: f32, d1: f32, o0: f32, o1: f32, lift: f32, skin: Skin) {
+    if g.far { o.ribbon(st, g.s - d1, g.s - d0, o0, o1, lift, skin) } else { o.ribbon(st, g.s + d0, g.s + d1, - o1, - o0, lift, skin) }
+}
+
+/// The place `d` metres before the joint and `right` of the way in.
+priv fn before(st: Vec<Station>, g: Gate, d: f32, right: f32, lift: f32) -> Spot {
+    if g.far { on(st, g.s - d).at(right, lift) } else { on(st, g.s + d).at(- right, lift) }
+}
+
+priv fn Works.gate(w: Works, i: u64, far: bool) -> Gate {
+    let sp = w.spans[i]
+    let node = w.nodes[if far { sp.to } else { sp.from }]
+    let g = Gate { s: if far { sp.s1 } else { sp.s0 }, far, open: node.shape == .Through, crossing: false, line: .None, clear: 0.0 }
+    if node.shape == .Meet || node.shape == .Ring {
+        let e = (i * 2).to_u32() + if far { 1u32 } else { 0u32 }
+        let arriving = if far { sp.p.ahead } else { sp.p.back }
+        let major = node.first == e || node.second == e
+        g.crossing = sp.p.paved() && sp.form == .Ground && ((node.arms > 2 && (node.control == .Signals || node.control == .AllStop)) || node.shape == .Ring)
+        if arriving > 0 && node.arms > 2 {
+            g.line = match node.control {
+                .Signals | .AllStop => .Stop
+                .Roundabout => .Yield
+                .Auto | .GiveWay => if major { .None } else { .Yield }
+            }
+        }
+        g.clear = if g.crossing { 5.6 } else if g.line != .None { 1.6 } else { 0.0 }
+    }
+    // Too short a road stays plain.
+    if sp.s1 - sp.s0 < 22.0 {
+        g.crossing = false
+        g.line = .None
+        g.clear = 0.0
+    }
+    g
+}
+
+/// Lane lines, edges and everything painted before the joints.
+priv fn Pen.markings(mut o: Pen, w: Works, r: millionfold.roads.Roads, i: u64, st: Vec<Station>, level: u64) {
+    let sp = w.spans[i]
+    let p = sp.p
+    let a = w.gate(i, false)
+    let b = w.gate(i, true)
+    let lo = sp.s0 + a.clear
+    let hi = sp.s1 - b.clear
+    if level > 1 || hi - lo < 1.0 || p.kind == .Lane || p.kind == .None { return }
+    let thick: f32 = if level == 0 { 0.07 } else { 0.14 }
+    let lift: f32 = if level == 0 { LIFT } else { 0.05 }
+    let pair = p.ahead > 0 && p.back > 0
+    if p.kind == .Highway {
+        o.ribbon(st, lo, hi, - p.c + p.shoulder - thick, - p.c + p.shoulder + thick, lift, white())
+        o.ribbon(st, lo, hi, p.c - p.shoulder - thick, p.c - p.shoulder + thick, lift, white())
+    }
+    if pair {
+        if p.med > 0.0 {
+            for off in [p.split - p.med * 0.5, p.split + p.med * 0.5] {
+                let x = off + if off < p.split { -0.12f32 } else { 0.12f32 }
+                if level == 0 { o.ribbon(st, lo, hi, x - 0.06, x + 0.06, lift, white()) }
+            }
+        } else if p.ahead + p.back > 2 {
+            o.ribbon(st, lo, hi, p.split - 0.2, p.split - 0.08, lift, white())
+            o.ribbon(st, lo, hi, p.split + 0.08, p.split + 0.2, lift, white())
+        }
+    }
+    if level > 0 { return }
+    let dash: f32 = if p.kind == .Highway { 6.0 } else { 3.0 }
+    let queue: f32 = 16.0
+    let from = if a.line != .None { lo + queue } else { lo }
+    let to = if b.line != .None { hi - queue } else { hi }
+    let lines: Vec<f32> = []
+    if pair && p.med == 0.0 && p.ahead + p.back == 2 { lines.push(p.split) }
+    for k in 1..std.num.max(p.back, 1) { lines.push(- p.c + p.shoulder + k.to_f32() * p.lane) }
+    for k in 1..std.num.max(p.ahead, 1) { lines.push(p.split + p.med * 0.5 + k.to_f32() * p.lane) }
+    for x in lines {
+        // Solid where traffic queues, dashed in between; dashes keep step along the whole segment.
+        if from >= to {
+            o.ribbon(st, lo, hi, x - 0.06, x + 0.06, lift, white())
+            continue
+        }
+        o.ribbon(st, lo, from, x - 0.06, x + 0.06, lift, white())
+        o.ribbon(st, to, hi, x - 0.06, x + 0.06, lift, white())
+        let s = from + dash
+        while s + dash < to {
+            o.ribbon(st, s, s + dash, x - 0.06, x + 0.06, lift, white())
+            s += dash * 3.0
+        }
+    }
+    if p.kind == .Street && p.shoulder > 1.8 {
+        for side in [-1.0f32, 1.0f32] {
+            let s = lo + 8.0
+            while s + 5.6 < hi - 8.0 {
+                let in0 = std.f32.min(side * (p.c - p.shoulder), side * (p.c - 0.1))
+                let in1 = std.f32.max(side * (p.c - p.shoulder), side * (p.c - 0.1))
+                o.ribbon(st, s, s + 0.1, in0, in1, lift, white())
+                s += 5.6
+            }
+        }
+    }
+    for g in [a, b] {
+        // Offsets to the right of the way in; the way in at the near end runs against the segment.
+        let mid = if g.far { p.split } else { - p.split }
+        let edge = p.c - p.shoulder
+        let lanes = if g.far { p.ahead } else { p.back }
+        if g.crossing {
+            let x = - p.c + 0.35
+            while x + 0.5 < p.c - 0.2 {
+                o.patch(st, g, 0.9, 3.7, x, x + 0.5, LIFT, white())
+                x += 1.0
+            }
+        }
+        let at: f32 = if g.crossing { 4.6 } else { 0.7 }
+        let inner = mid + p.med * 0.5 + 0.15
+        if g.line == .Stop { o.patch(st, g, at, at + 0.4, inner, p.c - 0.15, LIFT, white()) }
+        if g.line == .Yield {
+            let x = inner + 0.1
+            while x + 0.5 < p.c - 0.1 {
+                o.facing(
+                    before(st, g, at, x, LIFT), before(st, g, at, x + 0.5, LIFT), before(st, g, at + 0.7, x + 0.25, LIFT)
+                    Spot { x: 0.0, y: 1.0, z: 0.0 }, white()
+                )
+                x += 0.75
+            }
+        }
+        if g.line != .None && lanes >= 2 && hi - lo > 30.0 {
+            let ways = w.turns(r, i, g.far)
+            for k in 0..lanes {
+                let x = edge - (lanes - 1 - k).to_f32() * p.lane - p.lane * 0.5
+                let left = ways.0 && k == 0
+                let right = ways.2 && k + 1 == lanes
+                let ahead = ways.1 && (!left || lanes == 2 || !ways.2) || (!left && !right)
+                o.arrow(st, g, at + 3.0, x, left, ahead, right)
+                if hi - lo > 70.0 { o.arrow(st, g, at + 22.0, x, left, ahead, right) }
+            }
+        }
+    }
+}
+
+/// Whether traffic arriving at one end of a segment can turn left, go ahead and turn right.
+priv fn Works.turns(w: Works, r: millionfold.roads.Roads, i: u64, far: bool) -> (bool, bool, bool) {
+    let sp = w.spans[i]
+    let (hx, hz, _) = bearing(r.segments[i].curve, if far { 1.0 } else { 0.0 })
+    let fx = if far { hx } else { - hx }
+    let fz = if far { hz } else { - hz }
+    let left = false
+    let ahead = false
+    let right = false
+    let e = (i * 2).to_u32() + if far { 1u32 } else { 0u32 }
+    for a in w.arms(r, (if far { sp.to } else { sp.from }).to_u64()) {
+        if a.end() == e || a.leaving() == 0 { continue }
+        // Positive to the right of the way in.
+        let turn = std.f32.atan2(fx * a.dz - fz * a.dx, fx * a.dx + fz * a.dz)
+        if turn > 0.6 { right = true } else if turn < -0.6 { left = true } else { ahead = true }
+    }
+    (left, ahead, right)
+}
+
+/// A lane arrow whose foot is `d` metres before the joint line.
+priv fn Pen.arrow(mut o: Pen, st: Vec<Station>, g: Gate, d: f32, x: f32, left: bool, ahead: bool, right: bool) {
+    let foot = d + 4.0
+    let top = Spot { x: 0.0, y: 1.0, z: 0.0 }
+    let stem: f32 = if ahead { 2.6 } else { 1.5 }
+    o.patch(st, g, foot - stem, foot, x - 0.08, x + 0.08, LIFT, white())
+    if ahead {
+        o.facing(before(st, g, foot - stem, x - 0.32, LIFT), before(st, g, foot - stem, x + 0.32, LIFT), before(st, g, foot - 4.0, x, LIFT), top, white())
+    }
+    for side in [-1.0f32, 1.0f32] {
+        if (side < 0.0 && !left) || (side > 0.0 && !right) { continue }
+        // The branch leaves the stem on a slant and ends in a head pointing sideways.
+        let p0 = before(st, g, foot - 1.1, x + 0.08 * side, LIFT)
+        let p1 = before(st, g, foot - 1.5, x + 0.08 * side, LIFT)
+        let p2 = before(st, g, foot - 1.95, x + 0.5 * side, LIFT)
+        let p3 = before(st, g, foot - 1.75, x + 0.5 * side, LIFT)
+        o.facing(p0, p1, p2, top, white())
+        o.facing(p0, p2, p3, top, white())
+        o.facing(
+            before(st, g, foot - 1.2, x + 0.5 * side, LIFT), before(st, g, foot - 2.5, x + 0.5 * side, LIFT)
+            before(st, g, foot - 1.85, x + 1.15 * side, LIFT), top, white()
+        )
+    }
+}
+
+/// A raised island on the carriageway between offsets, with rounded noses at ends that are not `open`.
+priv fn Pen.island(mut o: Pen, st: Vec<Station>, s0: f32, s1: f32, mid: f32, half: f32, noses: (bool, bool), level: u64) {
+    if s1 - s0 < half * 2.0 + 1.0 { return }
+    let kerb = Skin { of: .Concrete, tint: 0.7 }
+    let green = if half > 0.6 { Skin { of: .Grass, tint: 0.55 } } else { kerb }
+    let steps: u64 = if level == 0 { 5 } else { 2 }
+    let knots: Vec<(f32, f32)> = []
+    if noses.0 {
+        for k in 0..steps {
+            let a = k.to_f32() / steps.to_f32() * PI * 0.5
+            knots.push((s0 + half * (1.0 - std.f32.cos(a)), std.f32.max(half * std.f32.sin(a), 0.02)))
+        }
+        knots.push((s0 + half, half))
+    } else {
+        knots.push((s0, half))
+    }
+    let from = if noses.0 { s0 + half } else { s0 }
+    let to = if noses.1 { s1 - half } else { s1 }
+    for p in st { if p.s > from + 0.01 && p.s < to - 0.01 { knots.push((p.s, half)) } }
+    if noses.1 {
+        for k in 0..(steps + 1) {
+            let a = (1.0 - k.to_f32() / steps.to_f32()) * PI * 0.5
+            knots.push((s1 - half * (1.0 - std.f32.cos(a)), std.f32.max(half * std.f32.sin(a), 0.02)))
+        }
+    } else {
+        knots.push((s1, half))
+    }
+    for k in 0..(knots.len() - 1) {
+        let a = on(st, knots[k].0)
+        let b = on(st, knots[k + 1].0)
+        let ha = knots[k].1
+        let hb = knots[k + 1].1
+        let offs: [(f32, f32, Skin); 3] = [(1.0, 0.0, kerb), (1.0, 0.16, kerb), (0.0, 0.16, green)]
+        for i in 0u64..2 {
+            let (fa, ua, skin) = offs[i]
+            let (fb, ub, _) = offs[i + 1]
+            // Outer face, then the kerb's top, in step on both sides.
+            let a0 = ha * fa
+            let b0 = hb * fa
+            let a1 = if fb > 0.5 { std.f32.max(ha - 0.04, 0.0) } else { std.f32.max(ha - 0.28, 0.0) }
+            let b1 = if fb > 0.5 { std.f32.max(hb - 0.04, 0.0) } else { std.f32.max(hb - 0.28, 0.0) }
+            let a2 = if i == 0 { a0 } else { std.f32.max(ha - 0.04, 0.0) }
+            let b2 = if i == 0 { b0 } else { std.f32.max(hb - 0.04, 0.0) }
+            o.quad(a.at(mid - a2, ua), a.at(mid - a1, ub), b.at(mid - b1, ub), b.at(mid - b2, ua), skin)
+            o.quad(a.at(mid + a1, ub), a.at(mid + a2, ua), b.at(mid + b2, ua), b.at(mid + b1, ub), skin)
+        }
+        let ia = std.f32.max(ha - 0.28, 0.0)
+        let ib = std.f32.max(hb - 0.28, 0.0)
+        o.quad(a.at(mid - ia, 0.16), a.at(mid + ia, 0.16), b.at(mid + ib, 0.16), b.at(mid - ib, 0.16), green)
+    }
+}
+
+/// How shallow a cutting must be at `s`: nothing deep near junctions, where drivers need to see.
+priv fn calm(p: Span, s: f32) -> f32 {
+    let k: f32 = 1.0
+    if !p.on0 { k *= std.f32.smoothstep(0.0, 14.0, s - p.s0) }
+    if !p.on1 { k *= std.f32.smoothstep(0.0, 14.0, p.s1 - s) }
+    k
+}
+
+/// One segment with everything on it.
+priv fn Pen.segment(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], i: u64, level: u64) {
+    let sp = w.spans[i]
+    if sp.s1 - sp.s0 < 0.05 { return }
+    let p = sp.p
+    let t = Track.new(r.segments[i].curve)
+    if sp.form == .Tunnel {
+        o.tunnel(w, land, t, sp, level)
+        return
+    }
+    let green: f32 = 6.0
+    let split = level < 2 && p.verge == .Grass && sp.form == .Ground
+    let marks: Vec<f32> = [sp.s0]
+    let a = if split && !sp.on0 { std.f32.min(sp.s0 + green, sp.s1) } else { sp.s0 }
+    let b = if split && !sp.on1 { std.f32.max(sp.s1 - green, a) } else { sp.s1 }
+    marks.push(a)
+    marks.push(b)
+    marks.push(sp.s1)
+    let st = stations(t, sp, marks, level)
+    if st.len() < 2 { return }
+    let slab = Skin { of: .Paving, tint: 0.5 }
+    if sp.form == .Bridge {
+        let path = Skin { of: if p.k > 0.0 { millionfold.mesh.Material.Paving } else { .Concrete }, tint: 0.5 }
+        o.surface(st, p, level, path, path)
+        o.bridge(w, land, i, st, level)
+    } else {
+        let path = Skin { of: p.path }
+        if split {
+            let head: Vec<Station> = []
+            let body: Vec<Station> = []
+            let tail: Vec<Station> = []
+            for q in st {
+                if q.s <= a + 0.001 { head.push(q) }
+                if q.s >= a - 0.001 && q.s <= b + 0.001 { body.push(q) }
+                if q.s >= b - 0.001 { tail.push(q) }
+            }
+            if head.len() > 1 { o.surface(head, p, level, slab, path) }
+            if body.len() > 1 { o.surface(body, p, level, Skin { of: .Grass, tint: 0.6 }, path) }
+            if tail.len() > 1 { o.surface(tail, p, level, slab, path) }
+        } else {
+            o.surface(st, p, level, Skin { of: p.verge }, path)
+        }
+        let right: Vec<Edge> = []
+        let left: Vec<Edge> = []
+        for q in st { right.push(Edge { p: q.at(p.w, p.edge), nx: - q.hz, nz: q.hx, calm: calm(sp, q.s) }) }
+        for k in 0..st.len() {
+            let q = st[st.len() - 1 - k]
+            left.push(Edge { p: q.at(- p.w, p.edge), nx: q.hz, nz: - q.hx, calm: calm(sp, q.s) })
+        }
+        o.banks(right, land, w.n, level)
+        o.banks(left, land, w.n, level)
+        if sp.on0 && sp.past0 == .Bridge {
+            let way = spot(- sp.h0x, 0.0, - sp.h0z)
+            o.bank_end(right[0], land, w.n, way)
+            o.bank_end(left[left.len() - 1], land, w.n, way)
+        }
+        if sp.on1 && sp.past1 == .Bridge {
+            let way = spot(sp.h1x, 0.0, sp.h1z)
+            o.bank_end(right[right.len() - 1], land, w.n, way)
+            o.bank_end(left[0], land, w.n, way)
+        }
+        if level == 0 { o.guards(right, left, sp, st, land, w.n) }
+    }
+    o.markings(w, r, i, st, level)
+    if p.med > 0.0 {
+        let ga = w.gate(i, false)
+        let gb = w.gate(i, true)
+        let s0 = if ga.open { sp.s0 } else { sp.s0 + std.f32.max(ga.clear, 1.0) }
+        let s1 = if gb.open { sp.s1 } else { sp.s1 - std.f32.max(gb.clear, 1.0) }
+        if p.kind == .Highway {
+            if s1 - s0 > 2.0 {
+                let c = Skin { of: .Concrete, tint: 0.8 }
+                let m = p.split
+                let ribs: [Rib; 6] = [
+                    Rib { off: m - 0.32, up: 0.0, skin: c }, Rib { off: m - 0.17, up: 0.3, skin: c }, Rib { off: m - 0.1, up: 0.9, skin: c }
+                    Rib { off: m + 0.1, up: 0.9, skin: c }, Rib { off: m + 0.17, up: 0.3, skin: c }, Rib { off: m + 0.32, up: 0.0, skin: c }
+                ]
+                let run = part(st, s0, s1)
+                if level < 2 { o.sweep(run, ribs) } else {
+                    let few: [Rib; 4] = [ribs[0], ribs[2], ribs[3], ribs[5]]
+                    o.sweep(run, few)
+                }
+                if !ga.open { o.cap(run[0], ribs, false) }
+                if !gb.open { o.cap(run[run.len() - 1], ribs, true) }
+            }
+        } else if level < 2 {
+            o.island(st, s0, s1, p.split, p.med * 0.5 - 0.1, (!ga.open, !gb.open), level)
+        } else {
+            o.ribbon(st, s0, s1, p.split - p.med * 0.5, p.split + p.med * 0.5, 0.2, Skin { of: .Grass, tint: 0.55 })
+        }
+    }
+    o.furnish(w, r, i, st, level)
+}
+
+/// The columns of one corner: five rows of points from the kerb outwards.
+priv struct Corner { rows: Vec<Spot>, wide: u64, half: bool, a: Profile, b: Profile, ring: bool }
+
+priv fn Corner.at(c: Corner, row: u64, k: u64) -> Spot { c.rows[row * c.wide + k] }
+
+/// A cubic through `p` and `q`, leaving along (`ax`, `az`) and arriving along (`bx`, `bz`).
+priv fn swoop(p: Spot, ax: f32, az: f32, q: Spot, bx: f32, bz: f32, ha: f32, hb: f32, t: f32) -> Spot {
+    let c = millionfold.roads.Curve {
+        a: millionfold.roads.Point { x: p.x, z: p.z }
+        b: millionfold.roads.Point { x: p.x + ax * ha, z: p.z + az * ha }
+        c: millionfold.roads.Point { x: q.x - bx * hb, z: q.z - bz * hb }
+        d: millionfold.roads.Point { x: q.x, z: q.z }
+    }
+    let r = c.at(t)
+    Spot { x: r.x, y: 0.0, z: r.z }
+}
+
+/// Runs from `p`, heading (`ax`, `az`), round to `q`, arriving along (`bx`, `bz`): straight, a round fillet, straight.
+priv fn fillet(mut out: Vec<Spot>, p: Spot, ax: f32, az: f32, q: Spot, bx: f32, bz: f32, n: u64) {
+    let dx = q.x - p.x
+    let dz = q.z - p.z
+    let d = std.f32.sqrt(dx * dx + dz * dz)
+    let turn = ax * bz - az * bx
+    let s = (dx * bz - dz * bx) / (if std.f32.abs(turn) < 0.05 { 1.0 } else { turn })
+    let u = (dx * az - dz * ax) / (if std.f32.abs(turn) < 0.05 { 1.0 } else { - turn })
+    out.push(p)
+    if std.f32.abs(turn) < 0.05 || s < 0.05 || u < 0.05 || s > d * 6.0 {
+        for k in 1..n { out.push(swoop(p, ax, az, q, bx, bz, d * 0.38, d * 0.38, k.to_f32() / n.to_f32())) }
+    } else {
+        let t = std.f32.min(s, u)
+        let from = if s - t < 0.02 { p } else { Spot { x: p.x + ax * (s - t), y: 0.0, z: p.z + az * (s - t) } }
+        let to = if u - t < 0.02 { q } else { Spot { x: q.x - bx * (u - t), y: 0.0, z: q.z - bz * (u - t) } }
+        let angle = std.f32.acos(std.f32.clamp(ax * bx + az * bz, -1.0, 1.0))
+        let h = t * 4.0 / 3.0 * std.f32.tan(angle * 0.25) / std.f32.max(std.f32.tan(angle * 0.5), 0.0001)
+        for k in 1..n {
+            let f = (k - 1).to_f32() / (n - 2).to_f32()
+            if k == 1 { out.push(from) } else if k + 1 == n { out.push(to) } else { out.push(swoop(from, ax, az, to, bx, bz, h, h, f)) }
+        }
+    }
+    out.push(q)
+}
+
+/// The corner from arm `a`'s right edge round to arm `b`'s left edge. `pa` and `pb` look out from the joint.
+priv fn corner(node: Node, a: Profile, pa: Station, b: Profile, pb: Station, level: u64) -> Corner {
+    let n: u64 = match level { 0 => 10, 1 => 5, _ => 3 }
+    let rows: Vec<Spot> = []
+    let ring = node.shape == .Ring
+    if node.shape == .Meet {
+        for k in 0u64..5 {
+            let (oa, ua) = step(a, k)
+            let (ob, ub) = step(b, k)
+            let p = pa.at(oa, 0.0)
+            let q = pb.at(- ob, 0.0)
+            let start = rows.len()
+            fillet(mut rows, p, - pa.hx, - pa.hz, q, pb.hx, pb.hz, n)
+            for i in 0..(n + 1) { rows[start + i].y = node.y + ua + (ub - ua) * std.f32.smoothstep(0.0, n.to_f32(), i.to_f32()) }
+        }
+        return Corner { rows: move rows, wide: n + 1, half: true, a, b, ring }
+    }
+    // Out of the arm, round the circle, and into the next arm.
+    let fa = std.f32.atan2(pa.hz, pa.hx)
+    let fb = std.f32.atan2(pb.hz, pb.hx)
+    let sweep = fb - fa
+    while sweep <= 0.001 { sweep += TAU }
+    let flare: f32 = if node.outer > a.c + 1.5 { 2.0 } else { 0.0 }
+    let da = std.f32.asin(std.f32.min((a.c + flare) / node.outer, 1.0))
+    let db = std.f32.asin(std.f32.min((b.c + flare) / node.outer, 1.0))
+    let from = fa + da
+    let to = fa + sweep - db
+    if to < from {
+        from = (from + to) * 0.5
+        to = from
+    }
+    let fine: f32 = match level { 0 => 0.13, 1 => 0.3, _ => 0.6 }
+    let arc = if to - from < 0.01 { 0u64 } else { ((to - from) / fine).to_u64() + 1 }
+    for k in 0u64..5 {
+        let (oa, ua) = step(a, k)
+        let (ob, ub) = step(b, k)
+        let rim: f32 = match k { 0 => 0.0, 1 => 0.04, 2 => 0.3, 3 => 1.6, _ => 3.4 }
+        let ur: f32 = match k { 0 => 0.0, _ => 0.14 }
+        if !ring {
+            rim = oa - a.c
+            ur = ua
+        }
+        let rad = node.outer + rim
+        let p = pa.at(oa, 0.0)
+        let q = pb.at(- ob, 0.0)
+        let m0 = Spot { x: node.x + rad * std.f32.cos(from), y: 0.0, z: node.z + rad * std.f32.sin(from) }
+        let m1 = Spot { x: node.x + rad * std.f32.cos(to), y: 0.0, z: node.z + rad * std.f32.sin(to) }
+        let h0 = size(less(m0, Spot { y: 0.0, ..p })) * 0.42
+        let h1 = size(less(m1, Spot { y: 0.0, ..q })) * 0.42
+        for i in 0..n {
+            let f = i.to_f32() / n.to_f32()
+            let s = if i == 0 { p } else { swoop(p, - pa.hx, - pa.hz, m0, - std.f32.sin(from), std.f32.cos(from), h0, h0, f) }
+            rows.push(Spot { y: node.y + ua + (ur - ua) * f, ..s })
+        }
+        for i in 0..(arc + 1) {
+            let t = from + (to - from) * i.to_f32() / std.num.max(arc, 1).to_f32()
+            rows.push(Spot { x: node.x + rad * std.f32.cos(t), y: node.y + ur, z: node.z + rad * std.f32.sin(t) })
+        }
+        for i in 1..(n + 1) {
+            let f = i.to_f32() / n.to_f32()
+            let s = if i == n { q } else { swoop(m1, - std.f32.sin(to), std.f32.cos(to), q, pb.hx, pb.hz, h1, h1, f) }
+            rows.push(Spot { y: node.y + ur + (ub - ur) * f, ..s })
+        }
+    }
+    Corner { rows: move rows, wide: 2 * n + arc + 1, half: true, a, b, ring }
+}
+
+/// Fills a flat outline listed in order of growing angle, seen from above; fans from `mid` or, failing that, cuts ears.
+priv fn Pen.fill(mut o: Pen, mid: Spot, line: Vec<Spot>, skin: Skin, down: bool) {
+    let n = line.len()
+    let clean = true
+    for k in 0..n {
+        let a = line[k]
+        let b = line[(k + 1) % n]
+        if (b.z - mid.z) * (a.x - mid.x) - (b.x - mid.x) * (a.z - mid.z) < -0.002 { clean = false }
+    }
+    if clean {
+        for k in 0..n {
+            if down { o.tri(mid, line[k], line[(k + 1) % n], skin) } else { o.tri(mid, line[(k + 1) % n], line[k], skin) }
+        }
+        return
+    }
+    let left: Vec<Spot> = []
+    for p in line { if left.len() == 0 || size(less(p, left[left.len() - 1])) > 0.01 { left.push(p) } }
+    let guard: u64 = 0
+    while left.len() > 2 && guard < 4000 {
+        let m = left.len()
+        let best = m
+        let score: f32 = -1.0e30
+        for k in 0..m {
+            guard += 1
+            let a = left[(k + m - 1) % m]
+            let b = left[k]
+            let c = left[(k + 1) % m]
+            let area = (c.z - a.z) * (b.x - a.x) - (c.x - a.x) * (b.z - a.z)
+            if area <= 0.0 { continue }
+            let free = true
+            for i in 0..m {
+                let p = left[i]
+                if i == k || i == (k + m - 1) % m || i == (k + 1) % m { continue }
+                if turns(a, b, p) >= 0.0 && turns(b, c, p) >= 0.0 && turns(c, a, p) >= 0.0 { free = false }
+            }
+            // Prefer short cuts, which keeps the triangles stout.
+            let cut = - size(less(c, a))
+            if free && cut > score {
+                score = cut
+                best = k
+            }
+        }
+        if best == m { break }
+        let a = left[(best + m - 1) % m]
+        let b = left[best]
+        let c = left[(best + 1) % m]
+        if down { o.tri(a, b, c, skin) } else { o.tri(a, c, b, skin) }
+        let rest: Vec<Spot> = []
+        for i in 0..m { if i != best { rest.push(left[i]) } }
+        left = move rest
+    }
+}
+
+priv fn turns(a: Spot, b: Spot, p: Spot) -> f32 { (p.z - a.z) * (b.x - a.x) - (p.x - a.x) * (b.z - a.z) }
+
+/// A line painted through points on a level surface.
+priv fn Pen.stroke(mut o: Pen, pts: Vec<Spot>, half: f32, y: f32) {
+    for k in 0..(pts.len() - 1) {
+        let i = if k > 0 { k - 1 } else { 0 }
+        let j = std.num.min(k + 2, pts.len() - 1)
+        let da = unit(less(pts[k + 1], pts[i]))
+        let db = unit(less(pts[j], pts[k]))
+        let a = pts[k]
+        let b = pts[k + 1]
+        o.quad(
+            spot(a.x + da.z * half, y, a.z - da.x * half), spot(a.x - da.z * half, y, a.z + da.x * half)
+            spot(b.x - db.z * half, y, b.z + db.x * half), spot(b.x + db.z * half, y, b.z - db.x * half), white()
+        )
+    }
+}
+
+/// The surface where arms meet, its corners, and what stands in the middle.
+priv fn Pen.joint(mut o: Pen, w: Works, r: millionfold.roads.Roads, land: [f32], j: u64, level: u64) {
+    let node = w.nodes[j]
+    if node.shape == .Through {
+        o.support(w, r, land, j, level)
+        return
+    }
+    let arms = w.arms(r, j)
+    let n = arms.len()
+    if n == 0 { return }
+    let mouths: Vec<Station> = []
+    let aloft = true
+    let bore = true
+    let top: millionfold.world.Road = .Lane
+    let paved = false
+    for a in arms {
+        let sp = w.spans[a.seg]
+        let q = station(Track.new(r.segments[a.seg].curve), sp, if a.out { sp.s0 } else { sp.s1 })
+        mouths.push(if a.out { q } else { q.turned() })
+        if a.form != .Bridge { aloft = false }
+        if a.form != .Tunnel { bore = false }
+        if rank(a.p.kind) > rank(top) { top = a.p.kind }
+        if a.p.paved() { paved = true }
+    }
+    if bore { return }
+    let mid = spot(node.x, node.y, node.z)
+    let tar = asphalt(top)
+    let outline: Vec<Spot> = []
+    let brim: Vec<Spot> = []
+    let corners: Vec<Corner> = []
+    for i in 0..n {
+        let k = (i + 1) % n
+        corners.push(corner(node, arms[i].p, mouths[i], arms[k].p, mouths[k], level))
+    }
+    for i in 0..n {
+        let k = (i + 1) % n
+        let c = corners[i]
+        for q in 0..c.wide { outline.push(c.at(0, q)) }
+        for q in 0..c.wide { brim.push(c.at(4, q)) }
+        for q in 0..(c.wide - 1) {
+            let own = if q * 2 < c.wide { c.a } else { c.b }
+            let plate = own.k > 0.0 || c.ring || aloft
+            let kerb = if own.k > 0.0 || c.ring { Skin { of: .Concrete, tint: 0.7 } } else if aloft { Skin { of: .Concrete } } else { Skin { of: own.verge } }
+            let path = if plate { Skin { of: if paved { millionfold.mesh.Material.Paving } else { .Concrete } } } else { Skin { of: own.path } }
+            for row in 0u64..4 {
+                let skin = match row { 0 | 1 => kerb, 2 => if plate { path } else { kerb }, _ => path }
+                o.quad(c.at(row, q), c.at(row, q + 1), c.at(row + 1, q + 1), c.at(row + 1, q), skin)
+            }
+        }
+        // The land lies on the left going round, so the edge is walked backwards.
+        let edges: Vec<Edge> = []
+        for b in 0..c.wide {
+            let q = c.wide - 1 - b
+            let p = c.at(4, q)
+            let e = Edge { p, nx: 0.0, nz: 0.0, calm: 0.0 }
+            if q == 0 {
+                e.nx = - mouths[i].hz
+                e.nz = mouths[i].hx
+            } else if q + 1 == c.wide {
+                e.nx = mouths[k].hz
+                e.nz = - mouths[k].hx
+            } else {
+                let d = unit(less(Spot { y: 0.0, ..c.at(4, q + 1) }, Spot { y: 0.0, ..c.at(4, q - 1) }))
+                e.nx = d.z
+                e.nz = - d.x
+            }
+            edges.push(e)
+        }
+        if aloft {
+            for q in 0..(edges.len() - 1) {
+                let a = edges[q].p
+                let b = edges[q + 1].p
+                o.quad(a, Spot { y: node.y - DECK, ..a }, Spot { y: node.y - DECK, ..b }, b, Skin { of: .Concrete, tint: 0.6 })
+            }
+            o.rail(edges, level)
+        } else {
+            o.banks(edges, land, w.n, level)
+            if arms[i].form == .Bridge { o.bank_end(edges[edges.len() - 1], land, w.n, spot(mouths[i].hx, 0.0, mouths[i].hz)) }
+            if arms[k].form == .Bridge { o.bank_end(edges[0], land, w.n, spot(mouths[k].hx, 0.0, mouths[k].hz)) }
+        }
+    }
+    if node.shape == .Ring {
+        let m = outline.len()
+        for k in 0..m {
+            let a = outline[k]
+            let b = outline[(k + 1) % m]
+            let ia = inward(node, a, node.inner)
+            let ib = inward(node, b, node.inner)
+            o.quad(ia, ib, b, a, tar)
+        }
+        o.roundel(node, level)
+        if level == 0 && node.outer - node.inner > 8.0 {
+            let steps: u64 = 48
+            let rad = (node.outer + node.inner) * 0.5
+            for k in 0..(steps / 2) {
+                let pts: Vec<Spot> = []
+                for q in 0u64..3 {
+                    let t = (k.to_f32() * 2.0 + q.to_f32() * 0.4) / steps.to_f32() * TAU
+                    pts.push(spot(node.x + rad * std.f32.cos(t), node.y, node.z + rad * std.f32.sin(t)))
+                }
+                o.stroke(pts, 0.06, node.y + LIFT)
+            }
+        }
+    } else {
+        o.fill(mid, outline, tar, false)
+    }
+    if aloft {
+        let low: Vec<Spot> = []
+        for p in brim { low.push(Spot { y: node.y - DECK, ..p }) }
+        o.fill(Spot { y: node.y - DECK, ..mid }, low, Skin { of: .Concrete, tint: 0.4 }, true)
+    }
+    if n == 2 && node.shape == .Meet && level == 0 { o.guide(node, arms, mouths) }
+    o.support(w, r, land, j, level)
+    if level < 2 { o.dress(w, r, j, arms, mouths, level) }
+}
+
+/// The point at distance `d` from a joint's middle, on the way to `p`.
+priv fn inward(node: Node, p: Spot, d: f32) -> Spot {
+    let dx = p.x - node.x
+    let dz = p.z - node.z
+    let l = std.f32.max(std.f32.sqrt(dx * dx + dz * dz), 0.001)
+    Spot { x: node.x + dx / l * d, y: node.y, z: node.z + dz / l * d }
+}
+
+/// Carries the centre line through a bend or a change of width.
+priv fn Pen.guide(mut o: Pen, node: Node, arms: Vec<Arm>, mouths: Vec<Station>) {
+    let a = arms[0]
+    let b = arms[1]
+    if a.p.kind == .Lane || b.p.kind == .Lane || a.leaving() == 0 || b.leaving() == 0 || a.arriving() == 0 || b.arriving() == 0 { return }
+    let pts: Vec<Spot> = []
+    let sa = if a.out { a.p.split } else { - a.p.split }
+    let sb = if b.out { b.p.split } else { - b.p.split }
+    fillet(mut pts, mouths[0].at(sa, 0.0), - mouths[0].hx, - mouths[0].hz, mouths[1].at(sb, 0.0), mouths[1].hx, mouths[1].hz, 12)
+    let line: Vec<Spot> = []
+    for p in pts { if line.len() == 0 || size(less(p, line[line.len() - 1])) > 0.05 { line.push(p) } }
+    if line.len() > 1 { o.stroke(line, 0.06, node.y + LIFT) }
+}
+
+/// The planted island of a roundabout.
+priv fn Pen.roundel(mut o: Pen, node: Node, level: u64) {
+    let n: u64 = match level { 0 => 40, 1 => 20, _ => 12 }
+    let r = node.inner
+    let kerb = Skin { of: .Concrete, tint: 0.7 }
+    let rings: [(f32, f32, Skin); 6] = [
+        (r, 0.0, kerb), (r - 0.05, 0.12, Skin { of: .Paving, tint: 0.2 }), (r - 1.3, 0.16, kerb), (r - 1.4, 0.34, Skin { of: .Grass, tint: 0.7 })
+        ((r - 1.4) * 0.6, 0.75, Skin { of: .Grass, tint: 0.7 }), (0.0, 1.0, kerb)
+    ]
+    for k in 0..n {
+        let t0 = k.to_f32() / n.to_f32() * TAU
+        let t1 = (k + 1).to_f32() / n.to_f32() * TAU
+        let (s0, c0) = std.f32.sin_cos(t0)
+        let (s1, c1) = std.f32.sin_cos(if k + 1 == n { 0.0 } else { t1 })
+        for i in 0u64..5 {
+            let (ra, ua, skin) = rings[i]
+            let (rb, ub, _) = rings[i + 1]
+            // `ra` lies outside `rb`.
+            o.quad(
+                spot(node.x + rb * c0, node.y + ub, node.z + rb * s0), spot(node.x + rb * c1, node.y + ub, node.z + rb * s1)
+                spot(node.x + ra * c1, node.y + ua, node.z + ra * s1), spot(node.x + ra * c0, node.y + ua, node.z + ra * s0), skin
+            )
+        }
+    }
+}
+
+/// Models one chunk. The result depends only on the network and the natural land, never on what was built before.
+pub fn Works.build(w: Works, r: millionfold.roads.Roads, land: [f32], chunk: u32, level: u64) -> Piece {
+    let o = Pen { m: millionfold.mesh.Mesh.new(), lamps: [], signals: [], shelters: [] }
+    let b = w.blocks[chunk]
+    for i in b.segments { o.segment(w, r, land, i.to_u64(), level) }
+    for j in b.joints { o.joint(w, r, land, j.to_u64(), level) }
+    let lo: [f32; 3] = [1.0e9, 1.0e9, 1.0e9]
+    let hi: [f32; 3] = [-1.0e9, -1.0e9, -1.0e9]
+    let i: u64 = 0
+    while i < o.m.data.len() {
+        for k in 0u64..3 {
+            lo[k] = std.f32.min(lo[k], o.m.data[i + k])
+            hi[k] = std.f32.max(hi[k], o.m.data[i + k])
+        }
+        i += millionfold.mesh.FLOATS
+    }
+    let Pen { m, lamps, signals, shelters } = move o
+    Piece { chunk, level, rev: b.rev, mesh: move m, lamps: move lamps, signals: move signals, shelters: move shelters, lo, hi }
+}
+
+/// Models many chunks at once, on as many threads as there are; the order and content do not depend on their number.
+pub fn Works.build_all(w: Works, r: millionfold.roads.Roads, land: [f32], wanted: Vec<(u32, u64)>) -> Vec<Piece> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(wanted, 1) { q => w.build(r, land, q.0, q.1) }
+}
