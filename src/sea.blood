@@ -10,6 +10,8 @@ const TICK: f32 = 0.5
 const DEPTH: f32 = 1.0
 /// Tiles a quay may reach out into the water to find depth.
 const PIER: u64 = 14
+/// Tiles to the right of the middle of its lane that a ship keeps.
+const KEEP: f32 = 2.4
 /// Tiles from the end of the lane where ships without a berth drop anchor.
 const ANCHORAGE: f32 = 26.0
 
@@ -164,26 +166,40 @@ priv fn cell_deep(w: millionfold.world.World, c: u64) -> bool {
     true
 }
 
-/// True when a ship can sail straight from `a` to `b`, with room to either side.
-priv fn is_open(w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point) -> bool {
-    let d = millionfold.siting.distance(a, b)
-    if d < 0.01 { return true }
-    let h = millionfold.siting.point((b.x - a.x) / d, (b.z - a.z) / d)
-    let n = (d * 2.0).to_u64() + 1
-    for i in 0..=n {
-        for q in [-4.5f32, -2.0, 0.0, 2.0, 4.5] {
-            let p = millionfold.siting.beside(a, h, d * i.to_f32() / n.to_f32(), q)
-            // The strip beside a gate may lie off the map.
-            if millionfold.siting.tile(p).is_some() && !is_deep(w, p) { return false }
+/// Cells from each deep cell to the nearest shallow one, up to five; zero where it is shallow.
+/// The map edge does not count as a shore.
+priv fn offing(deep: [bool]) -> Vec<u8> {
+    let side = millionfold.siting.SIDE
+    let far = [if d { 5u8 } else { 0 } for d in deep]
+    for ring in 1u8..5 {
+        for c in 0..deep.len() {
+            if far[c] < ring || !deep[c] || far[c] != 5 { continue }
+            let x = c % side
+            let y = c / side
+            for ny in std.num.max(y, 1) - 1..std.num.min(y + 2, side) {
+                for nx in std.num.max(x, 1) - 1..std.num.min(x + 2, side) {
+                    if far[ny * side + nx] == ring - 1 { far[c] = ring }
+                }
+            }
         }
+    }
+    far
+}
+
+/// True when the water is deep at `p` and `room` tiles to every side of it.
+priv fn is_wide(w: millionfold.world.World, p: millionfold.roads.Point, room: f32) -> bool {
+    for q in [(0.0f32, 0.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (0.7, -0.7), (-0.7, 0.7), (-0.7, -0.7)] {
+        let o = millionfold.siting.point(p.x + q.0 * room, p.z + q.1 * room)
+        if millionfold.siting.tile(o).is_some() && !is_deep(w, o) { return false }
     }
     true
 }
 
-/// The shortest way over deep water from `a` to `b`, with its corners rounded.
+/// A way over deep water from `a` to `b` that keeps to the middle of it, with its corners rounded.
 pub fn chart(w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point) -> Lane fails { millionfold.siting.Refusal } {
     let side = millionfold.siting.SIDE
     let deep = [cell_deep(w, c) for c in 0..millionfold.siting.CELLS]
+    let far = offing(deep)
     let start = anchor(deep, a)?
     let goal = anchor(deep, b)?
     let cost = Vec.filled<f32>(deep.len(), 1.0e30)
@@ -206,11 +222,8 @@ pub fn chart(w: millionfold.world.World, a: millionfold.roads.Point, b: millionf
                 if (dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= side.to_i64() || ny >= side.to_i64() { continue }
                 let m = (ny * side.to_i64() + nx).to_u64()
                 if !deep[m] { continue }
-                // Keep off the banks where there is a choice.
-                let shy: f32 = 1.0
-                for q in [(nx - 1, ny), (nx + 1, ny), (nx, ny - 1), (nx, ny + 1)] {
-                    if q.0 >= 0 && q.1 >= 0 && q.0 < side.to_i64() && q.1 < side.to_i64() && !deep[(q.1 * side.to_i64() + q.0).to_u64()] { shy += 0.8 }
-                }
+                // The same fairway for all: down the middle of a river, freely over open water.
+                let shy: f32 = 1.0 + (5 - far[m]).to_f32() * 0.6
                 let g = here + (if dx != 0 && dy != 0 { 1.4142f32 } else { 1.0 }) * shy
                 if g < cost[m] {
                     cost[m] = g
@@ -229,25 +242,14 @@ pub fn chart(w: millionfold.world.World, a: millionfold.roads.Point, b: millionf
     }
     cells.push(a)
     cells.reverse()
-    // Pull the string tight, then round the corners twice.
-    let points: Vec<millionfold.roads.Point> = [cells[0]]
-    let i: u64 = 0
-    while i + 1 < cells.len() {
-        let j = std.num.min(i + 40, cells.len() - 1)
-        while j > i + 1 && !is_open(w, cells[i], cells[j]) { j -= 1 }
-        points.push(cells[j])
-        i = j
-    }
-    for pass in 0u64..3 {
-        let round: Vec<millionfold.roads.Point> = [points[0]]
-        for k in 0..points.len() - 1 {
-            let p = points[k]
-            let q = points[k + 1]
-            if k > 0 { round.push(millionfold.siting.point(p.x * 0.75 + q.x * 0.25, p.z * 0.75 + q.z * 0.25)) }
-            if k + 2 < points.len() { round.push(millionfold.siting.point(p.x * 0.25 + q.x * 0.75, p.z * 0.25 + q.z * 0.75)) }
+    // Draw the steps from cell to cell out into a smooth line, wherever there is water to do so.
+    let points = move cells
+    for pass in 0u64..40 {
+        for k in 1..points.len() - 1 {
+            let (u, p, v) = (points[k - 1], points[k], points[k + 1])
+            let q = millionfold.siting.point((u.x + p.x * 2.0 + v.x) / 4.0, (u.z + p.z * 2.0 + v.z) / 4.0)
+            if is_wide(w, q, 5.0) || !is_wide(w, p, 5.0) && is_wide(w, q, 2.0) { points[k] = q }
         }
-        round.push(points[points.len() - 1])
-        points = move round
     }
     let sum: Vec<f32> = [0.0]
     for k in 1..points.len() { sum.push(sum[k - 1] + millionfold.siting.distance(points[k - 1], points[k])) }
@@ -393,7 +395,7 @@ priv fn Harbour.turn_in(h: Harbour, k: u32, from: millionfold.roads.Point, headi
 
 /// The right-hand side of a lane.
 priv fn on_right(p: (millionfold.roads.Point, millionfold.roads.Point)) -> (millionfold.roads.Point, millionfold.roads.Point) {
-    (millionfold.siting.beside(p.0, p.1, 0.0, 1.6), p.1)
+    (millionfold.siting.beside(p.0, p.1, 0.0, KEEP), p.1)
 }
 
 /// Where a ship is and which way its bow points.
@@ -432,6 +434,7 @@ priv fn Sea.pose(s: Sea, i: u64, ahead: f32) -> (millionfold.roads.Point, millio
 /// One tick of the movement clock.
 pub fn Sea.tick(mut s: Sea) {
     s.now += TICK.to_f64()
+    let poses = [if s.ships[i].alive { s.pose(i, 0.0) } else { (s.harbours[0].at, s.harbours[0].along) } for i in 0..s.ships.len()]
     for i in 0..s.ships.len() {
         if !s.ships[i].alive { continue }
         let route = s.ships[i].route
@@ -440,7 +443,7 @@ pub fn Sea.tick(mut s: Sea) {
         let me = i.to_u32() + 1
         let total = s.routes[route].lane.length()
         match s.ships[i].state {
-            .Away => if s.now >= s.ships[i].ready && s.now >= s.routes[route].due && s.gap_ahead(i, true) > 16.0 {
+            .Away => if s.now >= s.ships[i].ready && s.now >= s.routes[route].due && s.gap_ahead(i, true, poses) > 16.0 {
                 s.ships[i].state = .Inbound
                 s.ships[i].along = 0.0
                 s.ships[i].speed = top
@@ -468,11 +471,11 @@ pub fn Sea.tick(mut s: Sea) {
                     s.ships[i].speed = 0.0
                     continue
                 }
-                s.sail(i, top, std.f32.min(stop, s.gap_ahead(i, true) - 13.0))
+                s.sail(i, top, std.f32.min(stop, s.gap_ahead(i, true, poses) - 13.0))
             }
             .Docking => {
                 let e = s.routes[route].lane.spot(total)
-                let from = millionfold.siting.beside(e.0, e.1, 0.0, 1.6)
+                let from = millionfold.siting.beside(e.0, e.1, 0.0, KEEP)
                 let length = s.harbours[harbour].turn_in(s.ships[i].berth, from, e.1).length()
                 s.sail(i, 0.3, length - s.ships[i].along)
                 if length - s.ships[i].along < 0.02 {
@@ -492,10 +495,10 @@ pub fn Sea.tick(mut s: Sea) {
             }
             .Casting => {
                 let e = s.routes[route].lane.spot(total)
-                let from = millionfold.siting.beside(e.0, e.1, 0.0, 1.6)
+                let from = millionfold.siting.beside(e.0, e.1, 0.0, KEEP)
                 let lay = s.harbours[harbour].turn_in(s.ships[i].berth, from, e.1)
                 let away = millionfold.siting.point(0.0 - e.1.x, 0.0 - e.1.z)
-                let length = millionfold.rail.ease(lay.d, lay.heading(1.0), millionfold.siting.beside(e.0, away, 0.0, 1.6), away).length()
+                let length = millionfold.rail.ease(lay.d, lay.heading(1.0), millionfold.siting.beside(e.0, away, 0.0, KEEP), away).length()
                 s.sail(i, 0.3, length - s.ships[i].along)
                 if length - s.ships[i].along < 0.02 {
                     let berth = s.ships[i].berth
@@ -507,7 +510,7 @@ pub fn Sea.tick(mut s: Sea) {
                 }
             }
             .Outbound => {
-                s.sail(i, top, std.f32.min(total - s.ships[i].along, s.gap_ahead(i, false) - 13.0))
+                s.sail(i, top, std.f32.min(total - s.ships[i].along, s.gap_ahead(i, false, poses) - 13.0))
                 if total - s.ships[i].along < 0.02 {
                     s.ships[i].state = .Away
                     s.ships[i].speed = 0.0
@@ -528,16 +531,27 @@ priv fn Sea.sail(mut s: Sea, i: u64, top: f32, room: f32) {
     s.ships[i].speed = step / TICK
 }
 
-/// Tiles to the next ship ahead on the same route and course.
-priv fn Sea.gap_ahead(s: Sea, i: u64, inbound: bool) -> f32 {
+/// Tiles to the next ship ahead on the same course: along the lane for those of the same route, and
+/// by the bow for others that share the water. `poses` are the places at the start of the tick.
+priv fn Sea.gap_ahead(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> f32 {
     let me = s.ships[i]
     let near: f32 = 1.0e9
     let from = if me.state == .Away { 0.0 } else { me.along }
+    let (p, h) = poses[i]
     for k in 0..s.ships.len() {
         let o = s.ships[k]
-        if k == i || !o.alive || o.route != me.route || o.state != (if inbound { State.Inbound } else { State.Outbound }) { continue }
-        // Ships level with each other: the one with the lower number goes first.
-        if o.along > from || (o.along == from && k < i) { near = std.f32.min(near, o.along - from) }
+        if k == i || !o.alive || o.state != (if inbound { State.Inbound } else { State.Outbound }) { continue }
+        if o.route == me.route {
+            // Ships level with each other: the one with the lower number goes first.
+            if o.along > from || (o.along == from && k < i) { near = std.f32.min(near, o.along - from) }
+            continue
+        }
+        let (q, g) = poses[k]
+        if h.x * g.x + h.z * g.z < 0.5 { continue }
+        let ahead = (q.x - p.x) * h.x + (q.z - p.z) * h.z
+        let aside = std.f32.abs((q.z - p.z) * h.x - (q.x - p.x) * h.z)
+        if ahead > 20.0 || aside > 3.0 || ahead < -1.0 { continue }
+        if ahead > 1.0 || k < i { near = std.f32.min(near, std.f32.max(ahead, 0.0)) }
     }
     near
 }
@@ -573,7 +587,7 @@ pub fn Sea.draw(s: Sea, mut out: Vec<millionfold.craft.Drawn>) {
         for k in 1..s.routes[i].lane.points.len() {
             out.push(millionfold.craft.Drawn {
                 curve: millionfold.roads.straight(s.routes[i].lane.points[k - 1], s.routes[i].lane.points[k])
-                y0: 0.0, y1: 0.0, kind: .ShippingLane, width: 3.2, id: i.to_u32()
+                y0: 0.0, y1: 0.0, kind: .ShippingLane, width: 6.0, id: i.to_u32()
             })
         }
     }
