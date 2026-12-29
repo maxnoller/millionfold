@@ -141,6 +141,9 @@ size = 7                  # metres deep, or high
 bend = 0.05               # how far it strays, as a share of the map
 ```
 
+Water comes from the sea and over the edge of the map. A lake that nothing leads to gets a stream to the nearest water,
+or to the edge.
+
 `climate` is one of `temperate`, `rainy_coast`, `cold_north`, `harsh_inland`, `dry_south` and `humid_and_warm`.
 
 Everybody comes to a new city by road, so say where one leads in. It is a highway that runs straight in from an edge:
