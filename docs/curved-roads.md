@@ -99,4 +99,5 @@ let net = Net.weave(move spots, ways)
 ```
 `Graph.net` does this and then fills `nodes`, `node_of` and `edge_of`. Ways that are barred in both directions (footpaths, streets for walkers)
 carry walkers and cyclists only: they join no pieces, make no junction, and `Net.nearest_road` passes over them. The numbers of removed segments
-are used again, so turn rules and closed crossings whose `key / 2` is in `Edit.segments` of a command must be forgotten: `turns.forget`.
+are used again. `Roads.index.gone` therefore logs, in order, what each segment became (`Passing`), and `turns.settle` lets turn rules and
+closed crossings follow their road when it is cut, joined or turned round, and forget those of roads that went. `travel.catch_up` and `undo` call it.
