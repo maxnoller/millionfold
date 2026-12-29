@@ -1,10 +1,17 @@
 /// Plays a large city as the window does and reports what every part of a frame costs:
-/// `pace [PEOPLE] [SECONDS] [WIDTH HEIGHT] [plain] [--hidden]`. The city has lines, fields and mines; `plain` leaves them out. Days pass at the fastest speed behind the frames, the camera
+/// `pace [PEOPLE] [SECONDS] [WIDTH HEIGHT] [plain] [tour=0123] [frames=N] [from=FILE] [saves=DIR] [report=FILE] [--sheets] [--hidden]`. The city has lines, fields and mines; `plain` leaves them out. Days pass at the fastest speed behind the frames, the camera
 /// wanders, and once a second something is built. Other programs on the machine make frames late but not longer: only
 /// "a day behind the frames", "graphics card" and "frame to frame" count the time spent waiting for a processor.
 ///
 /// With `--sheets` it opens every page of every sheet in turn and scrolls it, and reports what the interface alone
 /// costs: once for the frame in which a page opens, once for those after it.
+///
+/// With `tour=0123` it looks at the city from near, from the middle and from as far as the game goes, by day and by
+/// night, in each of these picture qualities, for `frames=N` frames each, and prints a table. `from=FILE` plays a saved
+/// city, and `saves=DIR` saves it every few seconds while it is played.
+///
+/// `report=FILE` adds the time of every phase of a day, writes all of it to a file and compares it with what the file
+/// held before.
 namespace millionfold.app
 
 /// Times of one part of the frame in nanoseconds.
@@ -32,6 +39,122 @@ priv fn waited() -> u64 needs { std.sys.Fs } {
 struct Diary { parts: Vec<Part>, days: Vec<u64>, last: u64, next_order: u64, orders: u64, refused: u64 = 0, idle: u64 = 0
     /// Pages to open in turn, or none; what they cost, and a building with a firm.
     pages: Vec<Page>, firm: u32 = 0
+    /// What the card needed for each frame, and the clocks that are still out.
+    card: Vec<u64> = [], clocks: Vec<u32> = []
+    /// Frames in which this thread got no processor while it gave the card its orders. The card's clock ran on.
+    starved: Vec<bool> = []
+    look: Stand = Stand {}
+    saving: bool = false, saves: Vec<u64> = []
+    /// Time since the last frame for sending an errand off and for taking one back.
+    sent: u64 = 0, met: u64 = 0
+    shares: Vec<[u64; 10]> = []
+}
+
+/// What a frame is made of, as `Diary.shares` keeps it: the last four belong to "draw".
+const SHARES: [str; 10] = ["step", "street life", "draw", "order", "send off", "welcome", "draw: news of the city", "draw: of that, roads", "draw: choosing", "draw: orders to the card"]
+
+priv fn Diary.last_of(d: Diary, k: u64) -> u64 { d.parts[k].took[d.parts[k].took.len() - 1] }
+
+/// Where the time of slow frames goes, beside that of an ordinary one.
+priv fn Diary.culprits(d: Diary, limit: u64) -> str {
+    let slow = [0u64; 10]
+    let all = [0u64; 10]
+    let n: u64 = 0
+    for i in 0..d.shares.len() {
+        let late = d.parts[WORK].took[i] > limit
+        if late { n += 1 }
+        for k in 0u64..10 {
+            all[k] += d.shares[i][k]
+            if late { slow[k] += d.shares[i][k] }
+        }
+    }
+    if n == 0 { return "no frame worked longer than ${quick(limit)} ms" }
+    let out: str = "$n of ${d.shares.len()} frames worked longer than ${quick(limit)} ms; on average, slow frames against all:"
+    for k in 0u64..10 { out.push("  ${SHARES[k]} ${quick(slow[k] / n)}/${quick(all[k] / d.shares.len())}") }
+    out
+}
+
+/// Where the camera stays; without a distance it wanders up and down.
+@derive(Copy)
+struct Stand { dist: f32 = 0.0, hour: f32 = 13.0 }
+
+/// Frames after which the card has surely finished with one.
+const LATE: u64 = 4
+const ELAPSED: u32 = 0x88BF
+
+priv fn Diary.start_clock(mut d: Diary) needs { millionfold.gl.G } {
+    if d.clocks.len() == LATE {
+        let ns: u64 = 0
+        millionfold.gl.G.read_clock(d.clocks[0], 0x8866, mut ns)
+        d.card.push(ns)
+        d.clocks.push(d.clocks.remove(0) ?? 0)
+    } else {
+        let id: u32 = 0
+        millionfold.gl.G.gen_clocks(1, mut id)
+        d.clocks.push(id)
+    }
+    millionfold.gl.G.start_clock(ELAPSED, d.clocks[d.clocks.len() - 1])
+}
+
+/// The fastest and slowest of a few days, phase by phase, as lines of `name microseconds`.
+priv fn phases(mut c: millionfold.city.City) -> str needs { std.tasks.Tasks } {
+    let took: Vec<Vec<u64>> = [[] for _ in 0..millionfold.city.PHASES]
+    for _ in 0u64..5 {
+        for k in 0..millionfold.city.PHASES {
+            let t = std.perf.now_ns()
+            c.phase(k)
+            took[k].push(std.perf.now_ns() - t)
+        }
+    }
+    let out: str = ""
+    let whole: u64 = 0
+    for k in 0..took.len() {
+        took[k].sort_u64()
+        whole += took[k][0]
+        out.push("day: ${millionfold.stress.phase_name(k)} ${took[k][0] / 1000}\n")
+    }
+    out.push("day: all phases ${whole / 1000}\n")
+    out
+}
+
+/// Prints a report beside an older one.
+priv fn compare(now: str, before: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("| What | ms | before | change |")
+    std.sys.Stdio.eprintln("|---|---|---|---|")
+    for line in now.lines() {
+        let words = line.split(" ")
+        let us = std.num.parse_u64(words[words.len() - 1]) ?? 0
+        let name = line[0..line.len() - words[words.len() - 1].len() - 1]
+        let old = match millionfold.stress.look_up(before, name) {
+            .Some(was) => "${quick(was * 1000)} | ${us.to_i64() * 100 / std.num.max(was, 1).to_i64() - 100} %"
+            .None => " | new"
+        }
+        std.sys.Stdio.eprintln("| $name | ${quick(us * 1000)} | $old |")
+    }
+}
+
+/// One row of the table: a stretch of frames from one place.
+priv fn Diary.row(d: Diary, name: str, from: u64) -> str {
+    let n = std.num.min(d.card.len(), d.parts[WORK].took.len())
+    let work: Vec<u64> = [d.parts[WORK].took[i] for i in from..n]
+    let card: Vec<u64> = [d.card[i] for i in from..n if !d.starved[i]]
+    // The card draws one picture while the processor prepares the next, so the slower of the two sets the pace.
+    let both: Vec<u64> = [std.num.max(d.card[i], d.parts[WORK].took[i]) for i in from..n if !d.starved[i]]
+    if both.len() == 0 { return "| $name | never undisturbed |" }
+    let late: u64 = 0
+    let long: u64 = 0
+    for t in both {
+        if t > 16_700_000 { late += 1 }
+        if t > 33_000_000 { long += 1 }
+    }
+    let out: str = "$name | ${n - from} | ${both.len()}"
+    let sets: [Vec<u64>; 3] = [move work, move card, move both]
+    let many = sets[2].len()
+    for v in mut sets {
+        v.sort_u64()
+        out.push(" | ${quick(v[v.len() / 2])} | ${quick(v[(v.len() * 99 + 99) / 100 - 1])} | ${quick(v[v.len() - 1])}")
+    }
+    "| $out | ${late * 1000 / many / 10}.${late * 1000 / many % 10} % | $long |"
 }
 
 /// One page of the interface.
@@ -96,10 +219,11 @@ const LINED: u64 = 12
 const LAID: u64 = 13
 const CALLS: u64 = 14
 const MOVED: u64 = 15
+const KEEPING: u64 = 16
 
 priv fn Diary.new() -> Diary {
-    let names: [str; 16] = ["step", "street life", "draw", "graphics card", "order", "send off", "welcome", "frame to frame", "work in a frame", "of street life: flows and ways", "of street life: a new window", "of street life: track and signs of lines"
-        "of street life: lines put on the road", "of street life: track and signs laid anew", "of street life: who is called out", "of street life: cars and people move"
+    let names: [str; 17] = ["step", "street life", "draw", "graphics card", "order", "send off", "welcome", "frame to frame", "work in a frame", "of street life: flows and ways", "of street life: a new window", "of street life: track and signs of lines"
+        "of street life: lines put on the road", "of street life: track and signs laid anew", "of street life: who is called out", "of street life: cars and people move", "work in a frame while saving"
     ]
     Diary { parts: [Part { name: n.clone(), took: [] } for n in names], days: [], last: std.perf.now_ns(), next_order: 0, orders: 0, pages: [] }
 }
@@ -125,12 +249,21 @@ priv fn turn(mut d: Diary, mut a: App, mut scene: millionfold.scene.Scene, mut l
     d.idle = before
     let begun = std.perf.now_ns()
     let none: Vec<millionfold.gl.Input> = []
+    let ordered = d.parts[ORDER].took.len()
     // Along the streets, slowly up to the sky and down again, and around the town.
     let k = d.parts[WHOLE].took.len().to_f32()
     let mid = millionfold.world.middle()
     a.aim.dist = 60.0 + 45.0 * std.f32.sin(k * 0.011)
     a.aim.x = mid + 110.0 * std.f32.sin(k * 0.004)
     a.aim.z = mid + 110.0 * std.f32.cos(k * 0.003)
+    if d.look.dist > 0.0 {
+        // Half its height a second, but never faster than thirty tiles.
+        let way = k * std.f32.min(d.look.dist * 0.5, 30.0) / 60.0
+        a.aim.dist = d.look.dist
+        a.aim.x = mid + 110.0 * std.f32.sin(way / 110.0)
+        a.aim.z = mid + 110.0 * std.f32.cos(way / 110.0)
+        a.hour = d.look.hour
+    }
     let frame = d.parts[WHOLE].took.len()
     if d.pages.len() > 0 { d.leaf(mut a, frame) }
     a.step(mut none, 1.0 / 60.0, width, height)
@@ -167,11 +300,24 @@ priv fn turn(mut d: Diary, mut a: App, mut scene: millionfold.scene.Scene, mut l
     if life.town.lined > 0 { d.parts[LINED].took.push(std.num.min(life.town.lined, worked)) }
     if life.lines.laid > 0 { d.parts[LAID].took.push(std.num.min(life.lines.laid, worked)) }
     if life.street.cost.cut > 0 { d.parts[WINDOW].took.push(std.num.min(life.street.cost.cut, worked)) }
+    d.start_clock()
     a.paint(mut scene, width, height, 1.0 / 60.0)
+    millionfold.gl.G.stop_clock(ELAPSED)
+    // Without a window nothing else would, and the clock would run until the next picture.
+    millionfold.gl.G.flush()
+    let idle = d.idle
     t = d.work(DRAW, t)
+    d.starved.push(d.idle > idle + 50_000)
     d.parts[WORK].took.push((t - begun) - std.num.min(waited() - before, t - begun))
+    if d.saving { d.parts[KEEPING].took.push(d.parts[WORK].took[d.parts[WORK].took.len() - 1]) }
+    // An errand is sent off or welcomed between two frames; it delays the one after it.
+    d.shares.push([d.last_of(STEP), d.last_of(LIFE), d.last_of(DRAW), if d.parts[ORDER].took.len() > ordered { d.last_of(ORDER) } else { 0 }, d.sent, d.met, scene.cost.sweep, scene.cost.roads, scene.cost.plan, scene.cost.calls])
+    let here = d.parts[WORK].took.len() - 1
+    d.parts[WORK].took[here] += d.sent + d.met
+    d.sent = 0
+    d.met = 0
     // Waiting for the card would keep it and the processor from working side by side, so only some frames do.
-    if d.parts[WHOLE].took.len() % 16 == 7 {
+    if d.look.dist == 0.0 && d.parts[WHOLE].took.len() % 16 == 7 {
         millionfold.gl.G.finish()
         let _ = d.note(GPU, t)
     }
@@ -180,12 +326,24 @@ priv fn turn(mut d: Diary, mut a: App, mut scene: millionfold.scene.Scene, mut l
     d.last = d.note(WHOLE, d.last)
 }
 
+/// The value of `name=value` among the arguments, or nothing.
+priv fn given(args: Vec<str>, name: str) -> str {
+    for a in args { if a.starts_with("$name=") { return a[name.len() + 1..a.len()].clone() } }
+    ""
+}
+
 pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, millionfold.gl.X, millionfold.gl.G } {
     let args = all.clone()
     let hidden = millionfold.gl.wants_hidden(mut args)
     let sheets = args.contains("--sheets")
     let plain = args.contains("plain")
-    args.retain { s => s != "--sheets" && s != "plain" }
+    let tour = given(args, "tour")
+    let frames = std.num.parse_u64(given(args, "frames")) ?? 240
+    let from = given(args, "from")
+    let saves = given(args, "saves")
+    let report = given(args, "report")
+    args.retain { s => s != "--sheets" && s != "plain" && !s.contains("=") }
+    let started = std.perf.now_ns()
     try {
         let people = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 1_000_000 }
         let seconds = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 15 }
@@ -195,9 +353,11 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
         let scene = millionfold.scene.Scene.new(atlas()?)?
         scene.guests.push(millionfold.regionlink.Link.new()?)
         let a = App.new(scene.glyphs, 7)
-        a.city = if plain { millionfold.synth.build(7, people)? } else { millionfold.lively.build(7, people)? }
+        a.city = if from != "" { millionfold.save.load(from)?.0 } else if plain { millionfold.synth.build(7, people)? } else { millionfold.lively.build(7, people)? }
         a.city.w.unlimited = true
-        for _ in 0u64..2 { a.city.pass_day() }
+        // The orders of this program go beyond what the city has bought.
+        a.city.w.estate.clear()
+        if from == "" { for _ in 0u64..2 { a.city.pass_day() } }
         a.settle_in()
         // A city that is opened brings its first picture along.
         a.spare = [picture(mut a.city)]
@@ -209,13 +369,28 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
         let streets = millionfold.surveyor.Surveyor.open()
         // The city appears once; that is no part of playing.
         let warm = Diary.new()
+        let ready = std.perf.now_ns()
         for _ in 0u64..90 {
             turn(mut warm, mut a, mut scene, mut life, width, height)
             shop.trade(mut scene.buildings)
             streets.trade(mut life.post)
         }
+        std.sys.Stdio.eprintln("window, shaders and city after ${quick(ready - started)} ms, the first 90 frames ${quick(std.perf.now_ns() - ready)} ms, day ${a.city.w.day}")
         a.clock = 0.0
         let d = Diary.new()
+        if saves != "" { a.places.saves = saves.clone(); a.title = "pace" }
+        // What there is to look at: name, look, quality. Only the first view wanders.
+        let looks: Vec<(str, Stand, u32)> = []
+        for q in std.bytes.of_str(tour) {
+            let quality = std.num.min(q.to_u32() - 48, 3)
+            for v in [("near", 10.0f32), ("middle", 80.0f32), ("far", 768.0f32)] {
+                for h in [("day", 13.0f32), ("night", 23.0f32)] {
+                    looks.push(("${["low", "middle", "high", "best"][std.num.min(quality, 3)]} | ${v.0} | ${h.0}", Stand { dist: v.1, hour: h.1 }, quality))
+                }
+            }
+        }
+        let rows: Vec<str> = []
+        let (at, since) = (0u64, 0u64)
         if sheets {
             d.pages = timed_pages()
             let _ = a.found_district()
@@ -223,8 +398,26 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
             let _ = a.decree(.Paint { district: a.study.district, x0: mid - 100, y0: mid - 100, x1: mid + 100, y1: mid + 100 })
             while d.firm.to_u64() + 1 < a.city.w.buildings.len() && !millionfold.money_causes.has_firm(a.city, d.firm.to_u64()) { d.firm += 1 }
         }
+        let first = a.city.w.day
         let until = std.perf.now_ns() + seconds * 1_000_000_000
-        while std.perf.now_ns() < until {
+        let next_save = std.perf.now_ns() + 2_000_000_000
+        while if looks.len() > 0 { at < looks.len() } else { std.perf.now_ns() < until } {
+            if looks.len() > 0 {
+                let n = d.parts[WORK].took.len()
+                // The first half second after a jump across the map belongs to nobody.
+                if n - since >= frames + 30 + LATE {
+                    rows.push(d.row(looks[at].0, since + 30))
+                    since = n
+                    at += 1
+                    if at == looks.len() { break }
+                }
+                d.look = looks[at].1
+                a.settings.quality = looks[at].2
+            }
+            if saves != "" && std.perf.now_ns() > next_save && !a.out {
+                next_save = std.perf.now_ns() + 4_000_000_000
+                a.ask_for(.Save { title: "pace" })
+            }
             turn(mut d, mut a, mut scene, mut life, width, height)
             shop.trade(mut scene.buildings)
             streets.trade(mut life.post)
@@ -232,6 +425,8 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
             let t = std.perf.now_ns()
             if a.next_errand() is .Some(e) {
                 let t2 = d.work(SEND, t)
+                d.sent = d.last_of(SEND)
+                d.saving = e.job is .Save { .. }
                 let real = std.sync.Mutex.new(move e)
                 scope {
                     let work = fork { real.with { mut e => e.run() } }
@@ -244,9 +439,11 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
                 }
                 d.idle = waited()
                 let t3 = std.perf.now_ns()
-                d.days.push(t3 - t2)
+                if d.saving { d.saves.push(t3 - t2) } else { d.days.push(t3 - t2) }
+                d.saving = false
                 a.welcome(std.sync.Mutex.into_inner(move real))
                 let _ = d.work(WELCOME, t3)
+                d.met = d.last_of(WELCOME)
             }
         }
         let lines: u64 = 0
@@ -256,7 +453,30 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
         std.sys.Stdio.eprintln("people ${a.city.stats.people} buildings ${a.city.w.buildings.len()} trips ${a.city.travel.stats.trips()} orders ${d.orders}, refused ${d.refused}, picture ${width}x$height quality ${scene.quality} display ${!window.hidden}, $lines lines")
         let away = Part { name: "a day behind the frames", took: std.mem.take(mut d.days) }
         std.sys.Stdio.eprintln(away.tell())
+        let long = d.parts[WHOLE].took.len()
+        std.sys.Stdio.eprintln("${a.city.w.day - first} days in $long frames, which are ${long / 60} s for the city; at this speed a day should take 1 s")
+        if d.saves.len() > 0 {
+            let kept = Part { name: "a save behind the frames", took: std.mem.take(mut d.saves) }
+            std.sys.Stdio.eprintln(kept.tell())
+        }
+        if rows.len() > 0 {
+            std.sys.Stdio.eprintln("| Quality | Camera | Light | Frames | undisturbed | work p50 | p99 | max | card p50 | p99 | max | frame p50 | p99 | max | over 16.7 | over 33 |")
+            std.sys.Stdio.eprintln("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+            for row in rows { std.sys.Stdio.eprintln(row) }
+        }
+        std.sys.Stdio.eprintln(d.culprits(16_700_000))
+        std.sys.Stdio.eprintln(d.culprits(12_000_000))
         for p in mut d.parts { std.sys.Stdio.eprintln(p.tell()) }
+        if report != "" {
+            let now = phases(mut a.city)
+            for p in d.parts {
+                let n = p.took.len()
+                if n == 0 { continue }
+                now.push("${p.name}: usual ${p.took[n / 2] / 1000}\n${p.name}: slowest in a hundred ${p.took[(n * 99 + 99) / 100 - 1] / 1000}\n${p.name}: slowest ${p.took[n - 1] / 1000}\n")
+            }
+            compare(now, (try std.sys.Fs.read_text(report)).ok() ?? "")
+            std.sys.write_text(report, now)?
+        }
         for p in mut d.pages {
             std.sys.Stdio.eprintln(p.opened.tell())
             std.sys.Stdio.eprintln(p.open.tell())
@@ -266,6 +486,6 @@ pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs
     } catch {
         millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
-        _ => { std.sys.Stdio.eprintln("usage: millionfold pace [PEOPLE] [SECONDS] [WIDTH HEIGHT] [--sheets] [--hidden]"); 2 }
+        _ => { std.sys.Stdio.eprintln("usage: millionfold pace [PEOPLE] [SECONDS] [WIDTH HEIGHT] [plain] [tour=0123] [frames=N] [from=FILE] [saves=DIR] [report=FILE] [--sheets] [--hidden]"); 2 }
     }
 }
