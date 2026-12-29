@@ -32,7 +32,10 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
-- Before finishing: `blood check`, `blood lint` on your files, `blood test --release`.
+- While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`. The whole suite runs through
+  `tools/suite.sh` alone, once before you report: it splits the files into parts and queues with everybody else's, because
+  sixteen suites at once make each of them ten times slower.
+- Before finishing: `blood check`, `blood lint` on your files, `tools/suite.sh`.
 
 ## Merging
 - The lead merges into `millionfold`. Bring `millionfold` into your own branch before you report, and solve the conflicts there:
