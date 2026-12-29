@@ -1,280 +1,223 @@
-/// Making maps: sculpting, rivers and lakes, resources, trees, connections to the outside, and checking that a map
-/// can be played. A `Draft` stands alone; it meets the game only in `Draft.of_world` and `Draft.into_world`.
+/// Making maps: rough ground, rivers and lakes, resources, trees, ways in, and checking that a map can be played.
 ///
-/// Heights are in metres with water up to 0, places in tiles.
+/// Everything works on the game's own `World` (set `unlimited`, nothing here costs money), so what the editor shows is
+/// what gets played. `terraform` has the brushes for raising, levelling, smoothing and planting; this adds what only a
+/// map's maker needs. Water always follows the ground by `terraform`'s rules: a hollow stays dry until a river from the
+/// map's edge reaches it.
+///
+/// A `Desk` holds what the world has no place for, and takes back both. Wrap each action in a pair:
+///
+///     d.begin(w)
+///     let done = try millionfold.mapedit.dig(mut w, river)
+///     d.finish(w, "River", 0)
+///
+/// Heights are in metres, places in tiles.
 namespace millionfold.mapedit
 
 /// What lies in the ground, 0..255 per tile.
 @derive(Copy, Eq, Show)
-pub enum Stock { Soil, Ore, Oil, Groundwater }
+pub enum Stock { Soil, Ore, Oil, Stone, Groundwater }
 
-pub const STOCKS: [Stock; 4] = [.Soil, .Ore, .Oil, .Groundwater]
+pub const STOCKS: [Stock; 5] = [.Soil, .Ore, .Oil, .Stone, .Groundwater]
 
-pub fn Stock.layer(s: Stock) -> u64 { match s { .Soil => 0, .Ore => 1, .Oil => 2, .Groundwater => 3 } }
+const TILES: u64 = millionfold.world.TILES
 
-@derive(Copy, Eq, Show)
-pub enum Side { North, East, South, West }
-
-@derive(Copy, Eq, Show)
-pub enum Carrier { Road, Rail, Ship, Air, Power }
-
-/// Where the outside world reaches the map: `at` tiles from the north or west end of a side.
-@derive(Copy)
-pub struct Link { carrier: Carrier, side: Side, at: f32 }
+pub fn Stock.layer(s: Stock) -> u64 { match s { .Soil => 0, .Ore => 1, .Oil => 2, .Stone => 3, .Groundwater => 4 } }
 
 pub struct Meta { name: str = "", author: str = "", about: str = "" }
 
-pub struct Draft {
-    n: u64
-    height: Vec<f32>
-    trees: Vec<u8>
-    /// One layer of `n * n` per `Stock`, one after another.
-    stock: Vec<u8>
-    links: Vec<Link>
-    meta: Meta
-}
-
 @derive(Copy, Eq, Show)
-pub enum Refusal { WrongSize, TooSmall, NotGrey, UnderWater, OnLand, OffMap }
+pub enum Refusal { WrongSize, TooSmall, NotGrey, Built }
 
-/// Lowest and highest ground the editor allows.
-pub const LOW: f32 = -120.0
-pub const HIGH: f32 = 1200.0
+@derive(Copy)
+struct Mark { slot: u32, old: u8, new: u8 }
 
-pub fn Draft.flat(n: u64, height: f32) -> Draft {
-    Draft { n, height: Vec.filled<f32>(n * n, height), trees: Vec.filled<u8>(n * n, 0), stock: Vec.filled<u8>(n * n * 4, 0), links: [], meta: Meta {} }
+/// One action: whether the land remembers a part of it, and what it did to the resources.
+struct Step { stroke: u64, land: bool, marks: Vec<Mark> }
+
+/// The part of a map that is not land, and the way back.
+pub struct Desk {
+    /// One layer of the map's tiles per `Stock`, one after another.
+    stock: Vec<u8>
+    meta: Meta
+    priv land: millionfold.undo.History
+    priv before: Vec<u8> = []
+    priv past: Vec<Step> = []
+    priv future: Vec<Step> = []
 }
 
-pub fn Draft.of_world(w: millionfold.world.World) -> Draft {
-    let n = millionfold.world.N
-    Draft { n, height: w.height.clone(), trees: w.trees.clone(), stock: Vec.filled<u8>(n * n * 4, 0), links: [], meta: Meta {} }
+pub fn Desk.new() -> Desk {
+    Desk { stock: Vec.filled<u8>(TILES * STOCKS.len(), 0), meta: Meta {}, land: millionfold.undo.History.new() }
 }
 
-/// Lays the map under a world that nothing has been built in yet.
-pub fn Draft.into_world(d: Draft, mut w: millionfold.world.World) fails { Refusal } {
-    if d.n != millionfold.world.N { fail Refusal.WrongSize }
-    w.height = d.height.clone()
-    w.trees = d.trees.clone()
-    w.build_rev += 1
+// ---- Taking back
+
+pub fn Desk.begin(mut d: Desk, w: millionfold.world.World) {
+    d.land.begin(w)
+    d.before = d.stock.clone()
 }
+
+/// Records what has changed since `begin`; true if anything has. Dabs with the same `stroke` other than 0 are one step.
+pub fn Desk.finish(mut d: Desk, w: millionfold.world.World, label: str, stroke: u64) -> bool {
+    let marks: Vec<Mark> = []
+    for i in 0..d.before.len() { if d.before[i] != d.stock[i] { marks.push(Mark { slot: i.to_u32(), old: d.before[i], new: d.stock[i] }) } }
+    d.before.clear()
+    let land = d.land.finish(w, label, stroke)
+    if !land && marks.len() == 0 { return false }
+    d.future.clear()
+    let top = d.past.len()
+    if stroke != 0 && top > 0 && d.past[top - 1].stroke == stroke {
+        d.past[top - 1].land = d.past[top - 1].land || land
+        d.past[top - 1].marks.append_copy(marks)
+    } else { d.past.push(Step { stroke, land, marks: move marks }) }
+    true
+}
+
+/// Takes back the last step. Fails with `NothingThere` when there is none, or none that is still remembered.
+pub fn Desk.undo(mut d: Desk, mut w: millionfold.world.World) fails { millionfold.world.Refusal } {
+    let s = d.past.pop() ?? fail millionfold.world.Refusal.NothingThere
+    if s.land {
+        match try d.land.undo(mut w) {
+            .Ok(_) => {}
+            .Err(why) => {
+                // The land forgets its oldest steps; what lies before them cannot come back either.
+                if why == .NothingThere { d.past.clear() } else { d.past.push(move s) }
+                fail why
+            }
+        }
+    }
+    let i = s.marks.len()
+    while i > 0 {
+        i -= 1
+        d.stock[s.marks[i].slot] = s.marks[i].old
+    }
+    d.future.push(move s)
+}
+
+/// Does the last undone step again.
+pub fn Desk.redo(mut d: Desk, mut w: millionfold.world.World) fails { millionfold.world.Refusal } {
+    let s = d.future.pop() ?? fail millionfold.world.Refusal.NothingThere
+    if s.land {
+        match try d.land.redo(mut w) {
+            .Ok(_) => {}
+            .Err(why) => {
+                d.future.push(move s)
+                fail why
+            }
+        }
+    }
+    for m in s.marks { d.stock[m.slot] = m.new }
+    d.past.push(move s)
+}
+
+// ---- Ground
 
 /// A rectangle of tiles; `x1` and `z1` are just past it.
 @derive(Copy)
-pub struct Area { x0: u64, z0: u64, x1: u64, z1: u64 }
+struct Area { x0: u64, z0: u64, x1: u64, z1: u64 }
 
-priv fn Area.around(n: u64, x: f32, z: f32, r: f32) -> Area {
-    let most = n.to_f32()
+priv fn around(x: f32, z: f32, r: f32) -> Area {
+    let most = millionfold.world.N.to_f32()
     Area {
         x0: std.f32.clamp(std.f32.floor(x - r), 0.0, most).to_u64(), z0: std.f32.clamp(std.f32.floor(z - r), 0.0, most).to_u64()
         x1: std.f32.clamp(std.f32.ceil(x + r), 0.0, most).to_u64(), z1: std.f32.clamp(std.f32.ceil(z + r), 0.0, most).to_u64()
     }
 }
 
-pub fn Area.join(a: Area, b: Area) -> Area {
-    if a.x0 >= a.x1 || a.z0 >= a.z1 { return b }
-    if b.x0 >= b.x1 || b.z0 >= b.z1 { return a }
-    Area { x0: std.num.min(a.x0, b.x0), z0: std.num.min(a.z0, b.z0), x1: std.num.max(a.x1, b.x1), z1: std.num.max(a.z1, b.z1) }
+/// How strongly a round brush works on the middle of a tile, 0..1; `r` may be as large as the map.
+priv fn weight(x: u64, z: u64, cx: f32, cz: f32, r: f32) -> f32 {
+    1.0 - std.f32.smoothstep(0.35, 1.0, std.f32.hypot(x.to_f32() + 0.5 - cx, z.to_f32() + 0.5 - cz) / std.f32.max(r, 0.01))
 }
 
-// ---- Taking back
-
-priv struct Patch { area: Area, height: Vec<f32>, trees: Vec<u8>, stock: Vec<u8> }
-
-/// Steps to take back and to do again. Call `open` at the start of a stroke and `keep` before each change to it.
-pub struct History { undo: Vec<Vec<Patch>>, redo: Vec<Vec<Patch>>, most: u64 = 100 }
-
-pub fn History.new() -> History { History { undo: [], redo: [] } }
-
-pub fn History.open(mut h: History) {
-    h.redo.clear()
-    // Only the latest strokes are worth their memory.
-    if h.undo.len() >= h.most && (try h.undo.remove(0)).is_err() { return }
-    h.undo.push([])
-}
-
-priv fn Draft.patch(d: Draft, a: Area) -> Patch {
-    let p = Patch { area: a, height: [], trees: [], stock: [] }
-    for z in a.z0..a.z1 {
-        for x in a.x0..a.x1 {
-            let i = z * d.n + x
-            p.height.push(d.height[i])
-            p.trees.push(d.trees[i])
-            for k in 0u64..4 { p.stock.push(d.stock[k * d.n * d.n + i]) }
-        }
-    }
-    p
-}
-
-priv fn Draft.restore(mut d: Draft, p: Patch) {
-    let k: u64 = 0
-    for z in p.area.z0..p.area.z1 {
-        for x in p.area.x0..p.area.x1 {
-            let i = z * d.n + x
-            d.height[i] = p.height[k]
-            d.trees[i] = p.trees[k]
-            for s in 0u64..4 { d.stock[s * d.n * d.n + i] = p.stock[k * 4 + s] }
-            k += 1
-        }
-    }
-}
-
-pub fn History.keep(mut h: History, d: Draft, a: Area) {
-    if h.undo.is_empty() { h.open() }
-    let last = h.undo.len() - 1
-    h.undo[last].push(d.patch(a))
-}
-
-priv fn swap_step(mut d: Draft, move step: Vec<Patch>) -> Vec<Patch> {
-    let back: Vec<Patch> = []
-    let i = step.len()
-    while i > 0 {
-        i -= 1
-        back.push(d.patch(step[i].area))
-        d.restore(step[i])
-    }
-    back
-}
-
-/// Takes back the last stroke; false when there is none.
-pub fn History.back(mut h: History, mut d: Draft) -> bool {
-    let .Ok(step) = try h.undo.pop() else { return false }
-    h.redo.push(swap_step(mut d, move step))
-    true
-}
-
-pub fn History.again(mut h: History, mut d: Draft) -> bool {
-    let .Ok(step) = try h.redo.pop() else { return false }
-    h.undo.push(swap_step(mut d, move step))
-    true
-}
-
-// ---- Sculpting
-
-/// A round brush. `strength` is 0..1 per dab, and `soft` the share of the radius over which it fades.
-@derive(Copy)
-pub struct Brush { x: f32, z: f32, radius: f32 = 12.0, strength: f32 = 0.5, soft: f32 = 0.7 }
-
+/// Brushes `terraform` does not have.
 @derive(Copy)
 pub enum Tool {
-    /// Metres up, or down when negative, at full strength.
-    Raise { by: f32 }
-    /// Towards one height.
-    Level { to: f32 }
-    Smooth
     /// Adds bumps up to `by` metres.
     Rough { by: f32, seed: u32 }
     /// Steps of this many metres.
     Terrace { step: f32 }
-    /// An even slope between two points, each given as x, z and height.
-    Slope { a: [f32; 3], b: [f32; 3] }
     /// Lets steep ground slide until no tile drops more than `drop` metres to the next.
     Slide { drop: f32 }
 }
 
-pub fn Brush.area(b: Brush, n: u64) -> Area { Area.around(n, b.x, b.z, b.radius) }
-
-/// How strongly the brush works on the middle of a tile, 0..1.
-pub fn Brush.weight(b: Brush, x: u64, z: u64) -> f32 {
-    let r = std.f32.hypot(x.to_f32() + 0.5 - b.x, z.to_f32() + 0.5 - b.z) / std.f32.max(b.radius, 0.01)
-    let inner = 1.0 - std.f32.clamp(b.soft, 0.001, 1.0)
-    if r >= 1.0 { 0.0 } else { (1.0 - std.f32.smoothstep(inner, 1.0, r)) * b.strength }
-}
-
-/// The dabs of a stroke from one point to another, close enough to leave no gaps.
-pub fn Brush.along(b: Brush, x: f32, z: f32) -> Vec<Brush> {
-    let way = std.f32.hypot(x - b.x, z - b.z)
-    let steps = std.f32.ceil(way / std.f32.max(b.radius * 0.3, 0.5)).to_u64()
-    let out: Vec<Brush> = []
-    for i in 1..=std.num.max(steps, 1) {
-        let t = i.to_f32() / std.num.max(steps, 1).to_f32()
-        out.push(Brush { x: b.x + (x - b.x) * t, z: b.z + (z - b.z) * t, ..b })
-    }
-    out
-}
-
-/// One dab of a tool. Answers what changed, so that only that needs drawing again.
-pub fn Draft.sculpt(mut d: Draft, tool: Tool, b: Brush) -> Area {
-    let a = b.area(d.n)
-    let n = d.n
+/// One dab around (`x`, `z`). `strength` is 0..1. Ground under roads and buildings stays.
+pub fn work(mut w: millionfold.world.World, tool: Tool, x: f32, z: f32, radius: f32, strength: f32) -> millionfold.terraform.Report
+    fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    let a = around(x, z, radius)
+    if a.x0 >= a.x1 || a.z0 >= a.z1 { fail millionfold.world.Refusal.OffMap }
+    let kept = millionfold.terraform.built(w, a.x0, a.z0, a.x1, a.z1)
+    let wide = a.x1 - a.x0
+    let new: Vec<f32> = []
+    for tz in a.z0..a.z1 { for tx in a.x0..a.x1 { new.push(w.height[tz * n + tx]) } }
     if tool is .Slide { drop } {
-        for pass in 0u64..4 { d.slide(b, a, std.f32.max(drop, 0.05)) }
-        return a
-    }
-    // Neighbours are read as they were before the dab.
-    let old: Vec<f32> = []
-    let wide = Area { x0: std.num.max(a.x0, 1) - 1, z0: std.num.max(a.z0, 1) - 1, x1: std.num.min(a.x1 + 1, n), z1: std.num.min(a.z1 + 1, n) }
-    if tool is .Smooth {
-        for z in wide.z0..wide.z1 { for x in wide.x0..wide.x1 { old.push(d.height[z * n + x]) } }
-    }
-    let row = wide.x1 - wide.x0
-    for z in a.z0..a.z1 {
-        for x in a.x0..a.x1 {
-            let w = b.weight(x, z)
-            if w <= 0.0 { continue }
-            let i = z * n + x
-            let h = d.height[i]
+        for pass in 0u64..4 { slide(mut new, kept, wide, std.f32.max(drop, 0.05), strength) }
+    } else {
+        for k in 0..new.len() {
+            let tx = a.x0 + k % wide
+            let tz = a.z0 + k / wide
+            let much = weight(tx, tz, x, z, radius) * strength
+            if much <= 0.0 || kept.has(tx, tz) { continue }
+            let h = new[k]
             let to = match tool {
-                .Raise { by } => h + by
-                .Level { to } => to
-                .Smooth => {
-                    let sum: f32 = 0.0
-                    let count: f32 = 0.0
-                    for nz in std.num.max(z, 1) - 1..std.num.min(z + 2, n) {
-                        for nx in std.num.max(x, 1) - 1..std.num.min(x + 2, n) {
-                            sum += old[(nz - wide.z0) * row + nx - wide.x0]
-                            count += 1.0
-                        }
-                    }
-                    sum / count
-                }
-                .Rough { by, seed } => h + (millionfold.world.fractal(seed, x.to_f32() / 7.0, z.to_f32() / 7.0) - 0.48) * 2.0 * by
+                .Rough { by, seed } => h + (millionfold.world.fractal(seed, tx.to_f32() / 7.0, tz.to_f32() / 7.0) - 0.48) * 2.0 * by
                 .Terrace { step } => {
                     let s = std.f32.max(step, 0.1)
-                    let k = std.f32.floor(h / s)
-                    (k + std.f32.smoothstep(0.35, 0.65, h / s - k)) * s
-                }
-                .Slope { a: from, b: end } => {
-                    let dx = end[0] - from[0]
-                    let dz = end[1] - from[1]
-                    let l = std.f32.max(dx * dx + dz * dz, 0.0001)
-                    let t = ((x.to_f32() + 0.5 - from[0]) * dx + (z.to_f32() + 0.5 - from[1]) * dz) / l
-                    from[2] + (end[2] - from[2]) * std.f32.clamp(t, 0.0, 1.0)
+                    let j = std.f32.floor(h / s)
+                    (j + std.f32.smoothstep(0.35, 0.65, h / s - j)) * s
                 }
                 .Slide { .. } => h
             }
-            d.set(i, h + (to - h) * w)
+            new[k] = h + (to - h) * much
         }
     }
-    a
+    let plan: Vec<(u32, f32)> = []
+    for k in 0..new.len() {
+        let i = (a.z0 + k / wide) * n + a.x0 + k % wide
+        if new[k] != w.height[i] { plan.push((i.to_u32(), held(new[k], w.height[i]))) }
+    }
+    if plan.len() == 0 { fail millionfold.world.Refusal.NothingThere }
+    let r = millionfold.terraform.Report { tiles: plan.len() }
+    millionfold.terraform.pour(mut w, mut plan, mut r)?
+    r
 }
 
-/// Sets a height within the limits; ground that goes under water loses its trees.
-priv fn Draft.set(mut d: Draft, i: u64, h: f32) {
-    d.height[i] = std.f32.clamp(h, LOW, HIGH)
-    if h < 0.0 { d.trees[i] = 0 }
+/// A height within the game's limits, unless the ground was beyond them already.
+priv fn held(new: f32, old: f32) -> f32 {
+    std.f32.clamp(new, std.f32.min(old, millionfold.terraform.LOWEST), std.f32.max(old, millionfold.terraform.HIGHEST))
 }
 
-priv fn Draft.slide(mut d: Draft, b: Brush, a: Area, drop: f32) {
-    let n = d.n
-    for z in a.z0..a.z1 {
-        for x in a.x0..a.x1 {
-            let w = b.weight(x, z)
-            if w <= 0.0 { continue }
-            let i = z * n + x
-            // To the lowest neighbour, half of what is too much. Moving it keeps the amount of earth the same.
-            let low = i
-            if x > a.x0 && d.height[i - 1] < d.height[low] { low = i - 1 }
-            if x + 1 < a.x1 && d.height[i + 1] < d.height[low] { low = i + 1 }
-            if z > a.z0 && d.height[i - n] < d.height[low] { low = i - n }
-            if z + 1 < a.z1 && d.height[i + n] < d.height[low] { low = i + n }
-            let over = d.height[i] - d.height[low] - drop
-            if over > 0.0 {
-                let part = over * 0.5 * w
-                d.set(i, d.height[i] - part)
-                d.set(low, d.height[low] + part)
-            }
+priv fn slide(mut h: Vec<f32>, kept: millionfold.terraform.Mask, wide: u64, drop: f32, strength: f32) {
+    let high = h.len() / wide
+    for i in 0..h.len() {
+        let x = i % wide
+        let z = i / wide
+        if kept.has(kept.x0 + x, kept.y0 + z) { continue }
+        // To the lowest neighbour, half of what is too much. Moving it keeps the amount of earth the same.
+        let low = i
+        if x > 0 && h[i - 1] < h[low] && !kept.has(kept.x0 + x - 1, kept.y0 + z) { low = i - 1 }
+        if x + 1 < wide && h[i + 1] < h[low] && !kept.has(kept.x0 + x + 1, kept.y0 + z) { low = i + 1 }
+        if z > 0 && h[i - wide] < h[low] && !kept.has(kept.x0 + x, kept.y0 + z - 1) { low = i - wide }
+        if z + 1 < high && h[i + wide] < h[low] && !kept.has(kept.x0 + x, kept.y0 + z + 1) { low = i + wide }
+        let over = h[i] - h[low] - drop
+        if over > 0.0 {
+            h[i] -= over * 0.5 * strength
+            h[low] += over * 0.5 * strength
         }
     }
+}
+
+/// Lowers ground. Road tiles in the way become bridges; anything else that is built there refuses it.
+priv fn lower(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>) -> millionfold.terraform.Report fails { millionfold.world.Refusal } {
+    if plan.len() == 0 { fail millionfold.world.Refusal.NothingThere }
+    let r = millionfold.terraform.Report { tiles: plan.len() }
+    let road = w.road.clone()
+    for p in plan { w.road[p.0] = .None }
+    let done = try millionfold.terraform.pour(mut w, mut plan, mut r)
+    w.road = move road
+    w.road_rev += 1
+    done?
+    r
 }
 
 // ---- Rivers and lakes
@@ -314,49 +257,41 @@ pub fn River.line(r: River) -> Vec<Bend> {
     out
 }
 
-/// What `dig` will change.
-pub fn River.area(r: River, n: u64) -> Area {
-    let a = Area { x0: 0, z0: 0, x1: 0, z1: 0 }
-    for p in r.line() { a = a.join(Area.around(n, p.x, p.z, p.width / 2.0 + r.banks)) }
-    a
-}
-
-/// Digs the river below sea level, which is the only water there is, and slopes its banks up to the land.
-pub fn Draft.dig(mut d: Draft, r: River) -> Area {
-    let n = d.n
-    let line = r.line()
-    let all = r.area(n)
-    let wide = all.x1 - std.num.min(all.x0, all.x1)
+/// Digs the river's bed below sea level and slopes its banks up to the land. It fills if one end meets water. A river
+/// that comes in at the map's edge needs a way out as well, or it floods the land.
+pub fn dig(mut w: millionfold.world.World, r: River) -> millionfold.terraform.Report fails { millionfold.world.Refusal } {
     // Per tile: how far from the middle in half widths (below 1 is water), or 1 plus the share of the bank.
-    let far = Vec.filled<f32>(wide * (all.z1 - std.num.min(all.z0, all.z1)), 2.0)
-    for p in line {
+    let far = Vec.filled<f32>(TILES, 2.0)
+    for p in r.line() {
         let half = std.f32.max(p.width / 2.0, 0.4)
-        let a = Area.around(n, p.x, p.z, half + r.banks)
+        let a = around(p.x, p.z, half + r.banks)
         for z in a.z0..a.z1 {
             for x in a.x0..a.x1 {
                 let l = std.f32.hypot(x.to_f32() + 0.5 - p.x, z.to_f32() + 0.5 - p.z)
-                let v = if l < half { l / half } else { 1.0 + (l - half) / std.f32.max(r.banks, 0.01) }
-                let k = (z - all.z0) * wide + x - all.x0
-                far[k] = std.f32.min(far[k], v)
+                let i = millionfold.world.at(x, z)
+                far[i] = std.f32.min(far[i], if l < half { l / half } else { 1.0 + (l - half) / std.f32.max(r.banks, 0.01) })
             }
         }
     }
-    for z in all.z0..all.z1 {
-        for x in all.x0..all.x1 {
-            let v = far[(z - all.z0) * wide + x - all.x0]
-            if v >= 2.0 { continue }
-            let i = z * n + x
-            let h = d.height[i]
-            let to = if v < 1.0 { - r.depth * (1.0 - v * v) - 0.4 } else { std.f32.lerp(-0.4, h, std.f32.smoothstep(0.0, 1.0, v - 1.0)) }
-            d.set(i, std.f32.min(h, to))
-        }
+    let plan: Vec<(u32, f32)> = []
+    for i in 0..TILES {
+        if far[i] < 2.0 && bed(w.height[i], far[i], r.depth) is .Some(to) { plan.push((i.to_u32(), to)) }
     }
-    all
+    lower(mut w, mut plan)?
 }
 
-/// Digs a lake with an uneven shore.
-pub fn Draft.dig_lake(mut d: Draft, x: f32, z: f32, radius: f32, depth: f32, seed: u32) -> Area {
-    let a = Area.around(d.n, x, z, radius * 1.9)
+/// The new height of ground at `v` (below 1 bed, up to 2 bank), or nothing if it is as low already.
+priv fn bed(h: f32, v: f32, depth: f32) -> Option<f32> {
+    let edge = millionfold.world.SEA - 0.4
+    let to = if v < 1.0 { edge - depth * (1.0 - v * v) } else { std.f32.lerp(edge, h, std.f32.smoothstep(0.0, 1.0, v - 1.0)) }
+    if to < h { .Some(std.f32.max(to, std.f32.min(h, millionfold.terraform.LOWEST))) } else { .None }
+}
+
+/// Digs the bed of a lake with an uneven shore. It fills once a river leads there.
+pub fn dig_lake(mut w: millionfold.world.World, x: f32, z: f32, radius: f32, depth: f32, seed: u32) -> millionfold.terraform.Report
+    fails { millionfold.world.Refusal } {
+    let a = around(x, z, radius * 1.9)
+    let plan: Vec<(u32, f32)> = []
     for tz in a.z0..a.z1 {
         for tx in a.x0..a.x1 {
             let dx = tx.to_f32() + 0.5 - x
@@ -365,20 +300,19 @@ pub fn Draft.dig_lake(mut d: Draft, x: f32, z: f32, radius: f32, depth: f32, see
             // Noise on a circle has no seam.
             let wave = millionfold.world.fractal(seed, 50.0 + dx / l * 1.3, 50.0 + dz / l * 1.3)
             let v = l / (radius * (0.55 + wave * 0.95))
-            if v >= 1.5 { continue }
-            let i = tz * d.n + tx
-            let h = d.height[i]
-            let to = if v < 1.0 { - depth * (1.0 - v * v * v) - 0.4 } else { std.f32.lerp(-0.4, h, std.f32.smoothstep(1.0, 1.5, v)) }
-            d.set(i, std.f32.min(h, to))
+            let i = millionfold.world.at(tx, tz)
+            if v < 1.5 && bed(w.height[i], if v < 1.0 { v } else { v * 2.0 - 1.0 }, depth) is .Some(to) { plan.push((i.to_u32(), to)) }
         }
     }
-    a
+    lower(mut w, mut plan)?
 }
 
-/// Finds the way water would take from a spring to existing water or the map's edge, cutting through as little
-/// high ground as it can. The river widens on its way from `width` at the spring.
-pub fn Draft.trace(d: Draft, x: u64, z: u64, width: f32) -> River {
-    let n = d.n
+/// Finds the way water would take from a spring to existing water, or to the map's edge if there is none, cutting
+/// through as little high ground as it can. The river widens on its way from `width` at the spring.
+pub fn trace(w: millionfold.world.World, x: u64, z: u64, width: f32) -> River {
+    let n = millionfold.world.N
+    let dry = true
+    for i in 0..TILES { if w.wet(i) { dry = false } }
     let start = std.num.min(z, n - 1) * n + std.num.min(x, n - 1)
     let cost = Vec.filled<f32>(n * n, 1000000000.0)
     let from = Vec.filled<u32>(n * n, 0)
@@ -393,15 +327,15 @@ pub fn Draft.trace(d: Draft, x: u64, z: u64, width: f32) -> River {
         let tx = i % n
         let tz = i / n
         end = i
-        if i != start && (d.height[i] < -0.2 || tx == 0 || tz == 0 || tx == n - 1 || tz == n - 1) { break }
+        if i != start && (w.wet(i) || (dry && (tx == 0 || tz == 0 || tx == n - 1 || tz == n - 1))) { break }
         for k in 0u64..8 {
             let nx = tx.to_i64() + STEP_X[k]
             let nz = tz.to_i64() + STEP_Z[k]
             if nx < 0 || nz < 0 || nx >= n.to_i64() || nz >= n.to_i64() { continue }
             let j = nz.to_u64() * n + nx.to_u64()
             // Going up means digging, which costs far more than going on; low ground is preferred.
-            let climb = std.f32.max(d.height[j] - d.height[i], 0.0)
-            let to = c + (1.0 + climb * 8.0 + std.f32.max(d.height[j], 0.0) * 0.06) * if k < 4 { 1.0 } else { 1.4142 }
+            let climb = std.f32.max(w.height[j] - w.height[i], 0.0)
+            let to = c + (1.0 + climb * 8.0 + std.f32.max(w.height[j], 0.0) * 0.06) * if k < 4 { 1.0 } else { 1.4142 }
             if to < cost[j] {
                 cost[j] = to
                 from[j] = i.to_u32()
@@ -433,46 +367,26 @@ const STEP_Z: [i64; 8] = [0, 0, 1, -1, 1, -1, 1, -1]
 // ---- What is in the ground and on it
 
 /// The largest drop from a tile to one beside it, in metres.
-pub fn Draft.steepness(d: Draft, i: u64) -> f32 {
-    let n = d.n
-    let x = i % n
-    let z = i / n
-    let h = d.height[i]
+pub fn steepness(w: millionfold.world.World, i: u64) -> f32 {
+    let n = millionfold.world.N
+    let h = w.height[i]
     let s: f32 = 0.0
-    if x > 0 { s = std.f32.max(s, std.f32.abs(h - d.height[i - 1])) }
-    if x + 1 < n { s = std.f32.max(s, std.f32.abs(h - d.height[i + 1])) }
-    if z > 0 { s = std.f32.max(s, std.f32.abs(h - d.height[i - n])) }
-    if z + 1 < n { s = std.f32.max(s, std.f32.abs(h - d.height[i + n])) }
+    if i % n > 0 { s = std.f32.max(s, std.f32.abs(h - w.height[i - 1])) }
+    if i % n + 1 < n { s = std.f32.max(s, std.f32.abs(h - w.height[i + 1])) }
+    if i >= n { s = std.f32.max(s, std.f32.abs(h - w.height[i - n])) }
+    if i + n < TILES { s = std.f32.max(s, std.f32.abs(h - w.height[i + n])) }
     s
 }
 
-priv fn mixed(old: u8, by: f32) -> u8 { std.f32.clamp(old.to_f32() + by * 255.0 + 0.5, 0.0, 255.0).to_u8() }
-
-/// Adds a resource under the brush, or takes it away when `by` (-1..1) is negative.
-pub fn Draft.paint_stock(mut d: Draft, s: Stock, b: Brush, by: f32) -> Area {
-    let a = b.area(d.n)
-    let at = s.layer() * d.n * d.n
-    for z in a.z0..a.z1 {
-        for x in a.x0..a.x1 {
-            let i = at + z * d.n + x
-            d.stock[i] = mixed(d.stock[i], by * b.weight(x, z))
+/// Adds a resource under a round brush, or takes it away when `by` (-1..1) is negative.
+pub fn Desk.paint(mut d: Desk, s: Stock, x: f32, z: f32, radius: f32, by: f32) {
+    let a = around(x, z, radius)
+    for tz in a.z0..a.z1 {
+        for tx in a.x0..a.x1 {
+            let i = s.layer() * TILES + millionfold.world.at(tx, tz)
+            d.stock[i] = std.f32.clamp(d.stock[i].to_f32() + by * weight(tx, tz, x, z, radius) * 255.0 + 0.5, 0.0, 255.0).to_u8()
         }
     }
-    a
-}
-
-/// Plants trees under the brush in loose clumps, or clears them when `by` is negative. None grow in water.
-pub fn Draft.plant(mut d: Draft, b: Brush, by: f32, seed: u32) -> Area {
-    let a = b.area(d.n)
-    for z in a.z0..a.z1 {
-        for x in a.x0..a.x1 {
-            let i = z * d.n + x
-            if d.height[i] < 0.3 && by > 0.0 { continue }
-            let clump = if by > 0.0 { std.f32.smoothstep(0.25, 0.65, millionfold.world.fractal(seed, x.to_f32() / 6.0, z.to_f32() / 6.0)) } else { 1.0 }
-            d.trees[i] = mixed(d.trees[i], by * b.weight(x, z) * clump)
-        }
-    }
-    a
 }
 
 /// Where trees grow by themselves. Heights in metres, `clump` is the size of a wood in tiles.
@@ -486,28 +400,26 @@ pub struct Growth {
     seed: u32 = 1
 }
 
-/// Tiles to the nearest one for which `inside` holds, up to 255; steps go straight and across corners.
-priv fn Draft.distance(d: Draft, water: bool) -> Vec<f32> {
-    let n = d.n
-    let v = Vec.with_capacity<f32>(n * n)
-    for h in d.height { v.push(if (h < 0.0) == water { 0.0 } else { 255.0 }) }
-    for z in 0..n {
-        for x in 0..n {
-            let i = z * n + x
-            if x > 0 { v[i] = std.f32.min(v[i], v[i - 1] + 1.0) }
-            if z > 0 {
-                v[i] = std.f32.min(v[i], v[i - n] + 1.0)
-                if x > 0 { v[i] = std.f32.min(v[i], v[i - n - 1] + 1.4142) }
-                if x + 1 < n { v[i] = std.f32.min(v[i], v[i - n + 1] + 1.4142) }
-            }
+/// Tiles to the nearest one that is wet (or dry), up to 255; steps go straight and across corners.
+priv fn distance(w: millionfold.world.World, water: bool) -> Vec<f32> {
+    let n = millionfold.world.N
+    let v = Vec.with_capacity<f32>(TILES)
+    for i in 0..TILES { v.push(if w.wet(i) == water { 0.0 } else { 255.0 }) }
+    for i in 0..TILES {
+        let x = i % n
+        if x > 0 { v[i] = std.f32.min(v[i], v[i - 1] + 1.0) }
+        if i >= n {
+            v[i] = std.f32.min(v[i], v[i - n] + 1.0)
+            if x > 0 { v[i] = std.f32.min(v[i], v[i - n - 1] + 1.4142) }
+            if x + 1 < n { v[i] = std.f32.min(v[i], v[i - n + 1] + 1.4142) }
         }
     }
-    let i = n * n
+    let i = TILES
     while i > 0 {
         i -= 1
         let x = i % n
         if x + 1 < n { v[i] = std.f32.min(v[i], v[i + 1] + 1.0) }
-        if i + n < n * n {
+        if i + n < TILES {
             v[i] = std.f32.min(v[i], v[i + n] + 1.0)
             if x > 0 { v[i] = std.f32.min(v[i], v[i + n - 1] + 1.4142) }
             if x + 1 < n { v[i] = std.f32.min(v[i], v[i + n + 1] + 1.4142) }
@@ -516,91 +428,105 @@ priv fn Draft.distance(d: Draft, water: bool) -> Vec<f32> {
     v
 }
 
-/// Replaces all trees by what the rule grows.
-pub fn Draft.grow_trees(mut d: Draft, g: Growth) {
-    let wet = d.distance(true)
-    for i in 0..d.n * d.n {
-        let h = d.height[i]
-        let steep = d.steepness(i)
-        let x = (i % d.n).to_f32()
-        let z = (i / d.n).to_f32()
+/// Replaces all trees by what the rule grows. Built land stays bare.
+pub fn grow_trees(mut w: millionfold.world.World, g: Growth) {
+    let n = millionfold.world.N
+    let wet = distance(w, true)
+    let kept = millionfold.terraform.built(w, 0, 0, n, n)
+    for i in 0..TILES {
+        let h = w.height[i]
+        let x = (i % n).to_f32()
+        let z = (i / n).to_f32()
         let fit = std.f32.smoothstep(g.low, g.low + 0.8, h) * (1.0 - std.f32.smoothstep(g.high * 0.8, g.high, h))
-            * (1.0 - std.f32.smoothstep(g.steepest * 0.7, g.steepest, steep))
+            * (1.0 - std.f32.smoothstep(g.steepest * 0.7, g.steepest, steepness(w, i)))
         let wood = millionfold.world.fractal(g.seed, x / g.clump, z / g.clump) + g.damp * 0.3 * (1.0 - std.f32.min(wet[i] / 14.0, 1.0))
         // Noise gathers around 0.48; the edge moves with the wanted cover.
         let edge = 0.48 + (0.5 - std.f32.clamp(g.cover, 0.0, 1.0)) * 0.62
-        d.trees[i] = (std.f32.smoothstep(edge - 0.05, edge + 0.10, wood) * fit * 255.0).to_u8()
+        w.trees[i] = if w.wet(i) || kept.has(i % n, i / n) { 0 } else { (std.f32.smoothstep(edge - 0.05, edge + 0.10, wood) * fit * 255.0).to_u8() }
     }
+    w.build_rev += 1
 }
 
-/// Fills one resource by rule: soil on gentle low land near water, ore in the hills, oil in a few deep patches,
-/// groundwater around rivers and lakes. `amount` 0..1 is how generous the land is.
-pub fn Draft.scatter(mut d: Draft, s: Stock, amount: f32, seed: u32) {
-    let wet = if s == .Soil || s == .Groundwater { d.distance(true) } else { [] }
-    let at = s.layer() * d.n * d.n
+/// Fills one resource by rule: soil on gentle low land near water, ore in the hills, oil in a few deep patches, stone
+/// where it is steep, groundwater around rivers and lakes. `amount` 0..1 is how generous the land is.
+pub fn Desk.scatter(mut d: Desk, w: millionfold.world.World, s: Stock, amount: f32, seed: u32) {
+    let n = millionfold.world.N
+    let wet = if s == .Soil || s == .Groundwater { distance(w, true) } else { [] }
     let rich = std.f32.clamp(amount, 0.0, 1.0)
-    for i in 0..d.n * d.n {
-        let h = d.height[i]
-        let x = (i % d.n).to_f32()
-        let z = (i / d.n).to_f32()
-        let steep = d.steepness(i)
+    for i in 0..TILES {
+        let h = w.height[i]
+        let x = (i % n).to_f32()
+        let z = (i / n).to_f32()
         let v = match s {
             .Soil => {
                 let field = millionfold.world.fractal(seed + 11, x / 34.0, z / 34.0)
                 std.f32.smoothstep(0.62 - 0.3 * rich, 0.80 - 0.3 * rich, field + 0.16 * (1.0 - std.f32.min(wet[i] / 30.0, 1.0)))
-                    * (1.0 - std.f32.smoothstep(0.8, 2.5, steep)) * (1.0 - std.f32.smoothstep(12.0, 40.0, h))
+                    * (1.0 - std.f32.smoothstep(0.8, 2.5, steepness(w, i))) * (1.0 - std.f32.smoothstep(12.0, 40.0, h))
             }
             .Ore => {
                 let vein = std.f32.abs(millionfold.world.fractal(seed + 23, x / 30.0, z / 30.0) - 0.48)
                 (1.0 - std.f32.smoothstep(0.01, 0.02 + 0.05 * rich, vein)) * std.f32.smoothstep(5.0, 18.0, h)
             }
             .Oil => std.f32.smoothstep(0.76 - 0.14 * rich, 0.84 - 0.14 * rich, millionfold.world.fractal(seed + 37, x / 22.0, z / 22.0))
+            .Stone => std.f32.smoothstep(0.55 - 0.25 * rich, 0.75 - 0.25 * rich, millionfold.world.fractal(seed + 51, x / 26.0, z / 26.0)) * std.f32.smoothstep(0.8, 3.0, steepness(w, i))
             .Groundwater => (1.0 - std.f32.smoothstep(6.0, 10.0 + 40.0 * rich, wet[i])) * (1.0 - std.f32.smoothstep(10.0, 40.0, h))
         }
-        d.stock[at + i] = if h < 0.0 && s != .Oil { 0 } else { (v * 255.0).to_u8() }
+        d.stock[s.layer() * TILES + i] = if w.wet(i) && s != .Oil { 0 } else { (v * 255.0).to_u8() }
     }
 }
 
-// ---- Connections to the outside
+// ---- Ways in
 
-/// The tile at the map's edge where a link enters.
-pub fn Link.tile(l: Link, n: u64) -> (u64, u64) {
-    let k = std.f32.clamp(l.at, 0.0, (n - 1).to_f32()).to_u64()
-    match l.side { .North => (k, 0), .South => (k, n - 1), .West => (0, k), .East => (n - 1, k) }
+@derive(Copy, Eq, Show)
+pub enum Side { North, East, South, West }
+
+/// The tile `deep` tiles in from an edge, `at` tiles from its north or west end.
+priv fn Side.tile(s: Side, at: u64, deep: u64) -> u64 {
+    let last = millionfold.world.N - 1
+    match s {
+        .North => millionfold.world.at(at, deep), .South => millionfold.world.at(at, last - deep)
+        .West => millionfold.world.at(deep, at), .East => millionfold.world.at(last - deep, at)
+    }
 }
 
-/// The direction into the map, as steps in x and z.
-pub fn Side.inward(s: Side) -> (i64, i64) { match s { .North => (0, 1), .South => (0, -1), .West => (1, 0), .East => (-1, 0) } }
-
-/// Adds a link where its carrier can pass. Aircraft and power lines go anywhere.
-pub fn Draft.connect(mut d: Draft, l: Link) fails { Refusal } {
-    if l.at < 0.0 || l.at >= d.n.to_f32() { fail Refusal.OffMap }
-    let (x, z) = l.tile(d.n)
-    let wet = d.height[z * d.n + x] < 0.0
-    if (l.carrier == .Road || l.carrier == .Rail) && wet { fail Refusal.UnderWater }
-    if l.carrier == .Ship && !wet { fail Refusal.OnLand }
-    d.links.push(l)
-}
-
-/// Levels the ground where a road or railway enters, `deep` tiles into the map, or digs a channel for ships.
-pub fn Draft.clear_way(mut d: Draft, l: Link, deep: u64, half_width: f32) -> Area {
-    let (x, z) = l.tile(d.n)
-    let (sx, sz) = l.side.inward()
-    let reach = std.num.min(deep, d.n - 1)
-    let end_x = x.to_i64() + sx * reach.to_i64()
-    let end_z = z.to_i64() + sz * reach.to_i64()
-    let a = std.f32.max(d.height[z * d.n + x], 1.5)
-    let b = std.f32.max(d.height[end_z.to_u64() * d.n + end_x.to_u64()], 1.5)
-    let all = Area { x0: 0, z0: 0, x1: 0, z1: 0 }
-    for k in 0..=reach {
-        let t = k.to_f32() / std.num.max(reach, 1).to_f32()
-        let brush = Brush {
-            x: (x.to_i64() + sx * k.to_i64()).to_f32() + 0.5, z: (z.to_i64() + sz * k.to_i64()).to_f32() + 0.5
-            radius: half_width * 2.0, strength: 0.6 * (1.0 - std.f32.smoothstep(0.7, 1.0, t)), soft: 0.6
+/// Levels a strip `deep` tiles into the map, sloping evenly from the edge to the land there, and lays a highway on it.
+/// Trains, power and water find their own gates in `regional`.
+pub fn lead_road(mut w: millionfold.world.World, side: Side, at: u64, deep: u64) fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    if at < 4 || at + 4 >= n || deep < 1 || deep >= n { fail millionfold.world.Refusal.OffMap }
+    if w.wet(side.tile(at, 0)) { fail millionfold.world.Refusal.Water }
+    let from = std.f32.max(w.height[side.tile(at, 0)], millionfold.world.SEA + 1.5)
+    let to = std.f32.max(w.height[side.tile(at, deep)], millionfold.world.SEA + 1.5)
+    let plan: Vec<(u32, f32)> = []
+    for k in 0..=deep {
+        if w.plot[side.tile(at, k)] != 0 { fail millionfold.world.Refusal.Occupied }
+        for q in at - 4..at + 5 {
+            let i = side.tile(q, k)
+            // Water on the way is bridged.
+            if w.wet(i) || w.plot[i] != 0 || w.road[i] != .None { continue }
+            let off = std.num.max(q, at) - std.num.min(q, at)
+            let line = std.f32.lerp(from, to, k.to_f32() / deep.to_f32())
+            plan.push((i.to_u32(), std.f32.lerp(line, w.height[i], std.f32.smoothstep(1.0, 5.0, off.to_f32()))))
         }
-        all = all.join(d.sculpt(.Level { to: if l.carrier == .Ship { -8.0 } else { a + (b - a) * t } }, brush))
     }
-    all
+    let r = millionfold.terraform.Report {}
+    if plan.len() > 0 { millionfold.terraform.pour(mut w, mut plan, mut r)? }
+    for k in 0..=deep {
+        let i = side.tile(at, k)
+        w.road[i] = .Highway
+        w.zone[i] = .None
+        w.trees[i] = 0
+    }
+    w.road_rev += 1
+}
+
+/// Digs a channel deep and wide enough for ships from an edge.
+pub fn lead_ships(mut w: millionfold.world.World, side: Side, at: u64, deep: u64) -> millionfold.terraform.Report fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    if at < 12 || at + 12 >= n || deep < 1 || deep >= n { fail millionfold.world.Refusal.OffMap }
+    let bends: Vec<Bend> = []
+    for t in [side.tile(at, 0), side.tile(at, deep)] { bends.push(Bend { x: (t % n).to_f32() + 0.5, z: (t / n).to_f32() + 0.5, width: 20.0 }) }
+    dig(mut w, River { bends: move bends, depth: 10.0, banks: 8.0 })?
 }
 
 // ---- Can it be played?
@@ -611,22 +537,21 @@ pub enum Problem {
     BadHeight { x: u64, z: u64 }
     NoName
     NoRoadIn
-    LinkUnderWater { link: u64 }
-    ShipOnLand { link: u64 }
     /// Share of the map that can be built on and reached by road.
     TooLittleLand { share: f32 }
     NoWater
     /// These are advice.
     CutOff { share: f32 }
-    SteepArrival { link: u64 }
+    SteepArrival { x: u64, z: u64 }
+    NoShips
     Missing { stock: Stock }
     Bare
 }
 
 pub fn Problem.stops(p: Problem) -> bool {
     match p {
-        .BadHeight { .. } | .NoName | .NoRoadIn | .LinkUnderWater { .. } | .ShipOnLand { .. } | .TooLittleLand { .. } | .NoWater => true
-        .CutOff { .. } | .SteepArrival { .. } | .Missing { .. } | .Bare => false
+        .BadHeight { .. } | .NoName | .NoRoadIn | .TooLittleLand { .. } | .NoWater => true
+        .CutOff { .. } | .SteepArrival { .. } | .NoShips | .Missing { .. } | .Bare => false
     }
 }
 
@@ -638,14 +563,14 @@ pub fn Problem.text(p: Problem) -> str {
         .BadHeight { x, z } => "The ground at $x, $z is not a usable height."
         .NoName => "The map has no name."
         .NoRoadIn => "No road leads into the map."
-        .LinkUnderWater { link } => "Connection ${link + 1} comes in under water. Raise the ground there."
-        .ShipOnLand { link } => "Connection ${link + 1} is for ships but starts on land."
         .TooLittleLand { share } => "Only ${percent(share)} % of the map can be built on and reached by road. It takes ${percent(LEAST_LAND)} %."
         .NoWater => "There is no water: no river, lake or groundwater."
         .CutOff { share } => "${percent(share)} % of the building land cannot be reached by road."
-        .SteepArrival { link } => "Connection ${link + 1} comes in on steep ground."
+        .SteepArrival { x, z } => "The road at $x, $z comes in on steep ground."
+        .NoShips => "No deep water reaches the edge of the map, so ships cannot come."
         .Missing { stock } => match stock {
-            .Soil => "There is no fertile soil.", .Ore => "There is no ore.", .Oil => "There is no oil.", .Groundwater => "There is no groundwater."
+            .Soil => "There is no fertile soil.", .Ore => "There is no ore.", .Oil => "There is no oil.", .Stone => "There is no stone."
+            .Groundwater => "There is no groundwater."
         }
         .Bare => "There are hardly any trees."
     }
@@ -653,141 +578,153 @@ pub fn Problem.text(p: Problem) -> str {
 
 pub const LEAST_LAND: f32 = 0.15
 /// Ground this steep, in metres from tile to tile, cannot be built on; twice that stops a road.
-const STEEP: f32 = 2.6
+const STEEP: f32 = 3.0
 /// Bridges reach this many tiles from the shore, so 24 tiles across.
 const BRIDGE: f32 = 12.0
+/// Heights outside this are taken for a damaged file; no tool gets there.
+const ODD_LOW: f32 = -500.0
+const ODD_HIGH: f32 = 9000.0
 
-pub struct Report {
+pub struct Verdict {
     /// Shares of the whole map.
     water: f32, buildable: f32, reachable: f32, wooded: f32
     problems: Vec<Problem>
 }
 
-pub fn Report.playable(r: Report) -> bool {
+pub fn Verdict.playable(r: Verdict) -> bool {
     for p in r.problems { if p.stops() { return false } }
     true
 }
 
-pub fn Draft.check(d: Draft) -> Report {
-    let n = d.n
-    let tiles = n * n
+pub fn Desk.check(d: Desk, w: millionfold.world.World) -> Verdict {
+    let n = millionfold.world.N
     let problems: Vec<Problem> = []
-    for i in 0..tiles {
-        let h = d.height[i]
-        if !std.f32.is_finite(h) || h < LOW || h > HIGH {
+    for i in 0..TILES {
+        let h = w.height[i]
+        if !std.f32.is_finite(h) || h < ODD_LOW || h > ODD_HIGH {
             problems.push(.BadHeight { x: i % n, z: i / n })
-            return Report { water: 0.0, buildable: 0.0, reachable: 0.0, wooded: 0.0, problems: move problems }
+            return Verdict { water: 0.0, buildable: 0.0, reachable: 0.0, wooded: 0.0, problems: move problems }
         }
     }
     if d.meta.name.trim().is_empty() { problems.push(.NoName) }
-    let wet: u64 = 0
-    let good: u64 = 0
-    let wooded: u64 = 0
-    let shore = d.distance(false)
-    let seen = Vec.filled<bool>(tiles, false)
-    let stack: Vec<u32> = []
-    let roads: u64 = 0
-    for k in 0..d.links.len() {
-        let l = d.links[k]
-        let (x, z) = l.tile(n)
-        let i = z * n + x
-        let under = d.height[i] < 0.0
-        if l.carrier == .Ship && !under { problems.push(.ShipOnLand { link: k }) }
-        if l.carrier != .Road && l.carrier != .Rail { continue }
-        if under {
-            problems.push(.LinkUnderWater { link: k })
-            continue
-        }
-        if d.steepness(i) > STEEP { problems.push(.SteepArrival { link: k }) }
-        if l.carrier == .Road {
-            roads += 1
-            if !seen[i] {
-                seen[i] = true
-                stack.push(i.to_u32())
-            }
-        }
-    }
+    let shore = distance(w, false)
+    let seen = Vec.filled<bool>(TILES, false)
+    let stack = millionfold.maps.connections(w)
+    let roads = stack.len()
     if roads == 0 { problems.push(.NoRoadIn) }
+    for t in stack {
+        seen[t] = true
+        if !w.wet(t.to_u64()) && steepness(w, t.to_u64()) > STEEP * 2.0 { problems.push(.SteepArrival { x: t.to_u64() % n, z: t.to_u64() / n }) }
+    }
     while (try stack.pop()).ok() is .Some(tile) {
         let i = tile.to_u64()
         for k in 0u64..4 {
-            let x = (i % n).to_i64() + STEP_X[k]
-            let z = (i / n).to_i64() + STEP_Z[k]
-            if x < 0 || z < 0 || x >= n.to_i64() || z >= n.to_i64() { continue }
-            let j = z.to_u64() * n + x.to_u64()
-            if seen[j] { continue }
-            let up = std.f32.abs(std.f32.max(d.height[j], 0.0) - std.f32.max(d.height[i], 0.0))
-            if up > STEEP * 2.0 || (d.height[j] < 0.0 && shore[j] > BRIDGE) { continue }
+            let j = millionfold.traffic.beside(i, k)
+            if j == millionfold.traffic.NONE.to_u64() || seen[j] { continue }
+            // Bridges are level, so the bed below them does not matter.
+            let up = std.f32.abs(std.f32.max(w.height[j], millionfold.world.SEA) - std.f32.max(w.height[i], millionfold.world.SEA))
+            let over = w.wet(i) || w.wet(j)
+            if w.road[j] == .None && ((!over && up > STEEP * 2.0) || shore[j] > BRIDGE) { continue }
             seen[j] = true
             stack.push(j.to_u32())
         }
     }
+    let wet: u64 = 0
+    let good: u64 = 0
     let reach: u64 = 0
-    for i in 0..tiles {
-        if d.height[i] < 0.0 { wet += 1 } else if d.steepness(i) <= STEEP {
+    let wooded: u64 = 0
+    for i in 0..TILES {
+        if w.wet(i) { wet += 1 } else if steepness(w, i) < STEEP {
             good += 1
             if seen[i] { reach += 1 }
         }
-        if d.trees[i] > 60 { wooded += 1 }
+        if w.trees[i] > 60 { wooded += 1 }
     }
-    let all = tiles.to_f32()
+    let all = TILES.to_f32()
     if roads > 0 && reach.to_f32() / all < LEAST_LAND { problems.push(.TooLittleLand { share: reach.to_f32() / all }) }
-    let has: [u64; 4] = [0; 4]
-    for k in 0u64..4 { for i in 0..tiles { if d.stock[k * tiles + i] > 40 { has[k] += 1 } } }
-    if wet * 500 < tiles && has[3] * 500 < tiles { problems.push(.NoWater) }
+    let has: [u64; 5] = [0; 5]
+    for s in STOCKS { for i in 0..TILES { if d.stock[s.layer() * TILES + i] > 40 { has[s.layer()] += 1 } } }
+    if wet * 500 < TILES && has[4] * 500 < TILES { problems.push(.NoWater) }
     if roads > 0 && good > 0 && (good - reach) * 4 > good { problems.push(.CutOff { share: (good - reach).to_f32() / good.to_f32() }) }
+    if !sailable(w) { problems.push(.NoShips) }
     for s in STOCKS { if has[s.layer()] == 0 { problems.push(.Missing { stock: s }) } }
-    if wooded * 50 < tiles { problems.push(.Bare) }
-    Report { water: wet.to_f32() / all, buildable: good.to_f32() / all, reachable: reach.to_f32() / all, wooded: wooded.to_f32() / all, problems: move problems }
+    if wooded * 50 < TILES { problems.push(.Bare) }
+    Verdict { water: wet.to_f32() / all, buildable: good.to_f32() / all, reachable: reach.to_f32() / all, wooded: wooded.to_f32() / all, problems: move problems }
 }
 
-// ---- Pictures in and out
-
-/// The height map as 16-bit grey, black at `low` and white at `high` metres. The file also carries both numbers,
-/// the map's name, author and description, and its links.
-pub fn Draft.height_picture(d: Draft, low: f32, high: f32) -> millionfold.png.Picture {
-    let p = millionfold.png.Picture.new(d.n, d.n, 1, 16)
-    let span = std.f32.max(high - low, 0.001)
-    for i in 0..d.n * d.n {
-        let v = std.f32.round(std.f32.clamp((d.height[i] - low) / span, 0.0, 1.0) * 65535.0).to_u32()
-        p.data[i * 2] = (v >> 8).to_u8()
-        p.data[i * 2 + 1] = (v & 255).to_u8()
+/// Whether some edge has the nine tiles of deep water side by side that `regional` wants for its fairway.
+priv fn sailable(w: millionfold.world.World) -> bool {
+    let n = millionfold.world.N
+    for side in [Side.North, .East, .South, .West] {
+        let run: u64 = 0
+        for k in 0..n {
+            let t = side.tile(k, 1)
+            run = if millionfold.sea.is_deep(w, millionfold.siting.point((t % n).to_f32() + 0.5, (t / n).to_f32() + 0.5)) { run + 1 } else { 0 }
+            if run >= 9 { return true }
+        }
     }
-    p.notes.push(millionfold.png.Note { key: "Title", text: d.meta.name.clone() })
-    p.notes.push(millionfold.png.Note { key: "Author", text: d.meta.author.clone() })
-    p.notes.push(millionfold.png.Note { key: "Description", text: d.meta.about.clone() })
-    p.notes.push(millionfold.png.Note { key: "Low", text: "$low" })
-    p.notes.push(millionfold.png.Note { key: "High", text: "$high" })
-    let links: str = ""
-    for l in d.links { links.push("${link_word(l)} ${l.at}\n") }
-    p.notes.push(millionfold.png.Note { key: "Links", text: move links })
+    false
+}
+
+// ---- Files
+
+/// Puts the map where the game lists its maps, and beside it what the game's map file has no place for: resources,
+/// author and description, as a grey picture.
+pub fn Desk.store(d: Desk, w: millionfold.world.World, dir: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let size = millionfold.save.store_map(w, d.meta.name, dir)?
+    std.sys.Fs.write(beside(d.meta.name, dir), millionfold.png.encode(d.layers_picture(), 6))?
+    size
+}
+
+/// The path of that picture.
+pub fn beside(name: str, dir: str) -> str { std.path.join(dir, "${millionfold.save.file_name(name)}.layers.png") }
+
+priv fn Meta.write(m: Meta, mut p: millionfold.png.Picture) {
+    p.notes.push(millionfold.png.Note { key: "Title", text: m.name.clone() })
+    p.notes.push(millionfold.png.Note { key: "Author", text: m.author.clone() })
+    p.notes.push(millionfold.png.Note { key: "Description", text: m.about.clone() })
+}
+
+priv fn read_meta(p: millionfold.png.Picture) -> Meta {
+    Meta { name: p.note("Title") ?? "", author: p.note("Author") ?? "", about: p.note("Description") ?? "" }
+}
+
+/// The resources as one grey picture, a square for each from top to bottom.
+pub fn Desk.layers_picture(d: Desk) -> millionfold.png.Picture {
+    let n = millionfold.world.N
+    let p = millionfold.png.Picture { w: n, h: n * STOCKS.len(), channels: 1, bits: 8, data: d.stock.clone() }
+    d.meta.write(mut p)
     p
 }
 
-/// The height map over exactly the heights the map has, for the finest steps.
-pub fn Draft.export(d: Draft) -> millionfold.png.Picture {
-    let low = HIGH
-    let high = LOW
-    for h in d.height {
+pub fn Desk.read_layers(mut d: Desk, p: millionfold.png.Picture) fails { Refusal } {
+    if p.channels != 1 || p.bits != 8 { fail Refusal.NotGrey }
+    if p.w != millionfold.world.N || p.h != p.w * STOCKS.len() { fail Refusal.WrongSize }
+    d.stock = p.data.clone()
+    d.meta = read_meta(p)
+}
+
+/// The height map as 16-bit grey, black at the lowest and white at the highest point. The file also carries both
+/// heights and the map's name, author and description.
+pub fn Desk.export(d: Desk, w: millionfold.world.World) -> millionfold.png.Picture {
+    let low = w.height[0]
+    let high = low
+    for h in w.height {
         low = std.f32.min(low, h)
         high = std.f32.max(high, h)
     }
-    d.height_picture(low, high)
-}
-
-priv fn link_word(l: Link) -> str {
-    let carrier = match l.carrier { .Road => "road", .Rail => "rail", .Ship => "ship", .Air => "air", .Power => "power" }
-    let side = match l.side { .North => "north", .East => "east", .South => "south", .West => "west" }
-    "$carrier $side"
-}
-
-priv fn link_from(line: str) -> Option<Link> {
-    let words = line.split(" ")
-    if words.len() != 3 { return .None }
-    let carrier: Carrier = match words[0] { "road" => .Road, "rail" => .Rail, "ship" => .Ship, "air" => .Air, "power" => .Power, _ => { return .None } }
-    let side: Side = match words[1] { "north" => .North, "east" => .East, "south" => .South, "west" => .West, _ => { return .None } }
-    let .Ok(at) = try std.num.parse_f64(words[2]) else { return .None }
-    .Some(Link { carrier, side, at: at.to_f32() })
+    let n = millionfold.world.N
+    let p = millionfold.png.Picture.new(n, n, 1, 16)
+    let span = std.f32.max(high - low, 0.001)
+    for i in 0..TILES {
+        let v = std.f32.round(std.f32.clamp((w.height[i] - low) / span, 0.0, 1.0) * 65535.0).to_u32()
+        p.data[i * 2] = (v >> 8).to_u8()
+        p.data[i * 2 + 1] = (v & 255).to_u8()
+    }
+    d.meta.write(mut p)
+    p.notes.push(millionfold.png.Note { key: "Low", text: "$low" })
+    p.notes.push(millionfold.png.Note { key: "High", text: "$high" })
+    p
 }
 
 priv fn number(p: millionfold.png.Picture, key: str, other: f32) -> f32 {
@@ -796,14 +733,32 @@ priv fn number(p: millionfold.png.Picture, key: str, other: f32) -> f32 {
     if std.f32.is_finite(v.to_f32()) { v.to_f32() } else { other }
 }
 
-/// Makes a map of `n` by `n` tiles from any grey picture (or the first channel of a coloured one). Black becomes
-/// `low` and white `high` metres, unless the file says otherwise. Larger pictures are averaged, smaller ones are
-/// drawn out smoothly, and the steps of 8-bit pictures are rubbed out.
-pub fn import(p: millionfold.png.Picture, n: u64, low: f32, high: f32) -> Draft fails { Refusal } {
+/// Replaces the land by a height map; roads, zones and trees go. Black becomes `low` and white `high` metres, unless
+/// the file says otherwise. Takes over the file's name, author and description if it has them.
+pub fn Desk.import(mut d: Desk, mut w: millionfold.world.World, p: millionfold.png.Picture, low: f32, high: f32) fails { Refusal } {
+    for b in w.buildings { if b.alive { fail Refusal.Built } }
+    for s in w.roads.segments { if s.alive { fail Refusal.Built } }
+    let new = heights_from(p, millionfold.world.N, low, high)?
+    for i in 0..TILES {
+        w.road[i] = .None
+        w.zone[i] = .None
+        w.trees[i] = 0
+        w.height[i] = std.f32.clamp(new[i], millionfold.terraform.LOWEST, millionfold.terraform.HIGHEST)
+    }
+    w.water = millionfold.terraform.settle(w.height)
+    w.road_rev += 1
+    w.build_rev += 1
+    let m = read_meta(p)
+    if !m.name.is_empty() { d.meta = move m }
+}
+
+/// `n` by `n` heights from any grey picture (or the first channel of a coloured one). Larger pictures are averaged,
+/// smaller ones are drawn out smoothly, and the steps of 8-bit pictures are rubbed out.
+pub fn heights_from(p: millionfold.png.Picture, n: u64, low: f32, high: f32) -> Vec<f32> fails { Refusal } {
     if p.w < 16 || p.h < 16 { fail Refusal.TooSmall }
     let lo = number(p, "Low", low)
     let hi = number(p, "High", high)
-    let d = Draft.flat(n, 0.0)
+    let out = Vec.with_capacity<f32>(n * n)
     let sx = p.w.to_f32() / n.to_f32()
     let sz = p.h.to_f32() / n.to_f32()
     for z in 0..n {
@@ -811,18 +766,30 @@ pub fn import(p: millionfold.png.Picture, n: u64, low: f32, high: f32) -> Draft 
             let v = if sx > 1.0 || sz > 1.0 {
                 average(p, x.to_f32() * sx, z.to_f32() * sz, std.f32.max(sx, 1.0), std.f32.max(sz, 1.0))
             } else { curved(p, (x.to_f32() + 0.5) * sx - 0.5, (z.to_f32() + 0.5) * sz - 0.5) }
-            d.height[z * n + x] = std.f32.clamp(lo + v / 65535.0 * (hi - lo), LOW, HIGH)
+            out.push(lo + v / 65535.0 * (hi - lo))
         }
     }
-    if p.bits == 8 {
-        let whole = Brush { x: n.to_f32() / 2.0, z: n.to_f32() / 2.0, radius: n.to_f32() * 2.0, strength: 1.0, soft: 0.1 }
-        for pass in 0u64..3 { let _ = d.sculpt(.Smooth, whole) }
+    if p.bits == 8 { for pass in 0u64..3 { out = blurred(out, n) } }
+    out
+}
+
+/// Each height with the eight around it.
+priv fn blurred(h: Vec<f32>, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(h.len())
+    for z in 0..n {
+        for x in 0..n {
+            let sum: f32 = 0.0
+            let count: f32 = 0.0
+            for nz in std.num.max(z, 1) - 1..std.num.min(z + 2, n) {
+                for nx in std.num.max(x, 1) - 1..std.num.min(x + 2, n) {
+                    sum += h[nz * n + nx]
+                    count += 1.0
+                }
+            }
+            out.push(sum / count)
+        }
     }
-    d.meta.name = p.note("Title") ?? ""
-    d.meta.author = p.note("Author") ?? ""
-    d.meta.about = p.note("Description") ?? ""
-    for line in (p.note("Links") ?? "").lines() { if link_from(line) is .Some(l) { d.links.push(l) } }
-    d
+    out
 }
 
 /// The mean over a rectangle of the picture, with partly covered pixels counted in part.
@@ -862,19 +829,4 @@ priv fn weights(t: f32) -> [f32; 4] {
     let t3 = t2 * t
     let w: [f32; 4] = [- 0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, - 1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
     w
-}
-
-/// Trees and the four resources as one grey picture, five squares from top to bottom.
-pub fn Draft.layers_picture(d: Draft) -> millionfold.png.Picture {
-    let data = d.trees.clone()
-    data.push_bytes(d.stock)
-    millionfold.png.Picture { w: d.n, h: d.n * 5, channels: 1, bits: 8, data: move data }
-}
-
-pub fn Draft.read_layers(mut d: Draft, p: millionfold.png.Picture) fails { Refusal } {
-    if p.channels != 1 || p.bits != 8 { fail Refusal.NotGrey }
-    if p.w != d.n || p.h != d.n * 5 { fail Refusal.WrongSize }
-    let tiles = d.n * d.n
-    d.trees = p.data.view_of()[0..tiles].to_vec()
-    d.stock = p.data.view_of()[tiles..].to_vec()
 }
