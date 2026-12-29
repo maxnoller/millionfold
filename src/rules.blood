@@ -1,0 +1,311 @@
+/// What mods do while a city runs: their buildings, policies and balance values, and the orders a player or a
+/// script can give.
+namespace millionfold.rules
+
+/// Numbers about the city that scripts and scenarios can ask for.
+pub const STATS: [str; 32] = [
+    "day", "money", "people", "workers", "employed", "beds", "jobs", "students", "mood", "health", "commute"
+    "stranded", "births", "deaths", "arrivals", "departures", "power_need", "power_made", "water_need", "water_made"
+    "income", "upkeep", "fires", "buildings", "demand_homes", "demand_shops", "demand_works", "demand_offices"
+    "tax_homes", "tax_shops", "tax_works", "tax_offices"
+]
+
+pub fn stat(c: millionfold.city.City, name: str) -> Option<f64> {
+    let s = c.stats
+    let v: f64 = match name {
+        "day" => c.w.day.to_f64(), "money" => c.w.money.to_f64(), "people" => s.people.to_f64()
+        "workers" => s.workers.to_f64(), "employed" => s.employed.to_f64(), "beds" => s.beds.to_f64()
+        "jobs" => s.jobs.to_f64(), "students" => s.students.to_f64(), "mood" => s.mood.to_f64()
+        "health" => s.health.to_f64(), "commute" => s.commute.to_f64(), "stranded" => s.stranded.to_f64()
+        "births" => s.births.to_f64(), "deaths" => s.deaths.to_f64(), "arrivals" => s.arrivals.to_f64()
+        "departures" => s.departures.to_f64(), "power_need" => s.power_need.to_f64()
+        "power_made" => s.power_made.to_f64(), "water_need" => s.water_need.to_f64()
+        "water_made" => s.water_made.to_f64(), "income" => s.income.to_f64(), "upkeep" => s.upkeep.to_f64()
+        "fires" => s.fires.to_f64(), "buildings" => (c.w.buildings.len() - c.w.free_buildings.len()).to_f64()
+        "demand_homes" => c.demand.homes.to_f64(), "demand_shops" => c.demand.shops.to_f64()
+        "demand_works" => c.demand.works.to_f64(), "demand_offices" => c.demand.offices.to_f64()
+        "tax_homes" => c.taxes.homes.to_f64(), "tax_shops" => c.taxes.shops.to_f64()
+        "tax_works" => c.taxes.works.to_f64(), "tax_offices" => c.taxes.offices.to_f64()
+        _ => return .None
+    }
+    .Some(v)
+}
+
+pub const ROADS: [(str, millionfold.world.Road); 4] = [
+    ("lane", .Lane), ("street", .Street), ("avenue", .Avenue), ("highway", .Highway)
+]
+pub const TAXES: [str; 4] = ["homes", "shops", "works", "offices"]
+/// Tax rates a player can set, as shares.
+pub const LEAST_TAX: f32 = 0.0
+pub const MOST_TAX: f32 = 0.3
+
+/// Everything a player can tell the city to do, with positions in tiles.
+pub enum Order {
+    Road { x0: u64, y0: u64, x1: u64, y1: u64, kind: millionfold.world.Road }
+    Zone { x0: u64, y0: u64, x1: u64, y1: u64, zone: millionfold.world.Zone }
+    Place { what: str, x: u64, y: u64 }
+    Bulldoze { x: u64, y: u64 }
+    Tax { which: u64, rate: f32 }
+    Policy { id: str, on: bool }
+}
+
+/// Why an order was not carried out, in a sentence.
+pub struct Refused { text: str }
+
+pub fn sentence(r: millionfold.world.Refusal) -> str {
+    match r {
+        .OffMap => "that lies off the map", .Water => "that is open water", .Steep => "the ground is too steep"
+        .Occupied => "something stands there already", .NoMoney => "there is not enough money"
+        .NothingThere => "there is nothing to clear", .TooFar => "that is too far from a road"
+    }
+}
+
+/// A building from the catalog that stands in the city. `seed` tells whether it still is the one we put there.
+@derive(Copy)
+priv struct Placed { building: u32, design: u32, seed: u32 }
+
+pub struct Rules {
+    cat: millionfold.mods.data.Catalog
+    placed: Vec<Placed>
+    /// Policies in force, by their place in the catalog.
+    active: Vec<u64>
+}
+
+pub fn Rules.new(move cat: millionfold.mods.data.Catalog) -> Rules { Rules { cat: move cat, placed: [], active: [] } }
+
+/// A new city on a map from the catalog, or on the usual land when `map` is empty.
+pub fn Rules.found(r: Rules, map: str, seed: u64) -> millionfold.city.City fails { Refused } {
+    let c = millionfold.city.City.new(seed)
+    if !map.is_empty() {
+        let .Some(i) = r.cat.map(map) else { fail Refused { text: "there is no map called '$map'" } }
+        c.w = r.cat.maps[i].land.world(seed)
+    }
+    if r.cat.start_money is .Some(m) { c.w.money = m }
+    c
+}
+
+/// The scenario with this name on its own map with its own purse.
+pub fn Rules.start(r: Rules, id: str) -> millionfold.city.City fails { Refused } {
+    let .Some(i) = r.cat.scenario(id) else { fail Refused { text: "there is no scenario called '$id'" } }
+    let c = r.found(r.cat.scenarios[i].map, r.cat.scenarios[i].seed)?
+    c.w.money = r.cat.scenarios[i].money
+    c
+}
+
+@derive(Copy, Eq, Show)
+pub enum Standing { Running, Won, Lost }
+
+priv fn met(c: millionfold.city.City, g: millionfold.mods.data.Goal) -> bool {
+    let v = stat(c, g.stat) ?? 0.0
+    match g.aim { .AtLeast => v >= g.value, .AtMost => v <= g.value }
+}
+
+/// How a scenario stands. Nothing is decided before the first day has passed.
+pub fn Rules.standing(r: Rules, c: millionfold.city.City, scenario: u64) -> Standing {
+    if c.w.day == 0 { return .Running }
+    let s = r.cat.scenarios[scenario]
+    for g in s.limits { if met(c, g) { return .Lost } }
+    let all = true
+    for g in s.goals { if !met(c, g) { all = false } }
+    if all { .Won } else if s.days > 0 && c.w.day >= s.days { .Lost } else { .Running }
+}
+
+/// Price of a catalog building after balance changes.
+pub fn Rules.price(r: Rules, design: u64) -> i64 { r.cat.buildings[design].price }
+
+/// Which catalog building stands in this slot, or `.None` for grown buildings and the game's own.
+pub fn Rules.design_of(r: Rules, c: millionfold.city.City, building: u64) -> Option<u64> {
+    if building >= c.w.buildings.len() || !c.w.buildings[building].alive { return .None }
+    // The list is in order of building number.
+    let lo: u64 = 0
+    let hi = r.placed.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.placed[mid].building.to_u64() < building { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < r.placed.len() && r.placed[lo].building.to_u64() == building && r.placed[lo].seed == c.w.buildings[building].seed {
+        return .Some(r.placed[lo].design.to_u64())
+    }
+    .None
+}
+
+/// The catalog entry a building goes by: its own, or that of its kind. Grown buildings have none.
+pub fn Rules.entry_of(r: Rules, c: millionfold.city.City, building: u64) -> Option<u64> {
+    let own = r.design_of(c, building)
+    if own is .Some(_) { own } else { r.cat.of_kind(c.w.buildings[building].kind) }
+}
+
+/// Layer, radius and strength of a building's service, for the simulation to use in place of `city.reach`.
+pub fn Rules.reach(r: Rules, c: millionfold.city.City, building: u64) -> (u64, i64, f32) {
+    let b = c.w.buildings[building]
+    let (layer, radius, strength) = millionfold.city.reach(b.kind)
+    let design = r.entry_of(c, building) ?? return (layer, radius, strength)
+    (layer, r.cat.buildings[design].reach, r.cat.buildings[design].strength)
+}
+
+/// The parts to draw a building from, or `.None` where the game's own look applies.
+pub fn Rules.parts(r: Rules, c: millionfold.city.City, building: u64) -> Option<Vec<millionfold.mods.shape.Part>> {
+    let b = c.w.buildings[building]
+    if r.cat.style_for(b) is .Some(s) { return .Some(r.cat.styles[s].parts.clone()) }
+    let design = r.entry_of(c, building) ?? return .None
+    if r.cat.buildings[design].parts.is_empty() { return .None }
+    .Some(r.cat.buildings[design].parts.clone())
+}
+
+priv fn Rules.note(mut r: Rules, p: Placed) {
+    let i = r.placed.len()
+    while i > 0 && r.placed[i - 1].building >= p.building { i -= 1 }
+    if i < r.placed.len() && r.placed[i].building == p.building { r.placed[i] = p } else { let _ = try r.placed.insert(i, p) }
+}
+
+priv fn Rules.place(mut r: Rules, mut c: millionfold.city.City, what: str, x: u64, y: u64) -> u64 fails { Refused } {
+    let .Some(i) = r.cat.building(what) else { fail Refused { text: "there is no building called '$what'" } }
+    let kind = r.cat.buildings[i].kind
+    let size = r.cat.buildings[i].size
+    let price = r.price(i)
+    try { c.w.can_place(x, y, size)? } catch { e => fail Refused { text: sentence(e) } }
+    if !c.w.unlimited {
+        if c.w.money < price { fail Refused { text: sentence(.NoMoney) } }
+        c.w.money -= price
+    }
+    let own = r.cat.buildings[i].id.contains(":")
+    let salt: u32 = if own { std.hash.fnv1a32(std.bytes.of_str(what)) } else { 0 }
+    let seed = millionfold.world.mix(millionfold.world.at(x, y).to_u32() ^ salt)
+    let id = c.w.raise(millionfold.world.Building {
+        x: x.to_u16(), y: y.to_u16(), kind, zone: .None, size: size.to_u8(), level: 1, cap: r.cat.buildings[i].jobs, seed
+    })
+    if own { r.note(Placed { building: id, design: i.to_u32(), seed }) }
+    id.to_u64()
+}
+
+priv fn on_map(x: u64, y: u64) fails { Refused } {
+    if x >= millionfold.world.N || y >= millionfold.world.N { fail Refused { text: sentence(.OffMap) } }
+}
+
+priv fn gap(a: u64, b: u64) -> u64 { std.u64.saturating_add(if a > b { a - b } else { b - a }, 1) }
+
+/// Tiles an order looks at or changes, so that a caller can refuse work that is too large.
+pub fn Order.work(o: Order) -> u64 {
+    match o {
+        .Road { x0, y0, x1, y1, .. } => std.u64.saturating_add(gap(x0, x1), gap(y0, y1))
+        .Zone { x0, y0, x1, y1, .. } => std.u64.saturating_mul(gap(x0, x1), gap(y0, y1))
+        .Place { .. } | .Bulldoze { .. } => 64
+        .Tax { .. } | .Policy { .. } => 1
+    }
+}
+
+/// Carries out an order at the usual price. Answers the number of a new building, how many tiles were zoned, or 0.
+pub fn Rules.carry_out(mut r: Rules, mut c: millionfold.city.City, o: Order) -> u64 fails { Refused } {
+    match o {
+        .Road { x0, y0, x1, y1, kind } => {
+            on_map(x0, y0)?
+            on_map(x1, y1)?
+            try { c.w.lay_line(x0, y0, x1, y1, kind)? } catch { e => fail Refused { text: sentence(e) } }
+            0
+        }
+        .Zone { x0, y0, x1, y1, zone } => {
+            on_map(x0, y0)?
+            on_map(x1, y1)?
+            c.w.paint_zone(x0, y0, x1, y1, zone)
+        }
+        .Place { what, x, y } => {
+            on_map(x, y)?
+            r.place(mut c, what, x, y)?
+        }
+        .Bulldoze { x, y } => {
+            on_map(x, y)?
+            try { c.w.bulldoze(x, y)? } catch { e => fail Refused { text: sentence(e) } }
+            0
+        }
+        .Tax { which, rate } => {
+            if !(rate >= LEAST_TAX && rate <= MOST_TAX) { fail Refused { text: "a tax must lie between 0 and 0.3" } }
+            match which {
+                0 => c.taxes.homes = rate, 1 => c.taxes.shops = rate, 2 => c.taxes.works = rate, _ => c.taxes.offices = rate
+            }
+            0
+        }
+        .Policy { id, on } => {
+            let .Some(i) = r.cat.policy(id) else { fail Refused { text: "there is no policy called '$id'" } }
+            r.active.retain { p => p != i }
+            if on { r.active.push(i) }
+            // The order in which policies were passed must not matter.
+            r.active.sort()
+            0
+        }
+    }
+}
+
+/// Settles what the simulation does not know about: upkeep of changed buildings, policies and balance values.
+/// Call it after each `City.pass_day`.
+pub fn Rules.after_day(mut r: Rules, mut c: millionfold.city.City) {
+    let keep = std.mem.take(mut r.placed)
+    keep.retain { p =>
+        let i = p.building.to_u64()
+        i < c.w.buildings.len() && c.w.buildings[i].alive && c.w.buildings[i].seed == p.seed
+    }
+    r.placed = move keep
+
+    let extra: i64 = 0
+    for k in millionfold.mods.data.KINDS {
+        let usual = millionfold.city.running_cost(k.2)
+        let now = match r.cat.of_kind(k.2) { .Some(i) => r.cat.buildings[i].upkeep, .None => usual }
+        if now == usual { continue }
+        for b in c.w.buildings { if b.alive && b.kind == k.2 { extra += now - usual } }
+    }
+    for p in r.placed {
+        let kind = r.cat.buildings[p.design].kind
+        let counted = match r.cat.of_kind(kind) { .Some(i) => r.cat.buildings[i].upkeep, .None => 0 }
+        extra += r.cat.buildings[p.design].upkeep - counted
+    }
+    let dials = r.cat.dials
+    for i in r.active {
+        let p = r.cat.policies[i]
+        extra += p.cost + p.cost_per_1000 * c.stats.people.to_i64() / 1000
+        for k in 0..dials.len() { dials[k] += p.effects[k] }
+    }
+    let gain = (c.stats.income.to_f64() * std.f32.max(dials[4], -1.0).to_f64()).to_i64()
+    extra += ((c.stats.upkeep + extra).to_f64() * std.f32.max(dials[5], -1.0).to_f64()).to_i64()
+    c.stats.income += gain
+    c.stats.upkeep += extra
+    c.w.money += gain - extra
+    c.demand.homes = std.f32.clamp(c.demand.homes + dials[0], 0.0, 1.0)
+    c.demand.shops = std.f32.clamp(c.demand.shops + dials[1], 0.0, 1.0)
+    c.demand.works = std.f32.clamp(c.demand.works + dials[2], 0.0, 1.0)
+    c.demand.offices = std.f32.clamp(c.demand.offices + dials[3], 0.0, 1.0)
+}
+
+/// What a save must keep of the rules: one line for each policy in force and each building from a mod.
+pub fn Rules.save(r: Rules) -> str {
+    let out = ""
+    for i in r.active { out.push("policy ${r.cat.policies[i].id}\n") }
+    for p in r.placed { out.push("building ${p.building} ${p.seed} ${r.cat.buildings[p.design].id}\n") }
+    out
+}
+
+priv fn miss(mut gone: Vec<str>, id: str) {
+    let line = "'${millionfold.mods.form.clip(id)}' came from a mod that is not there now"
+    if !gone.contains(line) { gone.push(move line) }
+}
+
+/// Reads `save` back into rules with the same or another catalog. Answers what is gone, a sentence for each.
+/// A building whose mod is gone stays and behaves like the game's own building of its kind.
+pub fn Rules.restore(mut r: Rules, text: str) -> Vec<str> {
+    r.active = []
+    r.placed = []
+    let gone: Vec<str> = []
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w.len() == 2 && w[0] == "policy" {
+            if r.cat.policy(w[1]) is .Some(i) { if !r.active.contains(i) { r.active.push(i) } } else { miss(mut gone, w[1]) }
+        } else if w.len() == 4 && w[0] == "building" {
+            let at = std.num.parse_u64(w[1]) ?? std.u64.MAX
+            let seed = std.num.parse_u64(w[2]) ?? std.u64.MAX
+            if at > std.u32.MAX.to_u64() || seed > std.u32.MAX.to_u64() { continue }
+            if r.cat.building(w[3]) is .Some(i) {
+                r.note(Placed { building: at.to_u32(), design: i.to_u32(), seed: seed.to_u32() })
+            } else { miss(mut gone, w[3]) }
+        }
+    }
+    r.active.sort()
+    gone
+}

@@ -1,0 +1,189 @@
+/// The game without a window: `run-script` plays a city under a script, `check-mods` judges a folder of mods.
+namespace millionfold.console
+
+pub const USAGE: str = """
+usage:
+  millionfold run-script FILE [--days N] [--seed N] [--mods DIR] [--map ID] [--scenario ID] [--every N] [--free]
+  millionfold check-mods DIR
+
+  --days N       days to play (30)
+  --seed N       seed of the land and of all chance (7)
+  --mods DIR     also use the mods in this folder
+  --map ID       play on a map from a mod, such as my_mod:valley
+  --scenario ID  play a scenario from a mod until it is won or lost
+  --every N      print the city's figures every N days (10; 0 for never)
+  --free         building costs nothing
+"""
+
+pub struct Plan {
+    file: str
+    days: u64 = 30
+    seed: Option<u64> = .None
+    mods: str = ""
+    map: str = ""
+    scenario: str = ""
+    every: u64 = 10
+    free: bool = false
+}
+
+/// What is wrong with a command line.
+pub struct Usage { text: str }
+
+pub fn Plan.parse(args: [str]) -> Plan fails { Usage } {
+    let p = Plan { file: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--free" { p.free = true; continue }
+        if !a.starts_with("--") {
+            if !p.file.is_empty() { fail Usage { text: "there are two files: '${p.file}' and '$a'" } }
+            p.file = move a
+            continue
+        }
+        let known = a == "--days" || a == "--seed" || a == "--every" || a == "--mods" || a == "--map" || a == "--scenario"
+        if !known { fail Usage { text: "there is no option '$a'" } }
+        if i >= args.len() { fail Usage { text: "'$a' needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        if a == "--mods" { p.mods = move v } else if a == "--map" { p.map = move v } else if a == "--scenario" { p.scenario = move v } else {
+            let n = std.num.parse_u64(v) ?? std.u64.MAX
+            if n > std.u32.MAX.to_u64() { fail Usage { text: "'$a' needs a whole number, not '$v'" } }
+            if a == "--days" { p.days = n } else if a == "--every" { p.every = n } else { p.seed = .Some(n) }
+        }
+    }
+    if p.file.is_empty() { fail Usage { text: "no script file was given" } }
+    if !p.map.is_empty() && !p.scenario.is_empty() { fail Usage { text: "a scenario brings its own map; leave out --map" } }
+    p
+}
+
+/// A fingerprint of a city: equal for two runs that went the same way.
+pub fn digest(c: millionfold.city.City) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(c.w.day)
+    b.push_u64_le(c.w.money.to_u64())
+    for x in c.w.buildings {
+        b.push_u16_le(x.x)
+        b.push_u16_le(x.y)
+        b.push_u32_le(x.seed)
+        b.push_u16_le(x.cap)
+        b.push_u16_le(x.used)
+        b.push_byte(x.level)
+        b.push_byte(x.flags)
+        b.push_byte(if x.alive { 1 } else { 0 })
+    }
+    for p in c.w.residents {
+        b.push_u32_le(p.home)
+        b.push_u32_le(p.work)
+        b.push_u32_le(p.cash.to_u32())
+        b.push_u16_le(p.age_days)
+        b.push_byte(p.mood)
+        b.push_byte(p.health)
+    }
+    for i in 0..millionfold.world.TILES {
+        b.push_byte(c.w.road[i].price().to_u8())
+        let zone: u8 = 0
+        for k in 1..millionfold.mods.data.ZONE.len() { if c.w.zone[i] == millionfold.mods.data.ZONE[k] { zone = k.to_u8() } }
+        b.push_byte(zone)
+    }
+    std.hash.xxh64(b.view_of(), 0)
+}
+
+/// How a run ended.
+pub struct Outcome { people: u64, money: i64, digest: u64, failed: bool, standing: millionfold.rules.Standing }
+
+priv fn show_news(mut s: millionfold.script.Scripts) needs { std.sys.Stdio } {
+    for n in s.take_news() {
+        let mark = match n.manner { .Print => "", .Good => "[message] ", .Bad => "[warning] ", .Failure => "[failed] " }
+        std.sys.Stdio.eprintln("$mark${n.who}: ${n.text}")
+    }
+}
+
+priv fn figures(c: millionfold.city.City) needs { std.sys.Stdio } {
+    let s = c.stats
+    let mood = std.text.fmt_f32_fixed(s.mood, 1)
+    std.sys.Stdio.eprintln("day ${c.w.day}: people ${s.people}, jobs ${s.employed}/${s.jobs}, mood $mood, money ${c.w.money}, net ${s.income - s.upkeep}")
+}
+
+/// Plays a city as `p` says. The script comes from `source`, after those of the mods.
+pub fn play(
+    p: Plan, source: millionfold.mods.Source, l: millionfold.mods.Loaded
+) -> Outcome needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.rules.Refused } {
+    let r = millionfold.rules.Rules.new(l.catalog.clone())
+    let seed = p.seed ?? 7
+    let c = if p.scenario.is_empty() { r.found(p.map, seed)? } else { r.start(p.scenario)? }
+    if p.free { c.w.unlimited = true }
+    let mods: Vec<millionfold.mods.Mod> = [m.clone() for m in l.mods if m.state == .On]
+    mods.push(millionfold.mods.Mod {
+        id: "console", name: "console", text: "", author: "", version: millionfold.mods.Version { major: 1, minor: 0, patch: 0 }
+        folder: "", hash: 0, needs: [], after: [], clashes: [], scripts: [source.clone()], state: .On
+    })
+    let s = millionfold.script.Scripts.open(mods, mut c, mut r, millionfold.script.Limits {})
+    s.start(mut c, mut r)
+    show_news(mut s)
+    let standing: millionfold.rules.Standing = .Running
+    for d in 0..p.days {
+        millionfold.script.pass_day(mut c, mut r, mut s)
+        show_news(mut s)
+        if p.every > 0 && (c.w.day % p.every == 0 || d + 1 == p.days) { figures(c) }
+        if r.cat.scenario(p.scenario) is .Some(i) {
+            standing = r.standing(c, i)
+            if standing != .Running { break }
+        }
+    }
+    Outcome { people: c.stats.people, money: c.w.money, digest: digest(c), failed: s.any_off(), standing }
+}
+
+/// `run-script`: 0 when all went well, 1 when a mod or script failed, 2 for a wrong command line.
+pub fn run_script(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let p = Plan.parse(args)?
+        let bytes = std.sys.Fs.read_regular_bounded(p.file, millionfold.mods.MOST_BYTES)?
+        let text = bytes.to_str()?
+        let l = if p.mods.is_empty() {
+            millionfold.mods.Loaded { mods: [], catalog: millionfold.mods.data.Catalog.base(), problems: [] }
+        } else { millionfold.mods.load(p.mods, millionfold.mods.Switches.new()) }
+        let bad = false
+        for x in l.problems {
+            std.sys.Stdio.eprintln(x.show())
+            if x.grave { bad = true }
+        }
+        let o = play(p, millionfold.mods.Source { file: p.file.clone(), text }, l)?
+        if o.standing == .Won { std.sys.Stdio.eprintln("the scenario is won") }
+        if o.standing == .Lost { std.sys.Stdio.eprintln("the scenario is lost") }
+        std.sys.Stdio.eprintln("people ${o.people} money ${o.money} digest ${o.digest}")
+        if o.failed || bad { 1 } else { 0 }
+    } catch {
+        Usage { text } => { std.sys.Stdio.eprintln("$text\n$USAGE"); 2 }
+        millionfold.rules.Refused { text } => { std.sys.Stdio.eprintln(text); 2 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read '$path'; a script is a file of at most 1 MiB"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("the script is not UTF-8 text"); 2 }
+    }
+}
+
+/// `check-mods`: prints every problem and what loads; 1 when a mod is broken.
+pub fn check_mods(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let l = millionfold.mods.load(args[0], millionfold.mods.Switches.new())
+    let bad = false
+    for x in l.problems {
+        std.sys.Stdio.eprintln(x.show())
+        if x.grave { bad = true }
+    }
+    // Scripts are run as far as loading takes them, on an empty city.
+    let r = millionfold.rules.Rules.new(l.catalog.clone())
+    let c = millionfold.city.City.new(7)
+    let s = millionfold.script.Scripts.open(l.mods, mut c, mut r, millionfold.script.Limits {})
+    show_news(mut s)
+    for m in l.mods {
+        let state = match m.state { .On => "ok", .Off => "off", .Broken => "broken" }
+        std.sys.Stdio.eprintln("$state: ${m.id} ${m.version.text()} (${m.name})")
+    }
+    let k = l.catalog
+    let added = k.buildings.len() - millionfold.mods.data.KINDS.len()
+    std.sys.Stdio.eprintln("added: $added buildings, ${k.styles.len()} styles, ${k.policies.len()} policies, ${k.maps.len()} maps, ${k.scenarios.len()} scenarios")
+    if bad || s.any_off() { 1 } else { 0 }
+}
