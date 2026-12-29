@@ -1,0 +1,108 @@
+# A million residents: what was measured
+
+Machine: Ryzen 5 2600X (6 cores, 12 threads), GTX 1080, shared with the builds and tests of other work. **Load** is the first number of
+`/proc/loadavg` at the time; above 12 the threads of a measurement did not all have a processor to themselves, and times are too long,
+never too short. All on curved roads. 29 December 2026.
+
+## The cities
+| Name | What it is | People | Buildings | In work |
+|---|---|---|---|---|
+| grown | Built by the scripted player from an empty map with its own money, difficulty Gentle, seed 7: a million on day 223 | 1,006,038 | 4,362 | 534,000 |
+| generated 1M | `lively.build`: streets, homes and firms from a generator, 23 lines, fields, mines | 1,015,718 | 52,559 | 162,000, a year later 471,000 |
+| generated 3M | the same, larger | 3,021,447 | 158,355 | 445,000, a year later 1,343,000 |
+
+The grown city is dense: few buildings, very large ones. The generated ones have about twelve times as many buildings for each resident, so
+their pictures cost more; their economy starts out of balance, and they lose money and a few people in the first year. The scripted player
+that reaches a million came from the economy branch, joined with the curved roads in a scratch copy.
+
+## A year (12 days) with everything counted
+`stress year [PEOPLE] [DAYS] [from=FILE]`. After every day it compares with the day before: residents (born, came, died, left), all money
+to the cent, every good by the piece, the page of the books, and all rules of the soak test (plots, buildings, roads, ways).
+
+| City | People | Money | A day, fastest / usual | Memory at start / end / most | Load |
+|---|---|---|---|---|---|
+| grown | 1,006,038 to 1,056,467 | 148.4 to 176.6 million | 214 / 325 ms | 298 / 338 / 356 MB | 34 |
+| generated 1M | 1,015,718 to 995,380 | 6.1 to -7.8 million | 711 / 851 ms | 275 / 295 / 295 MB | 34 |
+| generated 3M | 3,021,447 to 2,914,204 | -7.6 to -52.6 million | 1,286 / 1,669 ms | 620 / 650 / 650 MB | 29 |
+
+Nothing was lost in any of them. The grown city went on for ten more years (120 days) without a single order: up to 1,243,929 people, then
+1,187,595, memory 342 to 359 MB, nothing lost (load 27).
+
+| Month | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| People, grown, thousands | 1,013 | 1,018 | 1,023 | 1,028 | 1,032 | 1,036 | 1,039 | 1,043 | 1,047 | 1,050 | 1,054 | 1,056 |
+| Money, grown, millions | 150.7 | 153.0 | 155.3 | 157.6 | 160.0 | 162.3 | 164.6 | 167.0 | 169.4 | 171.8 | 174.2 | 176.6 |
+
+**1,000 days of money.** `stress year 8000 1000 seed=1`: 1,000 days in a row in a town of 8,000 to 17,000 people, every page of the books
+adds up to the unit and follows on the one before. The tests in `stress_year_tests` live through five towns for 200 days each, three of them
+while somebody builds, tears down and changes taxes.
+
+## Saving and loading
+`stress keep`: saves to a file on the disk, loads it, and lets both cities live on side by side. They agreed after every one of the 25 phases
+of a day, and at the end in every byte that would be saved.
+
+| City | File | Saving, fastest / usual | Loading, fastest / usual | Compared | Load |
+|---|---|---|---|---|---|
+| grown | 18 MB | 1.05 / 1.16 s | 1.11 / 1.15 s | 3 days | 34 |
+| generated 1M | 22 MB | 1.16 / 1.39 s | 1.44 / 1.57 s | 3 days | 33 |
+| generated 3M | 50 MB | 2.62 / 3.10 s | 2.33 / 2.36 s | 2 days | 28 |
+
+**While playing** (`pace saves=DIR`, a save every few seconds, 1600x900, "high"). Saving goes on behind the frames and does not make them longer:
+
+| City | Work in a frame while saving: median / p99 / longest | In all frames | Load |
+|---|---|---|---|
+| grown | 5.2 / 10.6 / 21 ms | 5.0 / 11.9 / 60 ms | 17 |
+| generated 1M | 10.1 / 31.8 / 54 ms | 10.5 / 28.1 / 54 ms | 18 to 20 |
+| generated 3M | 14.7 / 46.1 / 79 ms | 14.3 / 46.7 / 79 ms | 20 to 24 |
+
+## Frames at a million residents, 1600x900
+`millionfold pace 1 20 1600 900 from=FILE tour=0123 frames=240 --hidden`: days pass at the fastest speed, a road is ordered every second, the
+camera moves. *Near* is 10 tiles from the ground, *middle* 80, *far* 768, as high as the game goes. **Frame** is the longer of the processor's
+work and the card's, because the card draws one picture while the processor prepares the next. The processor's work leaves out the time it
+waited for a core, and the card's column only counts frames in which the processor was never kept waiting. Median / p99 / longest, in ms.
+
+These tables leave out what falls between two frames once a day: sending a day off and taking it back. See below.
+
+**Grown city, load 7 to 10**
+
+| Quality | Light | Near | Middle | Far |
+|---|---|---|---|---|
+| low | day | 3.5 / 8.1 / 8.9 | 4.5 / 9.4 / 10.7 | 5.4 / 8.9 / 10.3 |
+| low | night | 3.9 / 8.5 / 9.0 | 4.9 / 10.4 / 12.2 | 5.5 / 9.3 / 9.8 |
+| middle | day | 3.7 / 7.8 / 9.7 | 4.8 / 9.9 / 10.3 | 5.9 / 10.1 / 11.8 |
+| middle | night | 4.7 / 7.6 / 8.5 | 5.2 / 8.0 / 9.8 | 5.9 / 10.8 / 11.3 |
+| high | day | 3.8 / 7.2 / 8.4 | 5.8 / 10.4 / 10.6 | 6.4 / 10.1 / 10.1 |
+| high | night | 5.0 / 7.3 / 8.1 | 6.2 / 12.4 / 12.4 | 5.5 / 9.5 / 9.5 |
+| best | day | 4.4 / 8.6 / 9.2 | 6.7 / 11.3 / 13.2 | 7.4 / 12.1 / 12.3 |
+| best | night | 7.0 / 10.0 / 10.6 | 6.8 / 12.8 / 15.8 | 7.3 / 11.2 / 12.1 |
+
+**Generated city of a million, load 7 to 13**
+
+| Quality | Light | Near | Middle | Far |
+|---|---|---|---|---|
+| low | day | 8.1 / 20.3 / 20.4 | 11.4 / 16.8 / 17.5 | 7.9 / 16.2 / 23.4 |
+| low | night | 9.4 / 22.5 / 25.5 | 9.8 / 18.9 / 20.6 | 8.4 / 15.2 / 16.6 |
+| middle | day | 7.7 / 16.5 / 20.4 | 9.4 / 18.9 / 23.1 | 9.4 / 17.9 / 18.0 |
+| middle | night | 8.4 / 17.5 / 20.8 | 10.1 / 21.4 / 21.6 | 10.3 / 23.3 / 23.3 |
+| high | day | 8.5 / 19.5 / 21.2 | 12.7 / 23.8 / 24.7 | 11.7 / 17.2 / 17.6 |
+| high | night | 9.8 / 18.9 / 22.1 | 12.6 / 17.9 / 18.2 | 11.9 / 19.6 / 22.4 |
+
+At "best" the machine was too busy (load 12 to 17) for a table: only 1 to 25 of 240 frames in each view were undisturbed.
+
+**What a step of quality is worth.** The card alone, median, grown city, low / middle / high / best:
+
+| Light | Near | Middle | Far |
+|---|---|---|---|
+| day | 1.0 / 2.7 / 2.9 / 4.0 ms | 1.4 / 3.5 / 5.3 / 6.7 ms | 4.4 / 5.9 / 6.3 / 7.4 ms |
+| night | 1.9 / 4.5 / 5.0 / 7.0 ms | 1.8 / 3.9 / 5.9 / 6.6 ms | 5.2 / 5.8 / 5.3 / 7.2 ms |
+
+Each step down spares the card work, but for "high" to "middle" from far away at night. The processor's part stays the same, so the whole frame does
+not always get shorter: in the generated city, near by day, "low" (8.1 ms) was no faster than "middle" (7.7 ms). All four qualities can
+be changed while the game runs (`tour=3210` in one go).
+
+**With the day taken back.** The same views in the grown city, 60 to 76 frames each, with everything between two frames counted: no frame over
+16.7 ms in any of the 24 views, longest 16.1 ms (load 20 to 26). 37 days passed in 38 s, as they should at the fastest speed.
+
+## Traffic near the camera
+`trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
+100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps. The run over 10,000 steps: RUNNING.
