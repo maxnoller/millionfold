@@ -1,0 +1,245 @@
+/// Finds streets, districts, firms, city services, places and residents by a part of their name.
+///
+/// Names are not stored, they are made from numbers, so the search goes the other way: it looks which of the few hundred
+/// first names, family names and company names answer, and then only compares numbers. A million residents take a few
+/// milliseconds that way.
+namespace millionfold.whois
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Kind { District, Street, Place, Service, Firm, Resident }
+
+/// `id` is the number of the district, a segment in the middle of the street, `labels.place_key`, or the index of the building
+/// or resident. `rank` is 0 for a name that begins with what was typed, 1 for a word in it that does, 2 for any part.
+/// `size` is the length of a street in metres, or the age of a resident in years.
+pub struct Hit { kind: Kind, id: u64, name: str, rank: u8, size: u64 = 0 }
+
+/// As many of each kind as are told.
+pub const MOST: u64 = 12
+const NOT: u8 = 9
+
+/// Small letters, with ä as ae and so on, so that every way of typing finds the same.
+pub fn plain(s: str) -> str {
+    let t = std.text.lower(s)
+    for k in [("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")] { t = t.replace(k.0, k.1) }
+    t
+}
+
+/// What the player typed, ready to be compared.
+struct Wanted { text: str, after_blank: str, after_dash: str }
+
+/// How well a plain text answers.
+fn Wanted.rank(q: Wanted, t: str) -> u8 {
+    if !t.contains(q.text) { return NOT }
+    if t.starts_with(q.text) { 0 } else if t.contains(q.after_blank) || t.contains(q.after_dash) { 1 } else { 2 }
+}
+
+/// The best answers of one kind, up to `MOST`, in the order of the city.
+struct Best { kind: Kind, of: [Vec<u64>; 3] }
+
+fn Best.new(kind: Kind) -> Best { Best { kind, of: [[], [], []] } }
+
+fn Best.add(mut b: Best, rank: u8, id: u64) { if rank < 3 && b.of[rank].len() < MOST { b.of[rank].push(id) } }
+
+/// Nothing found from now on would be told.
+fn Best.full(b: Best) -> bool { b.of[0].len() >= MOST }
+
+fn Best.pick(b: Best) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = []
+    for r in 0u8..3 { for id in b.of[r] { if out.len() < MOST { out.push((id, r)) } } }
+    out
+}
+
+/// Everything in the city that answers, the best of each kind first. An empty text finds nothing.
+/// `kinds` has the word for each kind of building, in the order of `std.Variants`.
+pub fn look(c: millionfold.city.City, typed: str, language: millionfold.text.Language, kinds: Vec<str>) -> Vec<Hit> {
+    let text = plain(typed.trim())
+    let out: Vec<Hit> = []
+    if text.len() == 0 { return out }
+    let q = Wanted { after_blank: " $text", after_dash: "-$text", text }
+    districts(c, q, mut out)
+    streets(c, q, language, mut out)
+    for id in c.w.style.names.all(.Place) {
+        let name = c.w.style.names.given(.Place, id) ?? ""
+        let r = q.rank(plain(name))
+        if r != NOT { out.push(Hit { kind: .Place, id, name, rank: r }) }
+    }
+    buildings(c, q, language, kinds, mut out)
+    residents(c, q, mut out)
+    out
+}
+
+priv fn districts(c: millionfold.city.City, q: Wanted, mut out: Vec<Hit>) {
+    for d in 1..c.dist.names.len() {
+        if !millionfold.districts.exists(c, d) { continue }
+        let name = millionfold.style.district_name(c.w, d, c.dist.names[d])
+        let r = q.rank(plain(name))
+        if r != NOT { out.push(Hit { kind: .District, id: d, name, rank: r }) }
+    }
+}
+
+priv fn streets(c: millionfold.city.City, q: Wanted, language: millionfold.text.Language, mut out: Vec<Hit>) {
+    let all: view Vec<millionfold.streetnames.Street> = c.w.style.streets.all
+    let b = Best.new(.Street)
+    // Two parts of one street have one name; the longer one is told.
+    let told: Map<u32, u64> = Map.new<u32, u64>()
+    for i in 0..all.len() {
+        if all[i].parts.len() == 0 { continue }
+        let r = q.rank(plain(all[i].name(c.w.style.names, c.w.seed, language)))
+        if r == NOT { continue }
+        if told.lookup(all[i].mark) is .Some(k) {
+            if all[k].length < all[i].length { told.insert(all[i].mark, i) }
+            continue
+        }
+        told.insert(all[i].mark, i)
+        b.add(r, all[i].mark.to_u64())
+    }
+    for p in b.pick() {
+        let .Some(i) = told.lookup(p.0.to_u32()) else { continue }
+        out.push(Hit { kind: .Street, id: all[i].parts[all[i].parts.len() / 2].0.to_u64(), name: all[i].name(c.w.style.names, c.w.seed, language), rank: p.1, size: (all[i].length * 16.0).to_u64() })
+    }
+}
+
+/// Ranks that are worked out when they are first asked for.
+const UNKNOWN: u8 = 255
+
+priv fn buildings(c: millionfold.city.City, q: Wanted, language: millionfold.text.Language, kinds: Vec<str>, mut out: Vec<Hit>) {
+    let own: std.Set<u64> = std.Set.new()
+    let names: view millionfold.labels.Names = c.w.style.names
+    for id in names.all(.Building) { let _ = own.insert(id) }
+    let companies = Vec.filled<u8>(3 * millionfold.names.COMPANIES, UNKNOWN)
+    let owners = [q.rank(plain(n)) for n in millionfold.chronicle.owner_names()]
+    let trades = [q.rank(plain(n)) for n in c.eco.trade_names]
+    let services = Best.new(.Service)
+    let firms = Best.new(.Firm)
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        if own.len() > 0 {
+            let house = millionfold.tints.house(b)
+            if own.contains(house) {
+                // Whoever has a name of the player's goes by that one, homes as well.
+                let r = q.rank(plain(names.given(.Building, house) ?? ""))
+                if b.zone == .None || b.kind == .Homes { services.add(r, i) } else { firms.add(r, i) }
+                continue
+            }
+        }
+        if b.kind == .Homes { continue }
+        if b.zone == .None {
+            services.add(q.rank(plain(service_name(b, language, kinds))), i)
+            continue
+        }
+        let row: u64 = match b.kind { .Shops => 0, .Works => 1, .Offices => 2, _ => continue }
+        let k = row * millionfold.names.COMPANIES + millionfold.names.company_of(b)
+        if companies[k] == UNKNOWN { companies[k] = q.rank(plain(millionfold.names.building_in(b, language))) }
+        let r = companies[k]
+        // The sign says who runs it, and what trade.
+        if i < c.eco.firms.len() && c.eco.firms[i].trade != millionfold.economy.NIL {
+            let (first, second) = millionfold.chronicle.owners(b.seed)
+            r = std.num.min(r, owners[first])
+            if second is .Some(s) { r = std.num.min(r, std.num.max(owners[s], 1)) }
+            let t = c.eco.firms[i].trade.to_u64()
+            if t < trades.len() { r = std.num.min(r, std.num.max(trades[t], 1)) }
+        }
+        firms.add(r, i)
+    }
+    for p in services.pick() {
+        let b = c.w.buildings[p.0]
+        out.push(Hit { kind: .Service, id: p.0, name: names.given(.Building, millionfold.tints.house(b)) ?? service_name(b, language, kinds), rank: p.1 })
+    }
+    for p in firms.pick() { out.push(Hit { kind: .Firm, id: p.0, name: names.building(c.w.buildings[p.0], language), rank: p.1 }) }
+}
+
+/// "Linden School", and in German "Schule Lindenhöhe".
+priv fn service_name(b: millionfold.world.Building, language: millionfold.text.Language, kinds: Vec<str>) -> str {
+    let k = std.Variants.values<millionfold.world.Kind>().index_of(b.kind) ?? 0
+    let kind = kinds[k]
+    let place = millionfold.names.place_in(b, language)
+    if language == .English { "$place $kind" } else { "$kind $place" }
+}
+
+priv fn residents(c: millionfold.city.City, q: Wanted, mut out: Vec<Hit>) {
+    let first = [plain(n) for n in millionfold.names.first_names()]
+    let family = [plain(n) for n in millionfold.names.family_names()]
+    let ranks = Vec.filled<u8>(first.len() * family.len(), NOT)
+    let any = false
+    if q.text.contains(" ") {
+        // The text may reach from one name into the other.
+        for g in 0..first.len() { for f in 0..family.len() {
+            let r = q.rank("${first[g]} ${family[f]}")
+            ranks[g * family.len() + f] = r
+            if r != NOT { any = true }
+        } }
+    } else {
+        let a = [q.rank(n) for n in first]
+        let b = [q.rank(n) for n in family]
+        for g in 0..first.len() { for f in 0..family.len() {
+            let r = std.num.min(a[g], if b[f] == 0 { 1 } else { b[f] })
+            ranks[g * family.len() + f] = r
+            if r != NOT { any = true }
+        } }
+    }
+    let names: view millionfold.labels.Names = c.w.style.names
+    let own: std.Set<u64> = std.Set.new()
+    let best = Best.new(.Resident)
+    let day = c.w.day.to_i64()
+    for key in names.all(.Resident) {
+        let id = key >> 32
+        if id >= c.w.residents.len() || !c.w.residents[id].alive { continue }
+        if millionfold.labels.person_key(id.to_u32(), day - c.w.residents[id].age_days.to_i64()) != key { continue }
+        let _ = own.insert(id)
+        best.add(q.rank(plain(names.given(.Resident, key) ?? "")), id)
+    }
+    if any {
+        let wide = family.len()
+        for i in 0..c.w.residents.len() {
+            let p = c.w.residents[i]
+            if !p.alive { continue }
+            let (g, f) = millionfold.names.whose(i.to_u32(), day - p.age_days.to_i64())
+            let r = ranks[g * wide + f]
+            if r == NOT || own.contains(i) { continue }
+            best.add(r, i)
+            if best.full() { break }
+        }
+    }
+    for p in best.pick() { out.push(Hit { kind: .Resident, id: p.0, name: names.person(p.0.to_u32(), day - c.w.residents[p.0].age_days.to_i64()), rank: p.1, size: c.w.residents[p.0].age_days.to_u64() / 12 }) }
+}
+
+/// Where a hit lies on the map.
+pub fn spot(c: millionfold.city.City, kind: Kind, id: u64) -> Option<millionfold.roads.Point> {
+    match kind {
+        .Place => .Some(millionfold.labels.place_at(id))
+        .Street => if id < c.w.roads.segments.len() && c.w.roads.segments[id].alive { .Some(c.w.roads.segments[id].curve.at(0.5)) } else { .None }
+        .Service | .Firm => if id < c.w.buildings.len() && c.w.buildings[id].alive { .Some(millionfold.grids.middle(c.w.buildings[id])) } else { .None }
+        .Resident => {
+            if id >= c.w.residents.len() || !c.w.residents[id].alive { return .None }
+            let home = c.w.residents[id].home
+            if home == 0 { .None } else { .Some(millionfold.grids.middle(c.w.buildings[home - 1])) }
+        }
+        .District => heart(c, id)
+    }
+}
+
+/// The tile of a district next to its middle: a bent one may have its middle outside.
+priv fn heart(c: millionfold.city.City, d: u64) -> Option<millionfold.roads.Point> {
+    let n = millionfold.world.N
+    let (x, z, count): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..c.dist.of.len() {
+        if c.dist.of[i].to_u64() != d { continue }
+        x += (i % n).to_f64()
+        z += (i / n).to_f64()
+        count += 1.0
+    }
+    if count == 0.0 { return .None }
+    x /= count
+    z /= count
+    let (best, near): (u64, f64) = (0, 1.0e18)
+    for i in 0..c.dist.of.len() {
+        if c.dist.of[i].to_u64() != d { continue }
+        let far = ((i % n).to_f64() - x) * ((i % n).to_f64() - x) + ((i / n).to_f64() - z) * ((i / n).to_f64() - z)
+        if far < near {
+            near = far
+            best = i
+        }
+    }
+    .Some(millionfold.roads.Point { x: (best % n).to_f32() + 0.5, z: (best / n).to_f32() + 0.5 })
+}
