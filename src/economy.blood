@@ -242,6 +242,8 @@ pub fn recipe_of(trades: [Recipe], f: Firm) -> Recipe {
 pub struct Tally {
     offer: [i64; 40]
     want: [i64; 40]
+    /// The part of `want` that tomorrow's work needs; the rest fills the stores up again.
+    need: [i64; 40]
     stock: [i64; 40]
     made: [i64; 40]
     used: [i64; 40]
@@ -262,7 +264,7 @@ pub struct Tally {
 
 pub fn Tally.zero() -> Tally {
     Tally {
-        offer: [0i64; 40], want: [0i64; 40], stock: [0i64; 40], made: [0i64; 40], used: [0i64; 40]
+        offer: [0i64; 40], want: [0i64; 40], need: [0i64; 40], stock: [0i64; 40], made: [0i64; 40], used: [0i64; 40]
         tax: [0i64; 3], staff: [0i64; 3], firms: [0i64; 3], room: [0i64; 48]
     }
 }
@@ -271,6 +273,7 @@ pub fn Tally.add(mut t: Tally, o: Tally) {
     for g in 0..MOST_GOODS {
         t.offer[g] += o.offer[g]
         t.want[g] += o.want[g]
+        t.need[g] += o.need[g]
         t.stock[g] += o.stock[g]
         t.made[g] += o.made[g]
         t.used[g] += o.used[g]
@@ -647,18 +650,31 @@ pub fn handling(c: millionfold.city.City) -> f32 {
 priv fn cross(mut c: millionfold.city.City) {
     let people = c.stats.people
     let all: i64 = 0
+    // What work and households wait for goes before what only fills up stores.
+    let urgent = [0i64; 40]
+    let first: i64 = 0
+    let away_all: i64 = 0
     for g in 0..c.eco.goods.len() {
         let good = c.eco.goods[g]
         let s = c.eco.sum.offer[g]
         let d = c.eco.sum.want[g] + c.eco.market.others_want[g]
         c.eco.border.wish_in[g] = if good.tradable && d > s { d - s } else { 0 }
         c.eco.border.wish_out[g] = if good.tradable && s > d { std.num.min(s - d, depth(good, people)) } else { 0 }
-        if good.physical { all += c.eco.border.wish_in[g] + c.eco.border.wish_out[g] }
+        if good.physical {
+            urgent[g] = std.num.clamp(c.eco.sum.need[g] + c.eco.market.others_want[g] - s, 0, c.eco.border.wish_in[g])
+            first += urgent[g]
+            away_all += c.eco.border.wish_out[g]
+            all += c.eco.border.wish_in[g] + c.eco.border.wish_out[g]
+        }
     }
     let grip = handling(c)
     // With no region and no roads there is still the post, and small boats.
     let pool = 4_000.0 + people.to_f32() / 2.0 + c.eco.border.roads.to_f32() * grip
+    // Exports keep their part of the road; of the rest, urgent imports get theirs first.
     let share = std.f32.min(pool / std.num.max(all, 1).to_f32(), 1.0).to_f64()
+    let ours = std.f32.max(pool - away_all.to_f32() * share.to_f32(), 0.0)
+    let must = std.f32.min(ours / std.num.max(first, 1).to_f32(), 1.0).to_f64()
+    let spare = std.f32.clamp((ours - first.to_f32()) / std.num.max(all - away_all - first, 1).to_f32(), 0.0, 1.0).to_f64()
     for g in 0..c.eco.goods.len() {
         let into = c.eco.border.wish_in[g]
         let away = c.eco.border.wish_out[g]
@@ -667,7 +683,7 @@ priv fn cross(mut c: millionfold.city.City) {
                 into = std.num.min(into, (c.eco.border.most_in[g].to_f64() * grip.to_f64()).to_i64())
                 away = std.num.min(away, (c.eco.border.most_out[g].to_f64() * grip.to_f64()).to_i64())
             } else {
-                into = std.num.min((into.to_f64() * share).to_i64(), into)
+                into = std.num.min((urgent[g].to_f64() * must + (into - urgent[g]).to_f64() * spare).to_i64(), into)
                 away = std.num.min((away.to_f64() * share).to_i64(), away)
             }
         }
@@ -725,9 +741,11 @@ priv fn clear(mut c: millionfold.city.City) {
         let firms_paid = if d > 0 { share_of(c.eco.sum.want[g], c.eco.market.spent[g], d) } else { 0 }
         c.eco.market.others_got[g] = c.eco.market.bought[g] - firms_got
         c.eco.market.others_paid[g] = c.eco.market.spent[g] - firms_paid
-        let missing = if d > 0 { (d - here - into).to_f32() / d.to_f32() } else { 0.0 }
+        // Orders that only fill up stores can wait: a gap of one day must not count for three.
+        let need = c.eco.sum.need[g] + c.eco.market.others_want[g]
+        let missing = if need > 0 { std.num.max(need - here - into, 0).to_f32() / need.to_f32() } else { 0.0 }
         c.eco.market.short[g] += (missing - c.eco.market.short[g]) * 0.15
-        let press = (d - s).to_f32() / (d + s + 100).to_f32()
+        let press = (need - s).to_f32() / (need + s + 100).to_f32()
         let moved = c.eco.market.price[g] * (1.0 + 0.08 * press)
         let base = good.base.to_f32()
         c.eco.market.before[g] = c.eco.market.price[g]
@@ -974,11 +992,13 @@ priv fn Tally.enter(mut t: Tally, f: Firm, trades: [Recipe], sign: i64) {
     t.made[o] += sign * f.made.to_i64()
     if r.a != NIL {
         t.want[r.a] += sign * f.want_a.to_i64()
+        t.need[r.a] += sign * std.num.min(f.want_a.to_i64(), f.able.to_i64() * r.a_n)
         t.stock[r.a] += sign * f.a.to_i64()
         t.used[r.a] += sign * f.used_a.to_i64()
     }
     if r.b != NIL {
         t.want[r.b] += sign * f.want_b.to_i64()
+        t.need[r.b] += sign * std.num.min(f.want_b.to_i64(), f.able.to_i64() * r.b_n)
         t.stock[r.b] += sign * f.b.to_i64()
         t.used[r.b] += sign * f.used_b.to_i64()
     }
