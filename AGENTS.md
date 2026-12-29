@@ -37,7 +37,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`.
 - The whole suite runs on rented machines, not here: `tools/cloud.sh test 2` tests the committed state in about ten minutes
   and costs this computer nothing. Once before you report is enough. Machine starts are scarce (60 an hour and 200 a day for
-  all of us together), hours are not: two machines at a time, and one longer run rather than several short ones.
+  all of us together), hours are not, so machines are shared: a run takes over free ones (`tools/cloud.sh pool` shows them).
+  Two machines at a time, and one longer run rather than several short ones; single files run here.
 - Long simulations and soak runs go there, too. A program is built there only when this computer is crowded (load over 14):
   `tools/cloud.sh run 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000 jobs=2'` and
   `tools/cloud.sh build millionfold.main PROGRAM`, which brings the program here.
