@@ -317,6 +317,8 @@ pub struct Travel {
     adrift: u64 = 0
     /// Nanoseconds each stage of the day has taken so far, in the order of `Stage`, for benchmarks.
     laps: [u64; 19] = [0; 19]
+    /// The next road network, while it is in the making.
+    draft: millionfold.netdraft.Draft = millionfold.netdraft.Draft.none()
 }
 
 pub fn Kept.none() -> Kept {
@@ -351,15 +353,17 @@ pub fn Travel.new() -> Travel {
 }
 
 /// What only a city that lives needs: the workers, the day in hand and the notes on yesterday's trips.
-pub struct Notes { priv workers: Vec<Worker>, priv job: Job, priv kept: Kept }
+pub struct Notes { priv workers: Vec<Worker>, priv job: Job, priv kept: Kept, priv draft: millionfold.netdraft.Draft }
 
 /// Puts the notes aside, so that a picture of the city can do without them. Give them back with `take_up`.
 pub fn set_aside(mut t: Travel) -> Notes {
-    Notes { workers: std.mem.take(mut t.workers), job: std.mem.replace(mut t.job, Job.new()), kept: std.mem.replace(mut t.kept, Kept.none()) }
+    Notes { workers: std.mem.take(mut t.workers), job: std.mem.replace(mut t.job, Job.new()), kept: std.mem.replace(mut t.kept, Kept.none())
+        draft: std.mem.replace(mut t.draft, millionfold.netdraft.Draft.none()) }
 }
 
 pub fn take_up(mut t: Travel, move n: Notes) {
-    let Notes { workers, job, kept } = move n
+    let Notes { workers, job, kept, draft } = move n
+    t.draft = move draft
     t.workers = move workers
     t.job = move job
     t.kept = move kept
@@ -374,21 +378,33 @@ pub fn hand_over(mut from: Travel, mut to: Travel) { std.mem.swap(mut from.kept,
 pub fn current(c: millionfold.city.City) -> bool { c.net_rev == c.w.road_rev + c.travel.plan.rev }
 
 /// Rebuilds the road graph if roads, signs or lines changed since the last look.
-pub fn refresh(mut c: millionfold.city.City) {
-    if current(c) { return }
-    c.net_rev = c.w.road_rev + c.travel.plan.rev
-    c.travel.plan.rules.tidy(c.w.road)
-    let net = millionfold.roadcity.net(mut c.w, c.travel.plan.rules)
-    adopt(mut c, move net)
+pub fn refresh(mut c: millionfold.city.City) { let _ = catch_up(mut c, 9223372036854775807) }
+
+/// Works on the road graph for about `budget` nanoseconds if roads, signs or lines changed since the last look, and
+/// answers whether it is up to date. Until then the old one stays, whole and in order, but it does not know the change.
+pub fn catch_up(mut c: millionfold.city.City, budget: u64) -> bool {
+    if current(c) { return true }
+    let begun = std.perf.now_ns()
+    let d = std.mem.replace(mut c.travel.draft, millionfold.netdraft.Draft.none())
+    let rev = c.w.road_rev + c.travel.plan.rev
+    if d.rev != rev || d.stage == .Idle { d.begin(rev) }
+    while d.stage != .Done {
+        d.step(mut c)
+        if std.perf.now_ns() - begun >= budget { break }
+    }
+    let ready = d.stage == .Done
+    if ready {
+        let (net, kept) = d.take()
+        c.net_rev = rev
+        d.recycle(adopt(mut c, move net, kept))
+    }
+    c.travel.draft = move d
+    ready
 }
 
-/// Puts a new road network in place of the old one and carries over what still holds: traffic,
-/// accidents, parking, and lines whose roads are all still there. The caller sets `net_rev`.
-pub fn adopt(mut c: millionfold.city.City, move net: millionfold.traffic.Net) {
-    let kept = net.kept(c.net)
-    net.inherit(c.net, kept)
-    net.restrict(c.travel.plan.turns, c.travel.plan.closed)
-    net.inherit_turns(c.net, kept)
+/// Puts a new road network in place of the old one, which it answers, and carries over what still holds: accidents,
+/// parking, and lines whose roads are all still there.
+priv fn adopt(mut c: millionfold.city.City, move net: millionfold.traffic.Net, kept: Vec<u32>) -> millionfold.traffic.Net {
     let now = Vec.filled<u32>(c.net.edges.len(), NONE)
     for e in 0..kept.len() { if kept[e] != NONE { now[kept[e]] = e.to_u32() } }
     millionfold.transit.follow(mut c.travel.plan, now)
@@ -399,11 +415,12 @@ pub fn adopt(mut c: millionfold.city.City, move net: millionfold.traffic.Net) {
         if was < c.travel.pressure.len() { pressure[net.edges[e].from] = c.travel.pressure[was] }
     }
     c.travel.pressure = move pressure
-    c.net = move net
+    let old = std.mem.replace(mut c.net, move net)
     millionfold.transit.locate(mut c.travel.plan, c.net)
     c.travel.open = false
     for s in c.net.spots { if s.outside { c.travel.open = true } }
     mark_crashes(mut c)
+    old
 }
 
 /// Share of the people who would like to move here that find a way in. Without a road out of the
@@ -412,11 +429,7 @@ pub fn welcome(c: millionfold.city.City) -> f32 { if c.travel.open { 1.0 } else 
 
 /// Flags the edges with a lane closed. The costs follow when the day's traffic is settled.
 priv fn mark_crashes(mut c: millionfold.city.City) {
-    for e in mut c.net.edges { e.crash = false }
-    if c.travel.crashes.len() == 0 { return }
-    for e in mut c.net.edges {
-        for k in c.travel.crashes { if k.key == e.key { e.crash = true } }
-    }
+    c.net.block([k.key for k in c.travel.crashes])
 }
 
 /// Runs a whole day of travel at once.
@@ -670,66 +683,54 @@ priv fn shape(mut c: millionfold.city.City, deadline: u64) {
 
 priv fn fine(seconds: f32) -> i32 { (std.f32.clamp(seconds, 0.0, 100000.0) * 100.0).to_i32() * 16 }
 
+/// What one way costs by car, on foot and by bicycle; the last two include public transport. `paying` says for each stop
+/// of each line whether people pay there.
+priv fn cost_of(c: millionfold.city.City, t: Tie, calm: bool, tariff: f32, paying: Vec<Vec<f32>>) -> [i32; 3] {
+    let far = millionfold.paths.FAR
+    let id = match t {
+        .Reach => return [0, 0, 0]
+        .Road { edge, bend } => {
+            let e = c.net.edges[edge]
+            let turn = if bend == NONE { millionfold.traffic.Bend { out: edge, share: 1.0, walk: true } } else { c.net.bends[bend] }
+            let car = if e.barred || turn.share == 0.0 { far } else { std.num.max(((drive(c, edge, calm) + turn.wait) * 100.0).to_i32(), 1) }
+            let foot = if !e.walk || !turn.walk { far } else { fine(e.tiles / WALK + 3.0) }
+            let own = e.cycle is .Lane | .Path
+            let open = e.cycle != .None && (own || !e.barred) && turn.share > 0.0
+            return [car, foot, if open { std.num.max((pedal(e) * 100.0).to_i32(), 1) } else { far }]
+        }
+        .Board { line, .. } | .Alight { line, .. } | .Leg { line, .. } => line
+    }
+    let l: view millionfold.transit.Line = c.travel.plan.lines[id]
+    if !l.runs() { return [far, far, far] }
+    let ride = match t {
+        // A coin is worth a minute. The way back is paid where people get off now, so each end counts for half.
+        // The one at the end counts the boarding.
+        .Board { stop, far, .. } => fine(l.wait() + to_stop(c, l, stop, far) + l.fare.to_f32() * 0.3 * tariff * paying[id][stop]) + 1
+        .Alight { stop, far, .. } => fine(to_stop(c, l, stop, far) + l.fare.to_f32() * 0.3 * tariff * paying[id][stop])
+        .Leg { leg, .. } => {
+            let full = l.legs[leg].load / std.f32.max(l.places(), 1.0)
+            // Standing in a crush feels longer.
+            fine(l.legs[leg].seconds * (1.0 + 0.4 * std.f32.clamp(full - 0.7, 0.0, 2.0)))
+        }
+        _ => 0
+    }
+    [far, ride, far]
+}
+
 /// Puts today's times and prices on every way.
 priv fn set_fares(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Tasks } {
-    let tariff = millionfold.ledger.fare_share(c)
+    let fares = std.mem.take(mut c.travel.fares)
     if c.travel.job.at == 0 {
-        let far = millionfold.paths.FAR
-        let car: Vec<i32> = []
-        let foot: Vec<i32> = []
-        let bike: Vec<i32> = []
+        let tariff = millionfold.ledger.fare_share(c)
         let calm = c.dist.fx.any { x => x.car_free }
         let paying = fares_at(c)
-        for t in c.travel.ties {
-            let id: u32 = 0
-            match t {
-                .Reach => {
-                    car.push(0)
-                    foot.push(0)
-                    bike.push(0)
-                    continue
-                }
-                .Road { edge, bend } => {
-                    let e = c.net.edges[edge]
-                    let turn = if bend == NONE { millionfold.traffic.Bend { out: edge, share: 1.0, walk: true } } else { c.net.bends[bend] }
-                    car.push(if e.barred || turn.share == 0.0 { far } else { std.num.max(((drive(c, edge, calm) + turn.wait) * 100.0).to_i32(), 1) })
-                    foot.push(if !e.walk || !turn.walk { far } else { fine(e.tiles / WALK + 3.0) })
-                    let own = e.cycle is .Lane | .Path
-                    let open = e.cycle != .None && (own || !e.barred) && turn.share > 0.0
-                    bike.push(if open { std.num.max((pedal(e) * 100.0).to_i32(), 1) } else { far })
-                    continue
-                }
-                .Board { line, .. } => id = line
-                .Alight { line, .. } => id = line
-                .Leg { line, .. } => id = line
-            }
-            car.push(far)
-            bike.push(far)
-            let l: view millionfold.transit.Line = c.travel.plan.lines[id]
-            if !l.runs() {
-                foot.push(far)
-                continue
-            }
-            let cost = match t {
-                // A coin is worth a minute. The way back is paid where people get off now, so each end counts for half.
-                // The one at the end counts the boarding.
-                .Board { stop, far, .. } => fine(l.wait() + to_stop(c, l, stop, far) + l.fare.to_f32() * 0.3 * tariff * paying[id][stop]) + 1
-                .Alight { stop, far, .. } => fine(to_stop(c, l, stop, far) + l.fare.to_f32() * 0.3 * tariff * paying[id][stop])
-                .Leg { leg, .. } => {
-                    let full = l.legs[leg].load / std.f32.max(l.places(), 1.0)
-                    // Standing in a crush feels longer.
-                    fine(l.legs[leg].seconds * (1.0 + 0.4 * std.f32.clamp(full - 0.7, 0.0, 2.0)))
-                }
-                _ => 0
-            }
-            foot.push(cost)
+        let costs = Vec.filled<[i32; 3]>(c.travel.ties.len(), [0, 0, 0])
+        std.tasks.par_for_chunks_mut(mut costs, 4096) { i, mut part =>
+            for k in 0..part.len() { part[k] = cost_of(c, c.travel.ties[i * 4096 + k], calm, tariff, paying) }
         }
-        c.travel.fares[CAR].open(c.travel.ladder, car)
-        c.travel.fares[FOOT].open(c.travel.ladder, foot)
-        c.travel.fares[BIKE].open(c.travel.ladder, bike)
+        std.tasks.par_for_chunks_mut(mut fares, 1) { way, mut t => t[0].open(c.travel.ladder, [x[way] for x in costs]) }
         c.travel.job.at = 1
     }
-    let fares = std.mem.take(mut c.travel.fares)
     std.tasks.par_for_chunks_mut(mut fares, 1) { _, mut t => let _ = t[0].price(c.travel.ladder, deadline) }
     let ready = true
     for t in fares { if t.done != c.travel.ladder.n { ready = false } }
