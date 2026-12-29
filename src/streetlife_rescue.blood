@@ -1,0 +1,395 @@
+/// Sends out who helps: every case the services of the city answer near the camera becomes a vehicle on its way from its
+/// yard, or from where the neighbours come in, to where it is needed. The cases and who answers them are those of
+/// `City.calls`, `Dispatch` and the depots; accidents are those of `Travel`.
+namespace millionfold.streetlife.rescue
+
+const NONE: u32 = 4294967295
+/// Vehicles out at one time, and how many of them may be ambulances and patrols on ordinary calls.
+const MOST: u64 = 7
+const PLAIN: u64 = 3
+/// Tiles around the camera in which cases are looked for, and how far the camera may go before that is done again.
+const AROUND: f32 = 70.0
+const STRAY: f32 = 16.0
+/// Edges the search for a way looks at in one frame.
+const STEPS: u64 = 500
+/// Metres short of an accident where helpers stop.
+const SHORT: f32 = 11.0
+
+/// Somebody needs help and somebody comes.
+@derive(Copy)
+pub struct Case {
+    body: millionfold.streetlife.cars.Body
+    from: millionfold.roads.Point
+    to: millionfold.roads.Point
+    /// The same case has the same key all day.
+    key: u64
+    /// The accident it belongs to.
+    wreck: u32 = NONE
+    /// Lower goes first.
+    rank: u8
+    stay: f32
+}
+
+/// An accident on the street.
+@derive(Copy)
+struct Scene {
+    id: u32
+    key: u32
+    until: u64
+    /// Helpers that are still to come or at work, and whether one of them tows the wreck.
+    due: u32 = 0
+    tow: bool = false
+    /// Everyone who came has done their work.
+    helped: bool = false
+    over: bool = false
+}
+
+/// The way being searched for, edge by edge: whether one may turn into a road depends on where one comes from.
+struct Search {
+    case: Case
+    from: millionfold.traffic.Place
+    to: millionfold.traffic.Place
+    open: std.BinaryHeap<u64>
+    /// Seconds to the end of each edge, and the edge before it.
+    dist: Vec<f32>
+    via: Vec<u32>
+}
+
+pub struct Rescue {
+    /// The day and the network the cases are from.
+    day: u64 = 0
+    net: u64 = 0
+    looked: millionfold.roads.Point = millionfold.roads.Point { x: -1000.0, z: -1000.0 }
+    cases: Vec<Case> = []
+    /// Cases somebody was sent to already today.
+    served: Vec<u64> = []
+    scenes: Vec<Scene> = []
+    /// What each task under way is for.
+    out: Vec<(u32, Case)> = []
+    search: Option<Search> = .None
+    serial: u32 = 0
+    /// Seconds until the next one may set out.
+    pause: f32 = 0.0
+    /// Vehicles sent, and those that got to where they were needed, for tests and pictures.
+    sent: u64 = 0
+    arrived: u64 = 0
+    /// Nanoseconds the last call took.
+    cost: u64 = 0
+}
+
+pub fn body_of(c: millionfold.dispatch.Crew) -> Option<millionfold.streetlife.cars.Body> {
+    match c { .Ambulance => .Some(.Ambulance), .FireEngine => .Some(.FireEngine), .Patrol => .Some(.Patrol), .RefuseLorry => .None }
+}
+
+priv fn stay_of(b: millionfold.streetlife.cars.Body) -> f32 { match b { .FireEngine => 55.0, .Patrol => 24.0, .TowTruck => 20.0, _ => 32.0 } }
+
+@overflow(wrap)
+priv fn key_of(b: millionfold.streetlife.cars.Body, p: millionfold.roads.Point) -> u64 {
+    (millionfold.streetlife.index(b) << 48) ^ ((p.x * 4.0).to_u64() << 24) ^ (p.z * 4.0).to_u64()
+}
+
+priv fn near(a: millionfold.roads.Point, b: millionfold.roads.Point, far: f32) -> bool { std.f32.abs(a.x - b.x) < far && std.f32.abs(a.z - b.z) < far }
+
+/// Where neighbours would come in to get to `p`.
+priv fn gate(c: millionfold.city.City, p: millionfold.roads.Point) -> Option<millionfold.roads.Point> {
+    let best: Option<millionfold.roads.Point> = .None
+    let far: f32 = 1.0e9
+    for g in c.bureau.dispatch.gates {
+        let d = millionfold.reach.apart(g, p)
+        if d < far {
+            far = d
+            best = .Some(g)
+        }
+    }
+    best
+}
+
+/// Who would come to an accident at `p`: the nearest crew on duty whose reach it is in, or neighbours under contract.
+priv fn helper(c: millionfold.city.City, crew: millionfold.dispatch.Crew, p: millionfold.roads.Point) -> Option<millionfold.roads.Point> {
+    let best: Option<millionfold.roads.Point> = .None
+    let far: f32 = 1.0e9
+    for s in c.bureau.dispatch.stations {
+        if s.crew != crew { continue }
+        let d = millionfold.reach.apart(s.at, p)
+        if d < far && d <= s.reach {
+            far = d
+            best = .Some(s.at)
+        }
+    }
+    if best is .None && c.bureau.dispatch.aid.on[crew.index()] { gate(c, p) } else { best }
+}
+
+/// Every case near `at` that somebody comes to today.
+pub fn cases_of(c: millionfold.city.City, at: millionfold.roads.Point, far: f32) -> Vec<Case> {
+    let out: Vec<Case> = []
+    let houses = c.w.buildings.len()
+    for x in c.calls {
+        if x.from.to_u64() >= houses || x.to.to_u64() >= houses || !c.w.buildings[x.to].alive { continue }
+        let to = millionfold.depots.middle(c.w.buildings[x.to])
+        if !near(to, at, far) { continue }
+        let body: millionfold.streetlife.cars.Body = match x.crew { .Ambulance => .Ambulance, .FireEngine => .FireEngine, .Patrol => .Patrol }
+        out.push(Case { body, from: millionfold.depots.middle(c.w.buildings[x.from]), to, key: key_of(body, to), rank: 0, stay: stay_of(body) })
+    }
+    let d: view millionfold.dispatch.Dispatch = c.bureau.dispatch
+    for i in 0..std.num.min(d.calls.len(), d.answers.len()) {
+        let x = d.calls[i]
+        let a = d.answers[i]
+        if a.by == millionfold.dispatch.NOBODY || !near(x.at, at, far) { continue }
+        let .Some(body) = body_of(x.crew) else { continue }
+        if a.by != millionfold.dispatch.NEIGHBOURS && a.by.to_u64() >= houses { continue }
+        let .Some(from) = (if a.by == millionfold.dispatch.NEIGHBOURS { gate(c, x.at) } else { Option.Some(millionfold.depots.middle(c.w.buildings[a.by])) }) else { continue }
+        let key = key_of(body, x.at)
+        // One engine for each fire, whoever has it on their list.
+        if x.crew == .FireEngine && out.any({ o => o.key == key }) { continue }
+        out.push(Case { body, from, to: x.at, key, rank: match x.crew { .FireEngine => 0, .Ambulance => 3, _ => 4 }, stay: stay_of(body) })
+    }
+    out
+}
+
+/// The edge with this key at the place of an accident, or the other side of that road.
+priv fn place_of(c: millionfold.city.City, x: millionfold.travel.Crash) -> millionfold.traffic.Place {
+    let p = c.net.nearest_road(x.at, 3.0)
+    if p.edge == NONE || c.net.edges[p.edge].key == x.key { return p }
+    let twin = c.net.twin[p.edge]
+    if twin != NONE && c.net.edges[twin].key == x.key { millionfold.traffic.Place { edge: twin, along: 1.0 - p.along } } else { p }
+}
+
+/// Metres along direction `code` at the share `along` of its length.
+priv fn metres(t: millionfold.streetlife.town.Town, code: u32, along: f32) -> f32 { along * t.roads.segments[code / 2].curve.length() * 16.0 }
+
+/// Compares the accidents of the city with those on the street.
+priv fn Rescue.accidents(mut r: Rescue, c: millionfold.city.City, t: millionfold.streetlife.town.Town, mut s: millionfold.streetlife.Street, at: millionfold.roads.Point) needs { std.tasks.Tasks } {
+    for x in c.travel.crashes {
+        if x.until <= c.w.day || !near(x.at, at, AROUND) || r.scenes.any({ q => q.key == x.key && q.until == x.until }) { continue }
+        let p = place_of(c, x)
+        if p.edge == NONE || t.code[p.edge] == NONE || !s.reaches(t.code[p.edge]) { continue }
+        let code = t.code[p.edge]
+        r.serial += 1
+        let q = Scene { id: r.serial, key: x.key, until: x.until }
+        let seed = millionfold.world.mix(x.key ^ (x.until.to_u32() << 20))
+        s.wreck(millionfold.streetlife.cars.Wreck { id: q.id, code, at: metres(t, code, p.along), seed })
+        if helper(c, .Patrol, x.at) is .Some(from) {
+            r.cases.push(Case { body: .Patrol, from, to: x.at, key: q.id.to_u64(), wreck: q.id, rank: 1, stay: 34.0 })
+            q.due += 1
+        }
+        if seed >> 9 & 1 == 0 && helper(c, .Ambulance, x.at) is .Some(from) {
+            r.cases.push(Case { body: .Ambulance, from, to: x.at, key: q.id.to_u64() | 1 << 40, wreck: q.id, rank: 1, stay: 26.0 })
+            q.due += 1
+        }
+        r.scenes.push(q)
+    }
+    r.tows(c, t, mut s, at)
+    // Without anybody to help, an accident is over when the city says so.
+    for q in mut r.scenes {
+        if q.over || q.due > 0 { continue }
+        let still = false
+        for x in c.travel.crashes { if x.key == q.key && x.until == q.until && x.until > c.w.day { still = true } }
+        if !still || q.helped {
+            q.over = true
+            s.clear_wreck(q.id, q.tow && q.helped)
+        }
+    }
+    let day = c.w.day
+    r.scenes.retain { q => !q.over || q.until + 1 > day }
+}
+
+/// The rounds of the breakdown posts: who drives to which wreck today.
+priv fn Rescue.tows(mut r: Rescue, c: millionfold.city.City, t: millionfold.streetlife.town.Town, mut s: millionfold.streetlife.Street, at: millionfold.roads.Point) needs { std.tasks.Tasks } {
+    let care: view millionfold.depots.Care = c.bureau.care
+    for o in care.rounds {
+        if o.task != .Tow || o.building.to_u64() >= c.w.buildings.len() { continue }
+        for k in o.first..o.first + o.count {
+            // The street has numbers of its own for the roads of the city.
+            let road = care.stops[k].segment
+            let seg = if road.to_u64() < t.known.len() { t.known[road] } else { NONE }
+            if seg == NONE || !t.roads.segments[seg].alive { continue }
+            let to = t.roads.segments[seg].curve.at(0.5)
+            let key = (c.w.day << 32) | road.to_u64() | 1 << 62
+            if !near(to, at, AROUND) || r.served.contains(key) || r.cases.any({ q => q.key == key }) { continue }
+            let id = NONE
+            for q in mut r.scenes {
+                if q.over || q.key / 2 != road { continue }
+                id = q.id
+                q.due += 1
+                q.tow = true
+            }
+            if id == NONE {
+                // It happened before anybody looked here.
+                let code = seg * 2
+                if !s.reaches(code) { continue }
+                r.serial += 1
+                id = r.serial
+                r.scenes.push(Scene { id, key: road * 2, until: c.w.day, due: 1, tow: true })
+                s.wreck(millionfold.streetlife.cars.Wreck { id, code, at: metres(t, code, 0.5), seed: millionfold.world.mix(seg ^ c.w.day.to_u32()) })
+            }
+            r.cases.push(Case { body: .TowTruck, from: millionfold.depots.middle(c.w.buildings[o.building]), to, key, wreck: id, rank: 2, stay: stay_of(.TowTruck) })
+        }
+    }
+}
+
+/// A helper has left an accident, or never got there. Without `helped` it stays until the city says it is over.
+priv fn Rescue.leave(mut r: Rescue, x: Case, helped: bool) {
+    for q in mut r.scenes { if q.id == x.wreck && q.due > 0 {
+        q.due -= 1
+        if helped { q.helped = true }
+    } }
+}
+
+/// Keeps up with the city and the street. Call it every frame, after `Town.follow` and before `Street.step`.
+pub fn Rescue.follow(mut r: Rescue, c: millionfold.city.City, t: millionfold.streetlife.town.Town, mut s: millionfold.streetlife.Street, at: millionfold.roads.Point, dt: f32) needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    if t.code.len() != c.net.edges.len() || s.ways.lanes.len() == 0 { return }
+    if r.net != c.net_rev {
+        // Edges have other numbers now; those on their way know their roads.
+        r.net = c.net_rev
+        r.search = .None
+        r.looked.x = -1000.0
+    }
+    for k in 0..s.fleet.tasks.len() {
+        let q: view millionfold.streetlife.cars.Task = s.fleet.tasks[k]
+        if q.state != .Done && q.state != .Lost { continue }
+        let id = q.id
+        let done = q.state == .Done
+        for x in r.out { if x.0 == id {
+            if done { r.arrived += 1 }
+            r.leave(x.1, done)
+        } }
+        r.out.retain { x => x.0 != id }
+    }
+    s.fleet.tasks.retain { q => q.state != .Done && q.state != .Lost }
+    // Those the street forgot, with everyone on it.
+    let tasks: view Vec<millionfold.streetlife.cars.Task> = s.fleet.tasks
+    let gone: Vec<Case> = []
+    for x in r.out { if !tasks.any({ q => q.id == x.0 }) { gone.push(x.1) } }
+    if gone.len() > 0 {
+        r.out.retain { x => tasks.any({ q => q.id == x.0 }) }
+        for x in gone { r.leave(x, false) }
+    }
+    if r.day != c.w.day || !near(at, r.looked, STRAY) {
+        if r.day != c.w.day { r.served.clear() }
+        r.day = c.w.day
+        r.looked = at
+        let kept: Vec<Case> = [x for x in r.cases if x.wreck != NONE]
+        kept.append_copy(cases_of(c, at, AROUND))
+        r.cases = move kept
+        r.accidents(c, t, mut s, at)
+    } else if r.scenes.any({ q => !q.over && q.due == 0 && q.helped }) { r.accidents(c, t, mut s, at) }
+    r.pause -= dt
+    if r.search is .None && r.pause <= 0.0 && r.out.len() < MOST { r.choose(c, t, s) }
+    r.advance(c, t, mut s)
+    r.cost = std.perf.now_ns() - t0
+}
+
+/// Takes up the next case whose goal is in the window.
+priv fn Rescue.choose(mut r: Rescue, c: millionfold.city.City, t: millionfold.streetlife.town.Town, s: millionfold.streetlife.Street) {
+    let plain: u64 = 0
+    for x in r.out { if x.1.rank > 2 { plain += 1 } }
+    while true {
+        let best = r.cases.len()
+        for k in 0..r.cases.len() {
+            let x = r.cases[k]
+            if x.rank > 2 && plain >= PLAIN { continue }
+            if best == r.cases.len() || x.rank < r.cases[best].rank || x.rank == r.cases[best].rank && millionfold.world.mix(x.key.to_u32()) < millionfold.world.mix(r.cases[best].key.to_u32()) { best = k }
+        }
+        if best == r.cases.len() { return }
+        let x = r.cases[best]
+        r.cases[best] = r.cases[r.cases.len() - 1]
+        r.cases.truncate(r.cases.len() - 1)
+        if r.served.contains(x.key) || r.out.any({ o => o.1.key == x.key }) { continue }
+        r.served.push(x.key)
+        let from = c.net.nearest_road(x.from, 9.0)
+        let to = c.net.nearest_road(x.to, 9.0)
+        if x.wreck != NONE { for q in c.travel.crashes { for y in r.scenes { if y.id == x.wreck && y.key == q.key { to = place_of(c, q) } } } }
+        if from.edge == NONE || to.edge == NONE || t.code[to.edge] == NONE || !s.reaches(t.code[to.edge]) {
+            r.leave(x, false)
+            continue
+        }
+        r.search = .Some(Search.start(c.net, x, from, to))
+        r.pause = 2.0 + (millionfold.world.mix(r.serial ^ 77) & 7).to_f32()
+        return
+    }
+}
+
+/// How long a vehicle with a siren takes along an edge: queues let it by, but not without some delay.
+priv fn hurry(e: millionfold.traffic.Edge) -> f32 { e.free() + 0.25 * std.f32.clamp(e.cost - e.free(), 0.0, 60.0) }
+
+/// Fewer seconds than any way takes for each tile of distance.
+const LEAST: f32 = 0.25
+
+priv fn Search.start(net: millionfold.traffic.Net, x: Case, from: millionfold.traffic.Place, to: millionfold.traffic.Place) -> Search {
+    let n = net.edges.len()
+    let q = Search { case: x, from, to, open: std.BinaryHeap.new<u64>(), dist: Vec.filled<f32>(n, 1.0e30), via: Vec.filled<u32>(n, NONE) }
+    q.reach(net, from.edge, NONE, (1.0 - from.along) * hurry(net.edges[from.edge]))
+    let twin = net.twin[from.edge]
+    if twin != NONE && !net.edges[twin].barred { q.reach(net, twin, NONE, from.along * hurry(net.edges[twin])) }
+    q
+}
+
+/// The end of edge `e` can be reached in `d` seconds, coming from edge `before`.
+priv fn Search.reach(mut q: Search, net: millionfold.traffic.Net, e: u32, before: u32, d: f32) {
+    if d >= q.dist[e] { return }
+    q.dist[e] = d
+    q.via[e] = before
+    let f = d + LEAST * millionfold.traffic.apart(net.spots[net.edges[e].to].at, net.curves[q.to.edge].at(q.to.along))
+    // The largest comes out first.
+    q.open.push(((1.0e8 - f) * 40.0).to_u64() << 32 | e.to_u64())
+}
+
+/// Goes on for `steps` edges. Answers the edges from door to door once they are known, or an empty list if there is no way.
+priv fn Search.advance(mut q: Search, net: millionfold.traffic.Net, steps: u64) -> Option<Vec<u32>> {
+    let goal = q.to.edge
+    let twin = net.twin[goal]
+    // On the same road, and ahead.
+    if q.from.edge == goal && q.from.along + 0.05 < q.to.along { return .Some([goal]) }
+    if q.from.edge == twin && 1.0 - q.from.along + 0.05 < q.to.along { return .Some([goal]) }
+    for _ in 0..steps {
+        let .Some(top) = q.open.pop() else { return .Some([]) }
+        let e = (top & 4294967295).to_u32()
+        let n = net.edges[e].to
+        let dead = net.first[n.to_u64() + 1] - net.first[n] <= 1
+        for k in net.first[n]..net.first[n.to_u64() + 1] {
+            // Nobody turns round on the spot, except at a dead end.
+            if net.edges[k].barred || k == net.twin[e] && !dead { continue }
+            // To an accident on the side of the road it is on; to a house on either.
+            if k == goal || k == twin && q.case.wreck == NONE {
+                let out: Vec<u32> = [k]
+                let x = e
+                while x != NONE && out.len() < 4000 {
+                    out.push(x)
+                    x = q.via[x]
+                }
+                out.reverse()
+                return .Some(out)
+            }
+            q.reach(net, k, e, q.dist[e] + 1.0 + hurry(net.edges[k]))
+        }
+    }
+    .None
+}
+
+/// Works on the way of the case in hand and sends the vehicle out when it is found.
+priv fn Rescue.advance(mut r: Rescue, c: millionfold.city.City, t: millionfold.streetlife.town.Town, mut s: millionfold.streetlife.Street) {
+    let .Some(q) = std.mem.replace(mut r.search, .None) else { return }
+    match q.advance(c.net, STEPS) {
+        .None => r.search = .Some(move q)
+        .Some(way) => {
+            let x = q.case
+            let legs = [t.code[e] for e in way]
+            if legs.len() == 0 || legs.contains(NONE) {
+                r.leave(x, false)
+                return
+            }
+            let first = way[0]
+            let last = way[way.len() - 1]
+            let from = metres(t, legs[0], if first == q.from.edge { q.from.along } else { 1.0 - q.from.along })
+            let to = metres(t, legs[legs.len() - 1], if last == q.to.edge { q.to.along } else { 1.0 - q.to.along })
+            r.serial += 1
+            let id = r.serial
+            if x.wreck != NONE { to = std.f32.max(to - SHORT, 4.0) }
+            if s.send(millionfold.streetlife.cars.Task { id, body: x.body, legs: move legs, from, to, stay: x.stay }) {
+                r.out.push((id, x))
+                r.sent += 1
+            } else { r.leave(x, false) }
+        }
+    }
+}
