@@ -1,0 +1,275 @@
+namespace millionfold.city
+
+/// Opens a building of any sort at a road near `middle`, without staff yet.
+priv fn open(mut c: City, middle: u64, sort: millionfold.catalogue.Sort, kind: millionfold.world.Kind) -> u32 {
+    let m = sort.model()
+    let size = if m.footprint > 0 { m.footprint } else { kind.footprint() }
+    let .Some(at) = millionfold.steward.site(c.w, middle, size, false) else { return millionfold.traffic.NONE }
+    let id = c.w.raise(millionfold.world.Building {
+        x: (at % millionfold.world.N).to_u16(), y: (at / millionfold.world.N).to_u16(), kind, zone: .None, size: size.to_u8(), level: 1
+        cap: m.staff, seed: millionfold.world.mix(at.to_u32())
+    })
+    c.bureau.facilities.enrol(c.w, id, sort)
+    id
+}
+
+priv const NEW: [millionfold.catalogue.Sort; 9] = [.RoadYard, .WinterYard, .TowPost, .CarPark, .Garage, .WelfareOffice, .NightShelter, .OilPlant, .RefusePlant]
+
+/// A town on curved roads, as the player has it.
+priv fn bent(seed: u64, days: u64) -> (City, u64) needs { std.tasks.Tasks } {
+    let (c, middle) = town(seed, days)
+    let _ = millionfold.roadcity.convert(mut c.w)
+    (move c, middle)
+}
+
+/// A town with one of everything the bureau runs.
+priv fn served(seed: u64, days: u64) -> (City, u64) needs { std.tasks.Tasks } {
+    let (c, middle) = bent(seed, 50)
+    c.w.money += 400_000
+    for s in NEW { let _ = open(mut c, middle, s, .TownHall) }
+    for d in 0..days {
+        millionfold.steward.tend(mut c)
+        c.pass_day()
+    }
+    (move c, middle)
+}
+
+priv fn found(c: City, sort: millionfold.catalogue.Sort) -> u32 {
+    for id in c.bureau.facilities.list { if c.bureau.facilities.items[id].sort == sort { return id } }
+    millionfold.traffic.NONE
+}
+
+test "with the whole bureau at work the books add up, and fuel, crews and parking are booked once" {
+    provide { std.tasks.PoolTasks } {
+        let (c, _) = served(5, 3)
+        for s in NEW { assert found(c, s) != millionfold.traffic.NONE }
+        let all = millionfold.economy.all_money(c)
+        let spent = [0i64; 12]
+        for d in 0u64..36 {
+            millionfold.steward.tend(mut c)
+            c.pass_day()
+            let p = c.books.pages[c.books.pages.len() - 1]
+            let sum: i64 = 0
+            for x in p.lines { sum += x }
+            assert p.closing - p.opening == sum
+            assert p.closing == c.w.money
+            for k in 0u64..12 { spent[k] += c.bureau.lines[k] }
+            // What stations burn is paid for by the lorry and nowhere else.
+            assert c.province.grids.power.report.fuel == 0
+        }
+        assert millionfold.economy.all_money(c) == all
+        assert homes_right(c)
+        assert spent[millionfold.purse.Line.Fuel.index()] < 0
+        assert spent[millionfold.purse.Line.Roads.index()] < 0
+        assert spent[millionfold.purse.Line.Upkeep.index()] == 0
+    }
+}
+
+test "the rounds end the same whether they take one frame or many" {
+    provide { std.tasks.PoolTasks } {
+        let (c, _) = served(5, 4)
+        let d = c.clone()
+        for day in 0u64..3 {
+            c.pass_day()
+            let cuts: u64 = 0
+            for k in 0..PHASES {
+                while !d.phase_step(k, 0) { if k == ROUNDS { cuts += 1 } }
+            }
+            assert cuts == millionfold.rounds.STEPS - 1
+            assert c.digest() == d.digest() && c.w.money == d.w.money
+        }
+    }
+}
+
+/// Nobody lives in two places, and no home holds more than its beds. Firms may have a post too few for a while.
+priv fn homes_right(c: City) -> bool {
+    let n = Vec.filled<u32>(c.w.buildings.len(), 0)
+    for p in c.w.residents { if p.alive && p.home != 0 { n[p.home - 1] += 1 } }
+    for i in 0..n.len() {
+        let b = c.w.buildings[i]
+        if b.alive && b.kind == .Homes && (b.flags & millionfold.world.ABANDONED) == 0 && (n[i] != b.used.to_u32() || b.used > b.cap) { return false }
+    }
+    true
+}
+
+/// The mean condition of the roads.
+priv fn mean(c: City) -> f32 {
+    let all = [s.condition.to_f32() for s in c.w.roads.segments if s.alive]
+    let sum: f32 = 0.0
+    for x in all { sum += x }
+    sum / all.len().to_f32()
+}
+
+test "worn roads slow the traffic; contractors keep them passable, and a yard makes them good" {
+    provide { std.tasks.PoolTasks } {
+        let (c, middle) = bent(5, 40)
+        for s in mut c.w.roads.segments { s.condition = 40 }
+        c.pass_day()
+        let slow = c.net.edges[0].speed / c.net.edges[0].road.speed()
+        assert slow < 0.75
+        for d in 0u64..30 { c.pass_day() }
+        let poor = mean(c)
+        assert poor > 130.0 && poor < 172.0
+        // Whatever snow lies there today slows the traffic too.
+        let way = c.bureau.care.ways[c.net.edges[0].key.to_u64() / 2]
+        assert std.f32.abs(c.net.edges[0].speed / c.net.edges[0].road.speed() - millionfold.depots.pace_of(way.sound, way.snow, false)) < 0.001
+        assert millionfold.depots.pace_of(way.sound, 0.0, false) > slow
+        c.w.money += 200_000
+        let _ = open(mut c, middle, .RoadYard, .TownHall)
+        for d in 0u64..30 { c.pass_day() }
+        assert mean(c) > poor + 25.0
+    }
+}
+
+test "a garage takes cars and coins, and the traffic learns what parking costs" {
+    provide { std.tasks.PoolTasks } {
+        let (c, middle) = bent(5, 50)
+        for d in 0u64..3 { c.pass_day() }
+        assert c.travel.burden.len() == c.net.spots.len()
+        let id = open(mut c, middle, .Garage, .TownHall)
+        for d in 0u64..6 { c.pass_day() }
+        assert c.travel.garages.len() == 1
+        c.bureau.facilities.items[id].fee = 250
+        // Everyone works beside the garage, where there are few other spaces.
+        let g = c.w.buildings[id]
+        let job: u64 = 0
+        let best: i64 = 1 << 40
+        for i in 0..c.w.buildings.len() {
+            let b = c.w.buildings[i]
+            if !b.alive || b.used == 0 || !(b.kind is .Shops | .Works | .Offices) { continue }
+            let far = (b.x.to_i64() - g.x.to_i64()).abs() + (b.y.to_i64() - g.y.to_i64()).abs()
+            if far < best {
+                best = far
+                job = i
+            }
+        }
+        for p in mut c.w.residents { if p.work != 0 { p.work = job.to_u32() + 1 } }
+        let cents: i64 = 0
+        let used = false
+        for d in 0u64..6 {
+            c.commute()
+            cents += c.bureau.parking.tally.cents
+            if c.bureau.parking.tally.parked > 0 { used = true }
+        }
+        let t = c.bureau.parking.tally
+        assert t.cars > 0 && t.kerb + t.parked + t.gave_up + t.circling == t.cars
+        assert c.travel.garages[0].spaces == 640 && c.travel.garages[0].price == 250
+        assert cents > 0 && used
+        // The traffic tells the same story as the bureau, and the money came in once.
+        assert c.travel.garages[0].building == id && c.travel.garages[0].used.to_u64() == t.parked
+        assert c.travel.stats.garaged == t.parked && c.travel.stats.garage_cents == t.cents.to_u64()
+    }
+}
+
+test "people without a home get a bed, then a home and help with the rent" {
+    provide { std.tasks.PoolTasks } {
+        let (c, middle) = bent(5, 50)
+        let _ = open(mut c, middle, .WelfareOffice, .TownHall)
+        let _ = open(mut c, middle, .NightShelter, .TownHall)
+        for d in 0u64..6 { c.pass_day() }
+        c.bureau.welfare.set_generosity(20)?
+        // Some lose their homes on a day when no bed is free anywhere, and have nothing.
+        let caps = [b.cap for b in c.w.buildings]
+        let lost: u64 = 0
+        for i in 0..c.w.buildings.len() {
+            let b = c.w.buildings[i]
+            if !b.alive || b.kind != .Homes { continue }
+            if lost < 4 && b.used > 0 && (try c.w.bulldoze(b.x.to_u64(), b.y.to_u64())).is_ok() { lost += 1 } else { c.w.buildings[i].cap = b.used }
+        }
+        c.pass_day()
+        let t = c.bureau.welfare.tally
+        assert t.sheltered > 0 && t.sheltered + t.rough == t.homeless
+        for n in c.bureau.welfare.nights { if n.shelter != millionfold.welfare.ROUGH { assert c.bureau.facilities.items[n.shelter].sort == .NightShelter } }
+        // Then beds are free, but too dear for them without help.
+        for i in 0..caps.len() { if c.w.buildings[i].alive && c.w.buildings[i].kind == .Homes { c.w.buildings[i].cap = caps[i] } }
+        for p in mut c.w.residents { if p.alive && p.home == 0 { p.cash = -200 } }
+        c.rent_level = 2.5
+        let placed: u32 = 0
+        let support: i64 = 0
+        for d in 0u64..6 {
+            c.pass_day()
+            placed += c.bureau.welfare.tally.placed
+            support += c.bureau.welfare.tally.support
+        }
+        assert placed > 0 && support > 0
+        assert c.bureau.lines[millionfold.purse.Line.Welfare.index()] < 0
+        assert homes_right(c)
+    }
+}
+
+test "neighbours come to a fire that no engine of the city can reach" {
+    provide { std.tasks.PoolTasks } {
+        let (c, _) = bent(5, 40)
+        let _ = raze(mut c, .FireHouse)
+        c.pass_day()
+        let home: u64 = 0
+        while !c.w.buildings[home].alive || c.w.buildings[home].kind != .Homes { home += 1 }
+        for k in 0..ROUNDS { c.phase(k) }
+        c.w.buildings[home].flags |= millionfold.world.BURNING
+        // A road out of town, for the neighbours to come in by.
+        c.net.spots[0].outside = true
+        millionfold.rounds.find_gates(mut c)
+        c.bureau.dispatch.agree(.FireEngine, true)?
+        let before = c.w.money
+        c.phase(ROUNDS)
+        let .Some(odds) = millionfold.rounds.lent(c, home.to_u32()) else {
+            assert false
+            return
+        }
+        assert odds > 0.1 && odds < 0.95
+        assert c.bureau.dispatch.tally.aid[1] == 1
+        assert before - c.w.money >= millionfold.dispatch.AID_FEE[1]
+    }
+}
+
+test "fuel in the tanks of a new station lasts until the first lorries come, and a leak spoils the ground" {
+    provide { std.tasks.PoolTasks } {
+        let (c, middle) = bent(5, 30)
+        let id = open(mut c, middle, .OilPlant, .TownHall)
+        for d in 0u64..8 {
+            c.pass_day()
+            for p in c.bureau.energy.plants { if p.building == id { assert p.can > 0.0 && p.stock > 0 } }
+        }
+        let cell = millionfold.services.cell_of(millionfold.ground.centre(c.w.buildings[id]))
+        let clean = c.grid.soil[cell]
+        c.bureau.energy.events.push(millionfold.energy.Event { building: id, what: .Leak })
+        c.weather.snow = 0.0
+        millionfold.rounds.burn(mut c)
+        assert c.grid.soil[cell] >= std.f32.min(clean + 0.7, 1.0)
+    }
+}
+
+test "a bus depot marks the ground its buses on call reach" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.synth.build(7, 20000)?
+        c.w.unlimited = true
+        for i in 0..c.w.buildings.len() {
+            if c.w.buildings[i].alive && c.w.buildings[i].kind == .BusDepot { c.w.bulldoze(c.w.buildings[i].x.to_u64(), c.w.buildings[i].y.to_u64())? }
+        }
+        for d in 0u64..2 { c.pass_day() }
+        let (x, y) = (0u64, 0u64)
+        for v in 200u64..320 { for u in 200u64..320 { if x == 0 && (try c.w.place(u, v, .BusDepot, 50)).is_ok() { x = u; y = v } } }
+        assert x != 0
+        let at = millionfold.city.TRANSIT * millionfold.world.TILES + millionfold.world.at(x + 1, y + 1)
+        let bare = c.f.cover[at]
+        for d in 0u64..4 { c.pass_day() }
+        assert c.f.cover[at] > bare
+    }
+}
+
+test "ploughed roads bring people to work and crews to a fire faster, and snow counts once" {
+    provide { std.tasks.PoolTasks } {
+        let (c, _) = bent(5, 50)
+        for d in 0u64..3 { c.pass_day() }
+        c.weather = millionfold.weather.Weather { temperature: -4.0, snow: 30.0, ..c.weather }
+        for w in mut c.bureau.care.ways { w.snow = 0.0 }
+        assert millionfold.rounds.commute_pace(c) == 1.0 - 0.12 * c.weather.rain
+        assert std.f32.abs(millionfold.rounds.crew_pace(c) - millionfold.rounds.commute_pace(c)) < 0.0001
+        for w in mut c.bureau.care.ways { w.snow = 24.0 }
+        assert millionfold.rounds.commute_pace(c) == 1.0 - 0.12 * c.weather.rain
+        assert std.f32.abs(millionfold.rounds.crew_pace(c) - millionfold.rounds.commute_pace(c) * 0.5) < 0.0001
+        // Without depots' records the weather speaks for all roads.
+        c.bureau.care.ways.clear()
+        assert millionfold.rounds.commute_pace(c) == c.weather.road_pace() && millionfold.rounds.crew_pace(c) == c.weather.road_pace()
+    }
+}

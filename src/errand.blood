@@ -11,25 +11,27 @@ pub struct Places {
     saves: str = ""
     /// Where files to and from other players lie.
     share: str = ""
+    /// Where photos go.
+    pictures: str = ""
     /// Folders with mods: the game's own and the player's.
     mods: Vec<str> = []
 }
 
-/// The player's folder for downloads, or a folder beside the saves.
-priv fn downloads(saves: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? return "$saves/share"
+/// A folder of the player's own, as the desktop knows it (`XDG_DOWNLOAD_DIR`) or usually calls it, or else `other`.
+priv fn known(key: str, usual: str, other: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return other.clone()
     let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
     // The desktop notes its folders as XDG_DOWNLOAD_DIR="$HOME/Downloads".
     let text: Option<str> = try std.sys.Fs.read_text("$config/user-dirs.dirs")
     if text is .Some(t) {
         for line in t.lines() {
-            if !line.starts_with("XDG_DOWNLOAD_DIR=\"") || !line.ends_with("\"") { continue }
-            let there = line[18..line.len() - 1].clone().replace("$$HOME", home)
+            if !line.starts_with("$key=\"") || !line.ends_with("\"") || line.len() < key.len() + 3 { continue }
+            let there = line[key.len() + 2..line.len() - 1].clone().replace("$$HOME", home)
             if there != home && there != "$home/" && (std.sys.Fs.exists(there) ?? false) { return there }
         }
     }
-    if std.sys.Fs.exists("$home/Downloads") ?? false { return "$home/Downloads" }
-    "$saves/share"
+    if std.sys.Fs.exists("$home/$usual") ?? false { return "$home/$usual" }
+    other.clone()
 }
 
 pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
@@ -37,7 +39,9 @@ pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
     let mods: Vec<str> = []
     if beside("mods") is .Some(own) { mods.push(own) }
     mods.push("$saves/mods")
-    Places { share: downloads(saves), mods, saves }
+    Places {
+        share: known("XDG_DOWNLOAD_DIR", "Downloads", "$saves/share"), pictures: std.path.join(known("XDG_PICTURES_DIR", "Pictures", saves), "Millionfold"), mods, saves
+    }
 }
 
 /// A file or folder of the game, looked for where the game was started and then beside the program.
@@ -65,7 +69,7 @@ pub struct Shelf {
 // ---- Errands ----
 
 /// A city with what the mods keep about it.
-pub struct Realm { city: millionfold.city.City, rules: millionfold.rules.Rules, scripts: millionfold.script.Scripts }
+pub struct Realm { city: millionfold.city.City, rules: millionfold.rules.Rules, scripts: millionfold.script.Scripts, tape: Option<millionfold.timelapse.Tape> = .None }
 
 pub enum Job {
     /// Lives a day.
@@ -74,6 +78,11 @@ pub enum Job {
     Autosave
     /// Keeps the land of this city as a map to found others on.
     KeepMap { title: str }
+    /// The same from the map editor, in the place of an older one, and with what is written about it.
+    KeepDraft { title: str, about: str }
+    /// Sets the map in the editor aside and founds a city on it, and goes back to the map.
+    Try
+    Return
     Load { path: str }
     Found { draft: Draft }
     /// Draws the land a new city would stand on.
@@ -85,6 +94,8 @@ pub enum Job {
     Take { path: str }
     Rename { path: str, title: str }
     Delete { path: str }
+    /// Writes a picture that was taken in photo mode.
+    Develop
     /// Reads the mods again and brings the running city in line with them.
     Mods
 }
@@ -100,6 +111,7 @@ pub enum Answer {
     Opened { session: millionfold.save.Session, remarks: Vec<str>, new: bool }
     Drawn { key: str, chart: Vec<Run>, dry: f32, gates: u64 }
     Seen { shelf: Shelf }
+    Developed { path: str, part: Role }
     Modded { mods: Vec<millionfold.mods.Mod>, problems: Vec<millionfold.mods.form.Problem>, gone: Vec<str> }
 }
 
@@ -117,6 +129,9 @@ pub struct Errand {
     next: Vec<millionfold.city.City> = []
     scrap: Vec<millionfold.city.City> = []
     report: Option<Report> = .None
+    plate: Option<Plate> = .None
+    /// The day a flood is out, and its surface.
+    water: Option<(u64, Vec<f32>)> = .None
     answer: Answer = .Nothing
 }
 
@@ -145,12 +160,20 @@ priv fn head(l: str) -> str {
 
 priv fn Realm.live(mut r: Realm) needs { std.tasks.Tasks } { millionfold.script.pass_day(mut r.city, mut r.rules, mut r.scripts) }
 
-/// Fills in what the mods keep.
+/// Adds the day that has passed to the time lapse. A city that has none yet begins one with this day.
+priv fn film(move tape: Option<millionfold.timelapse.Tape>, c: millionfold.city.City) -> millionfold.timelapse.Tape {
+    let t = move tape ?? millionfold.timelapse.Tape.new(c.w)
+    t.record(c)
+    t
+}
+
+/// Fills in what the mods and the time lapse keep.
 priv fn Realm.note(mut r: Realm, mut s: millionfold.save.Session) {
     let rules = r.rules.save()
     let scripts = r.scripts.save()
     s.rules = "$rules${strays(s.rules, rules)}"
     s.scripts = "$scripts${strays(s.scripts, scripts)}"
+    if r.tape is .Some(t) { s.tape = t.to_bytes() }
 }
 
 /// Puts a city together with the mods in use and gives them what they kept. Answers what is gone.
@@ -167,6 +190,7 @@ priv fn join(move city: millionfold.city.City, move cat: millionfold.mods.data.C
 priv fn grow(ground: str, seed: u64, rules: millionfold.rules.Rules) -> millionfold.city.City
     needs { std.sys.Fs, std.tasks.Tasks } fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused } {
     let c = if ground.starts_with("file:") { millionfold.save.found(ground[5..ground.len()].clone(), "")?.0 }
+        else if ground == "blank" { blank(seed) }
         else if ground.starts_with("mod:") { rules.found(ground[4..ground.len()].clone(), seed)? }
         else if ground.starts_with("trial:") { (millionfold.scenario.named(ground[6..ground.len()].clone()) ?? millionfold.scenario.SCENARIOS[0]).open() }
         else if ground.starts_with("scenario:") { rules.start(ground[9..ground.len()].clone())? }
@@ -202,7 +226,7 @@ priv fn chart_of(w: millionfold.world.World) -> Vec<Run> {
 }
 
 /// A name in a folder that is not taken yet.
-priv fn untaken(dir: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn untaken(dir: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dot = (try file.rfind(".")).ok() ?? file.len()
     let to = std.path.join(dir, file)
     let k: u64 = 2
@@ -244,7 +268,10 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             for r in mut e.realm {
                 r.live()
                 e.next.push(millionfold.snapshot.take(mut r.city, mut e.scrap))
+                // Now, while the city is at hand from being copied.
+                r.tape = .Some(film(std.mem.replace(mut r.tape, .None), r.city))
                 e.report = .Some(Report.on(r.city))
+                if r.city.flood > 0.0 { e.water = .Some((r.city.w.day, millionfold.aftermath.sheet(r.city))) }
             }
             .Nothing
         }
@@ -268,10 +295,27 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
                 if std.sys.Fs.exists(std.path.join(e.places.saves, "${millionfold.save.file_name(title)}.map"))? {
                     fail std.sys.IoError { kind: .Exists, path: title.clone() }
                 }
-                let _ = millionfold.save.store_map(r.city.w, title, e.places.saves)?
+                let _ = millionfold.save.store_map(r.city, title, e.places.saves)?
             }
             .Moved { text: "The land is kept as {}", title }
         }
+        .KeepDraft { title, about } => {
+            for r in e.realm { let _ = millionfold.save.store_map(r.city, title, e.places.saves, about)? }
+            .Moved { text: "The land is kept as {}", title }
+        }
+        .Try => {
+            let .Some(old) = (try e.realm.pop()).ok() else { return .Nothing }
+            let (c, _) = millionfold.save.bare(old.city, "")
+            // The usual money, but any corner of the map and anything on it can be tried.
+            millionfold.difficulty.begin(mut c, millionfold.difficulty.Rules { open_land: true, open_tree: true, ladder: true, ..millionfold.difficulty.Rules.of(.Fair) })
+            let s = millionfold.save.Session { map: "test", hour: 9.0, title: e.session.title.clone(), name: e.session.name.clone() }
+            let (r, _) = join(move c, std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base(), e.mods, s, true)
+            let Realm { city, .. } = move old
+            e.next.push(move city)
+            e.realm = [move r]
+            .Opened { session: move s, remarks: [], new: true }
+        }
+        .Return => .Nothing
         .Load { path } => {
             let (c, s) = millionfold.save.load(path)?
             // In cities from before the unlock tree counted, everything was open.
@@ -283,6 +327,9 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             let cat = std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base()
             let (r, gone) = join(move c, move cat, e.mods, s, false)
             for g in gone { remarks.push(g.clone()) }
+            // A tape that cannot be read begins anew: the city itself is whole.
+            if s.tape.len() > 0 { r.tape = (try millionfold.timelapse.Tape.from_bytes(s.tape)).ok() }
+            s.tape = []
             // The first day needs a picture as well.
             e.next.push(picture(mut r.city))
             e.realm = [move r]
@@ -297,8 +344,8 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             s.title = if given.len() > 0 { given } else { millionfold.names.city(seed) }
             s.name = s.title.clone()
             if draft.ground.starts_with("scenario:") { s.scenario = draft.ground[9..draft.ground.len()].clone() }
-            if draft.ground.starts_with("scenario:") || draft.ground.starts_with("trial:") {
-                // Scenarios have rules of their own about what may be built.
+            if draft.making || draft.ground.starts_with("scenario:") || draft.ground.starts_with("trial:") {
+                // Scenarios have rules of their own about what may be built, and the map editor has none.
                 c.prog.everything = true
             } else {
                 millionfold.difficulty.begin(mut c, millionfold.difficulty.Rules {
@@ -332,6 +379,14 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             .Moved { text: "A copy lies in {}", title: to }
         }
         .Take { path } => .Moved { text: "Brought in: {}", title: millionfold.save.import(path, e.places.saves)?.title }
+        .Develop => {
+            let .Some(p) = std.mem.replace(mut e.plate, .None) else { return .Nothing }
+            std.sys.Fs.make_dir_all(p.dir)?
+            let to = untaken(p.dir, "${millionfold.save.file_name(p.name)}.png")?
+            p.picture.notes.push(millionfold.png.Note { key: "Software", text: "Millionfold" })
+            std.sys.Fs.write_durable(to, millionfold.png.encode(p.picture, 6), .Ordered)?
+            .Developed { path: to, part: p.part }
+        }
         .Rename { path, title } => {
             let _ = millionfold.save.rename(path, title)?
             .Nothing
@@ -345,8 +400,9 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             let gone: Vec<str> = []
             if (try e.realm.pop()).ok() is .Some(old) {
                 old.note(mut e.session)
-                let Realm { city, .. } = move old
+                let Realm { city, tape, .. } = move old
                 let (r, lost) = join(move city, move catalog, mods, e.session, false)
+                r.tape = move tape
                 gone = move lost
                 e.realm = [move r]
             } else { e.catalog = .Some(move catalog) }
@@ -383,11 +439,12 @@ pub fn App.session(a: App) -> millionfold.save.Session {
 
 /// The next thing to do behind the frames, if there is any and nothing else is out.
 pub fn App.next_errand(mut a: App) -> Option<Errand> {
-    if a.out { return .None }
+    // A picture that is being taken must not see the city change.
+    if a.out || a.exposing() { return .None }
     let job: Job = .Day
     if a.jobs.len() > 0 { job = a.jobs.remove(0) ?? return .None }
     else if a.due() {}
-    else if a.begun && a.changed && a.settings.autosave > 0 && a.unsaved >= AUTOSAVES[a.settings.autosave].to_f32() * 60.0 {
+    else if a.begun && a.changed && a.settings.autosave > 0 && !a.mapping() && a.unsaved >= AUTOSAVES[a.settings.autosave].to_f32() * 60.0 {
         a.unsaved = 0.0
         job = .Autosave
     } else { return .None }
@@ -397,14 +454,15 @@ pub fn App.next_errand(mut a: App) -> Option<Errand> {
 /// Sends an errand on its way, with the real city if it needs it. The player sees a picture meanwhile.
 pub fn App.send_off(mut a: App, move job: Job) -> Errand {
     a.out = true
-    if job is .Load { .. } | .Found { .. } { a.busy = true }
+    if job is .Load { .. } | .Found { .. } | .Try | .Return { a.busy = true }
     // On the start screen there is no city that mods could play with.
-    let brings = job is .Day | .Save { .. } | .Autosave | .KeepMap { .. } || job is .Mods && a.begun
-    let opens = job is .Load { .. } | .Found { .. } | .Land { .. }
+    let brings = job is .Day | .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Try || job is .Mods && a.begun
+    let opens = job is .Load { .. } | .Found { .. } | .Land { .. } | .Try
     let e = Errand {
         job: move job, realm: [], session: a.session(), places: a.places.clone(), switches: a.switches.clone()
         mods: if opens { a.mods.clone() } else { [] }, catalog: if opens { .Some(a.rules.cat.clone()) } else { .None }
     }
+    if e.job is .Develop && a.studio.plates.len() > 0 { e.plate = (try a.studio.plates.remove(0)).ok() }
     if !brings { return e }
     if e.job is .Day { a.clock = 0.0 }
     // What the player did to the land since the picture was made is quickly drawn into it.
@@ -418,7 +476,7 @@ pub fn App.send_off(mut a: App, move job: Job) -> Errand {
     millionfold.travel.hand_over(mut a.city.travel, mut face.travel)
     let rules = a.rules.clone()
     e.realm.push(Realm {
-        city: std.mem.replace(mut a.city, move face), rules: std.mem.replace(mut a.rules, move rules), scripts: std.mem.replace(mut a.scripts, no_scripts())
+        city: std.mem.replace(mut a.city, move face), rules: std.mem.replace(mut a.rules, move rules), scripts: std.mem.replace(mut a.scripts, no_scripts()), tape: std.mem.replace(mut a.footage, .None)
     })
     e
 }
@@ -428,21 +486,24 @@ pub fn App.welcome(mut a: App, move e: Errand) {
     a.out = false
     a.busy = false
     let busy = a.waiting.len() > 0
-    let Errand { job, realm, session, next, answer, catalog, report, .. } = move e
+    let Errand { job, realm, session, next, answer, catalog, report, water, .. } = move e
     if answer is .Opened { .. } {
+        if job is .Try && (try next.pop()).ok() is .Some(map) { a.set_aside(move map) }
         if (try realm.pop()).ok() is .Some(r) { a.move_in(move r) }
     } else if (try realm.pop()).ok() is .Some(r) {
-        let Realm { city, rules, scripts } = move r
+        let Realm { city, rules, scripts, tape } = move r
+        a.footage = move tape
         let face = std.mem.replace(mut a.city, move city)
         if !(job is .Day) { millionfold.travel.hand_over(mut face.travel, mut a.city.travel) }
         a.rules = move rules
         a.scripts = move scripts
         a.away = false
+        a.water = move water
         if std.mem.replace(mut a.shadow, .None) is .Some(s) { a.past.reclaim(move s) }
         a.spare = std.mem.take(mut next)
         a.stale = false
         // After an errand that left the city as it was, its picture is still good.
-        if job is .Save { .. } | .Autosave | .KeepMap { .. } { a.spare.push(move face) } else { a.scrap = [move face] }
+        if job is .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } { a.spare.push(move face) } else { a.scrap = [move face] }
         let late = std.mem.take(mut a.waiting)
         for k in late {
             if k is .Rule(d) {
@@ -492,6 +553,7 @@ pub fn App.welcome(mut a: App, move e: Errand) {
         .Wrong { text, gaps } => {
             a.warn(text, move gaps)
             a.leaving = false
+            if job is .Develop { a.break_off() }
         }
         .Saved { title, auto } => {
             a.unsaved = 0.0
@@ -506,6 +568,10 @@ pub fn App.welcome(mut a: App, move e: Errand) {
             if a.leaving { a.quit = true }
         }
         .Moved { text, title } => {
+            if job is .KeepDraft { .. } {
+                a.changed = busy
+                a.maker.title = title.clone()
+            }
             let line = a.ui.sentence(text, [a.ui.own(title)])
             a.say(line, false)
         }
@@ -513,7 +579,9 @@ pub fn App.welcome(mut a: App, move e: Errand) {
             a.open_up(move session, remarks, new)
             a.spare = move next
             a.stale = true
+            a.maker_opened(job)
         }
+        .Developed { path, part } => a.developed(path, part)
         .Drawn { key, chart, dry, gates } => {
             a.draft.drawn = move key
             a.draft.chart = move chart
@@ -538,12 +606,14 @@ pub fn App.welcome(mut a: App, move e: Errand) {
             a.look_over()
         }
     }
-    if job is .Save { .. } | .Autosave | .KeepMap { .. } | .Give { .. } | .Take { .. } | .Rename { .. } | .Delete { .. } { a.ask_for(.Look) }
+    if job is .Return { a.take_up() }
+    if job is .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Give { .. } | .Take { .. } | .Rename { .. } | .Delete { .. } { a.ask_for(.Look) }
 }
 
 /// Puts another city in the place of this one.
 pub fn App.move_in(mut a: App, move r: Realm) {
-    let Realm { city, rules, scripts } = move r
+    let Realm { city, rules, scripts, tape } = move r
+    a.footage = move tape
     a.city = move city
     a.rules = move rules
     a.scripts = move scripts
@@ -600,6 +670,7 @@ pub fn App.serve(mut a: App) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock 
 pub fn App.live_day(mut a: App) needs { std.tasks.Tasks } {
     millionfold.script.pass_day(mut a.city, mut a.rules, mut a.scripts)
     a.spare.clear()
+    a.footage = .Some(film(std.mem.replace(mut a.footage, .None), a.city))
     a.day_done()
 }
 

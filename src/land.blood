@@ -50,6 +50,8 @@ pub struct Land {
     deck: Vec<f32>, decked: bool = false
     /// Which way each building faces.
     side: Vec<u8>
+    /// Buildings a fire has gutted, until they are mended.
+    gutted: Set<u32>
     heights: u32, levels: u32, tiles: u32, lots: u32, city: u32
     /// The value of the map overlay on every tile, and which overlay that is.
     painted: u32, shown: millionfold.scene.Overlay = .None
@@ -100,7 +102,7 @@ pub fn Land.new(shapes: u32, layer: u64) -> Land needs { millionfold.gl.G } {
 /// The same without anything on the graphics card. Tests study ground and water with it.
 pub fn Land.blank() -> Land {
     Land {
-        corner: Vec.filled<f32>(CORNERS * CORNERS, 0.0), deck: Vec.filled<f32>(millionfold.world.TILES, NO_DECK), side: []
+        corner: Vec.filled<f32>(CORNERS * CORNERS, 0.0), deck: Vec.filled<f32>(millionfold.world.TILES, NO_DECK), side: [], gutted: Set.new()
         brim: Vec.filled<f32>(CORNERS * CORNERS, DRY), sea: Vec.filled<f32>(CORNERS * CORNERS, 0.0)
         flows: [], raw: [], works: millionfold.roadmesh.Works.new(1), graded: millionfold.roadmesh.Graded.new([0.0], 1, 1), cut: [], later: []
         taken: [], drunk: [], runs: Vec.filled<u8>(millionfold.world.TILES, 0)
@@ -616,6 +618,10 @@ priv fn paint(c: millionfold.city.City, flows: [f32], overlay: millionfold.scene
         .School => c.f.cover[3 * t + i]
         .Leisure => c.f.cover[5 * t + i]
         .Transit => c.f.cover[6 * t + i]
+        .Soil => millionfold.economy.richness(c, .Farming, i)
+        .Ore => millionfold.economy.richness(c, .Mining, i)
+        .Oil => millionfold.economy.richness(c, .Drilling, i)
+        .Stone => millionfold.economy.richness(c, .Quarrying, i)
     }
 }
 
@@ -652,6 +658,7 @@ priv fn Land.scan(mut l: Land, c: millionfold.city.City, row: u64, overlay: mill
     let y0 = row * SIDE
     let sums = Vec.filled<u32>(ACROSS, 0)
     let woods = Vec.filled<u32>(ACROSS, 0)
+    if row == 0 { l.gutted = millionfold.aftermath.gutted(c) }
     l.pixels.clear()
     l.lot_pixels.clear()
     l.city_pixels.clear()
@@ -698,11 +705,13 @@ priv fn Land.scan(mut l: Land, c: millionfold.city.City, row: u64, overlay: mill
                     if c.w.style.tints.len() > 0 { h = stir(h, c.w.style.tints.of(.Building, millionfold.tints.house(b))) }
                     let lit: u32 = if b.used == 0 { 0 } else if b.used.to_u32() * 2 < b.cap.to_u32() { 1 } else { 2 }
                     h = stir(h, b.level.to_u32() | (b.flags & 57).to_u32() << 8 | lit << 16 | l.side[id].to_u32() << 20)
+                    if l.gutted.contains(id.to_u32()) { h = stir(h, 1) }
                 }
                 kind = if b.alive { 9 } else { 0 }
-                // A lot beside a curve is no square of tiles; the building brings its own ground.
+                // A lot beside a curve is no square of tiles; the building brings its own ground. Around a dam and a turbine
+                // at sea the bank and the water stay as they are.
                 let free = l.side[id] == FREE || x < b.x.to_u64() || y < b.y.to_u64()
-                spot = if free { 0 } else { millionfold.models.lot(b) | (std.num.min(b.size, 4) - 1) << 5 }
+                spot = if free { 0 } else { (if b.kind is .SeaWind | .RiverDam { 0 } else { millionfold.models.lot(b) }) | (std.num.min(b.size, 4) - 1) << 5 }
                 if (b.flags & 16) != 0 && !free { spot |= 128 }
                 turned = if free { 0 } else { (x - b.x.to_u64()).to_u8() | (y - b.y.to_u64()).to_u8() << 4 }
                 mass = millionfold.models.tall(b)
@@ -714,9 +723,12 @@ priv fn Land.scan(mut l: Land, c: millionfold.city.City, row: u64, overlay: mill
                     .Industry => 6, .Offices => 7, .Mixed => 5, .Terrace => 1, .LowCost => 3
                 }
                 if kind != 0 && shared(c.w, x, y) { spot = 12 }
-                h = stir(h, spot.to_u32() << 8)
+                h = stir(h, spot.to_u32() << 8 | millionfold.pits.trace(c, i))
             }
-            if plot == 0 || road > 0 { px_lot(mut l.lot_pixels, spot, turned, 0) }
+            if plot == 0 || road > 0 {
+                let pit = if road > 0 { Option<(u8, u8, u8)>.None } else { millionfold.pits.mark(c, i) }
+                match pit { .Some(p) => px_lot(mut l.lot_pixels, p.0, p.1, p.2), .None => px_lot(mut l.lot_pixels, spot, turned, 0) }
+            }
             let spot_of = y * CORNERS + x
             // Water matters to what stands here only where it is close.
             let shore = std.f32.to_bits(std.f32.max(l.sea[spot_of] - l.corner[spot_of], -0.15))
@@ -889,10 +901,14 @@ priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: 
                     hi = std.f32.max(hi, g)
                     lo = std.f32.min(lo, g)
                 }
+                // What stands in the water is measured from its surface, not from the bed.
+                if b.kind is .SeaWind | .RiverDam { hi = l.surface(pose.x, pose.z) }
                 if stand_in { millionfold.models.build(mut l.maker, b, hi, hi - lo, pose.side()) } else {
                     let t = std.perf.now_ns()
                     let from = pieces.len()
-                    buildings.stand(slot.to_u32(), b, hi, pose, mut l.maker, mut pieces, mut l.lamps, millionfold.districts.taste(c, b))
+                    let looks = b
+                    if l.gutted.contains(slot.to_u32()) { looks.flags |= millionfold.world.BURNING | millionfold.world.DAMAGED }
+                    buildings.stand(slot.to_u32(), looks, hi, pose, mut l.maker, mut pieces, mut l.lamps, millionfold.districts.taste(c, b))
                     l.placing += std.perf.now_ns() - t
                     let dye = millionfold.tints.pack(c.w.style.tints.of(.Building, millionfold.tints.house(b)))
                     if dye > 0.0 { for k in from..pieces.len() { pieces[k].tint = std.f32.max(dye, 2.0) } }
@@ -904,6 +920,7 @@ priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: 
                 }
                 continue
             }
+            millionfold.pits.furnish(mut l.maker, c, x, y, l.level(x.to_f32() + 0.5, y.to_f32() + 0.5))
             if c.w.zone[i] != .None && shared(c.w, x, y) {
                 let r = millionfold.world.mix(i.to_u32() + 9)
                 for k in 0u32..2 {
@@ -983,6 +1000,9 @@ priv fn Land.claim(mut l: Land, id: u64, want: u64) needs { millionfold.gl.G } {
 pub fn Land.ask(mut l: Land) {
     if l.row >= ACROSS { l.row = 0 } else { l.again = true }
 }
+
+/// True once everything that changed is drawn.
+pub fn Land.settled(l: Land) -> bool { l.row >= ACROSS && !l.again && l.waiting == 0 }
 
 /// Row `k` in order of distance from `middle`.
 priv fn outward(k: u64, middle: u64) -> u64 {

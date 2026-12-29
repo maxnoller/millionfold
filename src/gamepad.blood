@@ -1,0 +1,379 @@
+/// Game controllers, read straight from the kernel's event files, without any library.
+///
+/// `Pads.follow` looks for controllers now and then, so one can be plugged in and out while the game runs, and reads
+/// what they sent. What each event means is worked out by `Decoder`, which knows no files and is tested with bytes.
+///
+/// A file is opened only when the kernel says in `/sys` that the device has the buttons and the stick of a controller:
+/// keyboards and mice are never touched, whatever their event files allow.
+namespace millionfold.gamepad
+
+pub extern service Evdev {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn read(fd: i32, @ptr mut into: [u8], most: u64) -> i64 fails { std.os.Errno } = "read"
+    fn axis(fd: i32, request: u64, @ptr mut into: [i32]) -> i32 = "ioctl"
+    fn keys(fd: i32, request: u64, @ptr mut into: [u8]) -> i32 = "ioctl"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+/// The buttons of a controller by their place, since what is printed on them differs.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Knob { South, East, West, North, ShoulderL, ShoulderR, TriggerL, TriggerR, Select, Start, StickL, StickR, Up, Down, Left, Right, Middle }
+
+pub const KNOBS: [Knob; 17] = [
+    .South, .East, .West, .North, .ShoulderL, .ShoulderR, .TriggerL, .TriggerR, .Select, .Start, .StickL, .StickR, .Up, .Down, .Left, .Right, .Middle
+]
+
+pub fn Knob.number(k: Knob) -> u64 {
+    for i in 0..KNOBS.len() { if KNOBS[i] == k { return i } }
+    0
+}
+
+/// The knob's place in `Pad.down`.
+pub fn Knob.bit(k: Knob) -> u32 { 1u32 << k.number().to_u32() }
+
+/// A controller at one moment.
+@derive(Copy)
+pub struct Pad {
+    /// Left stick right and down, then the right stick; from -1 to 1.
+    sticks: [f32; 4] = [0.0; 4]
+    /// How far the two triggers are pulled, from 0 to 1.
+    pull: [f32; 2] = [0.0; 2]
+    /// A bit for each knob that is down.
+    down: u32 = 0
+}
+
+pub fn Pad.has(p: Pad, k: Knob) -> bool { (p.down & k.bit()) != 0 }
+
+/// Takes the slack out of a stick: nothing within `dead` of the middle, and from there evenly up to its end.
+/// Worn sticks do not reach the rim, so the last twentieth counts as the end.
+pub fn steady(x: f32, y: f32, dead: f32) -> (f32, f32) {
+    let far = std.f32.sqrt(x * x + y * y)
+    if far <= dead || far <= 0.0001 { return (0.0, 0.0) }
+    let k = std.f32.min((far - dead) / std.f32.max(0.95 - dead, 0.05), 1.0) / far
+    (x * k, y * k)
+}
+
+// ---- What the events mean ----
+
+/// Bytes of one event on a 64-bit computer: sixteen of time, then type, code and value.
+pub const EVENT: u64 = 24
+/// Axes the decoder keeps the reach of.
+const AXES: u64 = 18
+
+const KEY: u16 = 1
+const ABS: u16 = 3
+/// The first of the buttons with a place, and of the numbered ones on plain joysticks.
+const PLACED: u64 = 0x130
+const NUMBERED: u64 = 0x120
+const ARROWS: u64 = 0x220
+
+pub struct Decoder {
+    /// The state after the last whole report.
+    pad: Pad = Pad {}
+    /// Knobs pressed since `take` was last called, so that a quick tap between two frames is not lost.
+    hits: u32 = 0
+    /// The report being received.
+    next: Pad = Pad {}
+    /// Bytes of an event that was cut in two.
+    rest: Vec<u8>
+    /// Reach of each axis.
+    low: [i32; 18] = [-32768; 18]
+    high: [i32; 18] = [32767; 18]
+    /// The kernel names left and top the wrong way round for this family of controllers.
+    crossed: bool = false
+    /// The right stick is reported on the axes that others use for triggers.
+    plain: bool = false
+    /// Triggers without an axis are buttons.
+    switches: bool = false
+    /// Events were lost; what comes next is only good after the state has been asked for again.
+    lost: bool = false
+}
+
+/// What the axes can do, from the kernel's list of them.
+pub fn Decoder.new(axes: str, crossed: bool) -> Decoder {
+    let plain = !(has(axes, 3) && has(axes, 4))
+    Decoder { rest: [], crossed, plain, switches: if plain { !has(axes, 9) } else { !has(axes, 2) } }
+}
+
+/// Whether bit `n` is set in a list as `/sys` writes it: words of 64 bits in hexadecimal, the highest first.
+pub fn has(bits: str, n: u64) -> bool {
+    let words = [w.clone() for w in bits.trim().split(" ") if w.len() > 0]
+    let k = n / 64
+    if k >= words.len() { return false }
+    let word = (try std.num.parse_u64_radix(words[words.len() - 1 - k], 16)).ok() ?? 0
+    (word >> (n % 64).to_u32()) & 1 == 1
+}
+
+/// Whether a device is a controller: buttons under the thumb or numbered ones, and a stick.
+pub fn is_pad(keys: str, axes: str) -> bool { (has(keys, PLACED) || has(keys, NUMBERED)) && has(axes, 0) && has(axes, 1) }
+
+priv fn Decoder.knob(d: Decoder, code: u64) -> Option<Knob> {
+    if code >= ARROWS && code < ARROWS + 4 {
+        let four: [Knob; 4] = [.Up, .Down, .Left, .Right]
+        return .Some(four[code - ARROWS])
+    }
+    if code >= NUMBERED && code < NUMBERED + 12 {
+        // Nobody knows which button is which here. The usual order is as good as any, and the player can change it.
+        let some: [Knob; 12] = [.South, .East, .West, .North, .ShoulderL, .ShoulderR, .TriggerL, .TriggerR, .Select, .Start, .StickL, .StickR]
+        return .Some(some[code - NUMBERED])
+    }
+    match code {
+        0x130 => .Some(.South), 0x131 => .Some(.East)
+        0x133 => .Some(if d.crossed { .West } else { .North }), 0x134 => .Some(if d.crossed { .North } else { .West })
+        0x136 => .Some(.ShoulderL), 0x137 => .Some(.ShoulderR), 0x138 => .Some(.TriggerL), 0x139 => .Some(.TriggerR)
+        0x13A => .Some(.Select), 0x13B => .Some(.Start), 0x13C => .Some(.Middle), 0x13D => .Some(.StickL), 0x13E => .Some(.StickR)
+        _ => .None
+    }
+}
+
+priv fn Pad.set(mut p: Pad, k: Knob, on: bool) { if on { p.down = p.down | k.bit() } else { p.down = p.down & ~k.bit() } }
+
+/// Where an axis stands between its ends, from 0 to 1.
+priv fn Decoder.share(d: Decoder, axis: u64, value: i32) -> f32 {
+    let wide = d.high[axis].to_i64() - d.low[axis].to_i64()
+    if wide <= 0 { return 0.0 }
+    std.f32.clamp((value.to_i64() - d.low[axis].to_i64()).to_f32() / wide.to_f32(), 0.0, 1.0)
+}
+
+/// A trigger counts as pressed from the middle on, and as let go a good way before it.
+priv fn Decoder.squeeze(mut d: Decoder, side: u64, value: f32) {
+    d.next.pull[side] = value
+    let k: Knob = if side == 0 { .TriggerL } else { .TriggerR }
+    if value > 0.5 { d.next.set(k, true) } else if value < 0.35 { d.next.set(k, false) }
+}
+
+pub fn Decoder.key(mut d: Decoder, code: u64, on: bool) {
+    let .Some(k) = d.knob(code) else { return }
+    if k == .TriggerL || k == .TriggerR {
+        // With an axis of its own the trigger is judged by that alone.
+        if !d.switches { return }
+        d.next.pull[if k == .TriggerL { 0 } else { 1 }] = if on { 1.0 } else { 0.0 }
+    }
+    d.next.set(k, on)
+}
+
+pub fn Decoder.turn(mut d: Decoder, axis: u64, value: i32) {
+    if axis == 16 || axis == 17 {
+        let (less, more): (Knob, Knob) = if axis == 16 { (.Left, .Right) } else { (.Up, .Down) }
+        d.next.set(less, value < 0)
+        d.next.set(more, value > 0)
+        return
+    }
+    if axis >= AXES { return }
+    let t = d.share(axis, value)
+    let across = t * 2.0 - 1.0
+    match axis {
+        0 => d.next.sticks[0] = across
+        1 => d.next.sticks[1] = across
+        2 => if d.plain { d.next.sticks[2] = across } else { d.squeeze(0, t) }
+        5 => if d.plain { d.next.sticks[3] = across } else { d.squeeze(1, t) }
+        3 => if !d.plain { d.next.sticks[2] = across }
+        4 => if !d.plain { d.next.sticks[3] = across }
+        9 => if d.plain { d.squeeze(1, t) }
+        10 => if d.plain { d.squeeze(0, t) }
+        _ => {}
+    }
+}
+
+/// The report is whole.
+pub fn Decoder.settle(mut d: Decoder) {
+    d.hits = d.hits | (d.next.down & ~d.pad.down)
+    d.pad = d.next
+}
+
+priv fn word(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+priv fn signed(low: u16, high: u16) -> i32 {
+    let v = low.to_i64() + high.to_i64() * 65536
+    (if high >= 32768 { v - 4294967296 } else { v }).to_i32()
+}
+
+/// Takes bytes as they came from the kernel, whole events or not.
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) {
+    for b in bytes { d.rest.push(b) }
+    let at: u64 = 0
+    while at + EVENT <= d.rest.len() {
+        let kind = word(d.rest, at + 16)
+        let code = word(d.rest, at + 18)
+        let value = signed(word(d.rest, at + 20), word(d.rest, at + 22))
+        at += EVENT
+        if kind == 0 {
+            // The queue ran over: everything up to the next report belongs to one that is not whole.
+            if code == 3 { d.lost = true } else if code == 0 && !d.lost { d.settle() }
+            continue
+        }
+        if d.lost { continue }
+        // A held button may repeat with the value 2.
+        if kind == KEY { d.key(code.to_u64(), value != 0) } else if kind == ABS { d.turn(code.to_u64(), value) }
+    }
+    d.rest = [d.rest[k] for k in at..d.rest.len()]
+}
+
+/// The state, and the knobs pressed since the last call.
+pub fn Decoder.take(mut d: Decoder) -> (Pad, u32) {
+    let hits = d.hits
+    d.hits = 0
+    (d.pad, hits)
+}
+
+// ---- The devices ----
+
+/// An open controller. `id` is the kernel's name for it, such as `input12`, which it never gives twice.
+pub struct Device { fd: i32, id: str, name: str, decoder: Decoder }
+
+/// A controller the player may not read, and how often that was tried. Rights come a moment after the plug.
+pub struct Shut { id: str, name: str, tries: u64 }
+
+pub struct Pads {
+    sys: str = "/sys/class/input"
+    dev: str = "/dev/input"
+    open: Vec<Device>
+    /// Devices that are looked at already and are none of ours.
+    other: Vec<str>
+    shut: Vec<Shut>
+    /// Seconds until the next search.
+    wait: f32 = 0.0
+    /// The controller that was used last.
+    last: u64 = 0
+}
+
+/// Seconds between two searches for controllers.
+priv const SEARCH: f32 = 2.0
+/// How often a controller that may not be read is tried again.
+priv const TRIES: u64 = 5
+
+pub fn Pads.new() -> Pads { Pads { open: [], other: [], shut: [] } }
+
+priv fn line(path: str) -> str needs { std.sys.Fs } { ((try std.sys.Fs.read_text(path)).ok() ?? "").trim() }
+
+/// The event file of a device, such as `event5`.
+priv fn event_of(folder: str) -> str needs { std.sys.Fs } {
+    let names = (try std.sys.Fs.list(folder)).ok() ?? []
+    for e in names { if e.name.starts_with("event") { return e.name.clone() } }
+    ""
+}
+
+/// Opens an event file without waiting, or nothing if the player may not read it.
+priv fn connect(path: str) -> Option<i32> needs { Evdev } {
+    provide { std.mem.Arena } {
+        let .Some(name) = (try std.ffi.CStr.from_str(path)).ok() else { return .None }
+        // Read only, not blocking, and not passed on to other programs.
+        (try Evdev.open(name, 0x80800)).ok()
+    }
+}
+
+/// Asks for the reach of every axis, and where everything stands now.
+priv fn Device.ask(mut d: Device, ranges: bool) needs { Evdev } {
+    for axis in 0..AXES {
+        let about: [i32; 6] = [0; 6]
+        if Evdev.axis(d.fd, 0x80184540 + axis, mut about) < 0 { continue }
+        if ranges {
+            d.decoder.low[axis] = about[1]
+            d.decoder.high[axis] = about[2]
+        }
+        d.decoder.turn(axis, about[0])
+    }
+    let down = Vec.filled<u8>(96, 0)
+    if Evdev.keys(d.fd, 0x80604518, mut down) >= 0 {
+        for code in 0x120u64..0x224 { if code < 0x13F || code >= ARROWS { d.decoder.key(code, (down[code / 8].to_u32() >> (code % 8).to_u32()) & 1 == 1) } }
+    }
+    d.decoder.lost = false
+    d.decoder.settle()
+    // What was held all along is not news.
+    if ranges { d.decoder.hits = 0 }
+}
+
+/// Looks through the devices of the computer for controllers that came or went.
+pub fn Pads.search(mut p: Pads) needs { std.sys.Fs, Evdev } {
+    let here: Vec<str> = []
+    for e in (try std.sys.Fs.list(p.sys)).ok() ?? [] { if e.name.starts_with("input") { here.push(e.name.clone()) } }
+    here.sort()
+    p.other.retain { x => here.contains(x) }
+    p.shut.retain { s => here.contains(s.id) }
+    for id in here {
+        if p.other.contains(id) || p.open.any({ d => d.id == id }) { continue }
+        let folder = "${p.sys}/$id"
+        let tried: u64 = 0
+        for s in p.shut { if s.id == id { tried = s.tries } }
+        if tried >= TRIES { continue }
+        let axes = line("$folder/capabilities/abs")
+        let event = event_of(folder)
+        if event.len() == 0 || !is_pad(line("$folder/capabilities/key"), axes) {
+            p.other.push(id.clone())
+            continue
+        }
+        let name = line("$folder/name")
+        match connect("${p.dev}/$event") {
+            .Some(fd) => {
+                p.shut.retain { s => s.id != id }
+                // The driver of one large family and the makers' own number tell which name the left button has.
+                let crossed = line("$folder/id/vendor") == "045e" || line("$folder/device/uevent").contains("DRIVER=xpad")
+                let d = Device { fd, id: id.clone(), name, decoder: Decoder.new(axes, crossed) }
+                d.ask(true)
+                p.open.push(move d)
+                p.last = p.open.len() - 1
+            }
+            .None => {
+                p.shut.retain { s => s.id != id }
+                p.shut.push(Shut { id: id.clone(), name, tries: tried + 1 })
+            }
+        }
+    }
+}
+
+/// Reads what a controller sent. False when it is gone.
+priv fn Device.listen(mut d: Device) -> bool needs { Evdev } {
+    let room = Vec.filled<u8>(EVENT * 64, 0)
+    // More than a thousand events between two frames are no hand's work.
+    for round in 0u64..16 {
+        let most = room.len()
+        match try Evdev.read(d.fd, mut room, most) {
+            .Ok(n) => {
+                if n <= 0 { return false }
+                d.decoder.feed(room.view_of()[0..n.to_u64()])
+                if d.decoder.lost { d.ask(false) }
+                if n.to_u64() < most { return true }
+            }
+            // Nothing new, or interrupted: both are fine.
+            .Err(e) => return e.code == 11 || e.code == 4
+        }
+    }
+    true
+}
+
+/// Once a frame: takes in what the controllers sent. Answers the state of the one used last, and the knobs pressed since.
+pub fn Pads.follow(mut p: Pads, dt: f32) -> (Pad, u32) needs { std.sys.Fs, Evdev } {
+    p.wait -= dt
+    if p.wait <= 0.0 {
+        p.wait = SEARCH
+        p.search()
+    }
+    let k: u64 = 0
+    while k < p.open.len() {
+        if p.open[k].listen() {
+            k += 1
+            continue
+        }
+        let _ = Evdev.close(p.open[k].fd)
+        let _ = p.open.try_remove(k)
+        p.last = 0
+    }
+    // Two controllers can lie on the table: whichever is touched is the one that counts.
+    for i in 0..p.open.len() { if i != p.last && p.open[i].decoder.busy() { p.last = i } }
+    if p.last >= p.open.len() { return (Pad {}, 0) }
+    p.open[p.last].decoder.take()
+}
+
+/// Whether somebody has this controller in hand.
+priv fn Decoder.busy(d: Decoder) -> bool {
+    let s = d.pad.sticks
+    d.hits != 0 || std.f32.max(std.f32.abs(s[0]), std.f32.abs(s[1])) > 0.5 || std.f32.max(std.f32.abs(s[2]), std.f32.abs(s[3])) > 0.5
+}
+
+/// What the kernel calls the controller in use; empty without one.
+pub fn Pads.name(p: Pads) -> str { if p.last < p.open.len() { p.open[p.last].name.clone() } else { "" } }
+
+/// The name of a controller that is there but may not be read.
+pub fn Pads.barred(p: Pads) -> str { if p.shut.len() > 0 { p.shut[0].name.clone() } else { "" } }
+
+pub fn Pads.close(move p: Pads) needs { Evdev } { for d in p.open { let _ = Evdev.close(d.fd) } }

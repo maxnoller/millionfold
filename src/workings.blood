@@ -1,0 +1,388 @@
+/// Land set aside for raw work: fields, woods, mines, oil fields and quarries.
+///
+/// The player draws a rectangle and what they are after. Only the ground that has some of it is marked, so an area takes
+/// the shape of its deposit; beside roads it is given yards, plots zoned for industry on which a firm of that trade can
+/// build. A yard works the marked ground up to six tiles around it, see `millionfold.economy`.
+///
+/// Nothing here depends on threads or on when it is asked, so an order does the same to a picture and to the real city.
+namespace millionfold.workings
+
+const N: u64 = millionfold.world.N
+
+/// The longest side of a rectangle, in tiles.
+pub const LONGEST: u64 = 160
+/// How far apart yards stand, from corner to corner, and how wide they are.
+const APART: u64 = 11
+const YARD: u64 = 3
+/// How far a yard digs around itself, as in `millionfold.economy`.
+const REACH: u64 = 6
+/// Fewer tiles than this in its reach are not worth a yard.
+const WORTHWHILE: u64 = 18
+/// Two marked places this close to each other are one area, whatever road runs between them.
+const LEAP: u64 = 4
+
+pub const CRAFTS: [millionfold.economy.Craft; 5] = [.Farming, .Mining, .Drilling, .Quarrying, .Forestry]
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Refusal { NothingThere, AllMarked, TooLarge, NotOurs, NoMoney, NoneMarked }
+
+/// Tiles from corner to corner, both included.
+@derive(Copy, Eq)
+pub struct Frame { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+pub fn Frame.between(a: (u64, u64), b: (u64, u64)) -> Frame {
+    Frame {
+        x0: std.num.min(std.num.min(a.0, b.0), N - 1), y0: std.num.min(std.num.min(a.1, b.1), N - 1)
+        x1: std.num.min(std.num.max(a.0, b.0), N - 1), y1: std.num.min(std.num.max(a.1, b.1), N - 1)
+    }
+}
+
+pub fn Frame.wide(f: Frame) -> u64 { f.x1 - f.x0 + 1 }
+pub fn Frame.deep(f: Frame) -> u64 { f.y1 - f.y0 + 1 }
+
+/// What a rectangle would come to, before anything is ordered.
+pub struct Prospect {
+    /// Tiles that would be marked, and how many of them are not yet.
+    tiles: Vec<u32> = []
+    fresh: u64 = 0
+    /// Corners of the yards that would be laid out, and yards that are there already.
+    yards: Vec<u32> = []
+    standing: u64 = 0
+    cost: i64 = 0
+    /// Units in the marked ground.
+    reserve: i64 = 0
+    /// Units a day with every yard built and staffed, what they fetch today in cents, and the hands it takes.
+    daily: i64 = 0
+    worth: i64 = 0
+    hands: u64 = 0
+    /// Days until the ground in reach is empty; none when it grows back.
+    days: Option<i64> = .None
+    refusal: Option<Refusal> = .None
+}
+
+/// What it costs to survey and clear one tile for this work.
+pub fn fee(craft: millionfold.economy.Craft) -> i64 {
+    match craft { .None => 0, .Farming => 15, .Forestry => 8, .Mining => 60, .Drilling => 80, .Quarrying => 45 }
+}
+
+/// Whether what is taken grows back.
+pub fn renews(craft: millionfold.economy.Craft) -> bool { craft == .Farming || craft == .Forestry }
+
+/// Units a day that come back on one tile.
+priv fn regrowth(c: millionfold.city.City, craft: millionfold.economy.Craft, i: u64) -> i64 {
+    match craft { .Farming => c.eco.ground.fertile[i].to_i64() / 4, .Forestry => 12, _ => 0 }
+}
+
+/// Nothing stands or runs on the tile, nor is it zoned for anything but industry, and it is the city's.
+priv fn open(c: millionfold.city.City, i: u64) -> bool {
+    c.w.road[i] == .None && c.w.plot[i] == 0 && (c.w.zone[i] == .None || c.w.zone[i] == .Industry) && !c.w.is_claimed(i) && !c.w.wet(i) && c.w.is_ours(i % N, i / N)
+}
+
+/// Whether the tile has enough in it to be worth marking. A field that was just harvested still is one.
+priv fn pays(c: millionfold.city.City, craft: millionfold.economy.Craft, i: u64) -> bool {
+    match craft {
+        .None => false, .Farming => c.eco.ground.fertile[i] >= 26, .Forestry => true
+        _ => millionfold.economy.richness(c, craft, i) >= 0.02
+    }
+}
+
+/// The trade that does this work.
+pub fn trade_of(c: millionfold.city.City, craft: millionfold.economy.Craft) -> Option<u64> {
+    if craft == .None { return .None }
+    for t in 0..c.eco.trades.len() { if c.eco.trades[t].craft == craft { return .Some(t) } }
+    .None
+}
+
+/// Reads a rectangle for one kind of work.
+pub fn prospect(c: millionfold.city.City, f: Frame, craft: millionfold.economy.Craft) -> Prospect {
+    let p = Prospect {}
+    let .Some(t) = trade_of(c, craft) else { return Prospect { refusal: .Some(.NothingThere), ..p } }
+    if f.wide() > LONGEST || f.deep() > LONGEST { return Prospect { refusal: .Some(.TooLarge), ..p } }
+    let abroad = false
+    // One row and column of the rectangle more on each side, where nothing is marked, so that yards need no checks.
+    let wide = f.wide()
+    let good = Vec.filled<bool>(wide * f.deep(), false)
+    for y in f.y0..=f.y1 {
+        for x in f.x0..=f.x1 {
+            let i = y * N + x
+            if !pays(c, craft, i) { continue }
+            if !c.w.is_ours(x, y) {
+                abroad = true
+                continue
+            }
+            if !open(c, i) { continue }
+            good[(y - f.y0) * wide + x - f.x0] = true
+            p.tiles.push(i.to_u32())
+            if c.eco.ground.craft[i] != craft { p.fresh += 1 }
+        }
+    }
+    let yards = standing(c, f, craft, good)
+    p.standing = yards.len()
+    p.yards = room_for_yards(c, f, good, yards)
+    for i in p.yards {
+        for k in 0..YARD * YARD {
+            // The yard itself is marked too, whatever lies under it.
+            let j = i.to_u64() + k / YARD * N + k % YARD
+            if !good[(j / N - f.y0) * wide + j % N - f.x0] {
+                p.tiles.push(j.to_u32())
+                if c.eco.ground.craft[j] != craft { p.fresh += 1 }
+            }
+        }
+    }
+    p.cost = p.fresh.to_i64() * fee(craft)
+    p.weigh(c, f, craft, t, good, yards)
+    if p.tiles.len() == 0 { p.refusal = .Some(if abroad { .NotOurs } else { .NothingThere }) }
+    else if p.fresh == 0 && p.yards.len() == 0 { p.refusal = .Some(.AllMarked) }
+    else if !c.w.unlimited && c.w.money < p.cost { p.refusal = .Some(.NoMoney) }
+    p
+}
+
+/// Corners of the yards of this craft that are zoned or built in the rectangle or just beside it. Industry the player
+/// has zoned on good ground becomes one.
+priv fn standing(c: millionfold.city.City, f: Frame, craft: millionfold.economy.Craft, good: Vec<bool>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for y in f.y0 - std.num.min(f.y0, APART - 1)..std.num.min(f.y1 + APART, N) {
+        for x in f.x0 - std.num.min(f.x0, APART - 1)..std.num.min(f.x1 + APART, N) {
+            let i = y * N + x
+            if c.w.zone[i] != .Industry { continue }
+            let inside = x >= f.x0 && x <= f.x1 && y >= f.y0 && y <= f.y1 && good[(y - f.y0) * f.wide() + x - f.x0]
+            if c.eco.ground.craft[i] != craft && !inside { continue }
+            let known = false
+            // The zone follows the lots, which may be a tile wider than a yard.
+            for q in out { if x >= q.0 && x <= q.0 + YARD && y >= q.1 && y <= q.1 + YARD { known = true } }
+            if !known { out.push((x, y)) }
+        }
+    }
+    out
+}
+
+/// Where new yards fit: beside a road, on ground that can be built on, with enough to do and well apart.
+priv fn room_for_yards(c: millionfold.city.City, f: Frame, good: Vec<bool>, old: Vec<(u64, u64)>) -> Vec<u32> {
+    let all = old.clone()
+    let out: Vec<u32> = []
+    if f.wide() < YARD || f.deep() < YARD { return out }
+    for y in f.y0..=f.y1 + 1 - YARD {
+        let x = f.x0
+        while x + YARD <= f.x1 + 1 {
+            let near = false
+            for q in all {
+                if apart(q.0, x) < APART && apart(q.1, y) < APART {
+                    // Jump past it.
+                    x = std.num.max(q.0 + APART, x + 1)
+                    near = true
+                    break
+                }
+            }
+            if near { continue }
+            if fits(c, x, y) && worked(good, f, x, y) >= WORTHWHILE {
+                all.push((x, y))
+                out.push((y * N + x).to_u32())
+            }
+            x += 1
+        }
+    }
+    out
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn fits(c: millionfold.city.City, x: u64, y: u64) -> bool {
+    // The cheapest question first: most tiles are far from any road.
+    if !c.w.near_road(x, y) || !c.w.near_road(x + YARD - 1, y + YARD - 1) { return false }
+    for k in 0..YARD * YARD {
+        let i = (y + k / YARD) * N + x + k % YARD
+        if c.w.zone[i] != .None || !open(c, i) || !c.w.near_road(x + k % YARD, y + k / YARD) { return false }
+    }
+    (try c.w.can_place(x, y, YARD)).is_ok()
+}
+
+/// Good tiles that a yard at this corner reaches, its own ground aside.
+priv fn worked(good: Vec<bool>, f: Frame, x: u64, y: u64) -> u64 {
+    let n: u64 = 0
+    let (mx, my) = (x + YARD / 2, y + YARD / 2)
+    for ty in std.num.max(f.y0, my - std.num.min(my, REACH))..=std.num.min(f.y1, my + REACH) {
+        for tx in std.num.max(f.x0, mx - std.num.min(mx, REACH))..=std.num.min(f.x1, mx + REACH) {
+            if tx >= x && tx < x + YARD && ty >= y && ty < y + YARD { continue }
+            if good[(ty - f.y0) * f.wide() + tx - f.x0] { n += 1 }
+        }
+    }
+    n
+}
+
+/// Fills in what the ground gives, for how long, and what it is worth.
+priv fn Prospect.weigh(mut p: Prospect, c: millionfold.city.City, f: Frame, craft: millionfold.economy.Craft, t: u64, good: Vec<bool>, old: Vec<(u64, u64)>) {
+    let all: Vec<(u64, u64)> = old.clone()
+    for i in p.yards { all.push((i.to_u64() % N, i.to_u64() / N)) }
+    let near: i64 = 0
+    let back: i64 = 0
+    for y in f.y0..=f.y1 {
+        for x in f.x0..=f.x1 {
+            if !good[(y - f.y0) * f.wide() + x - f.x0] { continue }
+            let i = y * N + x
+            let has = millionfold.economy.reserve_at(c, craft, i)
+            p.reserve += has
+            for q in all {
+                if apart(q.0 + YARD / 2, x) <= REACH && apart(q.1 + YARD / 2, y) <= REACH {
+                    near += has
+                    back += regrowth(c, craft, i)
+                    break
+                }
+            }
+        }
+    }
+    p.hands = all.len() * millionfold.city.capacity(.Industry, YARD.to_u8(), 1).to_u64()
+    let able = (p.hands.to_f32() * millionfold.economy.PACE).to_i64() * c.eco.trades[t].n
+    p.daily = if near == 0 { 0 } else if renews(craft) { std.num.min(able, back) } else { std.num.min(able, near) }
+    if !renews(craft) && p.daily > 0 { p.days = .Some(near / p.daily) }
+    p.worth = (p.daily.to_f32() * c.eco.market.price[c.eco.trades[t].out]).to_i64()
+}
+
+/// Marks the ground, clears it and lays out the yards. Answers what was done.
+pub fn mark(mut c: millionfold.city.City, f: Frame, craft: millionfold.economy.Craft) -> Prospect fails { Refusal } {
+    let p = prospect(c, f, craft)
+    if p.refusal is .Some(why) { fail why }
+    if !c.w.unlimited { c.w.money -= p.cost }
+    for t in p.tiles {
+        let i = t.to_u64()
+        if c.eco.ground.craft[i] == craft { continue }
+        c.eco.ground.craft[i] = craft
+        c.eco.ground.dug[i] = 0
+        // Fields and pits are cleared; wells stand between the trees.
+        if craft == .Farming || craft == .Mining || craft == .Quarrying { c.w.trees[i] = 0 }
+    }
+    for i in p.yards {
+        let (x, y) = (i.to_u64() % N, i.to_u64() / N)
+        let _ = c.w.paint_zone(x, y, x + YARD - 1, y + YARD - 1, .Industry)
+    }
+    p
+}
+
+/// Gives marked ground back. Yards nobody has built on go with it; firms on it close or turn to other work.
+/// Answers how many tiles that were.
+pub fn give_back(mut c: millionfold.city.City, f: Frame) -> u64 fails { Refusal } {
+    if f.wide() > LONGEST || f.deep() > LONGEST { fail Refusal.TooLarge }
+    let n: u64 = 0
+    for y in f.y0..=f.y1 {
+        for x in f.x0..=f.x1 {
+            let i = y * N + x
+            if c.eco.ground.craft[i] == .None { continue }
+            c.eco.ground.craft[i] = .None
+            c.eco.ground.dug[i] = 0
+            // Zones belong to the lots along the road; the tiles only show them.
+            if c.w.zone[i] == .Industry && c.w.plot[i] == 0 { let _ = c.w.paint_zone(x, y, x, y, .None) }
+            n += 1
+        }
+    }
+    if n == 0 { fail Refusal.NoneMarked }
+    n
+}
+
+/// Marked tiles in a rectangle.
+pub fn marked(c: millionfold.city.City, f: Frame) -> u64 {
+    let n: u64 = 0
+    if f.wide() > LONGEST || f.deep() > LONGEST { return 0 }
+    for y in f.y0..=f.y1 { for x in f.x0..=f.x1 { if c.eco.ground.craft[y * N + x] != .None { n += 1 } } }
+    n
+}
+
+/// An area as it is today: marked ground of one kind that hangs together, across roads too.
+pub struct Working {
+    craft: millionfold.economy.Craft
+    trade: u64
+    tiles: u64 = 0
+    /// Its middle, for the camera.
+    x: f32 = 0.0, y: f32 = 0.0
+    /// Units left in the ground, what there would be with nothing taken, and what has been dug since it was marked.
+    reserve: i64 = 0
+    full: i64 = 0
+    dug: i64 = 0
+    /// Units that grow back each day.
+    back: i64 = 0
+    /// Works on it: buildings with a firm of the trade, those that stand empty, and tiles still waiting for one.
+    yards: Vec<u32> = []
+    empty: u64 = 0
+    plots: u64 = 0
+    made: i64 = 0
+    staff: u64 = 0
+    jobs: u64 = 0
+    /// Units already dug and waiting in the yards.
+    heap: i64 = 0
+}
+
+/// Days the ground lasts at today's pace; none when nothing is dug, or when as much grows back.
+pub fn Working.days(k: Working) -> Option<i64> {
+    let net = k.made - k.back
+    if net <= 0 { return .None }
+    .Some((k.reserve + k.heap) / net)
+}
+
+/// The area a tile belongs to, if it is marked.
+pub fn area_at(c: millionfold.city.City, start: u64) -> Option<Working> {
+    let craft = c.eco.ground.craft[start]
+    let .Some(trade) = trade_of(c, craft) else { return .None }
+    let k = Working { craft, trade }
+    let seen: Set<u32> = Set.new()
+    let queue: Vec<u32> = [start.to_u32()]
+    seen.insert(start.to_u32())
+    let next: u64 = 0
+    let (sx, sy) = (0.0f64, 0.0f64)
+    while next < queue.len() {
+        let i = queue[next].to_u64()
+        next += 1
+        let (x, y) = (i % N, i / N)
+        k.tiles += 1
+        sx += x.to_f64()
+        sy += y.to_f64()
+        k.dug += c.eco.ground.dug[i].to_i64()
+        if c.w.plot[i] == 0 && c.w.road[i] == .None {
+            let has = millionfold.economy.reserve_at(c, craft, i)
+            k.reserve += has
+            k.back += regrowth(c, craft, i)
+            k.full += match craft { .Farming => c.eco.ground.fertile[i].to_i64() * 1200 / 255, .Forestry => 200 * 8, _ => has + c.eco.ground.dug[i].to_i64() }
+            if c.w.zone[i] == .Industry { k.plots += 1 }
+        } else if c.w.plot[i] != 0 { k.count(c, i) }
+        for d in 0u64..4 {
+            for s in 1..=LEAP {
+                let j = match d { 0 => if x >= s { i - s } else { i }, 1 => if x + s < N { i + s } else { i }, 2 => if y >= s { i - s * N } else { i }, _ => if y + s < N { i + s * N } else { i } }
+                if j != i && c.eco.ground.craft[j] == craft && seen.insert(j.to_u32()) { queue.push(j.to_u32()) }
+            }
+        }
+    }
+    k.x = (sx / k.tiles.to_f64()).to_f32() + 0.5
+    k.y = (sy / k.tiles.to_f64()).to_f32() + 0.5
+    .Some(move k)
+}
+
+/// Units around a yard that it could still dig.
+pub fn in_reach(c: millionfold.city.City, id: u64) -> i64 {
+    let b = c.w.buildings[id]
+    let (mx, my) = (b.x.to_u64() + b.size.to_u64() / 2, b.y.to_u64() + b.size.to_u64() / 2)
+    let craft = c.eco.ground.craft[my * N + mx]
+    let n: i64 = 0
+    for y in my - std.num.min(my, REACH)..std.num.min(my + REACH + 1, N) {
+        for x in mx - std.num.min(mx, REACH)..std.num.min(mx + REACH + 1, N) {
+            let i = y * N + x
+            if c.eco.ground.craft[i] == craft && c.w.plot[i] == 0 && c.w.road[i] == .None { n += millionfold.economy.reserve_at(c, craft, i) }
+        }
+    }
+    n
+}
+
+/// Takes the building on tile `i` into account, once, where its middle is.
+priv fn Working.count(mut k: Working, c: millionfold.city.City, i: u64) {
+    let id = c.w.plot[i] - 1
+    let b = c.w.buildings[id]
+    if !b.alive || b.kind != .Works { return }
+    let s = millionfold.roadcity.stance(c.w, id)
+    if s.z.to_u64() * N + s.x.to_u64() != i { return }
+    let f = if id.to_u64() < c.eco.firms.len() { c.eco.firms[id] } else { millionfold.economy.Firm {} }
+    if f.trade == millionfold.economy.NIL || millionfold.economy.recipe_of(c.eco.trades, f).craft != k.craft {
+        if f.trade == millionfold.economy.NIL { k.empty += 1 }
+        return
+    }
+    k.yards.push(id)
+    k.made += f.made.to_i64()
+    k.staff += f.staff.to_u64()
+    k.jobs += f.jobs.to_u64()
+    k.heap += f.pit.to_i64()
+}

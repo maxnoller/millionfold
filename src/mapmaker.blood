@@ -1,0 +1,821 @@
+/// The map editor in the window: from the start screen to land of one's own, a test play on it, and a file among the
+/// own maps.
+///
+/// While it is open the game's frame gives way to a bar and one panel. Raising, levelling, planting, ramps, highways
+/// and clearing are the game's own tools; what only a map's maker needs is a `Making`, which goes through `App.order`
+/// like everything else and is taken back the same way.
+namespace millionfold.app
+
+/// What the pointer does when none of the game's tools is in hand.
+@derive(Copy, Eq)
+pub enum Hand { None, Rough, Ledges, River, Source, Lake, Paint { ground: millionfold.groundpaint.Ground }, Bury { stock: millionfold.mapedit.Stock }, WayOut }
+
+/// Bends of a river that is drawn by hand.
+const BENDS: u64 = 24
+
+@derive(Copy)
+pub enum Making {
+    /// One touch of a brush. Touches of the same stroke are taken back together.
+    Work { tool: millionfold.mapedit.Tool, at: millionfold.roads.Point, radius: f32, strength: f32, stroke: u64 }
+    Paint { brush: millionfold.groundpaint.Brush, from: millionfold.roads.Point, to: millionfold.roads.Point, stroke: u64 }
+    /// Width in tiles, depth in metres.
+    River { bends: [millionfold.roads.Point; 24], count: u64, width: f32, depth: f32 }
+    /// A river that finds its own way from here.
+    Source { x: u64, z: u64, width: f32, depth: f32 }
+    Lake { at: millionfold.roads.Point, radius: f32, depth: f32, seed: u32 }
+    /// New trees for the whole map.
+    Woods { cover: f32, clump: f32, seed: u32 }
+    WayOut { side: millionfold.mapedit.Side, at: u64, deep: u64 }
+    /// Adds a resource, or takes it away when `by` is negative.
+    Bury { stock: millionfold.mapedit.Stock, at: millionfold.roads.Point, radius: f32, by: f32, stroke: u64 }
+    /// All resources anew, as the land suggests.
+    Riches { seed: u32 }
+}
+
+/// The map that is being made, set aside for the time of a test play.
+pub struct Kept { city: millionfold.city.City, past: millionfold.undo.History, aim: millionfold.scene.Camera, name: str, changed: bool }
+
+pub struct Maker {
+    on: bool = false
+    /// A city is being played on the map; the map itself waits in `kept`.
+    testing: bool = false
+    kept: Option<Kept> = .None
+    page: u64 = 0
+    hand: Hand = .None
+    /// Of rivers in tiles, and of rivers and lakes in metres.
+    width: f32 = 6.0
+    depth: f32 = 6.0
+    /// Share of the land under trees, and the size of a wood in tiles.
+    cover: f32 = 0.4
+    clump: f32 = 26.0
+    seed: u32 = 1
+    /// The brush for resources takes them away.
+    takes: bool = false
+    /// The press that is being held: where it began, where the brush was last, and the way it has gone.
+    from: Option<millionfold.roads.Point> = .None
+    last: millionfold.roads.Point = millionfold.roads.Point { x: 0.0, z: 0.0 }
+    trail: Vec<millionfold.roads.Point> = []
+    /// Under which name the map was last saved, and what is written about it.
+    title: str = ""
+    about: str = ""
+    verdict: Option<millionfold.mapedit.Verdict> = .None
+}
+
+// ---- Tables ----
+
+/// A line of the panel: a tool of the game, or a hand of the editor's own with `tool` at `Inspect`.
+pub struct MakerTool { name: str, note: str, tool: Tool = .Inspect, hand: Hand = .None }
+
+pub const MAKER_PAGES: [str; 6] = ["Land", "Water", "Woods", "Ground", "Resources", "Roads"]
+
+priv fn game_tool(t: Tool) -> MakerTool { MakerTool { name: t.name().clone(), note: t.note().clone(), tool: t } }
+
+pub fn skills(page: u64) -> Vec<MakerTool> {
+    match page {
+        0 => [
+            game_tool(.Shape(.Raise)), game_tool(.Shape(.Lower)), game_tool(.Shape(.Level)), game_tool(.Shape(.Smooth)), game_tool(.Ramp)
+            MakerTool { name: "Roughen land", note: "Bumps and hollows", hand: .Rough }, MakerTool { name: "Ledges", note: "Steps of 16 m in a slope", hand: .Ledges }
+        ]
+        1 => [
+            MakerTool { name: "Draw a river", note: "Drag from its spring to the water", hand: .River }
+            MakerTool { name: "Let a river run", note: "Finds its own way to the water", hand: .Source }
+            MakerTool { name: "Lake", note: "Drag from the middle to the shore", hand: .Lake }
+        ]
+        2 => [game_tool(.Shape(.Plant)), game_tool(.Shape(.Clear))]
+        3 => [MakerTool { name: ground_name(g), note: if g == .Natural { "Takes the paint away" } else { "" }, hand: .Paint { ground: g } } for g in std.Variants.values<millionfold.groundpaint.Ground>()]
+        4 => [
+            MakerTool { name: "Farm soil", note: "For fields. It recovers from every harvest.", hand: .Bury { stock: .Soil } }
+            MakerTool { name: "Ore", note: "For mines, until it is used up", hand: .Bury { stock: .Ore } }
+            MakerTool { name: "Oil", note: "For wells, until it is used up", hand: .Bury { stock: .Oil } }
+            MakerTool { name: "Stone", note: "For quarries, until it is used up", hand: .Bury { stock: .Stone } }
+        ]
+        _ => [MakerTool { name: "Road out of the map", note: "A highway to the nearest edge", hand: .WayOut }, game_tool(.Road(.Highway)), game_tool(.Raze)]
+    }
+}
+
+/// The map that shows a resource, and the colour of plenty on it.
+pub fn stock_map(s: millionfold.mapedit.Stock) -> millionfold.scene.Overlay { match s { .Soil => .Soil, .Ore => .Ore, .Oil => .Oil, .Stone => .Stone } }
+
+pub fn stock_ink(s: millionfold.mapedit.Stock) -> millionfold.ui.Ink {
+    match s {
+        .Soil => millionfold.ui.Ink { r: 0.33, g: 0.47, b: 0.13 }, .Ore => millionfold.ui.Ink { r: 0.66, g: 0.27, b: 0.13 }
+        .Oil => millionfold.ui.Ink { r: 0.25, g: 0.16, b: 0.37 }, .Stone => millionfold.ui.Ink { r: 0.27, g: 0.38, b: 0.52 }
+    }
+}
+
+// ---- Doing it ----
+
+/// What an action is called when it is taken back.
+pub fn Making.name(m: Making) -> str {
+    match m {
+        .Work { tool, .. } => if tool is .Rough { .. } { "Roughen land" } else { "Ledges" }
+        .Paint { .. } => "Painted ground", .River { .. } | .Source { .. } => "River", .Lake { .. } => "Lake", .Woods { .. } => "Woods"
+        .WayOut { .. } => "Road out of the map", .Bury { stock, .. } => skills(4)[stock_place(stock)].name.clone(), .Riches { .. } => "Resources"
+    }
+}
+
+priv fn stock_place(s: millionfold.mapedit.Stock) -> u64 { match s { .Soil => 0, .Ore => 1, .Oil => 2, .Stone => 3 } }
+
+/// The stroke a touch belongs to; 0 for an action of its own.
+pub fn Making.stroke(m: Making) -> u64 { match m { .Work { stroke, .. } | .Paint { stroke, .. } | .Bury { stroke, .. } => stroke, _ => 0 } }
+
+pub fn Making.sound(m: Making) -> millionfold.sound.Effect { match m { .Paint { .. } | .Woods { .. } => .Plant, .WayOut { .. } => .Road, _ => .Earth } }
+
+/// True for what changes the ground's riches and not the land.
+pub fn Making.buries(m: Making) -> bool { m is .Bury { .. } | .Riches { .. } }
+
+/// Changes what lies in the ground. From then on it no longer follows the land.
+pub fn bury(mut c: millionfold.city.City, m: Making) fails { millionfold.world.Refusal } {
+    match m {
+        .Bury { stock, at, radius, by, .. } => millionfold.mapedit.enrich(mut c.eco.ground, c.w, stock, at.x, at.z, radius, by)?
+        .Riches { seed } => c.eco.ground = millionfold.economy.Ground.lay_out(c.w, seed)
+        _ => {}
+    }
+    c.eco.ground.own = true
+}
+
+/// Changes the land, whole or not at all.
+pub fn make(mut w: millionfold.world.World, m: Making) fails { millionfold.world.Refusal } {
+    match m {
+        .Work { tool, at, radius, strength, .. } => { let _ = millionfold.mapedit.work(mut w, tool, at.x, at.z, radius, strength)? }
+        .Paint { brush, from, to, .. } => {
+            let _ = millionfold.style.carry_out(mut w, .Brush { brush, line: [from, to] }) catch { why => fail if why is .Ground { why: .OffMap } { millionfold.world.Refusal.OffMap } else { millionfold.world.Refusal.NothingThere } }
+        }
+        .River { bends, count, width, depth } => {
+            // It widens on its way down.
+            let line: Vec<millionfold.mapedit.Bend> = []
+            for k in 0..std.num.min(count, BENDS) {
+                line.push(millionfold.mapedit.Bend { x: bends[k].x, z: bends[k].z, width: width * (0.7 + 0.6 * k.to_f32() / std.num.max(count, 2).to_f32()) })
+            }
+            let _ = millionfold.mapedit.dig(mut w, millionfold.mapedit.River { bends: move line, depth, banks: banks(width) })?
+        }
+        .Source { x, z, width, depth } => {
+            let r = millionfold.mapedit.trace(w, x, z, width)
+            r.depth = depth
+            r.banks = banks(width)
+            let _ = millionfold.mapedit.dig(mut w, r)?
+        }
+        .Lake { at, radius, depth, seed } => { let _ = millionfold.mapedit.dig_lake(mut w, at.x, at.z, radius, depth, seed)? }
+        .Woods { cover, clump, seed } => millionfold.mapedit.grow_trees(mut w, millionfold.mapedit.Growth { cover, clump, seed })
+        .WayOut { side, at, deep } => millionfold.mapedit.lead_road(mut w, side, at, deep)?
+        .Bury { .. } | .Riches { .. } => {}
+    }
+}
+
+/// How far a river's banks reach, in tiles.
+priv fn banks(width: f32) -> f32 { std.f32.clamp(3.0 + width * 0.8, 4.0, 14.0) }
+
+/// The way from a place to the nearest edge: the side, how far along it, and how many tiles away.
+pub fn way_out(at: millionfold.roads.Point) -> (millionfold.mapedit.Side, u64, u64) {
+    let far = SIDE - 1.0
+    let best = at.z
+    let side: millionfold.mapedit.Side = .North
+    if far - at.z < best { best = far - at.z; side = .South }
+    if at.x < best { best = at.x; side = .West }
+    if far - at.x < best { best = far - at.x; side = .East }
+    let along = if side == .North || side == .South { at.x } else { at.z }
+    (side, std.num.clamp(along.to_u64(), 5, millionfold.world.N - 6), std.num.max(best.to_u64(), 6))
+}
+
+// ---- In and out ----
+
+/// Even dry land without a tree, to begin from nothing.
+pub fn blank(seed: u64) -> millionfold.city.City {
+    let c = millionfold.city.City.new(seed)
+    let w = millionfold.world.World.new(seed)
+    for i in 0..millionfold.world.TILES {
+        w.height[i] = 6.0
+        w.trees[i] = 0
+    }
+    w.water = millionfold.terraform.settle(w.height)
+    c.move_to(move w)
+    millionfold.economy.settle_in(mut c)
+    c
+}
+
+/// Opens the window that asks which land to begin with.
+pub fn App.choose_land(mut a: App) {
+    a.modal = .MakeMap
+    let known = false
+    for s in a.lands() { if s.key == a.draft.ground { known = true } }
+    if !known { a.draft.ground = "blank" }
+    a.ask_for(.Look)
+}
+
+/// What a map can be made from.
+pub fn App.lands(a: App) -> Vec<Site> {
+    let out: Vec<Site> = [Site { key: "blank", name: "Empty land", text: "Level and bare, for a map from nothing.", seeded: false }]
+    for s in a.sites() { if !s.key.starts_with("scenario:") { out.push(s.clone()) } }
+    out
+}
+
+/// After a city was opened: begins to edit it, begins a test play, or forgets the last map.
+pub fn App.maker_opened(mut a: App, job: Job) {
+    match job {
+        .Found { draft } => if draft.making { a.begin_map(draft.ground) } else { a.maker = Maker {} }
+        .Try => {
+            a.maker.on = false
+            a.maker.testing = true
+            a.changed = false
+            let line = a.ui.told("Play as long as you like. The map waits.")
+            a.say(line, false)
+        }
+        _ => a.maker = Maker {}
+    }
+}
+
+priv fn App.begin_map(mut a: App, ground: str) {
+    a.maker = Maker { on: true }
+    a.name = ""
+    // Saving puts one of the player's own maps in its old place.
+    for l in a.shelf.maps {
+        if "file:${l.path}" == ground {
+            a.name = l.title.clone()
+            a.maker.title = l.title.clone()
+            a.maker.about = l.about.clone()
+        }
+    }
+    a.changed = false
+    a.city.w.unlimited = true
+    a.still()
+    a.aim.dist = SIDE * 0.35
+}
+
+/// What holds while a map is made: no time passes, all land may be changed, and no script has a say.
+priv fn App.still(mut a: App) {
+    a.city.w.estate = []
+    a.speed = 0
+    a.clock = 0.0
+    a.scripts = no_scripts()
+    a.rules = millionfold.rules.Rules.new(a.rules.cat.clone())
+    a.footage = .None
+    a.mentor.guide.skip()
+    a.pick_skill(skills(0)[0].clone())
+}
+
+/// Sets the map aside for a test play. `was` is the map as it came back from that errand.
+pub fn App.set_aside(mut a: App, move was: millionfold.city.City) {
+    a.maker.kept = .Some(Kept { city: move was, past: std.mem.replace(mut a.past, millionfold.undo.History.new()), aim: a.aim, name: a.name.clone(), changed: a.changed })
+}
+
+/// Back from the test play. The city that was played is gone.
+pub fn App.take_up(mut a: App) {
+    let .Some(k) = std.mem.replace(mut a.maker.kept, .None) else { return }
+    let Kept { city, past, aim, name, changed } = move k
+    a.city = move city
+    a.settle_in()
+    a.past = move past
+    a.aim = move aim
+    a.camera = a.aim
+    a.name = move name
+    a.title = ""
+    a.scenario = ""
+    a.changed = changed
+    a.modal = .None
+    a.maker.testing = false
+    a.maker.on = true
+    a.still()
+}
+
+/// True if leaving now would lose something about the map.
+priv fn App.map_unsaved(a: App) -> bool {
+    if a.maker.on { return a.changed }
+    if a.maker.kept is .Some(k) { return k.changed }
+    false
+}
+
+/// True while there is a map on the desk, also behind a test play.
+pub fn App.mapping(a: App) -> bool { a.maker.on || a.maker.testing }
+
+/// Leaves the editor for something else, after a question if the map is not saved.
+pub fn App.leave_map(mut a: App, move d: Deed) {
+    if !a.map_unsaved() {
+        a.carry(move d)
+        return
+    }
+    let name = a.map_name()
+    a.ask = .Some(Ask { text: a.ui.sentence("{} is not saved", [name]), more: "What you did since the last save would be lost.", yes: "Go without saving", deed: move d })
+}
+
+/// The map's name as it is shown.
+priv fn App.map_name(mut a: App) -> str {
+    let name = if a.maker.kept is .Some(k) { k.name.clone() } else { a.name.clone() }
+    if name.len() > 0 { a.ui.own(name) } else { a.ui.told("New map") }
+}
+
+pub fn App.pick_skill(mut a: App, s: MakerTool) {
+    a.tool = s.tool
+    a.maker.hand = s.hand
+    a.maker.from = .None
+    a.drag = .None
+}
+
+/// Keys that mean something in the editor. Answers false for those that mean what they always do.
+pub fn App.maker_act(mut a: App, act: Act) -> bool {
+    match act {
+        .Undo | .Redo | .Help | .Wider | .Narrower | .Photo | .FullScreen | .Start | .SmallMap | .Closer | .Farther | .TiltDown | .TiltUp => return false
+        .Save => a.keep_map_form()
+        .Speed(s) => a.maker_page(s - 1)
+        _ => {}
+    }
+    true
+}
+
+pub fn App.maker_page(mut a: App, page: u64) {
+    if page >= MAKER_PAGES.len() { return }
+    a.maker.page = page
+    // Until somebody lays them by hand, resources follow the land that has been made so far.
+    if page == 4 && !a.away && !a.city.eco.ground.own {
+        a.city.eco.ground = millionfold.economy.Ground.survey(a.city.w)
+        a.spare.clear()
+        a.fresh = true
+    }
+    a.pick_skill(skills(page)[0].clone())
+}
+
+/// Steps back once: out of a question, a window, a stroke, a tool, and at last to the menu.
+pub fn App.maker_back(mut a: App) {
+    if a.ask is .Some(_) { a.ask = .None }
+    else if a.modal != .None {
+        a.modal = .None
+        a.ui.focus = ""
+    }
+    else if a.maker.from is .Some(_) || a.drag is .Some(_) {
+        a.maker.from = .None
+        a.drag = .None
+    }
+    else if a.tool != .Inspect || a.maker.hand != .None { a.pick_skill(MakerTool { name: "", note: "" }) }
+    else { a.modal = .Menu }
+}
+
+// ---- One frame ----
+
+/// The hand on the land. The game's own tools have worked already in `App.work`.
+pub fn App.maker_work(mut a: App, dt: f32) {
+    let hand = a.maker.hand
+    if hand == .None { return }
+    let .Some(tile) = a.hover else {
+        if a.ui.released { a.maker.from = .None }
+        return
+    }
+    let at = a.hover_at
+    if a.ui.pressed && !a.ui.over && a.modal == .None {
+        a.maker.from = .Some(at)
+        a.maker.last = at
+        a.maker.trail = [at]
+        a.stroke += 1
+        a.rest = 0.0
+    }
+    let .Some(from) = a.maker.from else { return }
+    match hand {
+        .Rough | .Ledges | .Paint { .. } | .Bury { .. } => {
+            a.rest -= dt
+            if a.rest <= 0.0 {
+                a.rest = std.f32.max(a.rest + TOUCH, 0.0)
+                let m: Making = match hand {
+                    .Paint { ground } => .Paint {
+                        brush: millionfold.groundpaint.Brush { ground, radius: a.brush.radius * 16.0, strength: std.f32.max(a.brush.strength, 0.05) }
+                        from: a.maker.last, to: at, stroke: a.stroke
+                    }
+                    .Bury { stock } => .Bury { stock, at, radius: a.brush.radius, by: std.f32.max(a.brush.strength, 0.05) * if a.maker.takes { -0.4 } else { 0.4 }, stroke: a.stroke }
+                    .Rough => .Work { tool: .Rough { by: 4.0, seed: a.stroke.to_u32() }, at, radius: a.brush.radius, strength: a.brush.strength * 0.5, stroke: a.stroke }
+                    _ => .Work { tool: .Terrace { step: 16.0 }, at, radius: a.brush.radius, strength: a.brush.strength * 0.5, stroke: a.stroke }
+                }
+                let _ = a.order(.Make(m))
+                a.maker.last = at
+            }
+        }
+        .River => a.lengthen(at)
+        _ => {}
+    }
+    if !a.ui.released { return }
+    a.maker.from = .None
+    let (width, depth) = (a.maker.width, a.maker.depth)
+    match hand {
+        .River => {
+            let trail = std.mem.take(mut a.maker.trail)
+            if apart(trail[trail.len() - 1], at) > 1.0 { trail.push(at) }
+            if trail.len() < 2 {
+                a.say("Drag from its spring to the water", false)
+                return
+            }
+            let bends = [at; 24]
+            for k in 0..std.num.min(trail.len(), BENDS) { bends[k] = trail[k] }
+            if a.order(.Make(.River { bends, count: std.num.min(trail.len(), BENDS), width, depth })) { a.tell_dry(bends[0]) }
+        }
+        .Source => { let _ = a.order(.Make(.Source { x: tile.0, z: tile.1, width, depth })) }
+        .Lake => {
+            a.maker.seed += 1
+            if a.order(.Make(.Lake { at: from, radius: lake_radius(from, at), depth, seed: a.maker.seed })) { a.tell_dry(from) }
+        }
+        .WayOut => {
+            let (side, along, deep) = way_out(at)
+            let _ = a.order(.Make(.WayOut { side, at: along, deep }))
+        }
+        _ => {}
+    }
+}
+
+/// Water comes only from the sea and over the edge of the map.
+priv fn App.tell_dry(mut a: App, at: millionfold.roads.Point) {
+    let last = SIDE - 1.0
+    if !a.city.w.wet(millionfold.world.at(std.f32.clamp(at.x, 0.0, last).to_u64(), std.f32.clamp(at.z, 0.0, last).to_u64())) {
+        a.say("It is still dry. Lead a river from here to other water or to the edge of the map.", false)
+    }
+}
+
+priv fn apart(p: millionfold.roads.Point, q: millionfold.roads.Point) -> f32 { std.f32.hypot(p.x - q.x, p.z - q.z) }
+
+/// A click makes a pond.
+priv fn lake_radius(from: millionfold.roads.Point, to: millionfold.roads.Point) -> f32 { std.f32.clamp(std.f32.max(apart(from, to), 6.0), 6.0, SIDE / 6.0) }
+
+/// Adds a bend to the river that is being drawn. When there are too many, every other one goes.
+pub fn App.lengthen(mut a: App, at: millionfold.roads.Point) {
+    let trail = std.mem.take(mut a.maker.trail)
+    let gap = std.f32.max(a.maker.width, 6.0)
+    if trail.len() > 2 { gap = std.f32.max(gap, apart(trail[0], trail[1]) * 0.9) }
+    if trail.len() == 0 || apart(trail[trail.len() - 1], at) >= gap { trail.push(at) }
+    if trail.len() >= BENDS { trail = [trail[k] for k in 0..trail.len() if k % 2 == 0] }
+    a.maker.trail = move trail
+}
+
+/// What the hand would do, drawn on the ground.
+pub fn App.maker_marks(mut a: App) {
+    let hand = a.maker.hand
+    if hand == .None || a.hover is .None || (a.ui.over && a.maker.from is .None) { return }
+    let l = Lens.new(a.camera, a.ui.width, a.ui.height)
+    let at = a.hover_at
+    let blue = millionfold.ui.SLATE
+    match hand {
+        .Rough | .Ledges | .Paint { .. } | .Bury { .. } => {
+            let ink = if hand is .Paint { ground } && ground != .Natural { ground_ink(ground) } else if hand is .Bury { stock } && !a.maker.takes { stock_ink(stock) } else { millionfold.ui.OCHRE }
+            a.disc_on_ground(l, at.x, at.z, a.brush.radius, ink.fade(0.22))
+            a.circle(l, at.x, at.z, a.brush.radius, millionfold.ui.OCHRE)
+        }
+        .River => {
+            a.circle(l, at.x, at.z, a.maker.width / 2.0, blue)
+            if a.maker.from is .Some(_) {
+                let trail = a.maker.trail.clone()
+                trail.push(at)
+                for k in 1..trail.len() { a.stretch(l, trail[k - 1], trail[k], 5.0, blue) }
+            }
+        }
+        .Source => a.circle(l, at.x, at.z, a.maker.width / 2.0, blue)
+        .Lake => {
+            let from = a.maker.from ?? at
+            a.disc_on_ground(l, from.x, from.z, lake_radius(from, at), blue.fade(0.25))
+            a.circle(l, from.x, from.z, lake_radius(from, at), blue)
+        }
+        .WayOut => {
+            let (side, along, deep) = way_out(at)
+            let k = along.to_f32() + 0.5
+            let d = deep.to_f32()
+            let (p, q) = match side {
+                .North => ((k, 0.0f32), (k, d)), .South => ((k, SIDE), (k, SIDE - d)), .West => ((0.0f32, k), (d, k)), .East => ((SIDE, k), (SIDE - d, k))
+            }
+            a.stretch(l, millionfold.roads.Point { x: p.0, z: p.1 }, millionfold.roads.Point { x: q.0, z: q.1 }, 5.0, millionfold.ui.OCHRE)
+            a.circle(l, q.0, q.1, 1.5, millionfold.ui.OCHRE)
+        }
+        .None => {}
+    }
+}
+
+/// The lines beside the pointer: what is in hand, and the height of the ground there.
+pub fn App.maker_label(mut a: App) {
+    let .Some(p) = a.hover else { return }
+    let i = millionfold.world.at(p.0, p.1)
+    let s: str = ""
+    for k in skills(a.maker.page) { if a.in_hand_now(k) && !(k.tool == .Inspect && k.hand == .None) { s.push("${a.ui.told(k.name)}\n") } }
+    if a.maker.from is .Some(from) {
+        if a.maker.hand is .River | .Lake { s.push("${a.ui.sentence("{} m", [millionfold.names.whole((apart(from, a.hover_at) * 16.0).to_i64())])}\n") }
+    }
+    if a.maker.hand == .WayOut { s.push("${a.ui.sentence("{} m", [millionfold.names.whole((way_out(a.hover_at).2 * 16).to_i64())])}\n") }
+    if a.tool is .Road(_) && a.drag is .Some(_) { s.push("${a.ui.sentence("{} m", [millionfold.names.whole(a.plan.count.to_i64())])}\n") }
+    if a.maker.hand is .Bury { stock } {
+        s.push(a.ui.sentence("{} of what a tile can hold", [millionfold.names.percent(millionfold.mapedit.lode(a.city.eco.ground, i).share(stock))]))
+        s.push("\n")
+    }
+    let h = a.city.w.height[i]
+    if a.city.w.wet(i) { s.push(a.ui.sentence("Water, {} m deep", [whole_metres(std.f32.max(a.city.w.surface(i) - h, 1.0))])) }
+    else { s.push(a.ui.sentence("{} m above the sea", [whole_metres(h)])) }
+    let back = millionfold.ui.INK
+    if a.plan.refusal is .Some(why) && why != .NothingThere && a.tool != .Inspect {
+        s.push("\n${a.ui.told(millionfold.names.refusal(why))}")
+        back = millionfold.ui.BRICK
+    }
+    a.ui.bubble(a.ui.x + 16.0, a.ui.y + 20.0, s, back)
+}
+
+priv fn whole_metres(h: f32) -> str { millionfold.names.whole(std.f32.round(h).to_i64()) }
+
+priv fn App.in_hand_now(a: App, s: MakerTool) -> bool { a.tool == s.tool && a.maker.hand == s.hand }
+
+// ---- Bar and panel ----
+
+const PANEL: f32 = 306.0
+const LINE: f32 = 42.0
+
+/// Takes the place of `App.panels`.
+pub fn App.maker_panels(mut a: App) {
+    a.top = 54.0
+    a.rail = PANEL
+    a.tight = false
+    a.ui.live = a.modal == .None && a.ask is .None && !a.busy
+    a.maker_bar()
+    a.maker_sheet()
+    a.ui.close()
+    if a.minimap { a.small_map() }
+    a.windows()
+    a.messages()
+}
+
+priv fn App.maker_bar(mut a: App) {
+    let all = millionfold.ui.rect(0.0, 0.0, a.ui.width, a.top)
+    if all.holds(a.ui.x, a.ui.y) { a.ui.over = true }
+    a.ui.fill(millionfold.ui.rect(0.0, 0.0, a.ui.width, a.top + 3.0), millionfold.ui.INK.fade(0.20))
+    a.ui.fill(all, millionfold.ui.PAPER)
+    a.ui.fill(millionfold.ui.rect(0.0, a.top - 1.0, a.ui.width, 1.0), millionfold.ui.RULE)
+    let name = a.map_name()
+    let _ = a.ui.bold(16.0, 18.0, 18.0, millionfold.ui.TEAL, a.ui.shortened(18.0, 330.0, name))
+    let _ = a.ui.text(16.0, 38.0, 13.0, millionfold.ui.FADED, if a.changed { "Map editor, not saved yet" } else { "Map editor" })
+    let x = a.ui.width - 12.0
+    let wide: [f32; 3] = [104.0, 158.0, 158.0]
+    let words: [str; 3] = ["Menu", "Save the map", "Test play"]
+    for k in 0u64..3 {
+        x -= wide[k]
+        if a.ui.button(millionfold.ui.rect(x, 10.0, wide[k] - 8.0, 34.0), "Maker ${words[k]}", words[k], k == 1) {
+            match k { 0 => a.modal = .Menu, 1 => a.keep_map_form(), _ => a.try_map() }
+        }
+    }
+}
+
+/// Founds a city on the map as it is now.
+pub fn App.try_map(mut a: App) { if !a.busy { a.ask_for(.Try) } }
+
+priv fn App.maker_sheet(mut a: App) {
+    let page = a.maker.page
+    let list = skills(page)
+    let foot: f32 = match page { 0 | 1 | 3 => 104.0, 4 => 204.0, 2 => if a.tool is .Shape(_) { 254.0 } else { 150.0 }, _ => 0.0 }
+    let tall = 86.0 + list.len().to_f32() * LINE + foot
+    let r = millionfold.ui.rect(10.0, a.top + 12.0, PANEL, std.f32.min(tall, a.ui.height - a.top - 72.0))
+    a.ui.panel(r)
+    a.back_and_forth(r.bottom() + 8.0)
+    let each = (r.w - 14.0) / 3.0
+    for k in 0..MAKER_PAGES.len() {
+        let b = millionfold.ui.rect(r.x + 10.0 + (k % 3).to_f32() * each, r.y + 9.0 + (k / 3).to_f32() * 34.0, each - 6.0, 29.0)
+        if a.ui.button(b, "Page ${MAKER_PAGES[k]}", MAKER_PAGES[k], k == page) { a.maker_page(k) }
+        if a.ui.on(b) { a.ui.tip = a.ui.sentence("{}  ({})", [a.ui.told(MAKER_PAGES[k]), "${k + 1}"]) }
+    }
+    let short = tall > r.h + 0.5
+    let v = a.ui.open(millionfold.ui.rect(r.x + 6.0, r.y + 80.0, r.w - (if short { 24.0f32 } else { 12.0 }), r.h - 86.0), tall - 86.0, "Maker ${MAKER_PAGES[page]}")
+    for k in 0..list.len() {
+        let row = millionfold.ui.rect(v.x, v.y + k.to_f32() * LINE, v.w, LINE - 3.0)
+        let s = list[k].clone()
+        let h = a.ui.hit(row, "Skill ${s.name}")
+        let on = a.in_hand_now(s)
+        if on { a.ui.plate(row, 4.0, millionfold.ui.TEAL) } else if h.hover { a.ui.plate(row, 4.0, millionfold.ui.CARD) }
+        let x = row.x + 10.0
+        if s.hand is .Paint { ground } {
+            a.ui.plate(millionfold.ui.rect(x, row.y + 11.0, 17.0, 17.0), 3.0, ground_ink(ground))
+            x += 27.0
+        }
+        if s.hand is .Bury { stock } {
+            a.ui.plate(millionfold.ui.rect(x, row.y + 11.0, 17.0, 17.0), 3.0, stock_ink(stock))
+            x += 27.0
+        }
+        let ink = if on { millionfold.ui.CARD } else { millionfold.ui.INK }
+        let _ = a.ui.text(x, row.y + (if s.note.len() > 0 { 12.0f32 } else { 20.0 }), 15.0, ink, s.name)
+        if s.note.len() > 0 { let _ = a.ui.name(x, row.y + 29.0, 12.0, if on { millionfold.ui.RULE } else { millionfold.ui.FADED }, a.ui.fitted(12.0, row.right() - x - 8.0, s.note)) }
+        if h.clicked { a.pick_skill(s) }
+    }
+    let under = millionfold.ui.rect(v.x + 8.0, v.bottom() - foot, v.w - 16.0, foot)
+    match page {
+        0 | 3 => a.brush_form(under)
+        1 => a.water_form(under)
+        4 => a.riches_form(under)
+        2 => {
+            if a.tool is .Shape(_) { a.brush_form(under) }
+            a.woods_form(millionfold.ui.rect(under.x, under.bottom() - 150.0, under.w, 150.0))
+        }
+        _ => {}
+    }
+}
+
+/// A name, a slider and a value in a row. `t` is 0..1.
+priv fn App.maker_dial(mut a: App, r: millionfold.ui.Rect, y: f32, name: str, value: str, t: f32) -> f32 {
+    let _ = a.ui.name(r.x, y + 12.0, 14.0, millionfold.ui.INK, a.ui.fitted(14.0, 88.0, name))
+    a.ui.right(r.right(), y + 12.0, 14.0, millionfold.ui.INK, value)
+    a.ui.slider(millionfold.ui.rect(r.x + 94.0, y, r.w - 94.0 - 62.0, 24.0), "Dial $name", t)
+}
+
+priv fn App.water_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let (w, d) = (a.maker.width, a.maker.depth)
+    let wide = a.ui.sentence("{} m", [whole_metres(w * 16.0)])
+    let t = (w - 1.0) / 39.0
+    let now = a.maker_dial(r, r.y + 20.0, "River width", wide, t)
+    if now != t { a.maker.width = std.f32.round(1.0 + 39.0 * now) }
+    let deep = a.ui.sentence("{} m", [whole_metres(d)])
+    t = (d - 1.0) / 29.0
+    now = a.maker_dial(r, r.y + 58.0, "Depth", deep, t)
+    if now != t { a.maker.depth = std.f32.round(1.0 + 29.0 * now) }
+}
+
+priv fn App.woods_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let cover = a.maker.cover
+    let now = a.maker_dial(r, r.y + 18.0, "Woodland", millionfold.names.percent(cover), cover)
+    if now != cover { a.maker.cover = std.f32.round(now * 20.0) / 20.0 }
+    let t = (a.maker.clump - 8.0) / 72.0
+    let size = a.ui.sentence("{} m", [whole_metres(a.maker.clump * 16.0)])
+    now = a.maker_dial(r, r.y + 54.0, "Size of a wood", size, t)
+    if now != t { a.maker.clump = std.f32.round(8.0 + 72.0 * now) }
+    let b = millionfold.ui.rect(r.x, r.y + 96.0, r.w, 40.0)
+    if a.ui.button(b, "Grow woods", "New woods everywhere", false) {
+        a.maker.seed += 1
+        let _ = a.order(.Make(.Woods { cover: a.maker.cover, clump: a.maker.clump, seed: a.maker.seed }))
+    }
+    if a.ui.on(b) { a.ui.tip = a.ui.told("Replaces every tree on the map. Can be taken back.") }
+}
+
+priv fn App.riches_form(mut a: App, r: millionfold.ui.Rect) {
+    a.brush_form(millionfold.ui.rect(r.x, r.y, r.w, 104.0))
+    a.maker.takes = a.ui.toggle(millionfold.ui.rect(r.x - 6.0, r.y + 98.0, r.w + 6.0, 30.0), "Take away instead", a.maker.takes)
+    let b = millionfold.ui.rect(r.x, r.y + 140.0, r.w, 40.0)
+    if a.ui.button(b, "Lay out riches", "New resources everywhere", false) {
+        a.maker.seed += 1
+        let _ = a.order(.Make(.Riches { seed: millionfold.world.mix(a.city.w.seed.to_u32() ^ a.maker.seed) }))
+    }
+    if a.ui.on(b) { a.ui.tip = a.ui.told("Soil on low ground, ore and stone in the hills, oil under flat land. Can be taken back.") }
+}
+
+/// During a test play: whose land this is, and the way back.
+pub fn App.test_strip(mut a: App) {
+    let wide: f32 = 250.0
+    let r = millionfold.ui.rect((a.ui.width - wide) / 2.0, a.top + 10.0, wide, 42.0)
+    a.ui.panel(r)
+    if a.ui.button(r.inset(5.0), "Back to the map", "Back to the map editor", true) { a.ask_for(.Return) }
+}
+
+// ---- Windows ----
+
+pub fn App.maker_menu(mut a: App) {
+    let r = a.window("Map editor", 340.0, 436.0)
+    let words: [str; 7] = ["Save the map", "Test play", "Photo mode", "Settings", "Keys and help", "To the start screen", "Leave the game"]
+    for k in 0..words.len() {
+        let y = r.y + k.to_f32() * 46.0 + (if k > 4 { 10.0f32 } else { 0.0 })
+        if !a.ui.button(millionfold.ui.rect(r.x, y, r.w, 38.0), "Choice ${words[k]}", words[k], false) { continue }
+        a.modal = .None
+        match k {
+            0 => a.keep_map_form(), 1 => a.try_map(), 2 => a.sit(.Photo), 3 => a.modal = .Settings, 4 => a.modal = .Help
+            5 => a.leave_map(.Home), _ => a.leave_map(.Leave)
+        }
+    }
+}
+
+/// Which land to begin with.
+pub fn App.make_map_form(mut a: App) {
+    let lands = a.lands()
+    let at: u64 = 0
+    for k in 0..lands.len() { if lands[k].key == a.draft.ground { at = k } }
+    let grid = ((lands.len() + 2) / 3).to_f32() * 42.0 + 30.0
+    let r = a.window("Map editor", 780.0, grid + 470.0)
+    let _ = a.ui.text(r.x, r.y + 8.0, 13.0, millionfold.ui.FADED, "Begin with")
+    let each = r.w / 3.0
+    for k in 0..lands.len() {
+        let s = lands[k].clone()
+        let b = millionfold.ui.rect(r.x + (k % 3).to_f32() * each, r.y + 22.0 + (k / 3).to_f32() * 42.0, each - 6.0, 36.0)
+        let h = a.ui.hit(b, "Land ${s.key}")
+        a.ui.key_face(b, h, k == at)
+        let name = if s.own { a.ui.shortened(14.0, b.w - 28.0, s.name) } else { a.ui.fitted(14.0, b.w - 28.0, s.name) }
+        let _ = a.ui.name(b.x + 12.0, b.y + 18.0, 14.0, if k == at { millionfold.ui.CARD } else { millionfold.ui.INK }, name)
+        if s.own { a.ui.disc(b.right() - 10.0, b.y + 10.0, 3.0, millionfold.ui.OCHRE) }
+        if h.hover && s.kind.len() > 0 { a.ui.tip = s.kind.clone() }
+        if h.clicked { a.draft.ground = s.key.clone() }
+    }
+    let site = lands[at].clone()
+    let top = r.y + grid
+    let seed = std.num.parse_u64(a.draft.seed) ?? 7
+    let key = "${site.key}/$seed"
+    if a.draft.asked != key {
+        a.draft.asked = key.clone()
+        a.ask_for(.Land { ground: site.key.clone(), seed })
+    }
+    let side: f32 = 300.0
+    let m = millionfold.ui.rect(r.right() - side, top, side, side)
+    a.ui.fill(m.inset(-1.0), millionfold.ui.RULE)
+    a.draw_chart(m, true)
+    if a.draft.drawn != key {
+        a.ui.fill(m, millionfold.ui.PAPER.fade(0.6))
+        a.ui.middle(m.x + side / 2.0, m.y + side / 2.0, 14.0, millionfold.ui.INK, "Drawing the land ...")
+    }
+    if site.own { let _ = a.ui.own(site.text) }
+    let room = r.w - side - 24.0
+    let y = top + 20.0 + a.ui.prose(r.x, top + 2.0, room, 14.0, millionfold.ui.INK, site.text)
+    if site.seeded {
+        let _ = a.ui.text(r.x, y + 8.0, 13.0, millionfold.ui.FADED, "Land number")
+        a.ui.field(millionfold.ui.rect(r.x, y + 22.0, 190.0, 36.0), "Land number", mut a.draft.seed, 9, true)
+        if a.ui.button(millionfold.ui.rect(r.x + 200.0, y + 22.0, 130.0, 36.0), "Other land", "Other land", false) {
+            a.draft.seed = "${millionfold.world.mix(seed.to_u32() + 77) % 100_000}"
+        }
+    }
+    let _ = a.ui.prose(r.x, top + 170.0, room, 13.0, millionfold.ui.FADED, "Everything on it can be changed: hills, rivers, woods, ground and roads. What you save is listed among your own maps.")
+    let low = r.bottom() - 46.0
+    if a.ui.button(millionfold.ui.rect(r.right() - side, low, side, 46.0), "Begin the map", "Begin", true) {
+        a.unless_lost(.Shape, "Begin without saving")
+    }
+    if a.ui.button(millionfold.ui.rect(r.x, low, 160.0, 46.0), "Not now", "Not now", false) { a.modal = .None }
+}
+
+/// Opens the chosen land for editing.
+pub fn App.shape_map(mut a: App) {
+    let d = a.draft.clone()
+    d.making = true
+    d.free = true
+    a.ask_for(.Found { draft: move d })
+}
+
+/// Asks for a name and says what is still wrong with the map.
+pub fn App.keep_map_form(mut a: App) {
+    a.typed_name = a.name.clone()
+    a.modal = .KeepMap
+    a.ui.typed.clear()
+    if a.name.len() == 0 { a.ui.focus = "Name of the map" }
+    if !a.away && !a.city.eco.ground.own { a.city.eco.ground = millionfold.economy.Ground.survey(a.city.w) }
+    let v = millionfold.mapedit.check(a.city.w, a.city.eco.ground, "-")
+    a.maker.verdict = .Some(move v)
+    a.ask_for(.Look)
+}
+
+/// What the check found, in the player's language.
+priv fn App.finding(mut a: App, p: millionfold.mapedit.Problem) -> str {
+    let (pattern, gaps) = p.parts()
+    a.ui.sentence(pattern, gaps)
+}
+
+pub fn App.keep_map(mut a: App, title: str) {
+    a.name = title.clone()
+    a.ask_for(.KeepDraft { title: title.clone(), about: a.maker.about.trim() })
+    a.modal = .None
+}
+
+pub fn App.keep_map_window(mut a: App) {
+    let .Some(v) = std.mem.replace(mut a.maker.verdict, .None) else {
+        a.modal = .None
+        return
+    }
+    let r = a.window("Save the map", 620.0, 412.0 + v.problems.len().to_f32() * 24.0)
+    let _ = a.ui.text(r.x, r.y + 8.0, 13.0, millionfold.ui.FADED, "Name of the map")
+    let entered = a.ui.focus == "Name of the map" && a.ui.typed.contains(0xFF0D)
+    a.ui.field(millionfold.ui.rect(r.x, r.y + 22.0, r.w, 38.0), "Name of the map", mut a.typed_name, 28, false)
+    let _ = a.ui.text(r.x, r.y + 80.0, 13.0, millionfold.ui.FADED, "What others should know about it")
+    a.lines_field(millionfold.ui.rect(r.x, r.y + 94.0, r.w, 74.0), "About the map", 150)
+    let line = a.ui.sentence("{} good to build on, {} under water, {} under trees", [millionfold.names.percent(v.buildable), millionfold.names.percent(v.water), millionfold.names.percent(v.wooded)])
+    let _ = a.ui.name(r.x, r.y + 188.0, 14.0, millionfold.ui.INK, a.ui.fitted(14.0, r.w, line))
+    let y = r.y + 216.0
+    for p in v.problems {
+        a.ui.disc(r.x + 6.0, y, 4.5, if p.stops() { millionfold.ui.BRICK } else { millionfold.ui.OCHRE })
+        let _ = a.ui.name(r.x + 20.0, y, 13.0, millionfold.ui.INK, a.ui.fitted(13.0, r.w - 20.0, a.finding(p)))
+        y += 24.0
+    }
+    let fine = v.playable()
+    let _ = a.ui.name(r.x, y, 13.0, millionfold.ui.FADED, a.ui.fitted(13.0, r.w, if v.problems.is_empty() { "Nothing is missing." } else if fine { "It can be played as it is." } else { "It can be saved, but not yet played well." }))
+    a.maker.verdict = .Some(move v)
+    let title = a.typed_name.trim()
+    let there = title != a.maker.title && a.shelf.maps.any({ l => l.title == title })
+    if there { let _ = a.ui.text(r.x, y + 24.0, 13.0, millionfold.ui.BRICK, "There is already a map by this name.") }
+    let low = r.bottom() - 46.0
+    if a.ui.button(millionfold.ui.rect(r.x, low, 160.0, 46.0), "Not now", "Not now", false) { a.modal = .None }
+    let go = a.ui.button(millionfold.ui.rect(r.x + 170.0, low, r.w - 170.0, 46.0), "Keep the map", "Save", true)
+    if !(go || entered) || title.len() == 0 { return }
+    if there { a.ask = .Some(Ask { text: a.ui.sentence("Replace {}?", [a.ui.own(title)]), more: "The older map by this name is gone for good then.", yes: "Replace", deed: .KeepMap { title } }) }
+    else { a.keep_map(title) }
+}
+
+/// A field of several lines for a sentence or two, written the way they are typed.
+priv fn App.lines_field(mut a: App, r: millionfold.ui.Rect, key: str, limit: u64) {
+    let h = a.ui.hit(r, key)
+    if h.clicked { a.ui.focus = key.clone() } else if a.ui.pressed && !h.held && a.ui.focus == key { a.ui.focus = "" }
+    let mine = a.ui.live && a.ui.focus == key
+    if mine {
+        let typed = a.ui.typed.clone()
+        for sym in typed {
+            let s = a.maker.about.clone()
+            if sym == 0xFF08 {
+                if s.len() > 0 { a.maker.about = s[0..s.floor_char_boundary(s.len() - 1)].clone() }
+                continue
+            }
+            // Sentences begin with a capital by themselves.
+            let big = a.ui.capital || s.len() == 0 || s.ends_with(". ")
+            let c = if sym >= 32 && sym < 127 {
+                let b: Vec<u8> = [if big { std.text.ascii_upper(sym.to_u8()) } else { sym.to_u8() }]
+                std.text.from_utf8(b) ?? ""
+            } else { millionfold.ui.letter(sym, big) }
+            if s.len() + c.len() <= limit { a.maker.about = "$s$c" }
+        }
+    }
+    a.ui.plate(r, 4.0, if mine { millionfold.ui.TEAL } else { millionfold.ui.RULE })
+    a.ui.plate(r.inset(if mine { a.ui.edge() * 2.0 } else { a.ui.edge() }), 3.0, millionfold.ui.CARD)
+    let rows = a.ui.rows(r.w - 24.0, 15.0, "${a.maker.about}${if mine { "|" } else { "" }}")
+    for k in 0..std.num.min(rows.len(), 3) { let _ = a.ui.name(r.x + 10.0, r.y + 16.0 + k.to_f32() * 21.0, 15.0, millionfold.ui.INK, a.ui.own(rows[k])) }
+}

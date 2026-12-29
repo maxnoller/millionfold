@@ -1,0 +1,183 @@
+namespace millionfold.gamepad
+
+/// One event as the kernel writes it on a 64-bit computer. The time is some time.
+priv fn event(kind: u16, code: u16, value: i32) -> Vec<u8> {
+    let out: Vec<u8> = [0x2A, 0x91, 0x52, 0x67, 0, 0, 0, 0, 0x10, 0x27, 0x03, 0, 0, 0, 0, 0]
+    for v in [kind, code] { for k in 0u32..2 { out.push(((v.to_u32() >> (k * 8)) & 255).to_u8()) } }
+    let whole = if value < 0 { value.to_i64() + 4294967296 } else { value.to_i64() }
+    for k in 0u32..4 { out.push(((whole.to_u64() >> (k * 8)) & 255).to_u8()) }
+    out
+}
+
+priv fn report(events: [(u16, u16, i32)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in events { out.append_copy(event(e.0, e.1, e.2)) }
+    out.append_copy(event(0, 0, 0))
+    out
+}
+
+/// The axes of the most common kind: two sticks, two triggers and a cross.
+priv const FULL: str = "3003f"
+
+/// Such a controller, whose triggers go from 0 to 255.
+priv fn common() -> Decoder {
+    let d = Decoder.new(FULL, true)
+    for a in [2u64, 5] { d.low[a] = 0; d.high[a] = 255 }
+    d
+}
+
+test "a stream of bytes becomes sticks, triggers and buttons" {
+    let d = common()
+    // A button under the thumb goes down, the left stick is pushed to the right and up, the right trigger half way and on.
+    let stream: [u8; 96] = [
+        0x2A, 0x91, 0x52, 0x67, 0, 0, 0, 0, 0x10, 0x27, 0x03, 0, 0, 0, 0, 0, 0x01, 0x00, 0x30, 0x01, 0x01, 0x00, 0x00, 0x00
+        0x2A, 0x91, 0x52, 0x67, 0, 0, 0, 0, 0x10, 0x27, 0x03, 0, 0, 0, 0, 0, 0x03, 0x00, 0x00, 0x00, 0xFF, 0x7F, 0x00, 0x00
+        0x2A, 0x91, 0x52, 0x67, 0, 0, 0, 0, 0x10, 0x27, 0x03, 0, 0, 0, 0, 0, 0x03, 0x00, 0x01, 0x00, 0x00, 0x80, 0xFF, 0xFF
+        0x2A, 0x91, 0x52, 0x67, 0, 0, 0, 0, 0x10, 0x27, 0x03, 0, 0, 0, 0, 0, 0x03, 0x00, 0x05, 0x00, 0xCC, 0x00, 0x00, 0x00
+    ]
+    d.feed(stream)
+    // Nothing counts before the report is closed.
+    assert d.pad.down == 0 && d.hits == 0
+    d.feed(event(0, 0, 0))
+    let (p, hits) = d.take()
+    assert p.has(.South) && p.has(.TriggerR) && !p.has(.TriggerL)
+    assert p.sticks[0] == 1.0 && p.sticks[1] == -1.0
+    assert std.f32.abs(p.pull[1] - 0.8) < 0.001
+    assert hits == Knob.South.bit() | Knob.TriggerR.bit()
+    assert d.take().1 == 0
+    d.feed(report([(1, 0x130, 0), (3, 5, 100)]))
+    assert !d.take().0.has(.South)
+    // The trigger holds on until it is well back.
+    assert d.pad.has(.TriggerR)
+    d.feed(report([(3, 5, 80)]))
+    assert !d.pad.has(.TriggerR)
+}
+
+test "bytes may come in pieces of any size" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let all: Vec<u8> = []
+    for k in 0u64..40 {
+        let code = PLACED + rng.below(15)
+        all.append_copy(report([(1, code.to_u16(), rng.below(2).to_i32()), (3, rng.below(6).to_u16(), rng.below(65536).to_i32() - 32768)]))
+    }
+    let whole = common()
+    whole.feed(all)
+    let cut = common()
+    let at: u64 = 0
+    while at < all.len() {
+        let n = std.num.min(1 + rng.below(50), all.len() - at)
+        cut.feed(all[at..at + n])
+        at += n
+    }
+    assert cut.pad.down == whole.pad.down && cut.pad.sticks == whole.pad.sticks && cut.pad.pull == whole.pad.pull && cut.hits == whole.hits
+    assert cut.rest.is_empty()
+}
+
+test "any bytes at all do no harm" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let d = Decoder.new(FULL, false)
+    for k in 0u64..200 {
+        d.feed([rng.below(256).to_u8() for i in 0..rng.below(60)])
+        for s in d.pad.sticks { assert s >= -1.0 && s <= 1.0 }
+        for s in d.pad.pull { assert s >= 0.0 && s <= 1.0 }
+    }
+}
+
+test "a tap between two frames is not lost" {
+    let d = common()
+    d.feed(report([(1, 0x131, 1)]))
+    d.feed(report([(1, 0x131, 0)]))
+    let (p, hits) = d.take()
+    assert !p.has(.East) && hits == Knob.East.bit()
+}
+
+test "after an overrun nothing counts until the state is asked for" {
+    let d = common()
+    d.feed(event(0, 3, 0))
+    d.feed(report([(1, 0x130, 1)]))
+    assert d.lost && d.pad.down == 0
+    // What `Device.ask` does with the kernel's answer.
+    d.key(0x131, true)
+    d.lost = false
+    d.settle()
+    assert d.pad.has(.East) && !d.pad.has(.South)
+}
+
+test "left and top are where the thumb finds them, whatever the family" {
+    for crossed in [false, true] {
+        let d = Decoder.new(FULL, crossed)
+        d.key(0x133, true)
+        d.settle()
+        assert d.pad.has(if crossed { .West } else { .North })
+    }
+}
+
+test "the other layouts: a second stick on the trigger axes, triggers without an axis, a cross of buttons" {
+    // X, Y, Z, RZ, gas, brake and a hat.
+    let d = Decoder.new("30627", false)
+    assert d.plain && !d.switches
+    d.feed(report([(3, 2, 32767), (3, 5, -32768), (3, 9, 32767), (3, 17, -1), (3, 16, 1)]))
+    assert d.pad.sticks[2] == 1.0 && d.pad.sticks[3] == -1.0
+    assert d.pad.has(.TriggerR) && !d.pad.has(.TriggerL) && d.pad.has(.Up) && d.pad.has(.Right) && !d.pad.has(.Down)
+    // Only sticks: the triggers are buttons, and so is the cross.
+    let e = Decoder.new("1b", false)
+    e.feed(report([(1, 0x138, 1), (1, 0x221, 1)]))
+    assert e.pad.has(.TriggerL) && e.pad.pull[0] == 1.0 && e.pad.has(.Down)
+    // Numbered buttons of a plain joystick.
+    let f = Decoder.new("27", false)
+    f.feed(report([(1, 0x120, 1), (1, 0x129, 1)]))
+    assert f.pad.has(.South) && f.pad.has(.Start)
+}
+
+test "a stick rests in its dead zone and reaches its end" {
+    assert steady(0.1, 0.1, 0.2) == (0.0, 0.0)
+    assert std.f32.abs(steady(0.95, 0.0, 0.2).0 - 1.0) < 0.0001
+    let (x, y) = steady(1.0, 1.0, 0.2)
+    assert std.f32.abs(std.f32.sqrt(x * x + y * y) - 1.0) < 0.0001
+    // Just outside it begins gently.
+    assert steady(0.21, 0.0, 0.2).0 < 0.05 && steady(0.21, 0.0, 0.2).0 > 0.0
+}
+
+test "keyboards and mice are no controllers, even those that call themselves one" {
+    // Lists of buttons and axes as /sys has them: a keyboard with a control page, a mouse, a tablet, a motion sensor.
+    assert !is_pad("c000 0 0 40000001000000 1200000000 0 100000800000000 40000010cc00 10168000000000 0", "10000030000")
+    assert !is_pad("ff0000 0 0 0 0", "0")
+    assert !is_pad("1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe", "0")
+    assert !is_pad("0", "3f")
+    assert is_pad("7cdb000000000000 0 0 0 0", FULL)
+    assert has("8000000000000001 1", 64) && has("8000000000000001 1", 127) && has("8000000000000001 1", 0) && !has("8000000000000001 1", 1) && !has("1", 500)
+}
+
+test "a controller is found, read, lost and found again" {
+    provide { std.sys.Host, std.Unsafe } { provide { Evdev } {
+        let there = std.r#test.TempDir.with_prefix("millionfold-pad")?
+        defer there.close()?
+        let p = Pads.new()
+        p.sys = "${there.path()}/sys"
+        p.dev = "${there.path()}/dev"
+        std.sys.Fs.make_dir_all(p.dev)?
+        // Nothing there at all is no trouble.
+        assert p.follow(0.1).0.down == 0 && p.name() == ""
+        for d in [("input3", "event3", "Some keys", "10000000000000", "0"), ("input7", "event4", "A controller", "7cdb000000000000 0 0 0 0", FULL)] {
+            std.sys.Fs.make_dir_all("${p.sys}/${d.0}/capabilities")?
+            std.sys.Fs.make_dir_all("${p.sys}/${d.0}/${d.1}")?
+            std.sys.Fs.write("${p.sys}/${d.0}/name", std.bytes.of_str("${d.2}\n"))?
+            std.sys.Fs.write("${p.sys}/${d.0}/capabilities/key", std.bytes.of_str("${d.3}\n"))?
+            std.sys.Fs.write("${p.sys}/${d.0}/capabilities/abs", std.bytes.of_str("${d.4}\n"))?
+        }
+        // It is listed before its event file is there to be read.
+        let _ = p.follow(0.5)
+        assert p.name() == "" && p.barred() == ""
+        let _ = p.follow(2.0)
+        assert p.name() == "" && p.barred() == "A controller" && p.other == ["input3"]
+        std.sys.Fs.write("${p.dev}/event4", report([(1, 0x130, 1), (3, 0, 32767)]))?
+        let (s, hits) = p.follow(2.0)
+        assert p.name() == "A controller" && p.barred() == ""
+        assert s.has(.South) && s.sticks[0] == 1.0 && hits == Knob.South.bit()
+        // A plain file ends where a device would have nothing new, which looks like pulling the plug.
+        let (t, more) = p.follow(0.1)
+        assert t.down == 0 && more == 0 && p.name() == ""
+        assert p.follow(2.0).0.has(.South)
+        p.close()
+    } }
+}

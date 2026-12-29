@@ -30,6 +30,7 @@ priv struct Scenery {
     joints: Vec<i64>
     segments: Vec<i64>
     lots: Vec<i64>
+    paint: millionfold.groundpaint.Paint
 }
 
 pub struct Tape {
@@ -40,6 +41,9 @@ pub struct Tape {
     start_ground: Vec<i32>
     start_trees: Vec<u8>
     start_road: Vec<u8>
+    start_paint: millionfold.groundpaint.Paint
+    /// Days recorded before tapes knew painted ground; they have no list of it.
+    unpainted: u64 = 0
     /// Whether water stood anywhere but at sea level by `terraform`'s rules, so that a replay lets it settle.
     settled: bool
     events: Vec<u8>
@@ -47,6 +51,15 @@ pub struct Tape {
     ends: Vec<u64>
     samples: Vec<Sample>
     now: Scenery
+    /// The ground as `record` last found it, and which roads it has seen; both only save it work.
+    priv seen: Vec<f32> = []
+    priv seen_tiles: u64 = 0
+    priv seen_roads: u64 = 0
+    priv seen_builds: u64 = 0
+    /// The same for painted ground, as a whole and chunk by chunk.
+    priv seen_paint: u64 = 0
+    priv seen_chunks: Vec<u32> = []
+    priv road_tiles: u64 = 0
 }
 
 priv fn height_units(h: f32) -> i32 { std.f32.round(h * 32.0).to_i32() }
@@ -60,8 +73,8 @@ pub fn Tape.new(w: millionfold.world.World) -> Tape {
     Tape {
         seed: w.seed, kinds: [], zones: [], events: [], ends: [], samples: []
         start_ground: ground.clone(), start_trees: w.trees.clone(), start_road: road.clone()
-        settled: w.water.len() > 0
-        now: Scenery { ground: move ground, trees: w.trees.clone(), road: move road, marks: [], joints: [], segments: [], lots: [] }
+        start_paint: w.style.ground.clone(), settled: w.water.len() > 0, seen: w.height.clone()
+        now: Scenery { ground: move ground, trees: w.trees.clone(), road: move road, marks: [], joints: [], segments: [], lots: [], paint: w.style.ground.clone() }
     }
 }
 
@@ -117,6 +130,17 @@ priv fn Mark.same(a: Mark, b: Mark) -> bool {
     a.x == b.x && a.y == b.y && a.kind == b.kind && a.zone == b.zone && a.size == b.size && a.level == b.level && a.state == b.state && a.seed == b.seed
 }
 
+@inline
+priv fn state_of(b: millionfold.world.Building) -> u8 { 1 | (b.flags & 24) | (if (b.flags & 1) != 0 && b.used > 0 { 2 } else { 0 }) }
+
+/// Whether the mark says all there is to say about the building.
+@inline
+priv fn Mark.shows(m: Mark, b: millionfold.world.Building, kinds: [millionfold.world.Kind], zones: [millionfold.world.Zone]) -> bool {
+    if !b.alive { return m.state == 0 }
+    m.state == state_of(b) && m.seed == b.seed && m.x == b.x && m.y == b.y && m.level == b.level && m.size == b.size
+        && kinds[m.kind] == b.kind && zones[m.zone] == b.zone
+}
+
 /// Buildings and roads clear the trees under them, so those need no event of their own.
 priv fn Scenery.clear_trees(mut s: Scenery, m: Mark) {
     let n = millionfold.world.N
@@ -131,49 +155,109 @@ priv fn put_gap(mut out: Vec<u8>, mut last: u64, i: u64) {
     last = i + 1
 }
 
-/// Adds today to the tape. Call it once a day, after the day has passed.
+/// Whether two stretches of numbers from `at` on are the same.
+@inline
+priv fn same_reals(a: [f32], b: [f32], at: u64) -> bool {
+    let i = at
+    while i < at + STRETCH {
+        let one = std.simd.f32x8.load_slice(a, i) != std.simd.f32x8.load_slice(b, i)
+        let two = std.simd.f32x8.load_slice(a, i + 8) != std.simd.f32x8.load_slice(b, i + 8)
+        if (one | two).any() { return false }
+        i += 16
+    }
+    true
+}
+
+@inline
+priv fn same_bytes(a: [u8], b: [u8], at: u64) -> bool {
+    let i = at
+    while i < at + STRETCH {
+        if (std.simd.u8x32.load_slice(a, i) != std.simd.u8x32.load_slice(b, i)).any() { return false }
+        i += 32
+    }
+    true
+}
+
+/// Tiles compared at a time. A map's side is a multiple of it.
+const STRETCH: u64 = 128
+
+/// Bytes of events from which on only every eighth day gets a picture of its own, so that no tape outgrows its city.
+const LONG: u64 = 40_000_000
+const SPARSE: u64 = 8
+
+/// Days between two looks at the wear of roads nobody has touched.
+const WEAR_DAYS: u64 = 16
+
+/// Adds today to the tape. Call it once a day, after the day has passed. Costs one to two milliseconds, whatever the
+/// size of the city, most of it for comparing the land, which has no revision. It runs behind the picture, with the day.
 pub fn Tape.record(mut t: Tape, c: millionfold.city.City) {
     if c.w.water.len() > 0 { t.settled = true }
     let out = std.mem.take(mut t.events)
+    if out.len() > LONG && t.samples.len() % SPARSE != 0 {
+        // Nothing new in any of the lists.
+        for list in 0u64..8 { out.push(0) }
+        t.ends.push(out.len())
+        t.events = move out
+        t.sample(c, if t.samples.is_empty() { 0 } else { t.samples[t.samples.len() - 1].buildings })
+        return
+    }
+    let tiles = c.w.height.len()
+    // A tape from a file has not seen the ground yet.
+    if t.seen.len() != tiles { t.seen = [h.to_f32() / 32.0 for h in t.now.ground] }
     let last: u64 = 0
-    for i in 0..c.w.height.len() {
-        let h = height_units(c.w.height[i])
-        if h != t.now.ground[i] {
-            put_gap(mut out, mut last, i)
-            put_signed(mut out, (h - t.now.ground[i]).to_i64())
-            t.now.ground[i] = h
+    let at: u64 = 0
+    while at < tiles {
+        if !same_reals(c.w.height, t.seen, at) {
+            for i in at..(at + STRETCH) {
+                if c.w.height[i] == t.seen[i] { continue }
+                t.seen[i] = c.w.height[i]
+                let h = height_units(c.w.height[i])
+                if h == t.now.ground[i] { continue }
+                put_gap(mut out, mut last, i)
+                put_signed(mut out, (h - t.now.ground[i]).to_i64())
+                t.now.ground[i] = h
+            }
         }
+        at += STRETCH
     }
     out.push(0)
     last = 0
-    let road_tiles: u64 = 0
-    for i in 0..c.w.road.len() {
-        let r = road_number(c.w.road[i])
-        if r != 0 { road_tiles += 1 }
-        if r != t.now.road[i] {
-            put_gap(mut out, mut last, i)
-            out.push(r)
-            t.now.road[i] = r
-            if r != 0 { t.now.trees[i] = 0 }
+    let moved = c.w.road_rev != t.seen_tiles || c.w.roads.rev != t.seen_roads
+    t.seen_tiles = c.w.road_rev
+    t.seen_roads = c.w.roads.rev
+    if moved {
+        t.road_tiles = 0
+        for i in 0..tiles {
+            let r = road_number(c.w.road[i])
+            if r != 0 { t.road_tiles += 1 }
+            if r != t.now.road[i] {
+                put_gap(mut out, mut last, i)
+                out.push(r)
+                t.now.road[i] = r
+                if r != 0 { t.now.trees[i] = 0 }
+            }
         }
     }
     out.push(0)
     last = 0
     let standing: u64 = 0
     for i in 0..c.w.buildings.len() {
+        if i >= t.now.marks.len() { t.now.marks.push(Mark {}) }
+        // Most buildings are what they were.
+        if t.now.marks[i].shows(c.w.buildings[i], t.kinds, t.zones) {
+            if c.w.buildings[i].alive { standing += 1 }
+            continue
+        }
         let b = c.w.buildings[i]
+        let old = t.now.marks[i]
         let m = Mark {}
         if b.alive {
             standing += 1
             m = Mark {
-                x: b.x, y: b.y, size: b.size, level: b.level, seed: b.seed
+                x: b.x, y: b.y, size: b.size, level: b.level, seed: b.seed, state: state_of(b)
                 kind: index_in(mut t.kinds, b.kind), zone: index_in(mut t.zones, b.zone)
-                state: 1 | (b.flags & 24) | (if (b.flags & 1) != 0 && b.used > 0 { 2 } else { 0 })
             }
         }
-        if i >= t.now.marks.len() { t.now.marks.push(Mark {}) }
-        let old = t.now.marks[i]
-        if old.same(m) { continue }
         put_gap(mut out, mut last, i)
         let kept = Mark { level: m.level, state: m.state, ..old }
         if m.state == 0 { out.push(0) }
@@ -192,38 +276,67 @@ pub fn Tape.record(mut t: Tape, c: millionfold.city.City) {
         }
         t.now.marks[i] = m
     }
+    // A list that has become shorter, as after an undo: what was behind its end is gone.
+    for i in c.w.buildings.len()..std.num.max(t.now.marks.len(), c.w.buildings.len()) {
+        if t.now.marks[i].state == 0 { continue }
+        put_gap(mut out, mut last, i)
+        out.push(0)
+        t.now.marks[i] = Mark {}
+    }
     out.push(0)
     // Trees last: by now the tape knows which ones building has cleared.
     last = 0
-    for i in 0..c.w.trees.len() {
-        if c.w.trees[i] != t.now.trees[i] {
-            put_gap(mut out, mut last, i)
-            out.push(c.w.trees[i])
-            t.now.trees[i] = c.w.trees[i]
+    at = 0
+    while at < tiles {
+        if !same_bytes(c.w.trees, t.now.trees, at) {
+            for i in at..(at + STRETCH) {
+                if c.w.trees[i] == t.now.trees[i] { continue }
+                put_gap(mut out, mut last, i)
+                out.push(c.w.trees[i])
+                t.now.trees[i] = c.w.trees[i]
+            }
         }
+        at += STRETCH
     }
     out.push(0)
-    let rows: Vec<i64> = []
-    for j in c.w.roads.joints { for v in joint_row(j) { rows.push(v) } }
-    put_rows(mut out, mut t.now.joints, rows, JOINT)
-    rows.clear()
-    for s in c.w.roads.segments { for v in segment_row(s) { rows.push(v) } }
-    put_rows(mut out, mut t.now.segments, rows, SEGMENT)
-    // The lot of every building, in the building's place.
-    rows = Vec.filled<i64>(c.w.buildings.len() * LOT, 0)
-    for l in c.w.roads.lots {
-        if !l.alive || l.building == 0 || l.building.to_u64() > c.w.buildings.len() { continue }
-        let i = l.building.to_u64() - 1
-        let row = lot_row(l, c.w.buildings[i])
-        for k in 0..LOT { rows[i * LOT + k] = row[k] }
+    if moved || t.samples.len() % WEAR_DAYS == 0 {
+        let rows: Vec<i64> = []
+        for j in c.w.roads.joints { for v in joint_row(j) { rows.push(v) } }
+        put_rows(mut out, mut t.now.joints, rows, JOINT)
+        rows.clear()
+        for s in c.w.roads.segments { for v in segment_row(s) { rows.push(v) } }
+        put_rows(mut out, mut t.now.segments, rows, SEGMENT)
+    } else {
+        out.push(0)
+        out.push(0)
     }
-    put_rows(mut out, mut t.now.lots, rows, LOT)
+    if c.w.style.ground.rev == t.seen_paint { out.push(0) } else {
+        t.seen_paint = c.w.style.ground.rev
+        if t.seen_chunks.is_empty() { t.seen_chunks = Vec.filled<u32>(millionfold.groundpaint.CHUNKS, 0) }
+        put_paint(mut out, mut t.now.paint, c.w.style.ground, mut t.seen_chunks)
+    }
+    if moved || c.w.build_rev != t.seen_builds {
+        t.seen_builds = c.w.build_rev
+        // The lot of every building, in the building's place.
+        let rows = Vec.filled<i64>(c.w.buildings.len() * LOT, 0)
+        for l in c.w.roads.lots {
+            if !l.alive || l.building == 0 || l.building.to_u64() > c.w.buildings.len() { continue }
+            let i = l.building.to_u64() - 1
+            let row = lot_row(l, c.w.buildings[i])
+            for k in 0..LOT { rows[i * LOT + k] = row[k] }
+        }
+        put_rows(mut out, mut t.now.lots, rows, LOT)
+    } else { out.push(0) }
     t.ends.push(out.len())
     t.events = move out
+    t.sample(c, standing)
+}
+
+priv fn Tape.sample(mut t: Tape, c: millionfold.city.City, standing: u64) {
     let s = c.stats
     t.samples.push(Sample {
         day: c.w.day, people: s.people, employed: s.employed, jobs: s.jobs, beds: s.beds, births: s.births, deaths: s.deaths
-        arrivals: s.arrivals, departures: s.departures, buildings: standing, road_tiles, money: c.w.money, income: s.income
+        arrivals: s.arrivals, departures: s.departures, buildings: standing, road_tiles: t.road_tiles, money: c.w.money, income: s.income
         upkeep: s.upkeep, mood: s.mood, health: s.health, commute: s.commute
     })
 }
@@ -327,6 +440,48 @@ priv fn take_rows(d: [u8], mut at: u64, mut rows: Vec<i64>, width: u64) fails { 
     }
 }
 
+// ---- Painted ground: the chunks that changed, each as runs of cells with the same change
+
+/// Writes how `now` differs from `old`, and brings `old` in line. Chunks whose revision was seen are taken as they were.
+priv fn put_paint(mut out: Vec<u8>, mut old: millionfold.groundpaint.Paint, now: millionfold.groundpaint.Paint, mut seen: Vec<u32>) {
+    let last: u64 = 0
+    let change: Vec<u16> = []
+    for k in 0..millionfold.groundpaint.CHUNKS {
+        if seen[k] == now.chunk_rev[k] { continue }
+        seen[k] = now.chunk_rev[k]
+        if !old.change(now, k, mut change) { continue }
+        put_gap(mut out, mut last, k)
+        let i: u64 = 0
+        while i < change.len() {
+            let from = i
+            while i < change.len() && change[i] == change[from] { i += 1 }
+            put(mut out, i - from)
+            put(mut out, change[from].to_u64())
+        }
+        old.shift(k, change)
+    }
+    out.push(0)
+}
+
+priv fn take_paint(d: [u8], mut at: u64, mut p: millionfold.groundpaint.Paint) fails { Refusal } {
+    let k: u64 = 0
+    let change: Vec<u16> = []
+    while true {
+        let gap = take(d, mut at)?
+        if gap == 0 { break }
+        k = k.wrapping_add(gap)
+        if k > millionfold.groundpaint.CHUNKS { fail Refusal.Damaged }
+        change.clear()
+        while change.len() < millionfold.groundpaint.CELLS {
+            let run = take(d, mut at)?
+            let v = take(d, mut at)?
+            if run == 0 || run > millionfold.groundpaint.CELLS - change.len() || v > 65535 { fail Refusal.Damaged }
+            for i in 0..run { change.push(v.to_u16()) }
+        }
+        p.shift(k - 1, change)
+    }
+}
+
 // ---- Playing
 
 /// A city rebuilt from a tape. Draw `city` like any other; it has buildings and roads but no residents.
@@ -348,7 +503,7 @@ pub fn Tape.reel(t: Tape) -> Reel fails { Refusal } {
 priv fn Tape.fresh(t: Tape) -> Scenery {
     Scenery {
         ground: t.start_ground.clone(), trees: t.start_trees.clone(), road: t.start_road.clone()
-        marks: [], joints: [], segments: [], lots: []
+        marks: [], joints: [], segments: [], lots: [], paint: t.start_paint.clone()
     }
 }
 
@@ -431,6 +586,7 @@ priv fn Scenery.play(mut s: Scenery, t: Tape, k: u64) fails { Refusal } {
     }
     take_rows(d, mut at, mut s.joints, JOINT)?
     take_rows(d, mut at, mut s.segments, SEGMENT)?
+    if k >= t.unpainted { take_paint(d, mut at, mut s.paint)? }
     // Tapes from before houses stood on lots end here.
     if at < d.len() { take_rows(d, mut at, mut s.lots, LOT)? }
     if at != d.len() { fail Refusal.Damaged }
@@ -449,6 +605,11 @@ priv fn Reel.show(mut r: Reel, t: Tape) {
     }
     if t.settled && !still { r.city.w.water = millionfold.terraform.settle(r.city.w.height) }
     r.city.w.trees = r.now.trees.clone()
+    // Through `shift`, so that the renderer sees which chunks changed, also when playing back.
+    let change: Vec<u16> = []
+    for k in 0..millionfold.groundpaint.CHUNKS {
+        if r.city.w.style.ground.change(r.now.paint, k, mut change) { r.city.w.style.ground.shift(k, change) }
+    }
     let same = true
     for i in 0..tiles {
         let k = ROADS[r.now.road[i]]
@@ -564,14 +725,9 @@ pub fn Tape.extremes(t: Tape, m: Metric) -> Option<((f32, u64), (f32, u64))> {
 
 // ---- Keeping a tape
 
-const MARK: [u8; 8] = [77, 70, 84, 65, 80, 69, 48, 50]
-
-const KINDS: [millionfold.world.Kind; 24] = [
-    .Homes, .Shops, .Works, .Offices, .WindFarm, .GasPlant, .SolarField, .Pump, .Treatment, .Clinic, .Hospital, .FireHouse
-    .Police, .School, .College, .University, .Park, .Plaza, .Landfill, .Recycler, .Cemetery, .BusDepot, .MetroStop, .TownHall
-]
-
-const ZONES: [millionfold.world.Zone; 8] = [.None, .HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+/// Ends in the version. Tapes of version 2 know nothing of painted ground.
+const MARK: [u8; 8] = [77, 70, 84, 65, 80, 69, 48, 51]
+const UNPAINTED: u8 = 50
 
 priv fn put_text(mut out: Vec<u8>, s: str) {
     put(mut out, s.len())
@@ -598,6 +754,10 @@ pub fn Tape.to_bytes(t: Tape) -> Vec<u8> {
     body.push_bytes(t.start_trees)
     body.push_bytes(t.start_road)
     body.push(if t.settled { 1 } else { 0 })
+    put(mut body, t.unpainted)
+    let bare = millionfold.groundpaint.Paint.new()
+    let seen = Vec.filled<u32>(millionfold.groundpaint.CHUNKS, 0)
+    put_paint(mut body, mut bare, t.start_paint, mut seen)
     put(mut body, t.kinds.len())
     for k in t.kinds { put_text(mut body, "$k") }
     put(mut body, t.zones.len())
@@ -624,7 +784,9 @@ pub fn Tape.to_bytes(t: Tape) -> Vec<u8> {
 /// Reads a tape back; recording can go on from its last day.
 pub fn Tape.from_bytes(d: [u8]) -> Tape fails { Refusal } {
     if d.len() < 20 { fail Refusal.NotATape }
-    for i in 0u64..8 { if d[i] != MARK[i] { fail Refusal.NotATape } }
+    for i in 0u64..7 { if d[i] != MARK[i] { fail Refusal.NotATape } }
+    let old = d[7] == UNPAINTED
+    if d[7] != MARK[7] && !old { fail Refusal.NotATape }
     let rest = std.bytes.Reader.new(d[8..])
     let size = rest.u64_le() ?? 0
     let sum = rest.u32_le() ?? 0
@@ -647,18 +809,24 @@ pub fn Tape.from_bytes(d: [u8]) -> Tape fails { Refusal } {
     for k in road { if k > 4 { fail Refusal.Damaged } }
     let settled = body[at + tiles * 2] == 1
     at += tiles * 2 + 1
+    let unpainted: u64 = 0
+    let start_paint = millionfold.groundpaint.Paint.new()
+    if !old {
+        unpainted = take(body, mut at)?
+        take_paint(body, mut at, mut start_paint)?
+    }
     let kinds: Vec<millionfold.world.Kind> = []
     for i in 0..take(body, mut at)? {
         let name = take_text(body, mut at)?
         let before = kinds.len()
-        for k in KINDS { if "$k" == name { kinds.push(k) } }
+        for k in std.Variants.values<millionfold.world.Kind>() { if "$k" == name { kinds.push(k) } }
         if kinds.len() == before { fail Refusal.UnknownKind }
     }
     let zones: Vec<millionfold.world.Zone> = []
     for i in 0..take(body, mut at)? {
         let name = take_text(body, mut at)?
         let before = zones.len()
-        for z in ZONES { if "$z" == name { zones.push(z) } }
+        for z in std.Variants.values<millionfold.world.Zone>() { if "$z" == name { zones.push(z) } }
         if zones.len() == before { fail Refusal.UnknownKind }
     }
     let ends: Vec<u64> = []
@@ -684,10 +852,11 @@ pub fn Tape.from_bytes(d: [u8]) -> Tape fails { Refusal } {
         })
     }
     if body.len() - at != end { fail Refusal.Damaged }
+    if old { unpainted = samples.len() }
     let t = Tape {
-        seed, kinds: move kinds, zones: move zones, start_ground: move ground, start_trees: move trees, start_road: move road, settled
+        seed, start_paint: move start_paint, unpainted, kinds: move kinds, zones: move zones, start_ground: move ground, start_trees: move trees, start_road: move road, settled
         events: body.view_of()[at..].to_vec(), ends: move ends, samples: move samples
-        now: Scenery { ground: [], trees: [], road: [], marks: [], joints: [], segments: [], lots: [] }
+        now: Scenery { ground: [], trees: [], road: [], marks: [], joints: [], segments: [], lots: [], paint: millionfold.groundpaint.Paint.new() }
     }
     let now = t.fresh()
     for k in 0..t.days() { now.play(t, k)? }
