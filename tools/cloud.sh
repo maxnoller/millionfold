@@ -30,17 +30,19 @@ start() {
     sleep 10
   done
 }
-# On some fresh machines the disk fails under the compiler ("the compiler store could not be read"): its store lives in
-# memory, and `blood` tries again when it could not even start. A test that failed is never repeated.
+# On some fresh machines the compiler gives up at once ("the compiler store could not be read"), with its store on the disk
+# or in memory, and starts well a moment later: `blood` tries again when it could not even start. A test that failed is never repeated.
 warm='export PATH=$HOME/.blood/bin:$PATH; mkdir -p /dev/shm/blood; blood() { t=0; while :; do
   BLOOD_DB=${BLOOD_DB:-/dev/shm/blood/db} command blood "$@" > /dev/shm/said.$$ 2>&1; c=$?; t=$((t + 1))
   if [ $c != 0 ] && [ $t -lt 4 ] && grep -q "compiler store could not be read" /dev/shm/said.$$ && ! grep -q "executed=[1-9]" /dev/shm/said.$$; then echo "the compiler could not start, once more"; sleep 3; continue; fi
   cat /dev/shm/said.$$; return $c; done; }'
-# The answers come as lines of JSON with the text in "data".
+# The answers come as JSON, with the text in "data" while they stream, or in "stdout" and "stderr" at the end.
 plain() {
   python3 -c 'import json,sys
 for l in open(sys.argv[1], errors="replace"):
-    try: sys.stdout.write(json.loads(l).get("data", ""))
+    try:
+        d = json.loads(l)
+        sys.stdout.write(d.get("data", "") + d.get("stdout", "") + d.get("stderr", ""))
     except Exception: sys.stdout.write(l)' "$1"
 }
 ids() { grep -oE '"(id|sandboxId|sandbox_id)" *: *"[^"]+"' "$1" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u; }
@@ -102,7 +104,13 @@ build)
   "$boat" exec "$id" --cwd /home/user/work --timeout 1500 -- sh -c "$warm; blood build $2 -o /home/user/program --release" > "$out/log" 2>&1
   code=$?
   plain "$out/log"
-  [ $code = 0 ] && "$boat" files get "$id" /home/user/program "$3.new" > "$out/down" 2>&1 && chmod +x "$3.new" && mv "$3.new" "$3" || { cat "$out/down" 2>/dev/null; exit 1; }
+  [ $code = 0 ] || exit $code
+  # The machine opens nothing to the outside, so the program comes as text through the same channel as every answer.
+  "$boat" exec "$id" --timeout 300 -- sh -c "sha256sum < /home/user/program | cut -c1-64 > /home/user/sum; cat /home/user/sum; gzip -9c /home/user/program | base64 -w 0" > "$out/down" 2>&1
+  plain "$out/down" > "$out/text"
+  tail -n +2 "$out/text" | base64 -d | gunzip > "$3.new"
+  [ "$(head -1 "$out/text")" = "$(sha256sum < "$3.new" | cut -c1-64)" ] || { echo "the program came damaged"; exit 1; }
+  chmod +x "$3.new" && mv "$3.new" "$3"
   ;;
 run)
   shift
