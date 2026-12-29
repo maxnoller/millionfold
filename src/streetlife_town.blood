@@ -320,8 +320,9 @@ priv fn Town.ask(mut t: Town, c: millionfold.city.City) {
     }
 }
 
-/// The edge every junction takes towards `goal`.
-priv fn towards(net: millionfold.traffic.Net, goal: u32) -> Vec<u32> {
+/// The edge a junction takes towards `goal`, for the ones at `doors` and all on their ways. The search ends once
+/// theirs are settled, for what is farther away cannot change them; other junctions may be left without an answer.
+pub fn towards(net: millionfold.traffic.Net, goal: u32, doors: [u32]) -> Vec<u32> {
     let n = net.nodes.len()
     let dist = Vec.filled<f32>(n, 1.0e30)
     let next = Vec.filled<u32>(n, NONE)
@@ -332,11 +333,14 @@ priv fn towards(net: millionfold.traffic.Net, goal: u32) -> Vec<u32> {
     rows[0].push(goal)
     let at: u64 = 0
     let idle: u64 = 0
+    let open: Vec<u32> = [d for d in doors if d != NONE]
     while idle < 64 {
         let row = std.mem.take(mut rows[at % 64])
         if row.len() == 0 {
             idle += 1
             at += 1
+            while open.len() > 0 && dist[open[open.len() - 1]] < at.to_f32() * 2.0 { open.truncate(open.len() - 1) }
+            if open.len() == 0 { break }
             continue
         }
         idle = 0
@@ -359,13 +363,15 @@ priv fn towards(net: millionfold.traffic.Net, goal: u32) -> Vec<u32> {
     next
 }
 
+priv fn Town.ways_to(t: Town, c: millionfold.city.City, k: u64) -> Vec<u32> { towards(c.net, t.goals[k].0, [x.door for x in t.goals[k].1]) }
+
 /// Finds ways for a few more workplaces; answers whether that was the last of them.
 priv fn Town.seek(mut t: Town, c: millionfold.city.City) -> bool needs { std.tasks.Tasks } {
     let to = std.num.min(t.done + (if t.gentle { FEW } else { ROUND }), t.goals.len())
     let these: Vec<u64> = [k for k in t.done..to]
     // The other threads may be busy with a day; a frame must not wait for them.
-    let trees: Vec<Vec<u32>> = if t.gentle { [towards(c.net, t.goals[k].0) for k in these] }
-        else { std.tasks.par_map_dynamic(these, 1) { k => towards(c.net, t.goals[k].0) } }
+    let trees: Vec<Vec<u32>> = if t.gentle { [t.ways_to(c, k) for k in these] }
+        else { std.tasks.par_map_dynamic(these, 1) { k => t.ways_to(c, k) } }
     let way: Vec<u32> = []
     // Neighbours in a list often work in the same building.
     let (known, spot) = (NONE, millionfold.traffic.Place { edge: NONE, along: 0.5 })
@@ -640,13 +646,45 @@ pub fn Life.forget(mut l: Life) {
 }
 
 /// Takes everyone off the street; others come as they did on the first day.
-priv fn Life.clear(mut l: Life) {
-    let limits = l.street.limits
-    l.street = millionfold.streetlife.Street.new(l.street.fleet.seed.to_u64(), limits)
-    l.street.tiles = true
-    l.rescue = millionfold.streetlife.rescue.Rescue {}
-    l.post.forget()
-    l.owed = 0.0
+priv fn Life.clear(mut l: Life) { empty(mut l.street, mut l.rescue, mut l.post, mut l.owed) }
+
+/// Takes everyone off a street that belongs to no `Life`.
+pub fn empty(mut street: millionfold.streetlife.Street, mut rescue: millionfold.streetlife.rescue.Rescue, mut post: millionfold.surveyor.Post, mut owed: f32) {
+    street = millionfold.streetlife.Street.new(street.fleet.seed.to_u64(), street.limits)
+    street.tiles = true
+    rescue = millionfold.streetlife.rescue.Rescue {}
+    post.forget()
+    owed = 0.0
+}
+
+/// What happens on the street in `dt` seconds, without showing it. `owed` are seconds that did not pass yet. Answers
+/// whether there is anything to show.
+pub fn go_on(
+    mut town: Town, mut street: millionfold.streetlife.Street, mut rescue: millionfold.streetlife.rescue.Rescue, mut post: millionfold.surveyor.Post, mut owed: f32
+    c: millionfold.city.City, at: millionfold.roads.Point, hour: f32, dt: f32
+) -> bool needs { std.tasks.Tasks } {
+    town.gentle = post.served
+    town.night = millionfold.transit.is_night(hour)
+    town.follow(c, at)
+    if town.anew {
+        town.anew = false
+        empty(mut street, mut rescue, mut post, mut owed)
+    }
+    // The first street waits until it is known who is on it.
+    if street.demand_rev == 0 && (town.goals.len() > 0 || town.stale || town.drawing || town.unpaced) && c.w.residents.len() > 0 { return false }
+    street.tiles = !millionfold.roadcity.is_curved(c.w)
+    let entered = if post.served { post.exchange(mut street, town.roads, town.demand, at, hour) } else {
+        street.look(town.roads, town.demand, at, hour)
+        false
+    }
+    if dt > 0.0 && !entered { rescue.follow(c, town, mut street, at, dt) }
+    // Taking in a window is enough for one frame: the time that passed is made up for in the next.
+    if entered && dt > 0.0 { owed += dt } else if dt > 0.0 {
+        street.step(hour, dt + owed)
+        owed = 0.0
+        street.wild.sail(c.w.height, millionfold.world.N, at, 70.0, 14, dt)
+    }
+    true
 }
 
 /// Lets `secs` seconds pass before anybody looks, for pictures. The scene must have seen the ground once.
@@ -675,28 +713,8 @@ pub fn Life.play(mut l: Life, mut scene: millionfold.scene.Scene, c: millionfold
 priv fn Life.drive(mut l: Life, mut scene: millionfold.scene.Scene, c: millionfold.city.City, v: millionfold.scene.View, dt: f32) needs { std.tasks.Tasks } {
     l.stage.trams.clear()
     let at = millionfold.roads.Point { x: v.camera.x, z: v.camera.z }
-    l.town.gentle = l.post.served
-    l.town.night = millionfold.transit.is_night(v.hour)
-    l.town.follow(c, at)
-    if l.town.anew {
-        l.town.anew = false
-        l.clear()
-    }
-    // The first street waits until it is known who is on it.
-    if l.street.demand_rev == 0 && (l.town.goals.len() > 0 || l.town.stale || l.town.drawing || l.town.unpaced) && c.w.residents.len() > 0 { return }
+    if !go_on(mut l.town, mut l.street, mut l.rescue, mut l.post, mut l.owed, c, at, v.hour, dt) { return }
     let curved = millionfold.roadcity.is_curved(c.w)
-    l.street.tiles = !curved
-    let entered = if l.post.served { l.post.exchange(mut l.street, l.town.roads, l.town.demand, at, v.hour) } else {
-        l.street.look(l.town.roads, l.town.demand, at, v.hour)
-        false
-    }
-    if dt > 0.0 && !entered { l.rescue.follow(c, l.town, mut l.street, at, dt) }
-    // Taking in a window is enough for one frame: the time that passed is made up for in the next.
-    if entered && dt > 0.0 { l.owed += dt } else if dt > 0.0 {
-        l.street.step(v.hour, dt + l.owed)
-        l.owed = 0.0
-        l.street.wild.sail(c.w.height, millionfold.world.N, at, 70.0, 14, dt)
-    }
     if curved {
         let street = l.street
         let known = l.town.known
