@@ -1,0 +1,827 @@
+/// Laying roads. `Roads.plan` works out everything a command would do without touching the roads, and
+/// `Roads.build` carries out exactly such a plan, so a preview succeeds when, and only when, the command does.
+namespace millionfold.roads
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere }
+
+/// Why a command cannot be carried out, and the place to point at.
+@derive(Copy)
+pub struct Refused { why: Why, at: Point }
+
+/// One stroke of road. The lifts are metres above the ground at either end: a few for a bridge or a
+/// ramp, negative for a tunnel. An end that meets a road takes that road's height instead.
+@derive(Copy)
+pub struct Path { curve: Curve, lift_a: f32 = 0.0, lift_b: f32 = 0.0 }
+
+pub struct Order {
+    paths: Vec<Path>
+    kind: millionfold.world.Road
+    /// All lanes run from the beginning of each path to its end.
+    one_way: bool = false
+    /// Pull down buildings that are in the way instead of refusing.
+    clear: bool = false
+}
+
+/// Metres two roads must keep between them where one passes over the other.
+pub const CLEARANCE: f32 = 5.0
+/// Longest and shortest segments in tiles.
+pub const LONGEST: f32 = 16.0
+pub const SHORTEST: f32 = 0.6
+/// Roads that come this close to a joint run into it.
+pub const WELD: f32 = 0.6
+/// Two roads must leave a joint at least this far apart, in radians (26 degrees).
+pub const ACUTE: f32 = 0.45
+
+/// A joint of the plan: one that exists, a new one on a segment that is split there, or a new one.
+@derive(Copy)
+pub struct Stop { at: Point, y: f32, joint: u32 = NONE, segment: u32 = NONE, along: f32 = 0.0 }
+
+/// A segment of the plan, between two of its stops.
+@derive(Copy)
+pub struct Piece { a: u32, b: u32, curve: Curve, form: Form, rise_b: f32, rise_c: f32 }
+
+pub struct Plan {
+    stops: Vec<Stop>
+    pieces: Vec<Piece>
+    kind: millionfold.world.Road
+    ahead: u8
+    back: u8
+    width: f32
+    cost: i64 = 0
+    tiles: f32 = 0.0
+    /// Lots the road takes, and the buildings on them.
+    cleared: Vec<u32>
+    displaced: Vec<u32>
+}
+
+/// What a command changed. Each list names everything that is new, different or gone; look at `alive`.
+pub struct Edit {
+    joints: Vec<u32>
+    segments: Vec<u32>
+    lots: Vec<u32>
+    /// Buildings (not plus one) whose land is gone; the city pulls them down.
+    displaced: Vec<u32>
+    cost: i64 = 0
+}
+
+/// Height at `t` of a piece of the plan.
+pub fn Plan.height_at(p: Plan, piece: u64, t: f32) -> f32 {
+    let q = p.pieces[piece]
+    arch(p.stops[q.a].y, p.stops[q.b].y, q.rise_b, q.rise_c, t)
+}
+
+priv fn arch(y0: f32, y1: f32, rise_b: f32, rise_c: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    y0 + (y1 - y0) * t + 3.0 * u * t * (u * rise_b + t * rise_c)
+}
+
+/// Where a path passes a stop.
+@derive(Copy)
+struct Cut { s: f32, stop: u32 }
+
+/// A path on its way to becoming pieces: stations every few metres with their distance and height.
+struct Trace {
+    curve: Curve
+    lift_a: f32
+    lift_b: f32
+    t: Vec<f32>
+    p: Vec<Point>
+    s: Vec<f32>
+    y: Vec<f32>
+    /// The heights a road above or below leaves free at each station.
+    lo: Vec<f32>
+    hi: Vec<f32>
+    cuts: Vec<Cut>
+}
+
+priv fn Trace.length(k: Trace) -> f32 { k.s[k.s.len() - 1] }
+
+/// The last station at or before a distance, never the very last one.
+priv fn Trace.station(k: Trace, s: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = k.s.len() - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if k.s[m] <= s { lo = m } else { hi = m }
+    }
+    lo
+}
+
+priv fn between(v: [f32], s: [f32], i: u64, at: f32) -> f32 {
+    let d = s[i + 1] - s[i]
+    if d < 0.000001 { v[i] } else { v[i] + (v[i + 1] - v[i]) * std.f32.clamp((at - s[i]) / d, 0.0, 1.0) }
+}
+
+priv fn Trace.t_at(k: Trace, s: f32) -> f32 { between(k.t, k.s, k.station(s), s) }
+
+priv fn Trace.y_at(k: Trace, s: f32) -> f32 { between(k.y, k.s, k.station(s), s) }
+
+priv fn Trace.lift(k: Trace, s: f32) -> f32 { k.lift_a + (k.lift_b - k.lift_a) * s / std.f32.max(k.length(), 0.001) }
+
+/// Adds a station at `s` so that a height can be fixed there.
+priv fn Trace.mark(mut k: Trace, s: f32) {
+    let i = k.station(s)
+    if s - k.s[i] < 0.01 || k.s[i + 1] - s < 0.01 { return }
+    let t = between(k.t, k.s, i, s)
+    let y = between(k.y, k.s, i, s)
+    let p = k.curve.at(t)
+    let at = i + 1
+    k.t.push(0.0)
+    k.p.push(p)
+    k.s.push(0.0)
+    k.y.push(0.0)
+    let j = k.t.len() - 1
+    while j > at {
+        k.t[j] = k.t[j - 1]
+        k.p[j] = k.p[j - 1]
+        k.s[j] = k.s[j - 1]
+        k.y[j] = k.y[j - 1]
+        j -= 1
+    }
+    k.t[at] = t
+    k.p[at] = p
+    k.s[at] = s
+    k.y[at] = y
+}
+
+priv fn trace(c: Curve, lift_a: f32, lift_b: f32) -> Trace {
+    let n = std.f32.clamp(std.f32.ceil(c.length() / 0.4), 4.0, 20000.0).to_u64()
+    let k = Trace { curve: c, lift_a, lift_b, t: [], p: [], s: [], y: [], lo: [], hi: [], cuts: [] }
+    let run: f32 = 0.0
+    for i in 0..=n {
+        let t = i.to_f32() / n.to_f32()
+        let p = c.at(t)
+        if i > 0 { run += p.gap(k.p[i - 1]) }
+        k.t.push(t)
+        k.p.push(p)
+        k.s.push(run)
+        k.y.push(0.0)
+    }
+    k
+}
+
+/// Works out the height along a path: as close to the ground as the slope allows, cutting and filling
+/// alike, through the heights of its stops and clear of water and of roads above and below.
+priv fn Trace.solve(mut k: Trace, g: Land, stops: [Stop], slope: f32) fails { Refused } {
+    let n = k.s.len()
+    // A little less than allowed, which leaves room for smooth curves later.
+    let m = slope * TILE * 0.9
+    let up: Vec<f32> = []
+    let lo: Vec<f32> = []
+    let hi: Vec<f32> = []
+    for i in 0..n {
+        let lift = k.lift(k.s[i])
+        let ground = g.at(k.p[i])
+        let level = g.level(k.p[i])
+        let bore = lift < -3.0
+        up.push(if bore { ground + lift } else { std.f32.max(ground + lift, if ground < level { level + CLEARANCE } else { level + 1.0 }) })
+        lo.push(if !bore && ground < level { level + 1.0 } else { -1.0e9 })
+        hi.push(1.0e9)
+        if k.lo.len() == n {
+            lo[i] = std.f32.max(lo[i], k.lo[i])
+            hi[i] = k.hi[i]
+        }
+    }
+    for c in k.cuts {
+        let i = k.station(c.s)
+        if c.s - k.s[i] > k.s[i + 1] - c.s { i += 1 }
+        lo[i] = stops[c.stop].y
+        hi[i] = stops[c.stop].y
+    }
+    let low = up.clone()
+    for i in 1..n {
+        let d = m * (k.s[i] - k.s[i - 1])
+        low[i] = std.f32.min(low[i], low[i - 1] + d)
+        up[i] = std.f32.max(up[i], up[i - 1] - d)
+        lo[i] = std.f32.max(lo[i], lo[i - 1] - d)
+        hi[i] = std.f32.min(hi[i], hi[i - 1] + d)
+    }
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let d = m * (k.s[i + 1] - k.s[i])
+        low[i] = std.f32.min(low[i], low[i + 1] + d)
+        up[i] = std.f32.max(up[i], up[i + 1] - d)
+        lo[i] = std.f32.max(lo[i], lo[i + 1] - d)
+        hi[i] = std.f32.min(hi[i], hi[i + 1] + d)
+    }
+    let worst: f32 = 0.05
+    let where: u64 = NONE.to_u64()
+    for i in 0..n {
+        if lo[i] - hi[i] > worst {
+            worst = lo[i] - hi[i]
+            where = i
+        }
+        k.y[i] = std.f32.min(std.f32.max((low[i] + up[i]) / 2.0, lo[i]), std.f32.max(hi[i], lo[i]))
+    }
+    if where != NONE.to_u64() { fail Refused { why: .TooSteep, at: k.p[where] } }
+}
+
+struct Draft { stops: Vec<Stop>, traces: Vec<Trace>, half: f32 }
+
+/// The stop on a segment `along` tiles from its start: one of its joints when that is near, or a split.
+priv fn Draft.split(mut d: Draft, r: Roads, segment: u32, along: f32) -> u32 {
+    let s = r.segments[segment]
+    let long = r.length(segment)
+    if along < WELD && along * 2.0 <= long { return d.at_joint(r, s.from) }
+    if long - along < WELD { return d.at_joint(r, s.to) }
+    for i in 0..d.stops.len() {
+        if d.stops[i].segment == segment && std.f32.abs(d.stops[i].along - along) < WELD { return i.to_u32() }
+    }
+    let t = r.index.tracks[segment].t_at(along)
+    d.stops.push(Stop { at: s.curve.at(t), y: r.height_at(segment, t), segment, along })
+    (d.stops.len() - 1).to_u32()
+}
+
+priv fn Draft.at_joint(mut d: Draft, r: Roads, joint: u32) -> u32 {
+    for i in 0..d.stops.len() { if d.stops[i].joint == joint { return i.to_u32() } }
+    d.stops.push(Stop { at: r.joints[joint].at, y: r.joints[joint].y, joint })
+    (d.stops.len() - 1).to_u32()
+}
+
+/// The stop on an earlier path of the same order, `s` tiles along it.
+priv fn Draft.on_trace(mut d: Draft, j: u64, s: f32) -> u32 {
+    let best = NONE
+    let near = WELD
+    for c in d.traces[j].cuts {
+        if std.f32.abs(c.s - s) < near {
+            near = std.f32.abs(c.s - s)
+            best = c.stop
+        }
+    }
+    if best != NONE { return best }
+    let id = d.stops.len().to_u32()
+    d.stops.push(Stop { at: d.traces[j].curve.at(d.traces[j].t_at(s)), y: d.traces[j].y_at(s) })
+    d.traces[j].cuts.push(Cut { s, stop: id })
+    id
+}
+
+/// Whether an end that wants height `y` can join a road at height `other`; a place hit exactly always can.
+priv fn level_with(gap: f32, y: f32, other: f32) -> bool { gap < 0.05 || std.f32.abs(y - other) < CLEARANCE - 1.0 }
+
+/// Finds or makes the stop at an end of a path.
+priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u32 fails { Refused } {
+    if !g.holds(p) { fail Refused { why: .OffMap, at: p } }
+    let ground = g.at(p)
+    let level = g.level(p)
+    let y = if ground < level && lift > -3.0 { level + lift } else if lift > -3.0 { std.f32.max(ground + lift, level + 1.0) } else { ground + lift }
+    let best = NONE
+    let gap: f32 = 1.0e30
+    for j in r.index.joints.find(Bounds.around(p, WELD)) {
+        let o = r.joints[j].at.gap(p)
+        if o < gap && o < WELD && level_with(o, y, r.joints[j].y) {
+            gap = o
+            best = j
+        }
+    }
+    if best != NONE { return d.at_joint(r, best) }
+    for i in 0..d.stops.len() {
+        let o = d.stops[i].at.gap(p)
+        if o < gap && o < WELD && level_with(o, y, d.stops[i].y) {
+            gap = o
+            best = i.to_u32()
+        }
+    }
+    if best != NONE { return best }
+    let along: f32 = 0.0
+    for id in r.index.segments.find(Bounds.around(p, d.half)) {
+        let k = r.index.tracks[id]
+        let (t, o) = k.near(p)
+        if o < gap && o < d.half + r.segments[id].half() + 0.02 && level_with(o, y, r.height_at(id, t)) {
+            gap = o
+            best = id
+            along = k.along_at(t)
+        }
+    }
+    let path = NONE.to_u64()
+    for j in 0..d.traces.len() {
+        for i in 1..d.traces[j].s.len() {
+            let (o, f) = piece_gap(d.traces[j].p[i - 1], d.traces[j].p[i], p)
+            if o < gap && o < d.half * 2.0 + 0.02 {
+                let s = d.traces[j].s[i - 1] + (d.traces[j].s[i] - d.traces[j].s[i - 1]) * f
+                if !level_with(o, y, d.traces[j].y_at(s)) { continue }
+                gap = o
+                path = j
+                along = s
+            }
+        }
+    }
+    if path != NONE.to_u64() { return d.on_trace(path, along) }
+    if best != NONE { return d.split(r, best, along) }
+    if ground < level && lift > -3.0 && lift < 3.0 { fail Refused { why: .Water, at: p } }
+    d.stops.push(Stop { at: p, y })
+    (d.stops.len() - 1).to_u32()
+}
+
+/// A place where two lines cross: the distances along both, and the point.
+@derive(Copy)
+struct Hit { s: f32, segment: u32, along: f32, at: Point }
+
+/// Where the pieces `a`-`b` and `c`-`d` cross, as shares of each.
+@inline
+priv fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<(f32, f32)> {
+    let v = b.minus(a)
+    let w = d.minus(c)
+    let q = v.cross(w)
+    if std.f32.abs(q) < 0.0000001 { return .None }
+    let e = c.minus(a)
+    let f = e.cross(w) / q
+    let h = e.cross(v) / q
+    if f < -0.0001 || f > 1.0001 || h < -0.0001 || h > 1.0001 { return .None }
+    .Some((std.f32.clamp(f, 0.0, 1.0), std.f32.clamp(h, 0.0, 1.0)))
+}
+
+priv fn push_hit(mut hits: Vec<Hit>, h: Hit) {
+    for o in hits { if o.segment == h.segment && std.f32.abs(o.s - h.s) < 0.15 { return } }
+    hits.push(h)
+}
+
+/// Distances from which on two strips of road that part at angle `a` no longer touch.
+priv fn fork(a: f32, both: f32) -> f32 {
+    both * 1.15 / std.f32.sin(std.f32.clamp(a, 0.2, std.f32.HALF_PI)) + 0.12
+}
+
+/// Finds every place where a path meets the roads that exist and the paths before it.
+priv fn Draft.meet(mut d: Draft, r: Roads, g: Land, mut k: Trace, slope: f32) fails { Refused } {
+    let n = k.s.len()
+    let first = d.stops[k.cuts[0].stop]
+    let last = d.stops[k.cuts[1].stop]
+    // Joints right beside the path pull it in.
+    let box = Bounds.around(k.p[0], 0.0)
+    for p in k.p { box = box.with(p) }
+    let seen: Vec<u32> = []
+    let hits: Vec<Hit> = []
+    let i: u64 = 0
+    while i + 1 < n {
+        let to = std.num.min(i + 16, n - 1)
+        let b = Bounds.around(k.p[i], 0.0)
+        for q in i..=to { b = b.with(k.p[q]) }
+        for j in r.index.joints.find(b.grown(WELD)) {
+            for q in i..to {
+                let (o, f) = piece_gap(k.p[q], k.p[q + 1], r.joints[j].at)
+                if o >= WELD { continue }
+                let s = k.s[q] + (k.s[q + 1] - k.s[q]) * f
+                if std.f32.abs(k.y_at(s) - r.joints[j].y) < CLEARANCE / 2.0 && !seen.contains(j) {
+                    // The nearest point of the whole path, not of this stretch alone.
+                    let near = o
+                    for w in q..std.num.min(q + 8, n - 1) {
+                        let (o2, f2) = piece_gap(k.p[w], k.p[w + 1], r.joints[j].at)
+                        if o2 < near {
+                            near = o2
+                            s = k.s[w] + (k.s[w + 1] - k.s[w]) * f2
+                        }
+                    }
+                    seen.push(j)
+                    if r.joints[j].at.gap(first.at) < WELD || r.joints[j].at.gap(last.at) < WELD { continue }
+                    k.cuts.push(Cut { s, stop: d.at_joint(r, j) })
+                }
+            }
+        }
+        for id in r.index.segments.find(b) {
+            let track = r.index.tracks[id]
+            for q in i..to {
+                for w in 0..track.n {
+                    let .Some(x) = crossing(k.p[q], k.p[q + 1], track.points[w], track.points[w + 1]) else { continue }
+                    let s = k.s[q] + (k.s[q + 1] - k.s[q]) * x.0
+                    let along = track.far[w] + (track.far[w + 1] - track.far[w]) * x.1
+                    push_hit(mut hits, Hit { s, segment: id, along, at: k.p[q].mix(k.p[q + 1], x.0) })
+                }
+            }
+        }
+        i = to
+    }
+    for h in hits {
+        let y = r.height_at(h.segment, r.index.tracks[h.segment].t_at(h.along))
+        if std.f32.abs(k.y_at(h.s) - y) >= CLEARANCE / 2.0 { continue }
+        let o = r.segments[h.segment]
+        // Crossings beside a stop on the same road are that stop.
+        let known = false
+        for c in k.cuts {
+            let q = d.stops[c.stop]
+            let own = q.segment == h.segment || (q.joint != NONE && (q.joint == o.from || q.joint == o.to))
+            if q.at.gap(h.at) < (if own { WELD * 2.5 } else { 0.05 }) && std.f32.abs(c.s - h.s) < WELD * 4.0 { known = true }
+        }
+        if known { continue }
+        k.cuts.push(Cut { s: h.s, stop: d.split(r, h.segment, h.along) })
+    }
+    // The other paths of this order.
+    for j in 0..d.traces.len() {
+        let found: Vec<Hit> = []
+        let a: u64 = 0
+        let m = d.traces[j].s.len()
+        while a + 1 < n {
+            let to = std.num.min(a + 16, n - 1)
+            let b = Bounds.around(k.p[a], 0.0)
+            for q in a..=to { b = b.with(k.p[q]) }
+            for w in 1..m {
+                let c = d.traces[j].p[w - 1]
+                let e = d.traces[j].p[w]
+                if !b.meets(Bounds.around(c, 0.0).with(e)) { continue }
+                for q in a..to {
+                    let .Some(x) = crossing(k.p[q], k.p[q + 1], c, e) else { continue }
+                    push_hit(mut found, Hit {
+                        s: k.s[q] + (k.s[q + 1] - k.s[q]) * x.0, segment: 0
+                        along: d.traces[j].s[w - 1] + (d.traces[j].s[w] - d.traces[j].s[w - 1]) * x.1, at: c.mix(e, x.1)
+                    })
+                }
+            }
+            a = to
+        }
+        for h in found {
+            if std.f32.abs(k.y_at(h.s) - d.traces[j].y_at(h.along)) >= CLEARANCE / 2.0 { continue }
+            let known = false
+            for c in k.cuts { if d.stops[c.stop].at.gap(h.at) < WELD && std.f32.abs(c.s - h.s) < WELD * 3.0 { known = true } }
+            if known { continue }
+            k.cuts.push(Cut { s: h.s, stop: d.on_trace(j, h.along) })
+        }
+    }
+}
+
+/// Keeps a path clear of the roads it passes over or under.
+priv fn Draft.dodge(d: Draft, r: Roads, mut k: Trace, slope: f32) {
+    let n = k.s.len()
+    k.lo = Vec.filled<f32>(n, -1.0e9)
+    k.hi = Vec.filled<f32>(n, 1.0e9)
+    let i: u64 = 0
+    while i + 1 < n {
+        let to = std.num.min(i + 16, n)
+        let b = Bounds.around(k.p[i], 0.0)
+        for q in i..to { b = b.with(k.p[q]) }
+        for id in r.index.segments.find(b.grown(d.half + 0.1)) {
+            let track = r.index.tracks[id]
+            let s = r.segments[id]
+            for q in i..to {
+                let (t, gap) = track.near(k.p[q])
+                if gap > d.half + s.half() + 0.1 { continue }
+                let y = r.height_at(id, t)
+                if std.f32.abs(k.y[q] - y) < CLEARANCE / 2.0 { continue }
+                // Close to a stop on the same road the heights have only begun to part.
+                let joined = false
+                for c in k.cuts {
+                    let o = d.stops[c.stop]
+                    if std.f32.abs(c.s - k.s[q]) < 3.0 && (o.segment == id || (o.joint != NONE && (o.joint == s.from || o.joint == s.to))) { joined = true }
+                }
+                if joined { continue }
+                if k.y[q] > y { k.lo[q] = std.f32.max(k.lo[q], y + CLEARANCE) } else { k.hi[q] = std.f32.min(k.hi[q], y - CLEARANCE) }
+            }
+        }
+        i = to
+    }
+}
+
+/// Finds the rises that bring a piece closest to the heights wanted along it without climbing too
+/// steeply anywhere. Answers them with the largest error where the height matters, and elsewhere.
+priv fn Trace.fit(k: Trace, c: Curve, s0: f32, s1: f32, y0: f32, y1: f32, slope: f32) -> Option<(f32, f32, f32, f32)> {
+    let track = Track.new(c)
+    let long = std.f32.max(track.length(), 0.001)
+    let want: [f32; 15] = [0.0; 15]
+    let even: [f32; 15] = [0.0; 15]
+    // Least squares for the two weights 3uut and 3utt.
+    let bb: f32 = 0.0
+    let bc: f32 = 0.0
+    let cc: f32 = 0.0
+    let wb: f32 = 0.0
+    let wc: f32 = 0.0
+    let eb: f32 = 0.0
+    let ec: f32 = 0.0
+    for i in 0u64..15 {
+        let t = (i + 1).to_f32() / 16.0
+        let u = 1.0 - t
+        let run = track.along_at(t) / long
+        let line = y0 + (y1 - y0) * t
+        want[i] = k.y_at(s0 + (s1 - s0) * run)
+        even[i] = y0 + (y1 - y0) * run
+        let b = 3.0 * u * u * t
+        let e = 3.0 * u * t * t
+        bb += b * b
+        bc += b * e
+        cc += e * e
+        wb += b * (want[i] - line)
+        wc += e * (want[i] - line)
+        eb += b * (even[i] - line)
+        ec += e * (even[i] - line)
+    }
+    let q = bb * cc - bc * bc
+    let (pb, pc) = ((wb * cc - wc * bc) / q, (wc * bb - wb * bc) / q)
+    let (lb, lc) = ((eb * cc - ec * bc) / q, (ec * bb - eb * bc) / q)
+    for step in 0u64..=8 {
+        let f = 1.0 - step.to_f32() / 8.0
+        let rb = lb + (pb - lb) * f
+        let rc = lc + (pc - lc) * f
+        if steepest(c, y0, y1, rb, rc) > slope { continue }
+        let tight: f32 = 0.0
+        let loose: f32 = 0.0
+        for i in 0u64..15 {
+            let t = (i + 1).to_f32() / 16.0
+            let miss = std.f32.abs(arch(y0, y1, rb, rc, t) - want[i])
+            loose = std.f32.max(loose, miss)
+            let at = k.station(s0 + (s1 - s0) * track.along_at(t) / long)
+            if k.lo.len() > 0 && (k.lo[at] > -1.0e8 || k.hi[at] < 1.0e8) { tight = std.f32.max(tight, miss) }
+        }
+        return .Some((rb, rc, tight, loose))
+    }
+    .None
+}
+
+/// The steepest climb or fall along a curve with these heights, in metres per metre.
+pub fn steepest(c: Curve, y0: f32, y1: f32, rise_b: f32, rise_c: f32) -> f32 {
+    let most: f32 = 0.0
+    let yb = y0 + (y1 - y0) / 3.0 + rise_b
+    let yc = y0 + (y1 - y0) * 2.0 / 3.0 + rise_c
+    for i in 0u64..=16 {
+        let t = i.to_f32() / 16.0
+        let u = 1.0 - t
+        let climb = 3.0 * u * u * (yb - y0) + 6.0 * u * t * (yc - yb) + 3.0 * t * t * (y1 - yc)
+        most = std.f32.max(most, std.f32.abs(climb) / std.f32.max(c.speed(t).size() * TILE, 0.001))
+    }
+    most
+}
+
+pub fn Roads.steepest(r: Roads, segment: u32) -> f32 {
+    let s = r.segments[segment]
+    steepest(s.curve, r.joints[s.from].y, r.joints[s.to].y, s.rise_b, s.rise_c)
+}
+
+priv const OVER: u8 = 1
+priv const BELOW: u8 = 2
+
+/// What each station needs: 0 for ground, `OVER` for a bridge, `BELOW` for a tunnel.
+priv fn Trace.needs_of(k: Trace, g: Land) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..k.s.len() {
+        let ground = g.at(k.p[i])
+        let fill = k.y[i] - ground
+        out.push(if fill < -6.5 { BELOW } else if ground < g.level(k.p[i]) || fill > 4.6 || (k.lo.len() > 0 && k.lo[i] > -1.0e8) { OVER } else { 0 })
+    }
+    out
+}
+
+priv fn Trace.form(k: Trace, needs: [u8], s0: f32, s1: f32) -> Form {
+    let n: f32 = 0.0
+    let over: f32 = 0.0
+    let below: f32 = 0.0
+    for i in k.station(s0)..=k.station(s1) {
+        if k.s[i] < s0 + 0.15 || k.s[i] > s1 - 0.15 { continue }
+        n += 1.0
+        if needs[i] == OVER { over += 1.0 }
+        if needs[i] == BELOW { below += 1.0 }
+    }
+    if n == 0.0 {
+        let q = needs[k.station((s0 + s1) / 2.0)]
+        return if q == OVER { .Bridge } else if q == BELOW { .Tunnel } else { .Ground }
+    }
+    if below * 2.0 > n { .Tunnel } else if over > 0.0 { .Bridge } else { .Ground }
+}
+
+/// Turns a path with its cuts into pieces.
+priv fn Draft.emit(mut d: Draft, g: Land, j: u64, s: Spec, mut out: Vec<Piece>) fails { Refused } {
+    let k = std.mem.replace(mut d.traces[j], Trace { curve: straight(ORIGIN, ORIGIN), lift_a: 0.0, lift_b: 0.0, t: [], p: [], s: [], y: [], lo: [], hi: [], cuts: [] })
+    k.cuts.sort_by { a, b => if a.s < b.s { .Less } else if a.s > b.s { .Greater } else { .Equal } }
+    let cuts: Vec<Cut> = []
+    for c in k.cuts { if cuts.len() == 0 || cuts[cuts.len() - 1].stop != c.stop { cuts.push(c) } }
+    if cuts.len() < 2 { fail Refused { why: .TooShort, at: k.p[0] } }
+    // Bridges and tunnels begin and end at joints of their own, unless one is close by.
+    let needs = k.needs_of(g)
+    let extra: Vec<f32> = []
+    for i in 1..needs.len() {
+        if needs[i] == needs[i - 1] { continue }
+        let s1 = std.f32.clamp(if needs[i] == 0 { k.s[i] + 0.4 } else { k.s[i - 1] - 0.4 }, 0.0, k.length())
+        let free = true
+        for c in cuts { if std.f32.abs(c.s - s1) < 1.2 { free = false } }
+        for e in extra { if std.f32.abs(e - s1) < 1.2 { free = false } }
+        if free { extra.push(s1) }
+    }
+    for e in extra {
+        let id = d.stops.len().to_u32()
+        d.stops.push(Stop { at: k.curve.at(k.t_at(e)), y: k.y_at(e) })
+        cuts.push(Cut { s: e, stop: id })
+    }
+    cuts.sort_by { a, b => if a.s < b.s { .Less } else if a.s > b.s { .Greater } else { .Equal } }
+    for q in 1..cuts.len() {
+        let a = cuts[q - 1]
+        let b = cuts[q]
+        let from = d.stops[a.stop]
+        let to = d.stops[b.stop]
+        let whole = k.curve.part(k.t_at(a.s), k.t_at(b.s)).pinned(from.at, to.at)
+        if k.curve.is_straight() { whole = straight(from.at, to.at) }
+        let long = whole.length()
+        if long < SHORTEST - 0.02 { fail Refused { why: .TooShort, at: from.at } }
+        let least = std.f32.ceil(std.f32.max(long / LONGEST - 0.001, whole.turning() / 1.7)).to_u64()
+        let n = std.num.max(least, if a.stop == b.stop { 3 } else { 1 })
+        let most = std.num.max((long / 2.5).to_u64(), n)
+        while true {
+            let batch: Vec<Piece> = []
+            let marks: Vec<Stop> = []
+            let good = true
+            let steep = false
+            for i in 0..n {
+                let t0 = i.to_f32() / n.to_f32()
+                let t1 = (i + 1).to_f32() / n.to_f32()
+                let c = if n == 1 { whole } else { whole.part(t0, t1) }
+                let s0 = a.s + (b.s - a.s) * share(whole, t0)
+                let s1 = a.s + (b.s - a.s) * share(whole, t1)
+                let y0 = if i == 0 { from.y } else { marks[i - 1].y }
+                let y1 = if i + 1 == n { to.y } else { k.y_at(s1) }
+                if i + 1 < n { marks.push(Stop { at: c.d, y: y1 }) }
+                let form = k.form(needs, s0, s1)
+                match k.fit(c, s0, s1, y0, y1, s.slope) {
+                    .Some(f) => {
+                        if f.2 > 0.4 || f.3 > 1.5 { good = false }
+                        batch.push(Piece { a: 0, b: 0, curve: c, form, rise_b: f.0, rise_c: f.1 })
+                    }
+                    .None => {
+                        good = false
+                        steep = true
+                    }
+                }
+            }
+            if !good && n < most {
+                n += 1
+                continue
+            }
+            if steep { fail Refused { why: .TooSteep, at: whole.at(0.5) } }
+            let base = d.stops.len()
+            for m in marks { d.stops.push(m) }
+            for i in 0..n {
+                batch[i].a = if i == 0 { a.stop } else { (base + i - 1).to_u32() }
+                batch[i].b = if i + 1 == n { b.stop } else { (base + i).to_u32() }
+                if batch[i].curve.tightest() < s.radius * 0.6 { fail Refused { why: .TooSharp, at: batch[i].curve.at(0.5) } }
+                out.push(batch[i])
+            }
+            break
+        }
+    }
+    d.traces[j] = move k
+}
+
+priv const ORIGIN: Point = Point { x: 0.0, z: 0.0 }
+
+/// The share of a curve's length that lies before `t`.
+priv fn share(c: Curve, t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let k = Track.new(c)
+    k.along_at(t) / std.f32.max(k.length(), 0.0001)
+}
+
+/// A road that leaves a stop: its direction, what it is, and where it leads.
+@derive(Copy)
+struct Arm { dir: Point, half: f32, piece: u64, segment: u32, to: u64 }
+
+priv const FRESH: u64 = 4294967296
+
+/// A number for a joint, whether it exists or is only planned.
+priv fn key(stops: [Stop], i: u32) -> u64 { if stops[i].joint != NONE { stops[i].joint.to_u64() } else { FRESH + i.to_u64() } }
+
+priv const NOTHING: u64 = 18446744073709551615
+
+/// Everything that meets at a stop once the plan is carried out.
+priv fn arms(r: Roads, stops: [Stop], pieces: [Piece], half: f32, i: u32) -> Vec<Arm> {
+    let out: Vec<Arm> = []
+    let s = stops[i]
+    if s.joint != NONE {
+        for id in r.index.links[s.joint] {
+            let g = r.segments[id]
+            out.push(Arm { dir: g.leaving(s.joint), half: g.half(), piece: NOTHING, segment: id, to: (if g.from == s.joint { g.to } else { g.from }).to_u64() })
+            if g.from == g.to { out.push(Arm { dir: g.curve.heading(1.0).times(-1.0), half: g.half(), piece: NOTHING, segment: id, to: g.to.to_u64() }) }
+        }
+    } else if s.segment != NONE {
+        let g = r.segments[s.segment]
+        let h = g.curve.heading(r.index.tracks[s.segment].t_at(s.along))
+        out.push(Arm { dir: h, half: g.half(), piece: NOTHING, segment: s.segment, to: g.to.to_u64() })
+        out.push(Arm { dir: h.times(-1.0), half: g.half(), piece: NOTHING, segment: s.segment, to: g.from.to_u64() })
+    }
+    for k in 0..pieces.len() {
+        let p = pieces[k]
+        if p.a == i { out.push(Arm { dir: p.curve.heading(0.0), half, piece: k, segment: NONE, to: key(stops, p.b) }) }
+        if p.b == i { out.push(Arm { dir: p.curve.heading(1.0).times(-1.0), half, piece: k, segment: NONE, to: key(stops, p.a) }) }
+    }
+    out
+}
+
+/// Tiles from a stop within which piece `k` may still touch another road, given that road's own joints.
+priv fn grace(at: [Arm], dir: Point, k: u64, segment: u32, piece: u64, ends: [u64; 2], both: f32) -> f32 {
+    let out: f32 = 0.0
+    for a in at {
+        if a.piece == k { continue }
+        let same = if segment != NONE { a.segment == segment } else { a.piece == piece }
+        if same || a.to == ends[0] || a.to == ends[1] { out = std.f32.max(out, fork(angle(a.dir, dir), both)) }
+    }
+    out
+}
+
+/// Refuses a piece that runs into a road it does not join.
+priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track], boxes: [Bounds]) fails { Refused } {
+    let q = p.pieces[k]
+    let track = tracks[k]
+    let long = track.length()
+    let half = p.width / 2.0
+    let n = std.f32.ceil(long / 0.3).to_u64() + 1
+    let head = q.curve.heading(0.0)
+    let tail = q.curve.heading(1.0).times(-1.0)
+    for id in r.index.segments.find(boxes[k]) {
+        let s = r.segments[id]
+        let both = half + s.half()
+        let ends: [u64; 2] = [s.from.to_u64(), s.to.to_u64()]
+        let from = grace(meet[q.a], head, k, id, 0, ends, both)
+        let to = grace(meet[q.b], tail, k, id, 0, ends, both)
+        for i in 0..=n {
+            let x = long * i.to_f32() / n.to_f32()
+            if x < from || long - x < to { continue }
+            let t = track.t_at(x)
+            let at = q.curve.at(t)
+            let (u, gap) = r.index.tracks[id].near(at)
+            if gap < both - 0.03 && std.f32.abs(p.height_at(k, t) - r.height_at(id, u)) < CLEARANCE - 0.8 { fail Refused { why: .Blocked, at } }
+        }
+    }
+    for j in 0..k {
+        if !boxes[k].meets(boxes[j]) { continue }
+        let o = p.pieces[j]
+        let ends: [u64; 2] = [key(p.stops, o.a), key(p.stops, o.b)]
+        let from = grace(meet[q.a], head, k, NONE, j, ends, p.width)
+        let to = grace(meet[q.b], tail, k, NONE, j, ends, p.width)
+        for i in 0..=n {
+            let x = long * i.to_f32() / n.to_f32()
+            if x < from || long - x < to { continue }
+            let t = track.t_at(x)
+            let at = q.curve.at(t)
+            let (u, gap) = tracks[j].near(at)
+            if gap < p.width - 0.03 && std.f32.abs(p.height_at(k, t) - p.height_at(j, u)) < CLEARANCE - 0.8 { fail Refused { why: .Blocked, at } }
+        }
+    }
+}
+
+/// What a tile of road costs on the ground, on a bridge or in a tunnel.
+pub fn price(kind: millionfold.world.Road, form: Form) -> i64 {
+    kind.price() * (match form { .Ground => 1, .Bridge => 4, .Tunnel => 6 })
+}
+
+/// Works out an order in full, or says why and where it cannot be done. The roads must be fresh.
+pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
+    let s = spec(o.kind)
+    if o.paths.len() == 0 || o.kind == .None { fail Refused { why: .NothingThere, at: ORIGIN } }
+    let d = Draft { stops: [], traces: [], half: s.width / 2.0 }
+    for path in o.paths {
+        let c = path.curve
+        let a = d.attach(r, g, c.a, path.lift_a)?
+        let b = d.attach(r, g, c.d, path.lift_b)?
+        let c2 = if c.is_straight() { straight(d.stops[a].at, d.stops[b].at) } else { c.pinned(d.stops[a].at, d.stops[b].at) }
+        if c2.length() < SHORTEST { fail Refused { why: .TooShort, at: c.a } }
+        if c2.tightest() < s.radius {
+            let worst: u64 = 0
+            for i in 0u64..=32 { if std.f32.abs(c2.bend(i.to_f32() / 32.0)) > std.f32.abs(c2.bend(worst.to_f32() / 32.0)) { worst = i } }
+            fail Refused { why: .TooSharp, at: c2.at(worst.to_f32() / 32.0) }
+        }
+        let k = trace(c2, path.lift_a, path.lift_b)
+        for p in k.p { if !g.holds(p) { fail Refused { why: .OffMap, at: p } } }
+        k.cuts.push(Cut { s: 0.0, stop: a })
+        k.cuts.push(Cut { s: k.length(), stop: b })
+        k.solve(g, d.stops, s.slope)?
+        d.meet(r, g, mut k, s.slope)?
+        for i in 2..k.cuts.len() {
+            let at = k.cuts[i].s
+            k.mark(at)
+        }
+        d.dodge(r, mut k, s.slope)
+        k.solve(g, d.stops, s.slope)?
+        d.traces.push(move k)
+    }
+    let pieces: Vec<Piece> = []
+    for j in 0..d.traces.len() { d.emit(g, j, s, mut pieces)? }
+    let p = Plan {
+        stops: std.mem.take(mut d.stops), pieces: move pieces, kind: o.kind, width: s.width
+        ahead: if o.one_way { s.lanes * 2 } else { s.lanes }, back: if o.one_way { 0 } else { s.lanes }
+        cleared: [], displaced: []
+    }
+    let meet: Vec<Vec<Arm>> = []
+    for i in 0..p.stops.len() { meet.push(arms(r, p.stops, p.pieces, p.width / 2.0, i.to_u32())) }
+    for i in 0..meet.len() {
+        for a in 0..meet[i].len() {
+            for b in 0..a {
+                if meet[i][a].piece == NOTHING && meet[i][b].piece == NOTHING { continue }
+                if angle(meet[i][a].dir, meet[i][b].dir) < ACUTE { fail Refused { why: .TooSharp, at: p.stops[i].at } }
+            }
+        }
+    }
+    let tracks: Vec<Track> = [Track.new(q.curve) for q in p.pieces]
+    let boxes: Vec<Bounds> = [k.bounds().grown(p.width / 2.0) for k in tracks]
+    for k in 0..p.pieces.len() { p.strike(r, k, meet, tracks, boxes)? }
+    for k in 0..p.pieces.len() {
+        let q = p.pieces[k]
+        let long = tracks[k].length()
+        p.tiles += long
+        p.cost += (long * price(o.kind, q.form).to_f32() + 0.5).to_i64()
+        if q.form == .Tunnel { continue }
+        for id in r.index.lots.find(boxes[k]) {
+            if tracks[k].lot_gap(r.lots[id]) >= p.width / 2.0 - 0.004 || p.cleared.contains(id) { continue }
+            if r.lots[id].building != 0 {
+                if !o.clear { fail Refused { why: .Blocked, at: r.lots[id].middle() } }
+                p.displaced.push(r.lots[id].building - 1)
+            }
+            p.cleared.push(id)
+        }
+    }
+    if p.cost > g.purse { fail Refused { why: .NoMoney, at: o.paths[o.paths.len() - 1].curve.d } }
+    p
+}
