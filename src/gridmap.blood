@@ -1,0 +1,208 @@
+/// How hard the lines, mains and sewers of the city work, and which of them is the narrow place.
+///
+/// It only reads the grids. The maps, their readings and the notices in `grid_panel.blood` are made from it.
+namespace millionfold.gridmap
+
+/// `Over` carries more than it is built for and will switch itself off, `Tripped` has done so, and `Full` is a pipe
+/// that would have to carry more for everybody beyond it to get their share.
+@derive(Copy, Eq, Show)
+pub enum State { Over, Tripped, Full }
+
+/// A line, a transformer or a pipe that cannot cope. `index` counts lines or pipes when `line`, else buses.
+@derive(Copy, Show)
+pub struct Weak { what: millionfold.regional.Utility, line: bool, index: u32, state: State, load: f32 }
+
+/// What a line carries of what it is built for. Tripped ones carry nothing.
+pub fn load_of_line(l: millionfold.power.Line) -> f32 { std.f32.abs(l.flow) / l.wire.figures().0.to_f32() }
+
+pub fn load_of_pipe(p: millionfold.pipes.Pipe) -> f32 { std.i64.abs(p.flow.to_i64()).to_f32() / p.bore.figures().0.to_f32() }
+
+/// What is asked of a transformer against its rating; 0 where there is none.
+pub fn load_of_bus(b: millionfold.power.Bus) -> f32 { if b.rating == 0 || b.role == .Street { 0.0 } else { b.need.to_f32() / b.rating.to_f32() } }
+
+/// Whether it still is what it was when it was found.
+pub fn Weak.stands(k: Weak, r: millionfold.regional.Region) -> bool {
+    let i = k.index.to_u64()
+    match k.what {
+        .Power => if k.line { i < r.grids.power.lines.len() && r.grids.power.lines[i].alive } else { i < r.grids.power.buses.len() && r.grids.power.buses[i].alive }
+        .Water => i < r.grids.water.pipes.len() && r.grids.water.pipes[i].alive
+        .Sewage => i < r.grids.sewer.pipes.len() && r.grids.sewer.pipes[i].alive
+    }
+}
+
+/// Its two ends; the same place twice for a transformer.
+pub fn Weak.ends(k: Weak, r: millionfold.regional.Region) -> (millionfold.roads.Point, millionfold.roads.Point) {
+    match k.what {
+        .Power => {
+            let g = r.grids.power
+            if !k.line { return (g.buses[k.index].at, g.buses[k.index].at) }
+            (g.buses[g.lines[k.index].a].at, g.buses[g.lines[k.index].b].at)
+        }
+        .Water => (r.grids.water.knots[r.grids.water.pipes[k.index].a].at, r.grids.water.knots[r.grids.water.pipes[k.index].b].at)
+        .Sewage => (r.grids.sewer.knots[r.grids.sewer.pipes[k.index].a].at, r.grids.sewer.knots[r.grids.sewer.pipes[k.index].b].at)
+    }
+}
+
+/// All that cannot cope today, for each utility the worst first.
+pub fn weak(r: millionfold.regional.Region) -> Vec<Weak> {
+    let out: Vec<Weak> = []
+    let g = r.grids.power
+    for i in 0..g.lines.len() {
+        let l = g.lines[i]
+        if !l.alive || l.wire == .Street { continue }
+        let load = load_of_line(l)
+        if l.out > 0 { out.push(Weak { what: .Power, line: true, index: i.to_u32(), state: .Tripped, load: 0.0 }) }
+        else if load > 1.0 { out.push(Weak { what: .Power, line: true, index: i.to_u32(), state: .Over, load }) }
+    }
+    for i in 0..g.buses.len() {
+        let b = g.buses[i]
+        if !b.alive || b.role == .Street || b.rating == 0 { continue }
+        let load = load_of_bus(b)
+        if b.out > 0 { out.push(Weak { what: .Power, line: false, index: i.to_u32(), state: .Tripped, load }) }
+        else if load > 1.0 { out.push(Weak { what: .Power, line: false, index: i.to_u32(), state: .Over, load }) }
+    }
+    for i in narrow(r.grids.water) { out.push(Weak { what: .Water, line: true, index: i, state: .Full, load: 1.0 }) }
+    for i in narrow(r.grids.sewer) { out.push(Weak { what: .Sewage, line: true, index: i, state: .Full, load: 1.0 }) }
+    out.sort_by { a, b =>
+        if a.what != b.what { rank(a.what).cmp(rank(b.what)) }
+        else if a.state != b.state { (if a.state == .Tripped { 0u32 } else { 1 }).cmp(if b.state == .Tripped { 0u32 } else { 1 }) }
+        else if a.load != b.load { if a.load > b.load { .Less } else { .Greater } }
+        else { a.index.cmp(b.index) }
+    }
+    out
+}
+
+priv fn rank(u: millionfold.regional.Utility) -> u32 { match u { .Power => 0, .Water => 1, .Sewage => 2 } }
+
+/// Every knot that something from the `seeds` reaches, or, `back`wards, from which something reaches them. Only through
+/// pipes with room `left`, or through all that run that way at all when not `left`.
+priv fn reached(n: millionfold.pipes.Net, seeds: Vec<bool>, back: bool, left: bool) -> Vec<bool> {
+    let seen = seeds.clone()
+    let queue = [i.to_u32() for i in 0..seeds.len() if seeds[i]]
+    let head: u64 = 0
+    while head < queue.len() {
+        let a = queue[head]
+        head += 1
+        for i in n.first[a]..n.first[a.to_u64() + 1] {
+            let e = n.ends[i]
+            let p = n.pipes[e / 2]
+            let b = if e & 1 == 0 { p.b } else { p.a }
+            let way = if back { e ^ 1 } else { e }
+            if seen[b] || (if left { n.left[way] } else { n.room[way] }) <= 0 { continue }
+            seen[b] = true
+            queue.push(b)
+        }
+    }
+    seen
+}
+
+/// The pipes that are full while there is water, or room in the works, on one side and want on the other. A town whose
+/// works give all they have has no narrow pipe: it needs more works.
+pub fn narrow(n: millionfold.pipes.Net) -> Vec<u32> {
+    let out: Vec<u32> = []
+    // Before the first day, or right after building, nothing is known yet.
+    if n.seen != n.rev || n.first.len() != n.knots.len() + 1 || n.left.len() != n.pipes.len() * 2 || n.room.len() != n.left.len() { return out }
+    let short = [k.alive && k.served < k.need for k in n.knots]
+    let spare = [k.alive && has_spare(n, k) for k in n.knots]
+    if !short.contains(true) || !spare.contains(true) { return out }
+    let from = reached(n, if n.drain { short } else { spare }, false, true)
+    let to = reached(n, if n.drain { spare } else { short }, true, false)
+    for i in 0..n.pipes.len() {
+        let p = n.pipes[i]
+        if !p.alive || p.bore == .Street { continue }
+        let ahead = n.room[i * 2] > 0 && n.left[i * 2] <= 0 && from[p.a] && !from[p.b] && to[p.b]
+        let back = n.room[i * 2 + 1] > 0 && n.left[i * 2 + 1] <= 0 && from[p.b] && !from[p.a] && to[p.a]
+        if ahead || back { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Whether works, a tower, an outfall or a contract could do more than they did today.
+priv fn has_spare(n: millionfold.pipes.Net, k: millionfold.pipes.Knot) -> bool {
+    let did = std.i64.abs(k.made)
+    match k.job {
+        .Works => k.powered && did < k.room.to_i64()
+        .Outfall => did < k.room.to_i64()
+        .Border => if n.drain { did < k.stored.to_i64() } else { k.made >= 0 && did < k.room.to_i64() }
+        .Tower => !n.drain && k.stored > 0
+        _ => false
+    }
+}
+
+/// The bus or knot that serves the middle of a tile.
+priv fn server(area: Vec<u32>, tile: u64) -> Option<u64> {
+    let n = millionfold.world.N
+    let c = millionfold.siting.cell(millionfold.siting.point((tile % n).to_f32() + 0.5, (tile / n).to_f32() + 0.5))
+    if c >= area.len() || area[c] == 0 { .None } else { .Some(area[c].to_u64() - 1) }
+}
+
+/// The transformer or street cabinet of a tile.
+pub fn bus_at(g: millionfold.power.Grid, tile: u64) -> Option<u32> { match server(g.area, tile) { .Some(k) => .Some((k / 8).to_u32()), .None => .None } }
+
+pub fn knot_at(n: millionfold.pipes.Net, tile: u64) -> Option<u32> { match server(n.area, tile) { .Some(k) => .Some(k.to_u32()), .None => .None } }
+
+/// The shade of a tile on the map of a utility: how hard what serves it works, and 1 where a building goes without.
+pub fn shade(c: millionfold.city.City, what: millionfold.regional.Utility, tile: u64) -> f32 {
+    let id = c.w.plot[tile]
+    if id != 0 {
+        let b = c.w.buildings[id - 1]
+        let has = match what { .Power => (b.flags & millionfold.world.POWER) != 0, .Water => (b.flags & millionfold.world.WATER) != 0, .Sewage => b.drained }
+        if b.alive && !has { return 1.0 }
+    }
+    match what {
+        .Power => match bus_at(c.province.grids.power, tile) { .Some(b) => load_of_bus(c.province.grids.power.buses[b]), .None => 0.0 }
+        .Water => lack(c.province.grids.water, tile)
+        .Sewage => lack(c.province.grids.sewer, tile)
+    }
+}
+
+/// The share of what is asked for around a tile that does not come, or does not go away.
+priv fn lack(n: millionfold.pipes.Net, tile: u64) -> f32 {
+    let .Some(i) = knot_at(n, tile) else { return 0.0 }
+    let k = n.knots[i]
+    if k.need == 0 { 0.0 } else { 1.0 - k.served.to_f32() / k.need.to_f32() }
+}
+
+/// The line or pipe within `reach` tiles of a place that is nearest to it.
+pub fn line_at(r: millionfold.regional.Region, what: millionfold.regional.Utility, at: millionfold.roads.Point, reach: f32) -> Option<u32> {
+    if what == .Water { return pipe_at(r.grids.water, at, reach) }
+    if what == .Sewage { return pipe_at(r.grids.sewer, at, reach) }
+    let best: Option<u32> = .None
+    let least = reach
+    let g = r.grids.power
+    for i in 0..g.lines.len() {
+        let l = g.lines[i]
+        if !l.alive || l.wire == .Street { continue }
+        let far = millionfold.outline.beside(at, g.buses[l.a].at, g.buses[l.b].at).0
+        if far < least { least = far; best = .Some(i.to_u32()) }
+    }
+    best
+}
+
+priv fn pipe_at(n: millionfold.pipes.Net, at: millionfold.roads.Point, reach: f32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let least = reach
+    for i in 0..n.pipes.len() {
+        let p = n.pipes[i]
+        if !p.alive || p.bore == .Street { continue }
+        let far = millionfold.outline.beside(at, n.knots[p.a].at, n.knots[p.b].at).0
+        if far < least { least = far; best = .Some(i.to_u32()) }
+    }
+    best
+}
+
+/// The street nearest to a place within thirty tiles, as an index into `World.style.streets.all`.
+pub fn street_near(w: millionfold.world.World, at: millionfold.roads.Point) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f32 = 30.0
+    for i in 0..w.style.streets.all.len() {
+        for q in w.style.streets.all[i].parts {
+            let c = w.roads.segments[q.0].curve
+            for k in 0u64..5 {
+                let far = millionfold.siting.distance(c.at(k.to_f32() / 4.0), at)
+                if far < least { least = far; best = .Some(i) }
+            }
+        }
+    }
+    best
+}
