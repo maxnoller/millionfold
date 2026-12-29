@@ -1,0 +1,342 @@
+namespace millionfold.grids
+
+/// A flat, dry map with money to burn.
+priv fn plain() -> millionfold.world.World {
+    let w = millionfold.world.World.new(3)
+    std.slice.fill(mut w.height, 5.0)
+    w.unlimited = true
+    w
+}
+
+/// A building that `used` people use, put straight on the map.
+priv fn house(mut w: millionfold.world.World, x: u64, y: u64, used: u16) -> u32 {
+    let id = w.raise(millionfold.world.Building {
+        x: x.to_u16(), y: y.to_u16(), kind: .Homes, zone: .HomesHigh, size: 1, level: 1, cap: used, seed: 1
+    })
+    w.buildings[id].used = used
+    id
+}
+
+priv fn whole(r: millionfold.power.Report) -> bool {
+    r.made + r.imported + r.discharged == r.served + r.exported + r.charged + r.lost
+}
+
+priv fn wet(r: millionfold.pipes.Report) -> bool {
+    r.made + r.imported + r.drawn == r.served + r.stored + r.exported
+}
+
+/// What flows into every bus equals what flows out, to within a few kW.
+priv fn balanced(g: millionfold.power.Grid) -> bool {
+    let left = [b.surplus().to_f64() for b in g.buses]
+    for l in g.lines {
+        if !l.alive { continue }
+        left[l.a] -= l.flow.to_f64()
+        left[l.b] += l.flow.to_f64()
+    }
+    for i in 0..left.len() { if g.buses[i].alive && std.f64.abs(left[i]) > 20.0 { return false } }
+    true
+}
+
+test "power travels from a plant to a far district, and every kilowatt is accounted for" {
+    provide { std.tasks.PoolTasks } {
+        let w = plain()
+        let land = millionfold.siting.Land.new()
+        let g = Grids.new()
+        let _ = w.place(20, 20, .GasPlant, 40)?
+        let home = house(mut w, 150, 60, 9000)
+        g.step(w, Sky {})
+        assert g.service(w.buildings[home]) & 1 == 0
+        assert g.power.report.unreached == 9000
+        let mast = g.power.build_pylon(mut w, mut land, 75, 40)?
+        let station = g.power.build_station(mut w, mut land, 125, 60, .Kiosk)?
+        assert (try g.power.connect(mut w, 0, station, .Overhead)).is_err()
+        let _ = g.power.connect(mut w, 0, mast, .Overhead)?
+        let _ = g.power.connect(mut w, mast, station, .Overhead)?
+        house(mut w, 130, 60, 9000)
+        for day in 0u64..5 {
+            g.step(w, Sky {})
+            assert whole(g.power.report)
+            assert balanced(g.power)
+        }
+        assert g.power.report.served == 9020
+        assert g.power.report.lost > 0
+        assert g.power.lit(millionfold.siting.point(130.5, 60.5))
+        assert !g.power.lit(millionfold.siting.point(170.5, 60.5))
+    }
+}
+
+test "a shortage darkens some districts, moves on every day, and spares hospitals" {
+    provide { std.tasks.PoolTasks } {
+        let w = plain()
+        let land = millionfold.siting.Land.new()
+        let g = Grids.new()
+        let _ = w.place(100, 100, .GasPlant, 40)?
+        let station = g.power.build_station(mut w, mut land, 110, 100, .District)?
+        g.adopt(w)
+        let _ = g.power.connect(mut w, station, station + 1, .Buried)?
+        for k in 0u64..16 { house(mut w, 96 + (k % 4) * 9, 84 + (k / 4) * 9, 3000) }
+        let clinic = w.place(118, 110, .Clinic, 20)?
+        let dark = Vec.filled<u64>(w.buildings.len(), 0)
+        for day in 0u64..40 {
+            g.step(w, Sky {})
+            assert whole(g.power.report)
+            assert g.power.report.served <= 30000
+            assert g.power.report.served > 15000
+            for i in 0..w.buildings.len() { if g.service(w.buildings[i]) & 1 == 0 { dark[i] += 1 } }
+        }
+        assert dark[clinic] == 0
+        let most: u64 = 0
+        for d in dark { most = std.num.max(most, d) }
+        assert most > 3
+        assert most < 40
+    }
+}
+
+test "an overloaded line trips, comes back, and stays in once a second one helps" {
+    provide { std.tasks.PoolTasks } {
+        let w = plain()
+        let land = millionfold.siting.Land.new()
+        let g = millionfold.power.Grid.new()
+        let plant = g.add_plant(millionfold.siting.point(50.0, 50.0), 200_000, 100, 0)
+        let station = g.build_station(mut w, mut land, 100, 50, .District)?
+        let line = g.connect(mut w, plant, station, .Overhead)?
+        g.refresh()
+        g.need = Vec.filled<u32>(16, 0)
+        g.vital = Vec.filled<u32>(16, 0)
+        for f in 0u64..8 { g.need[8 + f] = 10_000 }
+        let tripped: u64 = 0
+        let blackout: u64 = 0
+        for day in 0u64..20 {
+            g.step()
+            assert whole(g.report)
+            assert balanced(g)
+            if g.lines[line].out > 0 { tripped += 1 }
+            if g.report.served == 0 { blackout += 1 }
+        }
+        assert tripped > 0
+        assert blackout > 0
+        let _ = g.connect(mut w, plant, station, .Overhead)?
+        for day in 0u64..20 { g.step() }
+        for day in 0u64..30 {
+            g.step()
+            assert g.report.served == 80_000
+            assert g.report.trips == 0
+            assert whole(g.report)
+        }
+    }
+}
+
+test "a transformer over its rating trips once and is then kept within it" {
+    let w = plain()
+    let land = millionfold.siting.Land.new()
+    let g = millionfold.power.Grid.new()
+    let plant = g.add_plant(millionfold.siting.point(50.0, 50.0), 200_000, 100, 0)
+    let station = g.build_station(mut w, mut land, 80, 50, .Kiosk)?
+    let _ = g.connect(mut w, plant, station, .Overhead)?
+    g.refresh()
+    g.need = Vec.filled<u32>(16, 0)
+    g.vital = Vec.filled<u32>(16, 0)
+    for f in 0u64..8 { g.need[8 + f] = 4_000 }
+    let trips: u32 = 0
+    let days_served: u64 = 0
+    for day in 0u64..30 {
+        g.step()
+        trips += g.report.trips
+        if day > 6 && g.report.served == 20_000 { days_served += 1 }
+    }
+    assert trips >= 1
+    assert days_served > 15
+    for f in 0u64..8 { g.need[8 + f] = 2_000 }
+    for day in 0u64..3 { g.step() }
+    assert g.report.served == 16_000
+    assert g.buses[station].dark == 0
+}
+
+test "batteries carry a windless day and imports fill what is left" {
+    let w = plain()
+    let land = millionfold.siting.Land.new()
+    let g = millionfold.power.Grid.new()
+    let plant = g.add_plant(millionfold.siting.point(50.0, 50.0), 40_000, 0, 0)
+    let battery = g.build_battery(mut w, mut land, 60, 50)?
+    let border = g.add(millionfold.power.Bus { at: millionfold.siting.point(70.0, 60.0), role: .Border, price: 2000 })
+    let _ = g.connect(mut w, plant, battery, .Overhead)?
+    let _ = g.connect(mut w, plant, border, .Overhead)?
+    g.refresh()
+    g.need = Vec.filled<u32>(24, 0)
+    g.vital = Vec.filled<u32>(24, 0)
+    for f in 0u64..8 { g.need[f] = 2_000 }
+    g.step()
+    g.step()
+    assert whole(g.report)
+    assert g.buses[battery].charge > 20_000
+    g.buses[plant].make = 0
+    let before = g.buses[battery].charge
+    g.step()
+    assert g.report.discharged > 0
+    assert g.buses[battery].charge.to_i64() == before.to_i64() - g.report.discharged
+    assert g.report.served == 16_000
+    g.buses[battery].charge = 0
+    g.buses[border].make = 50_000
+    g.step()
+    assert g.report.imported >= 16_000
+    assert g.report.charged == 0
+    g.buses[plant].make = 40_000
+    g.buses[border].make = 0
+    g.buses[border].want = 5_000
+    for day in 0u64..4 { g.step() }
+    assert g.report.exported == 5_000
+    assert whole(g.report)
+}
+
+test "water climbs only with pressure, towers cover a drought, and no drop goes missing" {
+    let w = plain()
+    let land = millionfold.siting.Land.new()
+    let n = millionfold.pipes.Net.new(false)
+    // A plateau eighty metres up.
+    for y in 0..millionfold.world.N { for x in 200..millionfold.world.N { w.height[millionfold.world.at(x, y)] = 85.0 } }
+    let works = n.add_works(w, millionfold.siting.point(50.5, 50.5), 20_000, 0)
+    let tower = n.build(mut w, mut land, 60, 60, .Tower)?
+    let low = n.build(mut w, mut land, 120, 50, .Hub)?
+    let mid = n.build(mut w, mut land, 180, 50, .Pump)?
+    let high = n.build(mut w, mut land, 230, 50, .Hub)?
+    let _ = n.connect(mut w, works, low, .Narrow)?
+    let _ = n.connect(mut w, works, tower, .Narrow)?
+    let _ = n.connect(mut w, low, mid, .Narrow)?
+    let _ = n.connect(mut w, mid, high, .Narrow)?
+    n.refresh()
+    n.need = Vec.filled<u32>(n.knots.len(), 0)
+    n.need[low] = 6_000
+    n.need[high] = 5_000
+    n.knots[mid].powered = false
+    n.rev += 1
+    n.step()
+    assert wet(n.report)
+    assert n.knots[low].served == 6_000
+    assert n.knots[high].served == 0
+    n.set_state(mid.to_u64(), true, 0.0)
+    for day in 0u64..12 {
+        n.step()
+        assert wet(n.report)
+    }
+    assert n.knots[high].served == 0
+    // The plateau needs a pump that itself stands higher: a second one half way up the hill.
+    for y in 0..millionfold.world.N { for x in 178u64..184 { w.height[millionfold.world.at(x, y)] = 45.0 } }
+    n.knots[mid].y = 45.0
+    n.rev += 1
+    n.step()
+    assert n.knots[high].served == 5_000
+    assert n.knots[tower].stored > 30_000
+    n.knots[works].room = 0
+    let before = n.knots[tower].stored
+    n.step()
+    assert n.report.drawn > 0
+    assert n.knots[tower].stored.to_i64() == before.to_i64() - n.report.drawn
+    assert wet(n.report)
+}
+
+test "a pipe carries no more than its bore and the near streets drink first" {
+    let w = plain()
+    let land = millionfold.siting.Land.new()
+    let n = millionfold.pipes.Net.new(false)
+    let works = n.add_works(w, millionfold.siting.point(50.5, 50.5), 100_000, 0)
+    let near = n.build(mut w, mut land, 100, 50, .Hub)?
+    let far = n.build(mut w, mut land, 160, 50, .Hub)?
+    let _ = n.connect(mut w, works, near, .Narrow)?
+    let _ = n.connect(mut w, near, far, .Narrow)?
+    n.refresh()
+    n.need = [0, 20_000, 20_000]
+    n.step()
+    assert n.knots[near].served == 20_000
+    assert n.knots[far].served == 10_000
+    assert n.pipes[0].flow == 30_000
+    assert wet(n.report)
+    let _ = n.connect(mut w, works, near, .Narrow)?
+    n.step()
+    assert n.knots[far].served == 20_000
+}
+
+test "sewers clean what they can, spill the rest, and never run uphill without a lift" {
+    let w = plain()
+    let land = millionfold.siting.Land.new()
+    for y in 0..millionfold.world.N { for x in 0u64..20 { w.height[millionfold.world.at(x, y)] = -4.0 } }
+    let n = millionfold.pipes.Net.new(true)
+    assert (try n.build(mut w, mut land, 60, 60, .Outfall)) is .Err(.Dry)
+    let outfall = n.build(mut w, mut land, 21, 60, .Outfall)?
+    let hub = n.build(mut w, mut land, 90, 60, .Hub)?
+    let works = n.add_works(w, millionfold.siting.point(60.5, 80.5), 10_000, 0)
+    let _ = n.connect(mut w, hub, works, .Narrow)?
+    let _ = n.connect(mut w, hub, outfall, .Narrow)?
+    n.refresh()
+    n.need = Vec.filled<u32>(3, 0)
+    n.need[hub] = 40_000
+    n.step()
+    let r = n.report
+    assert r.cleaned == 10_000
+    assert r.raw == 26_000
+    assert r.backed == 4_000
+    assert r.served + r.imported == r.cleaned + r.raw + r.exported
+    // Put a hill between the hub and both ends.
+    n.knots[hub].y = -30.0
+    n.rev += 1
+    n.step()
+    assert n.report.backed == 40_000
+    n.knots[hub].job = .Pump
+    n.rev += 1
+    n.step()
+    assert n.report.served == 0
+}
+
+test "raw sewage upstream fouls the taps, and pumps stop in a blackout" {
+    provide { std.tasks.PoolTasks } {
+        let w = plain()
+        let land = millionfold.siting.Land.new()
+        for y in 0..millionfold.world.N { for x in 0u64..20 { w.height[millionfold.world.at(x, y)] = -4.0 } }
+        let g = Grids.new()
+        let _ = w.place(30, 100, .GasPlant, 40)?
+        let _ = w.place(22, 100, .Pump, 10)?
+        let home = house(mut w, 32, 108, 2000)
+        g.step(w, Sky {})
+        let hub = g.sewer.build(mut w, mut land, 40, 108, .Hub)?
+        let outfall = g.sewer.build(mut w, mut land, 21, 70, .Outfall)?
+        let _ = g.sewer.connect(mut w, hub, outfall, .Narrow)?
+        g.step(w, Sky {})
+        assert g.service(w.buildings[home]) == 35
+        assert g.water.report.taint == 0
+        g.step(w, Sky {})
+        assert g.water.report.taint > 10
+        w.bulldoze(30, 100)?
+        g.step(w, Sky {})
+        assert g.service(w.buildings[home]) == 0
+        assert g.water.report.made == 0
+    }
+}
+
+test "the same day comes out the same on one thread and on many" {
+    let a: u64 = 0
+    let b: u64 = 0
+    provide { std.tasks.Tasks.Deterministic } { a = run() }
+    provide { std.tasks.PoolTasks } { b = run() }
+    assert a == b
+}
+
+priv fn run() -> u64 needs { std.tasks.Tasks } {
+    let w = plain()
+    let land = millionfold.siting.Land.new()
+    let g = Grids.new()
+    let hash: u64 = 1469598103934665603
+    for k in 0u64..400 { house(mut w, 40 + (k % 20) * 9, 40 + (k / 20) * 9, (k * 37 % 300).to_u16()) }
+    let last: u32 = 4294967295
+    for k in 0u64..9 {
+        let s = (try g.power.build_station(mut w, mut land, 61 + (k % 3) * 45, 61 + (k / 3) * 45, .District)).ok() ?? 0
+        if last != 4294967295 { let _ = try g.power.connect(mut w, last, s, .Trunk) }
+        last = s
+    }
+    let _ = g.power.add_plant(millionfold.siting.point(100.0, 100.0), 45_000, 10, 0)
+    let _ = try g.power.connect(mut w, last, last + 1, .Trunk)
+    for day in 0u64..12 {
+        g.step(w, Sky { wind: 0.5, sun: 0.5, use: 1.0 })
+        for l in g.power.lines { hash = (hash ^ l.flow.to_bits().to_u64()).wrapping_mul(1099511628211) }
+        for b in g.power.buses { hash = (hash ^ b.dark.to_u64() ^ b.served.to_u64()).wrapping_mul(1099511628211) }
+    }
+    hash
+}
