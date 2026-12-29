@@ -74,6 +74,9 @@ pub fn number(t: Thing) -> u64 {
     }
 }
 
+/// Whether it grows for years after it was planted.
+pub fn Thing.is_tree(t: Thing) -> bool { t is .Oak | .Birch | .Poplar | .Pine | .Spruce | .Cherry | .Willow | .Palm }
+
 pub fn Thing.is_panel(t: Thing) -> bool {
     t is .FencePicket | .FenceRail | .FenceIron | .FenceBoard | .StoneWall | .HedgeLow | .HedgeTall | .Balustrade
 }
@@ -99,6 +102,8 @@ pub struct Item {
     /// Things placed by one command share a number; 0 stands alone.
     group: u32 = 0
     alive: bool = true
+    /// The day a tree was planted, as `growth.mark`; 0 for one that is full grown.
+    born: u32 = 0
 }
 
 /// A colour as items, patches and `millionfold.tints` keep it, so that black is not mistaken for none.
@@ -162,6 +167,9 @@ pub struct Decor {
     patch_count: u64 = 0
     /// Lets things stand on roads, in buildings and in water.
     free: bool = false
+    /// The date by which trees have grown, see `Decor.grow`, and the latest planting.
+    day: u64 = 0
+    priv sown: u32 = 0
     /// Roads that things must keep off; call `ways.refresh` when the network changes.
     ways: millionfold.ways.Ways
     /// Goes up when a chunk or patch changes; the renderer compares.
@@ -349,6 +357,28 @@ pub fn Item.ends(i: Item) -> (millionfold.roads.Point, millionfold.roads.Point) 
     (millionfold.roads.Point { x: i.at.x - x, z: i.at.z - z }, millionfold.roads.Point { x: i.at.x + x, z: i.at.z + z })
 }
 
+/// Share of its full height a thing has by now.
+pub fn Decor.grown(d: Decor, i: Item) -> f32 { if i.born == 0 { 1.0 } else { millionfold.growth.share(millionfold.growth.stage(i.born, d.day)) } }
+
+/// Lets trees grow up to a date. The renderer sees the chunks in which one is higher than before.
+pub fn Decor.grow(mut d: Decor, day: u64) {
+    if day == d.day { return }
+    let was = d.day
+    d.day = day
+    // Nothing young has stood here since.
+    if d.sown == 0 || millionfold.growth.stage(d.sown, was) == millionfold.growth.STAGES && was < day { return }
+    let any = false
+    for i in d.items {
+        if !i.alive || i.born == 0 || millionfold.growth.stage(i.born, was) == millionfold.growth.stage(i.born, day) { continue }
+        d.chunk_rev[chunk_of(i.at)] += 1
+        any = true
+    }
+    if any { d.rev += 1 }
+}
+
+/// A thing as it is put down on a day: trees begin small.
+priv fn fresh(w: millionfold.world.World, i: Item) -> Item { Item { born: if i.kind.is_tree() { millionfold.growth.mark(w.day) } else { 0 }, ..i } }
+
 // ---- Changing one slot ---------------------------------------------------------------------
 
 priv fn set(mut d: Decor, id: u32, item: Item, mut u: Undo) {
@@ -356,6 +386,7 @@ priv fn set(mut d: Decor, id: u32, item: Item, mut u: Undo) {
     if d.items[id].alive { unlink(mut d, id) }
     d.items[id] = item
     if item.alive { link(mut d, id) } else { d.spare.push(id) }
+    d.sown = std.num.max(d.sown, item.born)
     d.rev += 1
 }
 
@@ -485,8 +516,10 @@ pub fn Decor.check(d: Decor, w: millionfold.world.World, kind: Thing, p: million
     if millionfold.outline.land(w.height, p.x, p.z) < millionfold.world.SEA + deep { fail Refusal.Water }
     let i = millionfold.world.at(p.x.to_u64(), p.z.to_u64())
     // Tracks, ports and works of the grids count as well.
-    if w.plot[i] != 0 || w.is_claimed(i) { fail Refusal.OnBuilding }
+    if w.is_claimed(i) { fail Refusal.OnBuilding }
     if d.ways.driven(p) { fail Refusal.OnRoad }
+    // The tiles of a lot beside a curve reach over the pavement, which stays free all the same.
+    if w.plot[i] != 0 && !(d.ways.nearest(p, 1.5) is .Some(h) && h.gap < h.half) { fail Refusal.OnBuilding }
     // Beside a curved road the map tile says too much: benches and trees may stand on its pavement.
     if w.road[i] != .None && d.ways.nearest(p, 1.5) is .None { fail Refusal.OnRoad }
 }
@@ -525,7 +558,7 @@ pub fn Decor.place(mut d: Decor, w: millionfold.world.World, item: Item) -> Done
     may_place(d, w, item)?
     let done = Done { undo: Undo {}, cost: item.kind.spec().price }
     let long = if item.kind.is_panel() && item.long < 0.05 { item.kind.panel() } else { item.long }
-    let _ = add(mut d, Item { group: 0, alive: true, long, ..item }, mut done.undo)
+    let _ = add(mut d, fresh(w, Item { group: 0, alive: true, long, ..item }), mut done.undo)
     done
 }
 
@@ -568,34 +601,49 @@ priv fn chance(group: u32, i: u64, what: u32) -> f32 {
 
 /// Places the things of a row would take, for the row itself and for the preview under the cursor.
 pub fn plan_row(path: millionfold.outline.Path, row: Row, group: u32) -> Vec<Item> {
+    if row.aside == 0.0 { return line_up(path, row, 0, group) }
+    // Each side is walked by its own length: the outside of a bend is longer than the inside.
+    let out = line_up(path.beside(row.aside / TILE), row, 0, group)
+    if row.both { out.append_copy(line_up(path.beside(- row.aside / TILE), row, 1, group)) }
+    out
+}
+
+/// One side of a row, along the line it stands on.
+priv fn line_up(path: millionfold.outline.Path, row: Row, side: u64, group: u32) -> Vec<Item> {
     let out: Vec<Item> = []
     let whole = path.length() * TILE
+    if whole < 0.1 { return out }
     let steps = if row.fit { std.f32.max(std.f32.round(whole / row.spacing), 1.0) } else { std.f32.floor(whole / row.spacing + 0.001) }
     let gap = if row.fit { whole / steps } else { row.spacing }
     let closed = path.points.len() > 2 && millionfold.outline.gap(path.points[0], path.points[path.points.len() - 1]) < 0.01
     let count = steps.to_u64() + if closed && row.fit { 0 } else { 1 }
     for i in 0..count {
-        for side in 0u64..(if row.both { 2u64 } else { 1u64 }) {
-            let k = i * 2 + side
-            let stray = row.jitter * gap * 0.5
-            let s = i.to_f32() * gap + (chance(group, k, 1) * 2.0 - 1.0) * stray
-            let (p, way) = path.at(std.f32.clamp(s, 0.0, whole) / TILE)
-            let sign: f32 = if side == 0 { 1.0 } else { -1.0 }
-            let off = (row.aside * sign + (chance(group, k, 2) * 2.0 - 1.0) * stray) / TILE
-            // Right of the direction of travel is (-z, x).
-            let at = millionfold.roads.Point { x: p.x - way.z * off, z: p.z + way.x * off }
-            let along = std.f32.atan2(- way.z, way.x)
-            let turn = match row.facing {
-                // At turn 0 a thing looks towards +z, which is to the right when walking towards +x.
-                .Across => if side == 0 && row.aside > 0.0 { along + std.f32.PI } else { along }
-                .Along => along + std.f32.HALF_PI
-                .Any => chance(group, k, 3) * std.f32.TAU
-            }
-            let scale = std.f32.clamp(row.scale * (1.0 + (chance(group, k, 4) * 2.0 - 1.0) * row.vary), 0.3, 4.0)
-            out.push(Item { at, turn, scale, kind: row.kind, colour: row.colour, group })
+        let k = i * 2 + side
+        let stray = row.jitter * gap * 0.5
+        let s = i.to_f32() * gap + (chance(group, k, 1) * 2.0 - 1.0) * stray
+        let (p, way) = path.at(std.f32.clamp(s, 0.0, whole) / TILE)
+        let off = (chance(group, k, 2) * 2.0 - 1.0) * stray / TILE
+        // Right of the direction of travel is (-z, x).
+        let at = millionfold.roads.Point { x: p.x - way.z * off, z: p.z + way.x * off }
+        let along = std.f32.atan2(- way.z, way.x)
+        let turn = match row.facing {
+            // At turn 0 a thing looks towards +z, which is to the right when walking towards +x.
+            .Across => if side == 0 && row.aside > 0.0 { along + std.f32.PI } else { along }
+            .Along => along + std.f32.HALF_PI
+            .Any => chance(group, k, 3) * std.f32.TAU
         }
+        let scale = std.f32.clamp(row.scale * (1.0 + (chance(group, k, 4) * 2.0 - 1.0) * row.vary), 0.3, 4.0)
+        out.push(Item { at, turn, scale, kind: row.kind, colour: row.colour, group })
     }
     out
+}
+
+/// Whether a planned thing may stand where it is. No end of a panel may reach into a carriageway either.
+priv fn stands(d: Decor, w: millionfold.world.World, i: Item) fails { Refusal } {
+    d.check(w, i.kind, i.at)?
+    if i.long <= 0.0 || d.free { return }
+    let (a, b) = i.ends()
+    if d.ways.driven(a) || d.ways.driven(b) { fail Refusal.OnRoad }
 }
 
 /// What of a plan may stand where it is planned, and what it costs; refuses when nothing is left, there is no room or no money.
@@ -604,7 +652,7 @@ priv fn weigh(d: Decor, w: millionfold.world.World, plan: Vec<Item>, more: i64) 
     let first: Option<Refusal> = .None
     let cost = more
     for i in plan {
-        match try d.check(w, i.kind, i.at) {
+        match try stands(d, w, i) {
             .Ok(_) => {
                 good.push(i)
                 cost += i.kind.spec().price
@@ -622,7 +670,7 @@ priv fn weigh(d: Decor, w: millionfold.world.World, plan: Vec<Item>, more: i64) 
 priv fn put_all(mut d: Decor, w: millionfold.world.World, plan: Vec<Item>, more: i64) -> Done fails { Refusal } {
     let (good, cost) = weigh(d, w, plan, more)?
     let done = Done { undo: Undo {}, cost, skipped: (plan.len() - good.len()).to_u32() }
-    for i in good { let _ = add(mut d, i, mut done.undo) }
+    for i in good { let _ = add(mut d, fresh(w, i), mut done.undo) }
     done
 }
 
@@ -897,7 +945,7 @@ pub fn Decor.duplicate(mut d: Decor, w: millionfold.world.World, s: Selection, x
     let s = sound(d, s)?
     let (items, patches, cost, last) = copies(d, w, s, x, z)?
     let done = Done { undo: Undo {}, cost }
-    for i in items { let _ = add(mut d, i, mut done.undo) }
+    for i in items { let _ = add(mut d, fresh(w, i), mut done.undo) }
     for p in move patches { let _ = add_patch(mut d, move p, mut done.undo) }
     d.groups = last
     done
@@ -1017,6 +1065,7 @@ pub fn Decor.restore(items: Vec<Item>, rows: Vec<PatchRow>, corners: Vec<million
         d.prev.push(NONE)
         let id = (d.items.len() - 1).to_u32()
         if good { link(mut d, id) } else { d.spare.push(id) }
+        if good { d.sown = std.num.max(d.sown, i.born) }
     }
     let at: u64 = 0
     for r in rows {
