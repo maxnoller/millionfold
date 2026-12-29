@@ -1,0 +1,265 @@
+namespace millionfold.app
+
+/// Somebody on a sofa: a controller whose bytes go through the decoder, eyes on the screen, and no mouse or keyboard.
+priv struct Sofa { p: millionfold.player.Player, d: millionfold.gamepad.Decoder, log: str = "" }
+
+priv fn sofa(width: i32, height: i32) -> Sofa {
+    let s = Sofa { p: millionfold.player.Player.new(millionfold.glyphs.Font.even(), width, height), d: millionfold.gamepad.Decoder.new("3003f", false) }
+    s.p.app.hold_pad(millionfold.gamepad.Pad {}, 0, "Test controller", "")
+    s.p.app.toasts.clear()
+    s
+}
+
+/// The bytes of one event, as the kernel writes them.
+priv fn send(mut s: Sofa, kind: u64, code: u64, value: i64) {
+    let b: Vec<u8> = Vec.filled<u8>(16, 0)
+    let whole = if value < 0 { (value + 4294967296).to_u64() } else { value.to_u64() }
+    for x in [kind & 255, kind >> 8, code & 255, code >> 8, whole & 255, (whole >> 8) & 255, (whole >> 16) & 255, whole >> 24] { b.push(x.to_u8()) }
+    s.d.feed(b)
+}
+
+/// Closes the report and lets a frame pass.
+priv fn frame(mut s: Sofa) {
+    send(mut s, 0, 0, 0)
+    let (pad, hits) = s.d.take()
+    s.p.app.hold_pad(pad, hits, "Test controller", "")
+    s.p.wait(1)
+}
+
+priv const SOUTH: u64 = 0x130
+priv const EAST: u64 = 0x131
+priv const NORTH: u64 = 0x133
+priv const WEST: u64 = 0x134
+
+priv fn tap(mut s: Sofa, code: u64) {
+    send(mut s, 1, code, 1)
+    frame(mut s)
+    send(mut s, 1, code, 0)
+    frame(mut s)
+    frame(mut s)
+}
+
+/// One push of the cross: 16 is sideways and 17 up and down.
+priv fn cross(mut s: Sofa, axis: u64, way: i64) {
+    send(mut s, 3, axis, way)
+    frame(mut s)
+    send(mut s, 3, axis, 0)
+    for k in 0u64..4 { frame(mut s) }
+}
+
+priv fn stick(mut s: Sofa, first: u64, x: f32, y: f32) {
+    send(mut s, 3, first, (x * 32767.0).to_i64())
+    send(mut s, 3, first + 1, (y * 32767.0).to_i64())
+}
+
+/// Leads the pointer to a place on the screen, as eye and thumb do: quickly at first and gently at the end.
+priv fn lead(mut s: Sofa, x: f32, y: f32) {
+    for k in 0u64..400 {
+        let dx = x - s.p.app.hands.x
+        let dy = y - s.p.app.hands.y
+        let far = std.f32.hypot(dx, dy)
+        if far < 3.0 { break }
+        let push = std.f32.min(std.f32.pow(far / 60.0, 1.25), 1.0) * 0.75 + 0.2
+        stick(mut s, 0, dx / far * push, dy / far * push)
+        frame(mut s)
+    }
+    stick(mut s, 0, 0.0, 0.0)
+    frame(mut s)
+    frame(mut s)
+}
+
+/// Goes to a button that can be seen and presses it.
+priv fn push(mut s: Sofa, key: str) -> bool {
+    let .Some(at) = s.p.app.ui.spot(key) else {
+        s.log.push(" [no $key]")
+        return false
+    }
+    lead(mut s, at.0, at.1)
+    tap(mut s, SOUTH)
+    true
+}
+
+/// Takes a tool: the ring, a group, and down the drawer to its row.
+priv fn fetch(mut s: Sofa, group: str, tool: Tool) -> bool {
+    send(mut s, 1, WEST, 1)
+    frame(mut s)
+    let n = s.p.app.groups()
+    let at: u64 = 0
+    for g in 0..n { if s.p.app.chest[g].name == group { at = g } }
+    let turn = at.to_f32() / n.to_f32() * std.f32.TAU
+    stick(mut s, 0, std.f32.sin(turn), - std.f32.cos(turn))
+    frame(mut s)
+    stick(mut s, 0, 0.0, 0.0)
+    frame(mut s)
+    // The tab with the tool, by the cross.
+    for k in 0u64..6 {
+        let tabs = s.p.app.chest[at].tabs.view_of()
+        if s.p.app.hands.tab < tabs.len() && tabs[s.p.app.hands.tab].tools.contains(tool) { break }
+        cross(mut s, 17, 1)
+    }
+    send(mut s, 1, WEST, 0)
+    for k in 0u64..5 { frame(mut s) }
+    if s.p.app.drawer != at || s.p.app.hands.ring { s.log.push(" [ring $group ${s.p.app.drawer}]") }
+    let wanted = s.p.app.tool_name(tool)
+    for k in 0u64..12 {
+        if s.p.app.under(s.p.app.hands.x, s.p.app.hands.y) is .Some(q) && q.key == wanted { break }
+        cross(mut s, 17, 1)
+    }
+    tap(mut s, SOUTH)
+    if s.p.app.tool != tool { s.log.push(" [no $wanted]") }
+    s.p.app.tool == tool
+}
+
+/// Moves the map with the other stick until a tile is near the middle.
+priv fn go(mut s: Sofa, x: f32, y: f32) {
+    // Off the panels, where the stick would roll the page.
+    if s.p.app.ui.over { lead(mut s, s.p.width.to_f32() * 0.5, s.p.height.to_f32() * 0.5) }
+    for k in 0u64..300 {
+        let dx = x - s.p.app.aim.x
+        let dz = y - s.p.app.aim.z
+        let far = std.f32.hypot(dx, dz)
+        if far < 1.5 { break }
+        let sn = std.f32.sin(s.p.app.aim.turn)
+        let cs = std.f32.cos(s.p.app.aim.turn)
+        let push = std.f32.min(far / 12.0, 1.0) * 0.7 + 0.25
+        stick(mut s, 3, (dx * cs + dz * sn) / far * push, (- dx * sn + dz * cs) / far * push)
+        frame(mut s)
+    }
+    stick(mut s, 3, 0.0, 0.0)
+    for k in 0u64..12 { frame(mut s) }
+}
+
+priv fn to_tile(mut s: Sofa, x: u64, y: u64) {
+    // The aim is taken twice: from the height of the ground the first time is not always exact.
+    for k in 0u64..2 { if s.p.pixel(x, y) is .Some(q) { lead(mut s, q.0, q.1) } }
+    for k in 0u64..12 {
+        let .Some(t) = s.p.app.hover else { return }
+        if t == (x, y) { return }
+        // What is left goes tile by tile.
+        let sn = std.f32.sin(s.p.app.aim.turn)
+        let cs = std.f32.cos(s.p.app.aim.turn)
+        let dx = x.to_f32() - t.0.to_f32()
+        let dz = y.to_f32() - t.1.to_f32()
+        let side = dx * cs + dz * sn
+        let down = - dx * sn + dz * cs
+        if std.f32.abs(side) > std.f32.abs(down) { cross(mut s, 16, if side > 0.0 { 1 } else { -1 }) } else { cross(mut s, 17, if down > 0.0 { 1 } else { -1 }) }
+    }
+}
+
+/// Presses on one tile, leads the pointer to another and lets go.
+priv fn pull(mut s: Sofa, x0: u64, y0: u64, x1: u64, y1: u64) {
+    to_tile(mut s, x0, y0)
+    send(mut s, 1, SOUTH, 1)
+    frame(mut s)
+    to_tile(mut s, x1, y1)
+    send(mut s, 1, SOUTH, 0)
+    frame(mut s)
+    frame(mut s)
+}
+
+priv fn set_down(mut s: Sofa, x: u64, y: u64) {
+    to_tile(mut s, x, y)
+    tap(mut s, SOUTH)
+}
+
+/// Level ground of the player's own, near the start.
+priv fn ground_near(c: millionfold.city.City, cx: f32, cy: f32) -> Option<(u64, u64)> {
+    let best: f32 = 1.0e9
+    let found: Option<(u64, u64)> = .None
+    for gy in 1..(millionfold.world.N - 40) / 4 {
+        for gx in 1..(millionfold.world.N - 40) / 4 {
+            let (x, y) = (gx * 4, gy * 4)
+            let far = std.f32.hypot(x.to_f32() + 12.0 - cx, y.to_f32() + 6.0 - cy)
+            if far >= best { continue }
+            let good = true
+            for k in 0u64..26 * 14 {
+                let i = millionfold.world.at(x + k % 26, y + k / 26)
+                let h = c.w.height[i]
+                if h < 0.5 || h > 30.0 || c.w.plot[i] != 0 || c.w.road[i] != .None || !millionfold.estate.owns(c, millionfold.estate.piece_at(x + k % 26, y + k / 26)) { good = false; break }
+            }
+            if good {
+                best = far
+                found = .Some((x, y))
+            }
+        }
+    }
+    found
+}
+
+test "a town of 100 residents is founded with a controller alone" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let there = std.r#test.TempDir.with_prefix("millionfold-sofa")?
+        defer there.close()?
+        let s = sofa(1600, 900)
+        s.p.app.places = Places { saves: "${there.path()}/saves", share: "${there.path()}/share", mods: [] }
+        s.p.app.begun = false
+        s.p.app.modal = .Start
+        s.p.app.ask_for(.Look)
+        s.p.app.serve()
+        for k in 0u64..3 { frame(mut s) }
+        // The first press wakes the pointer; it is led to the button and set to work.
+        assert push(mut s, "Start New city")
+        s.p.app.serve()
+        for k in 0u64..4 { frame(mut s) }
+        assert s.p.app.modal == .Found
+        assert push(mut s, "Found")
+        s.p.app.serve()
+        for k in 0u64..3 { frame(mut s) }
+        assert s.p.app.begun && s.p.app.modal == .None
+        let start = s.p.app.city.w.money
+        assert !s.p.app.city.w.unlimited
+        let (x, y) = ground_near(s.p.app.city, s.p.app.aim.x, s.p.app.aim.z).get()?
+        go(mut s, x.to_f32() + 12.0, y.to_f32() + 6.0)
+        // Closer with the right trigger, or farther with the left.
+        for k in 0u64..200 {
+            let d = s.p.app.aim.dist
+            if d > 24.0 && d < 34.0 { break }
+            send(mut s, 3, if d >= 34.0 { 5 } else { 2 }, 32767)
+            frame(mut s)
+        }
+        send(mut s, 3, 5, -32768)
+        send(mut s, 3, 2, -32768)
+        for k in 0u64..20 { frame(mut s) }
+        go(mut s, x.to_f32() + 12.0, y.to_f32() + 6.0)
+        let mid = y + 6
+        assert fetch(mut s, "Roads", .Road(.Street))
+        pull(mut s, x + 2, mid, x + 22, mid)
+        assert fetch(mut s, "Zones", .Zone(.HomesMid))
+        pull(mut s, x + 2, mid - 3, x + 15, mid - 1)
+        assert fetch(mut s, "Zones", .Zone(.ShopsLow))
+        pull(mut s, x + 17, mid + 1, x + 22, mid + 3)
+        assert fetch(mut s, "Utilities", .Place(.WindFarm))
+        set_down(mut s, x + 3, mid + 1)
+        assert fetch(mut s, "Utilities", .Place(.Pump))
+        set_down(mut s, x + 6, mid + 1)
+        let homes: u64 = 0
+        let paved: u64 = 0
+        for k in 0..millionfold.world.TILES {
+            if s.p.app.city.w.zone[k] == .HomesMid { homes += 1 }
+            if s.p.app.city.w.road[k] != .None { paved += 1 }
+        }
+        let built: Vec<str> = []
+        for b in s.p.app.city.w.buildings { if b.alive { built.push("${b.kind}") } }
+        assert "${s.log} homes $homes ${std.text.join(built, " ")}" == " homes 42 Kind.WindFarm Kind.Pump"
+        assert paved >= 20
+        // The clock runs quickly until people have come.
+        assert push(mut s, "speed 3")
+        assert s.p.app.speed == 3
+        for d in 0u64..90 {
+            if s.p.app.city.stats.people >= 100 { break }
+            for k in 0u64..400 {
+                frame(mut s)
+                if s.p.app.due() { break }
+            }
+            s.p.app.serve()
+        }
+        let c = s.p.app.city.stats
+        if c.people < 100 {
+            let lack: Vec<str> = []
+            for b in s.p.app.city.w.buildings { if b.alive { lack.push("${b.kind} ${b.flags}") } }
+            assert "day ${s.p.app.city.w.day} people ${c.people} money ${s.p.app.city.w.money} ${std.text.join(lack, ", ")}" == ""
+        }
+        assert s.p.app.city.w.money < start
+        assert s.p.missed.len() == 0 && s.p.app.hands.using
+    }
+}
