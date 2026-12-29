@@ -1,0 +1,286 @@
+/// The upright names on the map and where they stand on the screen, worked out without drawing anything. `label_draw`
+/// writes them, and a click looks them up here, so both always mean the same place.
+namespace millionfold.label_board
+
+/// A camera's picture in pixels.
+pub struct Lens { view: [f32; 16], width: f32, height: f32 }
+
+pub fn Lens.of(cam: millionfold.scene.Camera, width: f32, height: f32) -> Lens {
+    Lens { view: cam.matrix(width / height, [0.0, 0.0, 1.0, 1.0]), width, height }
+}
+
+/// Where a place is on the screen, in pixels, if it is in front of the camera.
+pub fn Lens.project(l: Lens, x: f32, y: f32, z: f32) -> Option<(f32, f32)> {
+    let m = l.view
+    let w = m[3] * x + m[7] * y + m[11] * z + m[15]
+    if w < 0.05 { return .None }
+    let a = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w
+    let b = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w
+    .Some(((a * 0.5 + 0.5) * l.width, (0.5 - b * 0.5) * l.height))
+}
+
+/// Whether a place on the screen lies in the picture, `by` pixels from its edge.
+pub fn Lens.has(l: Lens, at: (f32, f32), by: f32) -> bool { at.0 >= by && at.1 >= by && at.0 <= l.width - by && at.1 <= l.height - by }
+
+/// Height of dry land or of the sea, in tiles: what names stand on.
+pub fn ground(w: millionfold.world.World, x: f32, z: f32) -> f32 { std.f32.max(millionfold.outline.land(w.height, x, z) / 16.0, 0.0) }
+
+pub struct Board {
+    spots: Vec<millionfold.label_place.Spot> = []
+    marks: Vec<millionfold.label_place.Mark> = []
+    /// Where each name stands on the screen, none for those out of sight.
+    boxes: Vec<Option<millionfold.label_place.Box>> = []
+    districts: Vec<(u8, millionfold.roads.Point, u32)> = []
+    /// The city's own districts as last seen: the one of every tile, and the names they were founded with.
+    priv of: Vec<u8> = []
+    priv founded: Vec<str> = []
+    /// What the names were collected from.
+    priv names_rev: u64 = 0
+    priv build_rev: u64 = 0
+    priv stale: bool = true
+    priv language: millionfold.text.Language = .English
+}
+
+pub fn Board.new() -> Board { Board {} }
+
+/// The district of every tile, 0 for none; call it when districts change. Their names stand in their middle.
+pub fn Board.set_districts(mut b: Board, of: [u8]) {
+    b.districts = millionfold.label_place.anchors(of)
+    b.stale = true
+}
+
+/// Takes over districts of the city that changed; true if any did. A city that never had one changes nothing.
+pub fn Board.follow(mut b: Board, d: millionfold.districts.Districts) -> bool {
+    if b.of.len() == 0 && !d.names.any({ n => n.len() > 0 }) || b.of == d.of && b.founded == d.names { return false }
+    b.of = d.of.clone()
+    b.founded = d.names.clone()
+    b.set_districts(d.of)
+    true
+}
+
+/// Takes over new buildings and names; true if the list is another one.
+pub fn Board.gather(mut b: Board, w: millionfold.world.World, language: millionfold.text.Language) -> bool {
+    if !b.stale && b.names_rev == w.style.names.rev && b.language == language && b.build_rev == w.build_rev { return false }
+    let spots = millionfold.label_place.collect(w, b.districts, language)
+    for s in mut spots {
+        if s.kind != .District || s.id >= b.founded.len() || w.style.names.given(.District, s.id) is .Some(_) { continue }
+        if b.founded[s.id].len() > 0 { s.name = std.text.upper(b.founded[s.id]) }
+    }
+    b.marks = millionfold.label_place.carry(b.spots, b.marks, spots)
+    b.spots = move spots
+    b.boxes.clear()
+    b.names_rev = w.style.names.rev
+    b.build_rev = w.build_rev
+    b.language = language
+    b.stale = false
+    true
+}
+
+/// Decides which names show for a camera `dist` tiles away whose eye is at `from`, and where. `covered` lies under
+/// panels, in pixels.
+pub fn Board.place(
+    mut b: Board, w: millionfold.world.World, lens: Lens, from: [f32; 3], dist: f32, font: millionfold.glyphs.Font, covered: [millionfold.label_place.Box]
+) {
+    let scale = lens.height / 720.0
+    let boxes: Vec<Option<millionfold.label_place.Box>> = []
+    for k in 0..b.spots.len() {
+        let s = b.spots[k]
+        let shown = b.marks[k].shown
+        boxes.push(.None)
+        if s.near > dist || s.far < dist { continue }
+        let y = ground(w, s.at.x, s.at.z) + s.lift
+        let .Some((x, down)) = lens.project(s.at.x, y, s.at.z) else { continue }
+        if x < -80.0 || down < -20.0 || x > lens.width + 80.0 || down > lens.height + 20.0 { continue }
+        let far = std.f32.hypot(std.f32.hypot(s.at.x - from[0], s.at.z - from[2]), y - from[1])
+        if far > std.f32.max(millionfold.label_place.sight(s, shown), dist * 1.02) { continue }
+        let size = millionfold.glyphs.crisp(s.size * scale)
+        let half = font.measure(.Bold, size, s.name) * 0.5
+        let face = millionfold.label_place.Box { x0: x - half, y0: down - size, x1: x + half, y1: down + size * 0.25 }
+        if !millionfold.label_place.clear_of(face, covered, if shown { 6.0 } else { 14.0 }) { continue }
+        if millionfold.label_place.hidden(w, from, s.at, y, shown) { continue }
+        // Its ends must not lie on a wall that is nearer than the place it names.
+        if s.kind != .District {
+            let reach = half * 0.75 / lens.height * 2.0 * millionfold.scene.HALF_FOV * far
+            let ahead = std.f32.max(std.f32.hypot(s.at.x - from[0], s.at.z - from[2]), 0.01)
+            let side = ((from[2] - s.at.z) / ahead * reach, (s.at.x - from[0]) / ahead * reach)
+            let left = millionfold.roads.Point { x: s.at.x - side.0, z: s.at.z - side.1 }
+            let right = millionfold.roads.Point { x: s.at.x + side.0, z: s.at.z + side.1 }
+            if millionfold.label_place.hidden(w, from, left, y, shown) || millionfold.label_place.hidden(w, from, right, y, shown) { continue }
+        }
+        boxes[k] = .Some(face)
+    }
+    millionfold.label_place.choose(mut b.marks, b.spots, boxes)
+    b.boxes = move boxes
+}
+
+/// The names on the screen with what they stand for and their places in pixels.
+pub fn Board.signs(b: Board) -> Vec<(millionfold.labels.Named, u64, millionfold.label_place.Box)> {
+    let out: Vec<(millionfold.labels.Named, u64, millionfold.label_place.Box)> = []
+    for i in 0..std.num.min(b.marks.len(), b.boxes.len()) {
+        if b.marks[i].shown { if b.boxes[i] is .Some(q) { out.push((b.spots[i].kind, b.spots[i].id, q)) } }
+    }
+    out
+}
+
+/// How many names show.
+pub fn Board.shown(b: Board) -> u64 {
+    let n: u64 = 0
+    for m in b.marks { if m.shown { n += 1 } }
+    n
+}
+
+// ---- Street names at the edge of the picture --------------------------------------------------
+
+/// How a name along a street lies in the picture: in it as a whole, cut by its edge, outside, or under something else.
+@derive(Copy, Eq)
+pub enum Seen { Whole, Cut, Away, Covered }
+
+/// Pixels between a name and the edge of the picture; one that is not shown needs more, and one that looks for a new
+/// place takes one farther in when it can.
+const EDGE: f32 = 4.0
+const EDGE_NEW: f32 = 12.0
+const EDGE_IN: f32 = 56.0
+
+/// Looks where a name of letters `em` tiles high lies. `over` are the panels and upright names, in pixels.
+pub fn seen(l: Lens, w: millionfold.world.World, path: millionfold.outline.Path, along: f32, long: f32, em: f32, over: [millionfold.label_place.Box], by: f32) -> Seen {
+    // The ends and the middle settle most.
+    let inside: u64 = 0
+    for t in [-0.5f32, 0.0, 0.5] {
+        let p = path.at(along + t * long).0
+        if l.project(p.x, ground(w, p.x, p.z), p.z) is .Some(at) { if l.has(at, by) { inside += 1 } }
+    }
+    if inside == 0 { return .Away }
+    if inside < 3 { return .Cut }
+    // As many places along it as it is long in letters, each as wide as a letter is there.
+    let steps = std.f32.clamp(std.f32.ceil(long / em), 4.0, 60.0).to_u64()
+    let covered = false
+    for part in 0..=steps {
+        let (p, way) = path.at(along + (part.to_f32() / steps.to_f32() - 0.5) * long)
+        let up = ground(w, p.x, p.z)
+        let .Some((x, y)) = l.project(p.x, up, p.z) else { return .Cut }
+        let .Some((u, v)) = l.project(p.x - way.z * em * 0.6, up, p.z + way.x * em * 0.6) else { return .Cut }
+        let .Some((s, t)) = l.project(p.x + way.x * em * 0.6, up, p.z + way.z * em * 0.6) else { return .Cut }
+        let wide = std.f32.max(std.f32.abs(u - x), std.f32.abs(s - x))
+        let high = std.f32.max(std.f32.abs(v - y), std.f32.abs(t - y))
+        if x - wide < by || y - high < by || x + wide > l.width - by || y + high > l.height - by { return .Cut }
+        let here = millionfold.label_place.Box { x0: x - wide - 3.0, y0: y - high - 3.0, x1: x + wide + 3.0, y1: y + high + 3.0 }
+        if !millionfold.label_place.clear_of(here, over, 0.0) { covered = true }
+    }
+    if covered { .Covered } else { .Whole }
+}
+
+/// A name of the page and how visible it is, 0..1.
+@derive(Copy)
+pub struct Shown { word: u32, first: u32, alpha: f32 }
+
+/// What names on the ground depend on besides their streets.
+pub struct Sight { lens: Lens, eye: [f32; 3], dist: f32, over: Vec<millionfold.label_place.Box> }
+
+/// How far a name may lie above kerbs and cars, for `label_place.open_share`.
+pub fn Sight.slack(s: Sight) -> f32 { 0.15 + s.dist * 0.008 }
+
+/// New places looked for in one picture, at most; a street without a name waits for the next one.
+const SEARCHES: u64 = 3
+
+/// Lets names appear, and go when something covers or hides them or the edge of the picture would cut them. A cut
+/// name that has gone comes back farther along its street, when the street has a free place in the picture and
+/// no other name there. It stays at the new place until that is cut, too, so nothing moves while one looks at it.
+/// `behind` says which names buildings hide; `moved` gets those that lie elsewhere now. With `all` nothing waits;
+/// else the search goes round, and `from` keeps where it is.
+/// True if anything changed.
+pub fn settle(
+    mut out: Vec<Shown>, mut words: Vec<millionfold.label_place.Word>, mut behind: Vec<bool>, mut moved: Vec<u32>, courses: [millionfold.label_place.Course]
+    w: millionfold.world.World, s: Sight, level: i32, mut from: u64, seconds: f32, all: bool
+) -> bool {
+    let em = millionfold.label_place.em(level)
+    let lies: Vec<Seen> = []
+    let named: Set<u32> = Set.new()
+    for k in 0..out.len() {
+        let q = words[out[k].word]
+        let how = seen(s.lens, w, courses[q.course].path, q.along, q.long, em, s.over, if out[k].alpha > 0.0 { EDGE } else { EDGE_NEW })
+        if how == .Whole && !behind[k] { named.insert(q.course) }
+        lies.push(how)
+    }
+    let changed = false
+    let left = if all { out.len() } else { SEARCHES }
+    let start = from
+    for i in 0..out.len() {
+        let k = (start + i) % out.len()
+        let free = lies[k] == .Whole && !behind[k]
+        let alpha = out[k].alpha
+        let next = std.f32.clamp(alpha + (if free { seconds } else { 0.0 - seconds }) * 4.0, 0.0, 1.0)
+        if !free && next <= 0.0 && left > 0 && (lies[k] == .Cut || lies[k] == .Away) && !named.contains(words[out[k].word].course) {
+            left -= 1
+            // The next picture goes on behind it, so that everyone gets a turn.
+            from = k + 1
+            if slide(words, out[k].word.to_u64(), courses, w, s, level) is .Some(along) {
+                let q = words[out[k].word]
+                q.along = along
+                q.at = courses[q.course].path.at(along).0
+                words[out[k].word] = q
+                named.insert(q.course)
+                behind[k] = false
+                moved.push(k.to_u32())
+                changed = true
+                if all { next = 1.0 }
+            }
+        }
+        if next != alpha {
+            out[k].alpha = next
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Another place for a name along its street: its own when that is free, or else the nearest one that is in the picture as a whole.
+pub fn slide(words: [millionfold.label_place.Word], id: u64, courses: [millionfold.label_place.Course], w: millionfold.world.World, s: Sight, level: i32) -> Option<f32> {
+    let q = words[id]
+    let path = courses[q.course].path
+    let em = millionfold.label_place.em(level)
+    let whole = path.length()
+    let step = std.f32.max(q.long * 0.25, em)
+    // As far as to where its street would carry the name again.
+    let most = std.f32.ceil(std.f32.max(q.long * 3.0, millionfold.label_place.distance(level) * 0.6) / step).to_u64()
+    let second: Option<f32> = .None
+    for k in 0..=most * 2 {
+        let far = ((k + 1) / 2).to_f32() * step
+        let along = q.home + (if k % 2 == 0 { far } else { 0.0 - far })
+        if along < (q.long + em) * 0.5 || along > whole - (q.long + em) * 0.5 { continue }
+        let at = path.at(along).0
+        // Most places are far outside, which their middle shows.
+        let .Some(middle) = s.lens.project(at.x, ground(w, at.x, at.z), at.z) else { continue }
+        if !s.lens.has(middle, EDGE_NEW) || seen(s.lens, w, path, along, q.long, em, s.over, EDGE_NEW) != .Whole { continue }
+        let deep = seen(s.lens, w, path, along, q.long, em, s.over, EDGE_IN * s.lens.height / 720.0) == .Whole
+        if !deep && second is .Some(_) || k > 0 && !millionfold.label_place.readable(path, along, q.long, em) { continue }
+        let there = millionfold.label_place.Word { along, at, ..q }
+        if !apart(words, id, there, courses, em) || millionfold.label_place.open_share(w, s.eye, path, there, s.slack() * 0.5, false) < 0.8 { continue }
+        if deep { return .Some(along) }
+        second = .Some(along)
+    }
+    second
+}
+
+/// Whether a name keeps off all others, both where they lie now and where they belong.
+priv fn apart(words: [millionfold.label_place.Word], id: u64, q: millionfold.label_place.Word, courses: [millionfold.label_place.Course], em: f32) -> bool {
+    let path = courses[q.course].path
+    let mine: Vec<millionfold.roads.Point> = []
+    let n = std.f32.ceil(q.long / em).to_u64()
+    for i in 0..=n { mine.push(path.at(q.along + (i.to_f32() / n.to_f32() - 0.5) * q.long).0) }
+    for k in 0..words.len() {
+        if k == id { continue }
+        let o = words[k]
+        let near = (q.long + o.long) * 0.5 + em * 1.5
+        let other = courses[o.course].path
+        for turn in 0u64..(if o.along == o.home { 1 } else { 2 }) {
+            let along = if turn == 0 { o.along } else { o.home }
+            if millionfold.outline.gap(q.at, if turn == 0 { o.at } else { other.at(along).0 }) > near { continue }
+            let m = std.f32.ceil(o.long / em).to_u64()
+            for j in 0..=m {
+                let p = other.at(along + (j.to_f32() / m.to_f32() - 0.5) * o.long).0
+                for a in mine { if millionfold.outline.gap(a, p) < em * 1.5 { return false } }
+            }
+        }
+    }
+    true
+}
