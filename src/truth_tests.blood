@@ -1,0 +1,133 @@
+/// Every message that no resident wrote, from firms, from the exchange and from the town hall, held against the state of
+/// the city on the day it speaks of. The checks look at what stands and at the books, never at what wrote the message.
+namespace millionfold.economy
+
+/// The city on the evening before.
+priv struct Eve { trades: Vec<u8>, rank: u64, crowd: u64, people: u64 }
+
+priv fn Eve.of(c: millionfold.city.City) -> Eve { Eve { trades: [f.trade for f in c.eco.firms], rank: c.prog.rank.to_u64(), crowd: c.news.crowd, people: c.stats.people } }
+
+/// The firm whose middle lies on the tile that a message leads to.
+priv fn firm_at(c: millionfold.city.City, m: millionfold.chronicle.Message) -> Option<u64> {
+    if m.at == 0 { return .None }
+    for i in 0..c.w.buildings.len() { if is_premises(c.w.buildings[i]) && centre(c.w.buildings[i]) == m.at.to_u64() - 1 { return .Some(i) } }
+    .None
+}
+
+/// What a day of each running line of the books brought in the thirty days before page `end`.
+priv fn month(c: millionfold.city.City, end: u64) -> Vec<i64> {
+    let sums = Vec.filled<i64>(millionfold.ledger.LINES, 0)
+    for p in end - 30..end { for k in 0..sums.len() { if millionfold.ledger.is_running(k) { sums[k] += c.books.pages[p].lines[k] } } }
+    sums
+}
+
+/// Whether a message is true of the city as it stands.
+priv fn is_true(c: millionfold.city.City, eve: Eve, m: millionfold.chronicle.Message) -> bool {
+    let n = m.n.to_u64()
+    match m.topic {
+        // Somebody works there now who did not yesterday, or the other way round.
+        .Opened => firm_at(c, m) is .Some(i) && c.eco.firms[i].trade.to_u64() == n && (i >= eve.trades.len() || eve.trades[i].to_u64() != n)
+        .Ruined => firm_at(c, m) is .Some(i) && c.eco.firms[i].trade.to_u64() != n && i < eve.trades.len() && eve.trades[i].to_u64() == n
+        .DugOut => {
+            let .Some(i) = firm_at(c, m) else { return false }
+            let craft = c.eco.trades[n].craft
+            let (x0, x1, y0, y1) = reach_of(m.at.to_u64() - 1)
+            let left: i64 = 0
+            for y in y0..y1 { for x in x0..x1 {
+                let t = millionfold.world.at(x, y)
+                if c.eco.ground.craft[t] == craft && !covered(c, t) { left += reserve_at(c, craft, t) }
+            } }
+            c.eco.firms[i].trade.to_u64() == n && craft != .None && left * 20 < lease(c.eco.firms[i].jobs)
+        }
+        .Scarce => m.at == 0 && c.eco.goods[n].tradable && c.eco.market.short[n] > 0.3
+        .Glut => m.at == 0 && c.eco.market.price[n] < c.eco.goods[n].base.to_f32() * 0.72 && c.eco.market.offer[n] > 0
+        .RankUp => n > eve.rank && n <= c.prog.rank.to_u64()
+        .LandmarkRaised => {
+            if m.at == 0 { return false }
+            let id = c.w.plot[m.at - 1]
+            id > 0 && c.w.buildings[id - 1].alive && c.w.buildings[id - 1].kind == .Landmark && c.w.buildings[id - 1].level.to_u64() == n + 1
+        }
+        .PolicyOn => millionfold.districts.has_policy(c, n % 64, n / 64)
+        .PolicyOff => !millionfold.districts.has_policy(c, n % 64, n / 64)
+        .Overdrawn => m.n > 0 && c.books.pages[c.books.pages.len() - 1].closing == -m.n
+        .Rescue => c.books.loans.any({ l => l.relief && l.borrowed == m.n }) && c.books.relief > 0
+        .Fires => {
+            let ablaze: u64 = 0
+            for b in c.w.buildings { if b.alive && (b.flags & millionfold.world.BURNING) != 0 { ablaze += 1 } }
+            n >= 3 && n == ablaze
+        }
+        .Milestone => n > eve.crowd && c.stats.people >= n && eve.people < n
+        .Turn => {
+            let end = c.books.pages.len()
+            let (now, was) = (month(c, end), month(c, end - 30))
+            let line = n % 64
+            let better = (m.n - line.to_i64()) / 64
+            let sum: i64 = 0
+            for k in 0..now.len() { sum += now[k] - was[k] }
+            // No other line did more to it. Two roundings to whole coins may part them.
+            for k in 0..now.len() { if better > 0 && now[k] - was[k] > now[line] - was[line] || better < 0 && now[k] - was[k] < now[line] - was[line] { return false } }
+            (sum / 30 - better).abs() <= 1 && (now[line] - was[line] > 0) == (better > 0)
+        }
+        _ => false
+    }
+}
+
+/// Puts a mine without any ore in the ground on the site of some works.
+priv fn empty_mine(mut c: millionfold.city.City) -> bool {
+    for i in 0..c.eco.firms.len() {
+        let b = c.w.buildings[i]
+        if !is_premises(b) || b.kind != .Works || c.eco.firms[i].trade == NIL || c.eco.firms[i].jobs == 0 { continue }
+        let (x0, x1, y0, y1) = reach_of(centre(b))
+        for y in y0..y1 { for x in x0..x1 {
+            c.eco.ground.craft[millionfold.world.at(x, y)] = .Mining
+            c.eco.ground.ore[millionfold.world.at(x, y)] = 0
+        } }
+        c.eco.firms[i].trade = 2
+        c.eco.firms[i].pit = 0
+        return true
+    }
+    false
+}
+
+test "what firms, the exchange and the town hall say is true on the day they say it, and leads to the right place" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(1)
+        let told = Vec.filled<u64>(millionfold.chronicle.TOPICS, 0)
+        let dug = false
+        for day in 0u64..150 {
+            let eve = Eve.of(c)
+            let today = c.w.day
+            // What a player does and suffers, so that every kind of news comes up.
+            if day == 5 || day == 9 { millionfold.districts.set_policy(mut c, 0, millionfold.districts.NIGHT_QUIET, day == 5)? }
+            if day == 12 {
+                let raised = false
+                for y in 180u64..198 { for x in 162u64..210 { if !raised && (try millionfold.progress.raise(mut c, 1, x, y)).is_ok() { raised = true } } }
+                assert raised
+            }
+            if day == 20 {
+                let lit: u64 = 0
+                for i in 0..c.w.buildings.len() { if lit < 6 && c.w.buildings[i].alive && c.w.buildings[i].kind == .Homes {
+                    c.w.buildings[i].flags = c.w.buildings[i].flags | millionfold.world.BURNING
+                    lit += 1
+                } }
+            }
+            if day == 30 { dug = empty_mine(mut c) }
+            if day == 100 { c.w.money = -200_000 }
+            // The news is written before the evening, in which engines go out and builders finish.
+            for k in 0..millionfold.city.WEAR { c.phase(k) }
+            for m in c.news.messages {
+                if m.day != today || m.who != 0 { continue }
+                told[m.topic.index()] += 1
+                if !is_true(c, eve, m) { let _ = dbg((day, m.topic, m.at, m.n)) }
+                assert is_true(c, eve, m)
+            }
+            for k in millionfold.city.WEAR..millionfold.city.PHASES { c.phase(k) }
+        }
+        assert dug
+        for t in std.Variants.values<millionfold.chronicle.Topic>() {
+            if t.index() < millionfold.chronicle.Topic.Opened.index() { continue }
+            if told[t.index()] == 0 { let _ = dbg(t) }
+            assert told[t.index()] > 0
+        }
+    }
+}
