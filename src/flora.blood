@@ -1,0 +1,460 @@
+/// Trees and shrubs: the woods of the map, and whatever other parts of the game plant.
+namespace millionfold.flora
+
+pub const OAK: u32 = 0
+pub const LINDEN: u32 = 1
+pub const BIRCH: u32 = 2
+pub const POPLAR: u32 = 3
+pub const SPRUCE: u32 = 4
+pub const PINE: u32 = 5
+pub const SHRUB: u32 = 6
+const KINDS: u64 = 7
+/// Up to how far each level of detail is used, in tiles.
+const NEAR: f32 = 26.0
+const MIDDLE: f32 = 105.0
+/// Woods are stored in this many thin layers, so that far away the first few look like all of them.
+const LAYERS: u32 = 8
+
+const SIDE: u64 = millionfold.render.SIDE
+const ACROSS: u64 = millionfold.render.ACROSS
+const CHUNKS: u64 = millionfold.render.CHUNKS
+const N: u64 = millionfold.world.N
+
+/// A tree of `size` tiles in height standing on `y`. `seed` in 0..1 varies its shape and colour.
+@derive(Copy)
+pub struct Tree { x: f32, y: f32, z: f32, size: f32, kind: u32, seed: f32 }
+
+pub struct Flora {
+    pool: millionfold.render.Pool
+    vao: u32 = 0
+    shapes: u32
+    /// First vertex and count of every kind at every level.
+    first: Vec<u32>, count: Vec<u32>
+    at: Vec<u64>, cap: Vec<u64>
+    /// Within a chunk, where each kind begins, one more than there are kinds.
+    starts: Vec<u32>
+    high: Vec<f32>
+    seen: Vec<u32>, dirty: Vec<bool>, waiting: u64 = 0
+    /// Trees planted by others, four lists for each chunk.
+    planted: Vec<Vec<Tree>>
+    leaves: u32
+    sorted: Vec<Vec<f32>>
+    trees: u64 = 0, triangles: u64 = 0
+}
+
+priv fn vertex(mut d: Vec<f32>, p: [f32; 3], kind: f32, n: [f32; 3], sway: f32, u: f32, v: f32, shade: f32) {
+    let item: [f32; 12] = [p[0], p[1], p[2], kind, n[0], n[1], n[2], sway, u, v, shade, 0.0]
+    for f in item { d.push(f) }
+}
+
+priv fn unit(x: f32, y: f32, z: f32) -> [f32; 3] {
+    let l = std.f32.max(std.f32.sqrt(x * x + y * y + z * z), 0.00001)
+    let v: [f32; 3] = [x / l, y / l, z / l]
+    v
+}
+
+/// A tapered limb from `a` to `b`.
+priv fn limb(mut d: Vec<f32>, a: [f32; 3], b: [f32; 3], r0: f32, r1: f32, sides: u64) {
+    let ax = unit(b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    let s = if std.f32.abs(ax[1]) > 0.95 { unit(1.0, 0.0, 0.0) } else { unit(ax[2], 0.0, - ax[0]) }
+    let t: [f32; 3] = [ax[1] * s[2] - ax[2] * s[1], ax[2] * s[0] - ax[0] * s[2], ax[0] * s[1] - ax[1] * s[0]]
+    for k in 0..sides {
+        let ring: [[f32; 3]; 2] = [[0.0; 3]; 2]
+        for e in 0u64..2 {
+            let (q, c) = std.f32.sin_cos((k + e).to_f32() / sides.to_f32() * 6.2831853)
+            ring[e] = [s[0] * c + t[0] * q, s[1] * c + t[1] * q, s[2] * c + t[2] * q]
+        }
+        let order: [(u64, bool); 6] = [(0, false), (1, false), (0, true), (0, true), (1, false), (1, true)]
+        for o in order {
+            let n = ring[o.0]
+            let r = if o.1 { r1 } else { r0 }
+            let c = if o.1 { b } else { a }
+            let p: [f32; 3] = [c[0] + n[0] * r, c[1] + n[1] * r, c[2] + n[2] * r]
+            vertex(mut d, p, 1.0, n, p[1] * p[1], (k + o.0).to_f32() * 0.3, p[1] * 6.0, 0.6 + 0.4 * p[1])
+        }
+    }
+}
+
+/// A card with a cluster of leaves, seen from both sides. `cell` picks the picture; `n` is the normal it is lit by.
+priv fn card(mut d: Vec<f32>, at: [f32; 3], u: [f32; 3], v: [f32; 3], cell: u64, n: [f32; 3], shade: f32, soft: f32) {
+    let u0 = (cell % 2).to_f32() * 0.5
+    let v0 = (cell / 2).to_f32() * 0.5
+    let corners: [(f32, f32); 6] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    for c in corners {
+        let p: [f32; 3] = [at[0] + u[0] * c.0 + v[0] * c.1, at[1] + u[1] * c.0 + v[1] * c.1, at[2] + u[2] * c.0 + v[2] * c.1]
+        let round: [f32; 3] = if soft > 0.0 { unit(n[0] + (p[0] - at[0]) * soft, n[1] + (p[1] - at[1]) * soft, n[2] + (p[2] - at[2]) * soft) } else { n }
+        vertex(mut d, p, 0.0, round, p[1] * p[1] + 0.12, u0 + (c.0 * 0.5 + 0.5) * 0.5, v0 + (c.1 * 0.5 + 0.5) * 0.5, shade)
+    }
+}
+
+/// Cards spread through an ellipsoid crown, denser towards its skin.
+priv fn crown(mut d: Vec<f32>, mid: f32, rx: f32, ry: f32, many: u64, size: f32, cell: u64, seed: u32) {
+    for i in 0..many {
+        let f = (i.to_f32() + 0.5) / many.to_f32()
+        let y = 1.0 - 2.0 * f
+        let r = std.f32.sqrt(std.f32.max(1.0 - y * y, 0.0))
+        let h = millionfold.world.mix(seed + i.to_u32() * 17)
+        let a = i.to_f32() * 2.3999632 + (h & 63).to_f32() / 90.0
+        let (s, c) = std.f32.sin_cos(a)
+        // Most cards sit in the skin, every fourth deeper inside.
+        let deep: f32 = if i % 4 == 3 { 0.35 + 0.3 * (h >> 8 & 255).to_f32() / 255.0 } else { 0.72 + 0.26 * (h >> 8 & 255).to_f32() / 255.0 }
+        let at: [f32; 3] = [c * r * rx * deep, mid + y * ry * deep, s * r * rx * deep]
+        let n = unit(c * r, y + 0.35, s * r)
+        // The card lies roughly across the way outwards, tipped at random.
+        let t1 = unit(- s + ((h >> 16 & 255).to_f32() / 255.0 - 0.5), (h >> 20 & 255).to_f32() / 255.0 - 0.5, c)
+        let t2: [f32; 3] = [n[1] * t1[2] - n[2] * t1[1], n[2] * t1[0] - n[0] * t1[2], n[0] * t1[1] - n[1] * t1[0]]
+        let k = size * (0.8 + 0.4 * (h >> 24).to_f32() / 255.0)
+        let u: [f32; 3] = [t1[0] * k, t1[1] * k, t1[2] * k]
+        let v: [f32; 3] = [t2[0] * k, t2[1] * k, t2[2] * k]
+        card(mut d, at, u, v, cell, n, std.f32.clamp(0.34 + 0.42 * deep + 0.26 * y, 0.1, 1.0), 1.0 / rx)
+    }
+}
+
+/// Drooping boughs in whorls around a stem.
+priv fn boughs(mut d: Vec<f32>, from: f32, reach: f32, whorls: u64, each: u64, wide: f32) {
+    for w in 0..whorls {
+        let f = w.to_f32() / whorls.to_f32()
+        let y = from + (0.97 - from) * f
+        let r = reach * std.f32.pow(1.0 - f, 0.85) + 0.035
+        for k in 0..each {
+            let a = (k.to_f32() + 0.5 * (w % 2).to_f32()) / each.to_f32() * 6.2831853 + w.to_f32() * 0.7
+            let (s, c) = std.f32.sin_cos(a)
+            let drop = r * 0.42
+            let at: [f32; 3] = [c * r * 0.5, y - drop * 0.5, s * r * 0.5]
+            let u: [f32; 3] = [- s * r * wide, 0.0, c * r * wide]
+            let v: [f32; 3] = [c * r * 0.56, - drop * 0.56, s * r * 0.56]
+            card(mut d, at, u, v, 2, unit(c * 0.8, 0.75, s * 0.8), 0.45 + 0.5 * f, 0.0)
+        }
+    }
+}
+
+/// A closed crown for far away: a low ball or cone.
+priv fn lump(mut d: Vec<f32>, mid: f32, rx: f32, ry: f32, cone: bool) {
+    let sides: u64 = 5
+    for k in 0..sides {
+        let a: [(f32, f32); 2] = [(0.0, 0.0); 2]
+        for e in 0u64..2 { a[e] = std.f32.sin_cos((k + e).to_f32() / sides.to_f32() * 6.2831853) }
+        let low = mid - ry
+        let waist = if cone { low + 0.04 } else { mid - ry * 0.15 }
+        let rings: [(f32, f32); 3] = [(low, 0.35), (waist, 1.0), (mid + ry, 0.0)]
+        for e in 0u64..2 {
+            let (y0, r0) = rings[e]
+            let (y1, r1) = rings[e + 1]
+            let order: [(u64, bool); 6] = [(0, false), (0, true), (1, false), (1, false), (0, true), (1, true)]
+            for o in order {
+                if r1 == 0.0 && o == order[5] { continue }
+                let (s, c) = a[o.0]
+                let y = if o.1 { y1 } else { y0 }
+                let r = if o.1 { r1 } else { r0 }
+                let p: [f32; 3] = [c * r * rx, y, s * r * rx]
+                vertex(mut d, p, 2.0, unit(c * (r + 0.2), (y - mid) / ry + 0.35, s * (r + 0.2)), p[1] * p[1], c * 0.5, y, 0.45 + 0.5 * (y - low) / (2.0 * ry))
+            }
+        }
+    }
+}
+
+priv fn grow(mut d: Vec<f32>, kind: u32, level: u64) {
+    let foot: [f32; 3] = [0.0, -0.03, 0.0]
+    let sides: u64 = if level == 0 { 6 } else { 3 }
+    if level == 2 {
+        match kind {
+            0 => lump(mut d, 0.6, 0.44, 0.38, false), 1 => lump(mut d, 0.57, 0.33, 0.42, false)
+            2 => lump(mut d, 0.6, 0.23, 0.38, false), 3 => lump(mut d, 0.52, 0.14, 0.47, false)
+            4 => lump(mut d, 0.53, 0.27, 0.46, true), 5 => lump(mut d, 0.76, 0.28, 0.22, false)
+            _ => lump(mut d, 0.42, 0.6, 0.45, false)
+        }
+        return
+    }
+    let fine = level == 0
+    match kind {
+        0 => {
+            limb(mut d, foot, [0.02, 0.42, 0.0], 0.040, 0.026, sides)
+            if fine {
+                limb(mut d, [0.02, 0.36, 0.0], [0.24, 0.62, 0.08], 0.018, 0.008, 4)
+                limb(mut d, [0.02, 0.38, 0.0], [-0.2, 0.66, 0.12], 0.018, 0.008, 4)
+                limb(mut d, [0.02, 0.40, 0.0], [0.0, 0.72, -0.2], 0.018, 0.008, 4)
+            }
+            crown(mut d, 0.63, 0.40, 0.33, if fine { 96 } else { 20 }, if fine { 0.135 } else { 0.25 }, 0, 3)
+        }
+        1 => {
+            limb(mut d, foot, [0.0, 0.5, 0.01], 0.032, 0.020, sides)
+            crown(mut d, 0.58, 0.29, 0.40, if fine { 90 } else { 19 }, if fine { 0.125 } else { 0.225 }, 0, 71)
+        }
+        2 => {
+            limb(mut d, foot, [0.02, 0.7, 0.0], 0.020, 0.008, sides)
+            crown(mut d, 0.62, 0.19, 0.36, if fine { 60 } else { 15 }, if fine { 0.105 } else { 0.17 }, 1, 131)
+        }
+        3 => {
+            limb(mut d, foot, [0.0, 0.5, 0.0], 0.020, 0.010, sides)
+            crown(mut d, 0.53, 0.105, 0.46, if fine { 64 } else { 15 }, if fine { 0.085 } else { 0.13 }, 1, 211)
+        }
+        4 => {
+            limb(mut d, foot, [0.0, 0.94, 0.0], 0.024, 0.004, sides)
+            boughs(mut d, 0.17, 0.27, if fine { 13 } else { 6 }, if fine { 7 } else { 4 }, if fine { 0.42 } else { 0.85 })
+        }
+        5 => {
+            limb(mut d, foot, [0.03, 0.72, 0.02], 0.026, 0.014, sides)
+            crown(mut d, 0.78, 0.25, 0.17, if fine { 60 } else { 13 }, if fine { 0.12 } else { 0.2 }, 2, 307)
+        }
+        _ => crown(mut d, 0.40, 0.46, 0.40, if fine { 36 } else { 9 }, if fine { 0.24 } else { 0.42 }, 1, 401)
+    }
+}
+
+/// Paints one leaf into a cell of the atlas: brightness first, cover last.
+priv fn leaf(mut px: Vec<u8>, cell: u64, cx: f32, cy: f32, angle: f32, long: f32, wide: f32, light: f32) {
+    let (s, c) = std.f32.sin_cos(angle)
+    let r = std.f32.max(long, wide) + 1.0
+    let x0 = std.f32.clamp(cx - r, 2.0, 253.0).to_u64()
+    let x1 = std.f32.clamp(cx + r, 2.0, 253.0).to_u64()
+    let y0 = std.f32.clamp(cy - r, 2.0, 253.0).to_u64()
+    let y1 = std.f32.clamp(cy + r, 2.0, 253.0).to_u64()
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x.to_f32() - cx
+            let dy = y.to_f32() - cy
+            let a = (dx * c + dy * s) / long
+            let b = (- dx * s + dy * c) / wide
+            // Pointed at both ends.
+            let edge = 1.0 - a * a - std.f32.abs(b)
+            if edge <= 0.0 { continue }
+            let i = ((cell / 2 * 256 + y) * 512 + cell % 2 * 256 + x) * 4
+            let shine = light * (0.86 + 0.14 * a) - (if std.f32.abs(b) < 0.10 { 0.08 } else { 0.0 })
+            px[i] = (std.f32.clamp(shine, 0.0, 1.0) * 255.0).to_u8()
+            px[i + 1] = (std.f32.clamp(light, 0.0, 1.0) * 255.0).to_u8()
+            px[i + 3] = 255
+        }
+    }
+}
+
+priv fn atlas() -> u32 needs { millionfold.gl.G } {
+    // Clear leaves keep a mid tone, so that small pictures do not darken at the rims.
+    let px = Vec.filled<u8>(512 * 512 * 4, 0)
+    for i in 0u64..512 * 512 { px[i * 4] = 175; px[i * 4 + 1] = 175 }
+    let rng = std.rand.seeded(77)
+    for i in 0u64..420 {
+        let a = rng.unit_f32() * 6.283
+        let r = std.f32.sqrt(rng.unit_f32()) * 98.0 * (0.82 + 0.18 * std.f32.sin(a * 5.0))
+        leaf(mut px, 0, 128.0 + std.f32.cos(a) * r, 128.0 + std.f32.sin(a) * r, rng.unit_f32() * 6.283, 11.0 + 5.0 * rng.unit_f32(), 5.5 + 2.0 * rng.unit_f32(), 0.35 + 0.45 * i.to_f32() / 420.0 + 0.2 * rng.unit_f32())
+    }
+    for i in 0u64..260 {
+        let a = rng.unit_f32() * 6.283
+        let r = std.f32.sqrt(rng.unit_f32()) * 108.0 * (0.75 + 0.25 * std.f32.sin(a * 4.0 + 1.0))
+        leaf(mut px, 1, 128.0 + std.f32.cos(a) * r, 128.0 + std.f32.sin(a) * r, rng.unit_f32() * 6.283, 10.0 + 4.0 * rng.unit_f32(), 5.5 + 2.0 * rng.unit_f32(), 0.45 + 0.55 * i.to_f32() / 260.0)
+    }
+    // A bough: twigs on both sides of a stem that runs outwards along +v, thick with needles.
+    for t in 0u64..23 {
+        let y = 14.0 + t.to_f32() * 10.2
+        let reach = 104.0 * std.f32.pow(std.f32.sin((t.to_f32() + 1.6) / 25.0 * 3.1416), 0.7)
+        for side in 0u64..2 {
+            let q: f32 = if side == 0 { 1.0 } else { -1.0 }
+            let n = (reach / 5.0).to_u64()
+            for k in 0..n {
+                let f = k.to_f32() * 5.0
+                let light = 0.45 + 0.45 * f / 104.0 + 0.1 * rng.unit_f32()
+                leaf(mut px, 2, 128.0 + q * f, y + f * 0.42, 1.5708 - q * (0.35 + 0.5 * rng.unit_f32()), 10.0, 2.6, light)
+                leaf(mut px, 2, 128.0 + q * f, y + f * 0.42, - q * (0.3 * rng.unit_f32() - 0.75), 9.0, 2.6, light * 0.9)
+            }
+        }
+    }
+    // Grass: blades that fan out from the lower edge.
+    for i in 0u64..70 {
+        let x = 30.0 + 196.0 * rng.unit_f32()
+        let lean = (x - 128.0) / 260.0 + (rng.unit_f32() - 0.5) * 0.5
+        let tall = 60.0 + 58.0 * rng.unit_f32()
+        leaf(mut px, 3, x + std.f32.sin(lean) * tall, 8.0 + std.f32.cos(lean) * tall, 1.5708 - lean, tall, 4.0, 0.5 + 0.5 * i.to_f32() / 70.0)
+    }
+    let t: u32 = 0
+    millionfold.gl.G.gen_textures(1, mut t)
+    millionfold.gl.G.bind_texture(0x0DE1, t)
+    millionfold.gl.G.storage(0x0DE1, 6, 0x8058, 512, 512)
+    millionfold.gl.G.tex_u8(0x0DE1, 0, 0, 0, 512, 512, 0x1908, 0x1401, px)
+    millionfold.gl.G.shrink(0x0DE1)
+    millionfold.gl.G.tex_i(0x0DE1, 0x2801, 0x2703)
+    millionfold.gl.G.tex_i(0x0DE1, 0x2800, 0x2601)
+    millionfold.gl.G.tex_i(0x0DE1, 0x84FE, 4)
+    t
+}
+
+pub fn Flora.new() -> Flora needs { millionfold.gl.G } {
+    let data: Vec<f32> = []
+    let first: Vec<u32> = []
+    let count: Vec<u32> = []
+    for k in 0..KINDS {
+        for level in 0u64..3 {
+            let from = data.len() / 12
+            grow(mut data, k.to_u32(), level)
+            first.push(from.to_u32())
+            count.push((data.len() / 12 - from).to_u32())
+        }
+    }
+    let shapes = millionfold.gl.buffer(0)
+    millionfold.gl.G.buffer_data(0x8892, (data.len() * 4).to_i64(), data, 0x88E4)
+    let planted: Vec<Vec<Tree>> = []
+    for i in 0..CHUNKS * 4 { planted.push([]) }
+    let sorted: Vec<Vec<f32>> = []
+    for k in 0..KINDS { sorted.push([]) }
+    Flora {
+        pool: millionfold.render.Pool.new(200_000, 16), shapes, first: move first, count: move count
+        at: Vec.filled<u64>(CHUNKS, 0), cap: Vec.filled<u64>(CHUNKS, 0), starts: Vec.filled<u32>(CHUNKS * (KINDS + 1), 0)
+        high: Vec.filled<f32>(CHUNKS, 1.0), seen: Vec.filled<u32>(CHUNKS, 0), dirty: Vec.filled<bool>(CHUNKS, false)
+        planted: move planted, leaves: atlas(), sorted: move sorted
+    }
+}
+
+/// Notes the state of a chunk's woods; a new one is planted afresh.
+pub fn Flora.look(mut f: Flora, chunk: u64, state: u32) {
+    if f.seen[chunk] != state { f.spoil(chunk) }
+    f.seen[chunk] = state
+}
+
+priv fn Flora.spoil(mut f: Flora, chunk: u64) {
+    if !f.dirty[chunk] {
+        f.dirty[chunk] = true
+        f.waiting += 1
+    }
+}
+
+/// Replaces the trees that one part of the game keeps in a chunk; `slot` 0..3 tells the parts apart.
+/// Slot 0 is taken by the stand-in city, 1 is for gardens and parks, 2 for streets.
+pub fn Flora.plant(mut f: Flora, slot: u64, chunk: u64, trees: Vec<Tree>) {
+    let k = chunk * 4 + slot
+    if trees.len() == 0 && f.planted[k].len() == 0 { return }
+    f.planted[k] = trees.clone()
+    f.spoil(chunk)
+}
+
+priv fn put(mut v: Vec<Vec<f32>>, t: Tree) {
+    let k = std.num.min(t.kind.to_u64(), KINDS - 1)
+    v[k].push(t.x)
+    v[k].push(t.y)
+    v[k].push(t.z)
+    v[k].push(std.f32.floor(std.f32.clamp(t.size, 0.02, 4.0) * 100.0) + std.f32.clamp(t.seed, 0.0, 1.0) * 0.99)
+}
+
+/// The trees of the woods on one tile. Which kinds grow follows from height and from broad patches.
+priv fn wild(mut v: Vec<Vec<f32>>, w: millionfold.world.World, land: millionfold.land.Land, x: u64, y: u64) {
+    let i = y * N + x
+    let n = w.trees[i].to_u32()
+    let h = millionfold.world.mix(i.to_u32() + 5)
+    let dark = millionfold.world.noise(91, x.to_f32() / 19.0, y.to_f32() / 19.0)
+    let light = millionfold.world.noise(37, x.to_f32() / 13.0, y.to_f32() / 13.0)
+    for k in 0u32..3 {
+        let r = millionfold.world.mix(h + k)
+        if (r & 255) > n { continue }
+        let px = x.to_f32() + (r >> 8 & 255).to_f32() / 255.0
+        let pz = y.to_f32() + (r >> 16 & 255).to_f32() / 255.0
+        let ground = land.level(px, pz)
+        if ground < 0.02 { continue }
+        let q = (r >> 24).to_f32() / 255.0
+        let s = (millionfold.world.mix(r) & 255).to_f32() / 255.0
+        let edge = n < 90
+        let kind = if ground * 0.35 + dark + 0.25 * (q - 0.5) > 0.80 { if s > 0.72 { PINE } else { SPRUCE } }
+            else if edge && s < 0.45 { SHRUB } else if light > 0.66 { BIRCH } else if ground < 0.09 && s < 0.4 { POPLAR }
+            else if s < 0.55 { OAK } else { LINDEN }
+        let size = match kind { 6 => 0.16 + 0.16 * q, 4 => 0.75 + 0.75 * q, 5 => 0.8 + 0.6 * q, 3 => 0.9 + 0.5 * q, _ => 0.6 + 0.6 * q }
+        put(mut v, Tree { x: px, y: ground, z: pz, size, kind, seed: s })
+    }
+}
+
+priv fn Flora.renew(mut f: Flora, w: millionfold.world.World, land: millionfold.land.Land, id: u64) needs { millionfold.gl.G } {
+    for k in 0..KINDS { f.sorted[k].clear() }
+    let v = std.mem.take(mut f.sorted)
+    let x0 = id % ACROSS * SIDE
+    let y0 = id / ACROSS * SIDE
+    let high: f32 = 0.0
+    for slot in 0u64..4 {
+        for t in f.planted[id * 4 + slot] {
+            put(mut v, t)
+            high = std.f32.max(high, t.y + t.size)
+        }
+    }
+    for layer in 0..LAYERS {
+        for y in y0..y0 + SIDE {
+            for x in x0..x0 + SIDE {
+                let i = y * N + x
+                if w.trees[i] < 24 || (millionfold.world.mix(i.to_u32()) & (LAYERS - 1)) != layer || w.road[i] != .None || w.plot[i] != 0 { continue }
+                wild(mut v, w, land, x, y)
+                high = std.f32.max(high, land.corner[y * millionfold.land.CORNERS + x] + 1.6)
+            }
+        }
+    }
+    let total: u64 = 0
+    let base = id * (KINDS + 1)
+    for k in 0..KINDS {
+        f.starts[base + k] = total.to_u32()
+        total += v[k].len() / 4
+    }
+    f.starts[base + KINDS] = total.to_u32()
+    f.high[id] = high
+    if total > f.cap[id] || total * 3 < f.cap[id] {
+        f.pool.release(f.at[id], f.cap[id])
+        f.cap[id] = if total == 0 { 0 } else { total + total / 8 + 4 }
+        f.at[id] = if total == 0 { 0 } else { f.pool.claim(f.cap[id]) }
+    }
+    for k in 0..KINDS { f.pool.write(f.at[id] + f.starts[base + k].to_u64(), v[k]) }
+    f.sorted = move v
+}
+
+/// Plants chunks that changed, nearest to (`x`, `z`) first, for about `budget` nanoseconds.
+pub fn Flora.step(mut f: Flora, w: millionfold.world.World, land: millionfold.land.Land, x: f32, z: f32, budget: u64, all: bool) needs { millionfold.gl.G } {
+    let began = std.perf.now_ns()
+    let here = millionfold.render.chunk_at(x, z)
+    let hx = (here % ACROSS).to_i64()
+    let hz = (here / ACROSS).to_i64()
+    let last = ACROSS.to_i64()
+    for ring in 0..last {
+        if f.waiting == 0 || (!all && std.perf.now_ns() - began > budget) { break }
+        for cz in std.num.max(hz - ring, 0)..std.num.min(hz + ring + 1, last) {
+            for cx in std.num.max(hx - ring, 0)..std.num.min(hx + ring + 1, last) {
+                if std.num.max((cx - hx).abs(), (cz - hz).abs()) != ring { continue }
+                let id = (cz * last + cx).to_u64()
+                if !f.dirty[id] || (!all && std.perf.now_ns() - began > budget) { continue }
+                f.dirty[id] = false
+                f.waiting -= 1
+                f.renew(w, land, id)
+            }
+        }
+    }
+    if f.pool.moved {
+        f.pool.moved = false
+        let old: [u32; 1] = [f.vao]
+        millionfold.gl.G.free_vaos(1, old)
+        let vao: u32 = 0
+        millionfold.gl.G.gen_vaos(1, mut vao)
+        millionfold.gl.G.bind_vao(vao)
+        millionfold.gl.G.bind_buffer(0x8892, f.shapes)
+        for i in 0u32..3 {
+            millionfold.gl.G.attrib(i)
+            millionfold.gl.G.pointer(i, 4, 0x1406, 0, 48, i.to_u64() * 16)
+        }
+        millionfold.gl.G.bind_buffer(0x8892, f.pool.buffer)
+        millionfold.gl.G.attrib(3)
+        millionfold.gl.G.pointer(3, 4, 0x1406, 0, 16, 0)
+        millionfold.gl.G.divisor(3, 1)
+        f.vao = vao
+    }
+}
+
+/// Orders for the trees of visible chunks: chunk and distance.
+pub fn Flora.plan(mut f: Flora, visible: Vec<(u32, f32)>, coarse: f32, mut orders: Vec<u32>) {
+    f.trees = 0
+    f.triangles = 0
+    for v in visible {
+        let id = v.0.to_u64()
+        let base = id * (KINDS + 1)
+        if f.starts[base + KINDS] == 0 { continue }
+        let d = v.1 * coarse
+        let level: u64 = if d < NEAR { 0 } else if d < MIDDLE { 1 } else { 2 }
+        let share: f32 = if d < 200.0 { 1.0 } else if d < 340.0 { 0.5 } else if d < 560.0 { 0.25 } else { 0.125 }
+        for k in 0..KINDS {
+            let from = f.starts[base + k].to_u64()
+            let many = f.starts[base + k + 1].to_u64() - from
+            if many == 0 || (k == 6 && level == 2) { continue }
+            let some = std.f32.ceil(many.to_f32() * share).to_u64()
+            let m = k * 3 + level
+            millionfold.render.order(mut orders, f.count[m].to_u64(), some, f.first[m].to_u64(), f.at[id] + from)
+            f.trees += some
+            f.triangles += some * f.count[m].to_u64() / 3
+        }
+    }
+}

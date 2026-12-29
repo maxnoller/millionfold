@@ -1,0 +1,338 @@
+namespace millionfold.save
+
+/// A small working town with some history.
+priv fn town(days: u64) -> millionfold.city.City needs { std.tasks.Tasks } {
+    let c = millionfold.city.City.new(7)
+    c.w.unlimited = true
+    for k in 0u64..6 {
+        let _ = try c.w.lay_line(180, 200 + k * 8, 240, 200 + k * 8, .Street)
+        let _ = try c.w.lay_line(180 + k * 12, 200, 180 + k * 12, 240, .Avenue)
+    }
+    let _ = c.w.paint_zone(180, 200, 215, 240, .HomesMid)
+    let _ = c.w.paint_zone(216, 200, 230, 240, .Industry)
+    let _ = c.w.paint_zone(231, 200, 240, 240, .ShopsLow)
+    let _ = try c.w.place(181, 201, .GasPlant, 40)
+    let _ = try c.w.place(185, 201, .Pump, 4)
+    let _ = try c.w.place(188, 201, .School, 30)
+    for d in 0..days { c.pass_day() }
+    let a = millionfold.roads.Point { x: 20.5, z: 30.25 }
+    let b = millionfold.roads.Point { x: 60.0, z: 44.0 }
+    c.w.roads.joints.push(millionfold.roads.Joint { at: a, y: 3.5, control: .Roundabout })
+    c.w.roads.joints.push(millionfold.roads.Joint { at: b, y: 4.5, alive: false })
+    c.w.roads.segments.push(millionfold.roads.Segment { from: 0, to: 1, curve: millionfold.roads.straight(a, b), kind: .Avenue, back: 2, form: .Bridge, right: 257, left: 2, condition: 40 })
+    c.w.roads.lots.push(millionfold.roads.Lot { segment: 0, side: -1, along: 3.0, at: a, turn: 0.5, width: 2.0, depth: 3.0, zone: .Offices, building: 1 })
+    c.w.roads.rev = 9
+    c
+}
+
+priv fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 1000 } }
+
+priv fn seal(mut data: Vec<u8>) {
+    let n = data.len() - 8
+    let sum = std.hash.xxh64(data.view_of()[..n], 0)
+    data.put_u64_le(n, sum)
+}
+
+test "a loaded city goes on exactly like the original, even from the middle of a day" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(12)
+        assert c.stats.people > 300
+        for k in 0u64..3 { c.phase(k) }
+        // New roads that the saved graph has not caught up with.
+        c.w.lay_line(150, 200, 180, 200, .Lane)?
+        let s = Session { title: "Süd/Bad", map: "coast", phase: 3, hour: 13.5, mods: ["more trees", "", "Großstadt"] }
+        let data = encode(mut c, mut s, now())
+        let (d, t) = decode(data)?
+        assert t.title == "Süd/Bad" && t.map == "coast" && t.phase == 3 && t.hour == 13.5
+        assert t.mods == s.mods
+        assert d.w.roads.joints[0] == c.w.roads.joints[0] && d.w.roads.joints[1] == c.w.roads.joints[1]
+        assert d.w.roads.segments[0] == c.w.roads.segments[0] && d.w.roads.lots[0] == c.w.roads.lots[0]
+        assert encode(mut d, mut t, now()) == data
+        for k in 3..millionfold.city.PHASES {
+            c.phase(k)
+            d.phase(k)
+        }
+        for day in 0u64..6 {
+            c.pass_day()
+            d.pass_day()
+        }
+        assert c.stats.people == d.stats.people
+        assert encode(mut c, mut s, now()) == encode(mut d, mut t, now())
+    }
+}
+
+test "a new city survives the trip" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.city.City.new(3)
+        let s = Session {}
+        let data = encode(mut c, mut s, now())
+        let (d, t) = decode(data)?
+        assert encode(mut d, mut t, now()) == data
+    }
+}
+
+test "cut, changed, foreign and newer files are refused" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(3)
+        let s = Session {}
+        let data = encode(mut c, mut s, now())
+        let rng = std.rand.seeded(5)
+        for n in 0u64..40 { assert (try decode(data.view_of()[..n])) is .Err(_) }
+        for n in 0u64..60 { assert (try decode(data.view_of()[..rng.below(data.len())])) is .Err(_) }
+        for n in 0u64..100 {
+            let bad = data.clone()
+            let at = rng.below(bad.len())
+            bad[at] = bad[at] ^ (1u64 << rng.below(8)).to_u8()
+            assert (try decode(bad)) is .Err(_)
+        }
+        let newer = data.clone()
+        newer.put_u32_le(8, VERSION + 1)
+        assert (try decode(newer)) is .Err(.Newer { .. })
+        let l = Listing { side: 64 }
+        let h = Pipe.writer()
+        header(mut h, mut l)
+        let small: Vec<u8> = data.view_of()[..12].to_vec()
+        small.push_u32_le(h.data.len().to_u32())
+        small.push_u64_le(std.hash.xxh64(h.data, 0))
+        small.push_bytes(h.data)
+        assert (try decode(small)) is .Err(.OtherSize { .. })
+        assert (try decode(std.bytes.of_str("a letter to the mayor, not a city"))) is .Err(.NotACity)
+    }
+}
+
+test "wrong contents behind a right checksum never trap" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(3)
+        let s = Session {}
+        let data = encode(mut c, mut s, now())
+        let rng = std.rand.seeded(11)
+        for n in 0u64..150 {
+            let bad = data.clone()
+            for k in 0u64..3 {
+                let at = 24 + rng.below(bad.len() - 32)
+                bad[at] = rng.next().to_u8()
+            }
+            seal(mut bad)
+            let _ = try decode(bad)
+        }
+    }
+}
+
+priv fn wild(seed: u64) -> u64 needs { std.tasks.Tasks } {
+    let base = town(3)
+    let rng = std.rand.seeded(seed)
+    let taken: u64 = 0
+    // Every section overwrites what the last round left behind.
+    let c = millionfold.city.City.new(0)
+    let s = Session {}
+    for round in 0u64..20 {
+        for name in SECTIONS {
+            let w = Pipe.writer()
+            section(mut w, name, mut base, mut s)
+            let raw = std.mem.take(mut w.data)
+            if raw.len() == 0 { continue }
+            for k in 0..rng.below(3) { raw[rng.below(raw.len())] = rng.next().to_u8() }
+            let r = Pipe.reader(move raw)
+            if r.wrong is .None { section(mut r, name, mut c, mut s) }
+        }
+        if (try check(mut c, mut s)) is .Ok(_) {
+            taken += 1
+            c.w.day = c.w.day % 100000
+            c.w.money = 0
+            c.pass_day()
+        }
+    }
+    taken
+}
+
+test "wild numbers in the fields never trap, nor does a day in what is accepted, first part" {
+    provide { std.tasks.PoolTasks } { assert wild(23) > 0 }
+}
+
+test "wild numbers in the fields never trap, nor does a day in what is accepted, second part" {
+    provide { std.tasks.PoolTasks } { assert wild(24) > 0 }
+}
+
+test "wild numbers in the fields never trap, nor does a day in what is accepted, third part" {
+    provide { std.tasks.PoolTasks } { assert wild(25) > 0 }
+}
+
+test "unknown fields and sections are skipped and missing ones keep their value" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pipe.writer()
+        let odd: Vec<u32> = [1, 2, 3]
+        let title: str = "Kept"
+        p.words(999, mut odd, false)
+        p.text(1, mut title)
+        let r = Pipe.reader(p.data.clone())
+        let s = Session { hour: 3.0 }
+        session(mut r, mut s)
+        assert r.wrong is .None
+        assert s.title == "Kept" && s.hour == 3.0
+
+        let c = millionfold.city.City.new(3)
+        let data = encode(mut c, mut s, now())
+        data.truncate(data.len() - 8)
+        data.push_bytes(b"NEWS")
+        data.push_u32_le(1)
+        let z = std.compress.zstd.compress(b"hello")
+        data.push_u32_le(5)
+        data.push_u32_le(z.len().to_u32())
+        data.push_bytes(z)
+        data.push_u64_le(0)
+        seal(mut data)
+        assert decode(data)?.1.title == "Kept"
+    }
+}
+
+test "enum columns follow names, not positions" {
+    let v: Vec<millionfold.world.Road> = [.Lane, .Highway, .None]
+    let p = Pipe.writer()
+    let names: str = "Road.Highway\nRoad.None\nRoad.Lane\n"
+    let codes: Vec<u8> = [2, 0, 1]
+    p.text(1003, mut names)
+    p.small(3, mut codes, true)
+    let r = Pipe.reader(p.data.clone())
+    let got = Vec.filled<millionfold.world.Road>(3, .Street)
+    r.names(3, mut got, { x => x }, { (mut x: millionfold.world.Road, k: u64) -> () => x = std.Variants.at<millionfold.world.Road>(k) ?? .None })
+    assert r.wrong is .None
+    for i in 0u64..3 { assert got[i] == v[i] }
+}
+
+test "titles become safe file names that stay apart" {
+    assert file_name("Neustadt") == "Neustadt"
+    assert file_name("../a/b") == "%2E.%2Fa%2Fb"
+    assert file_name("a%2Fb") != file_name("a/b")
+    assert file_name("") == "%"
+    assert file_name(".auto-1") != ".auto-1"
+}
+
+test "saving replaces, lists newest first, and rotates the automatic slots" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("millionfold-save")?
+        defer dir.close()?
+        let home = std.path.join(dir.path(), "deep/saves")
+        let c = millionfold.city.City.new(3)
+        c.stats.people = 5
+        assert list(home).len() == 0
+        let s = Session { title: "One" }
+        store(mut c, mut s, home)?
+        c.stats.people = 6
+        store(mut c, mut s, home)?
+        assert list(home).len() == 1
+        for k in 0u64..5 { autosave(mut c, mut s, home)? }
+        std.sys.Fs.write(std.path.join(home, "broken.city"), std.bytes.of_str("MILLFOLD"))?
+        let all = list(home)
+        assert all.len() == 5
+        let autos: u64 = 0
+        let bad: u64 = 0
+        for l in all {
+            if l.autosave { autos += 1 }
+            if l.trouble is .Some(_) { bad += 1 } else { assert l.residents == 6 && l.title == "One" }
+        }
+        assert autos == 3
+        assert bad == 1
+        let path = std.path.join(home, "One.city")
+        assert load(path)?.0.stats.people == 6
+        delete(path)?
+        assert list(home).len() == 4
+    }
+}
+
+test "a city or map given away as one file is the same elsewhere, and missing mods are named" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let here = std.r#test.TempDir.with_prefix("millionfold-give")?
+        defer here.close()?
+        let there = std.r#test.TempDir.with_prefix("millionfold-take")?
+        defer there.close()?
+        let c = town(4)
+        let s = Session { title: "Gift", mods: ["more trees", "tall towers"] }
+        let gift = std.path.join(here.path(), "attachment.bin")
+        export(mut c, mut s, gift)?
+        let l = import(gift, there.path())?
+        assert l.title == "Gift" && l.trouble is .None && l.residents == c.stats.people
+        let installed: Vec<str> = ["more trees"]
+        let gone = missing(l.mods, installed)
+        assert gone.len() == 1 && gone[0] == "tall towers"
+        let (d, t) = load(l.path)?
+        assert encode(mut c, mut s, now()) == encode(mut d, mut t, now())
+        // Again: nothing is replaced, and saving the second one leaves the first alone.
+        let again = import(gift, there.path())?
+        assert again.title == "Gift (2)" && again.path != l.path
+        let (e, u) = load(again.path)?
+        assert u.title == "Gift (2)" && e.stats.people == c.stats.people
+        assert list(there.path()).len() == 2
+
+        let chart = std.path.join(here.path(), "chart.map")
+        export_map(c.w, "Two Hills", chart)?
+        let m = import(chart, there.path())?
+        assert m.land && list_maps(there.path()).len() == 1 && list(there.path()).len() == 2
+        let (f, v) = found(m.path, "Newtown")?
+        assert v.title == "Newtown" && v.map == "Two Hills" && !v.land
+        assert f.w.height == c.w.height && f.w.trees == c.w.trees && f.w.roads.segments[0] == c.w.roads.segments[0]
+        assert f.w.buildings.len() == 0 && f.stats.people == 0 && f.w.day == 0
+        f.pass_day()
+        let town_as_map: Option<(millionfold.city.City, Session)> = try found(l.path, "x")
+        assert town_as_map is .None
+
+        std.sys.Fs.write(gift, std.bytes.of_str("MILLFOLD and then nothing"))?
+        let broken: Option<Listing> = try import(gift, there.path())
+        assert broken is .None
+        assert list(there.path()).len() == 2
+    }
+}
+
+/// Fails to compile when a saved struct gains a field: save it in `save.blood`, then name it here.
+priv fn every_field(move c: millionfold.city.City, move s: Session) -> u64 {
+    // `tallies` is counted again on loading, see `check`.
+    let millionfold.city.City {
+        w, f, net, net_rev, cover_rev, taxes, demand, stats, vacant, rng, weather, grid, places, doors, doors_road, doors_build
+        sweeping, todo, tallies, camps, struck, boosts, rent_level, benefit, folk, funding, calls, disasters, disaster, warned
+        flood, fouled, blaze, notices, peak
+    } = move c
+    let millionfold.weather.Weather { temperature, cloud, rain, wind, toward_x, toward_z, snow, dry } = weather
+    let millionfold.services.Grid { need, access, people: _, crime, sick, bodies, piece: _, soil, foul, ground, rough } = move grid
+    let millionfold.city.Place { want, goal, rent, wage, crime: _, care, schooling, hurt, open } = millionfold.city.Place {}
+    let millionfold.city.Todo { homeless, movers, nursery, evicted, grown, pairs, seekers, climbers, pupils } = move todo
+    let millionfold.city.Call { crew, from: _, to: _ } = millionfold.city.Call { crew: .Patrol, from: 0, to: 0 }
+    let millionfold.city.Disaster { kind: _, tile, radius, force, days_left, starts_in } =
+        millionfold.city.Disaster { kind: .Storm, tile: 0, radius: 1.0, force: 0.0, days_left: 1 }
+    let millionfold.notices.Notice { topic, tile: _, count, since, grave } =
+        millionfold.notices.Notice { topic: .NoPower, tile: 0, count: 0, since: 0, grave: 1 }
+    let millionfold.world.World {
+        seed, day, tick, money, height, trees, road, zone, plot, buildings, free_buildings, condemned, residents
+        road_rev, build_rev, unlimited, water, roads
+    } = move w
+    let millionfold.city.Fields { cover, smoke, noise, value, spare, murk } = move f
+    let millionfold.traffic.Net { nodes, edges, first, twin, node_of, edge_of, piece, pieces } = move net
+    let millionfold.city.Taxes { homes, shops, works, offices } = taxes
+    let millionfold.city.Demand { homes: _, shops: _, works: _, offices: _ } = demand
+    let millionfold.city.Stats {
+        people, workers, employed, beds, jobs, students, mood, health, commute, stranded, births, deaths
+        arrivals, departures, power_need, power_made, water_need, water_made, income, upkeep, fires
+        kids, seniors, unschooled, ill: _, homeless: _, singles, couples, families, shared, pensioners, student_homes, strained
+        evictions, hurt: _, well_water, idle_by, open_by, lit, watered, drained, sewer_room, taint, charge, charge_room
+        refuse_made, refuse_taken, refuse_waiting, funerals, unburied, crimes, tourists, tourists_want, hotel_beds, abandoned
+        damaged, school_room, college_room
+    } = stats
+    let millionfold.world.Building { x, y, kind, zone: _, size, level, alive, flags, heat, cap, used, shop_cap, shop_used, wear, guests, stock, seed: _ } =
+        millionfold.world.Building { x: 0, y: 0, kind: .Homes, zone: .None, size: 1, level: 1, cap: 0, seed: 0 }
+    let millionfold.world.Resident { home, work, cash, age_days, mood: _, health: _, learned, commute: _, alive: _, ill, kin, idle, studies } =
+        millionfold.world.Resident { home: 0, age_days: 0 }
+    let millionfold.traffic.Edge { from, to, tiles, speed, capacity, flow, cost } =
+        millionfold.traffic.Edge { from: 0, to: 0, tiles: 0.0, speed: 0.0, capacity: 0.0, cost: 0.0 }
+    let millionfold.roads.Roads { joints, segments, lots, rev } = move roads
+    let point = millionfold.roads.Point { x: 0.0, z: 0.0 }
+    let millionfold.roads.Joint { at: _, y: _, control, alive: _ } = millionfold.roads.Joint { at: point, y: 0.0 }
+    let millionfold.roads.Segment { from: _, to: _, curve, kind: _, ahead, back, width: _, form, right, left, condition, alive: _ } =
+        millionfold.roads.Segment { from: 0, to: 0, curve: millionfold.roads.straight(point, point), kind: .Lane }
+    let millionfold.roads.Lot { segment, side, along, at, turn, width, depth, zone: _, building, alive: _ } =
+        millionfold.roads.Lot { segment: 0, side: 1, along: 0.0, at: point, turn: 0.0, width: 1.0, depth: 1.0 }
+    let Session { title, map, phase, hour, x: _, z, turn: _, tilt, dist, mods, land } = move s
+    seed + day
+}
+
+test "every field of the saved structs is accounted for" {
+    let c = millionfold.city.City.new(3)
+    assert every_field(move c, Session {}) == 3
+}

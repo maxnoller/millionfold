@@ -6,10 +6,10 @@ pub const N: u64 = 512
 pub const TILES: u64 = N * N
 pub const SEA: f32 = 0.0
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum Road { None, Lane, Street, Avenue, Highway }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum Zone {
     None, HomesLow, HomesMid, HomesHigh, ShopsLow, ShopsHigh, Industry, Offices
     /// Shops on the ground floor and homes above; narrow houses in a row; plain flats at a low rent.
@@ -17,7 +17,7 @@ pub enum Zone {
 }
 
 /// What a building is for. Everything after `Offices` is placed by the player.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum Kind {
     Homes, Shops, Works, Offices,
     WindFarm, GasPlant, SolarField, Pump, Treatment,
@@ -120,6 +120,13 @@ pub struct World {
     road_rev: u64 = 1
     build_rev: u64 = 1
     unlimited: bool = false
+    /// Height of the water surface over each tile; empty means the flat sea. See `terraform.settle`.
+    water: Vec<f32> = []
+    roads: millionfold.roads.Roads = millionfold.roads.Roads { joints: [], segments: [], lots: [] }
+}
+
+pub fn World.wet(w: World, i: u64) -> bool {
+    if w.water.len() == 0 { w.height[i] < SEA } else { w.water[i] > w.height[i] }
 }
 
 pub fn at(x: u64, y: u64) -> u64 { y * N + x }
@@ -270,7 +277,7 @@ pub fn World.lay_road(mut w: World, x: u64, y: u64, kind: Road) fails { Refusal 
     let i = at(x, y)
     if w.plot[i] != 0 { fail Refusal.Occupied }
     if w.road[i] == kind { return }
-    let cost = if w.height[i] < SEA { kind.price() * 4 } else { kind.price() }
+    let cost = if w.wet(i) { kind.price() * 4 } else { kind.price() }
     w.pay(cost)?
     w.road[i] = kind
     w.zone[i] = .None
@@ -310,7 +317,7 @@ pub fn World.paint_zone(mut w: World, x0: u64, y0: u64, x1: u64, y1: u64, zone: 
     for y in std.num.min(y0, y1)..=std.num.min(std.num.max(y0, y1), N - 1) {
         for x in std.num.min(x0, x1)..=std.num.min(std.num.max(x0, x1), N - 1) {
             let i = at(x, y)
-            if w.road[i] == .None && w.plot[i] == 0 && w.height[i] >= SEA && (zone == .None || w.near_road(x, y)) {
+            if w.road[i] == .None && w.plot[i] == 0 && !w.wet(i) && (zone == .None || w.near_road(x, y)) {
                 w.zone[i] = zone
                 n += 1
             }
@@ -327,7 +334,7 @@ pub fn World.shore(w: World, tile: u64, reach: u64) -> u64 {
     let near = reach * reach + 1
     for ty in std.num.max(y, reach) - reach..std.num.min(y + reach + 1, N) {
         for tx in std.num.max(x, reach) - reach..std.num.min(x + reach + 1, N) {
-            if w.height[at(tx, ty)] >= SEA { continue }
+            if !w.wet(at(tx, ty)) { continue }
             let dx = tx.to_i64() - x.to_i64()
             let dy = ty.to_i64() - y.to_i64()
             let d = (dx * dx + dy * dy).to_u64()
@@ -347,7 +354,7 @@ pub fn World.can_place(w: World, x: u64, y: u64, size: u64) fails { Refusal } {
     for ty in y..(y + size) {
         for tx in x..(x + size) {
             let i = at(tx, ty)
-            if w.height[i] < SEA { fail Refusal.Water }
+            if w.wet(i) { fail Refusal.Water }
             if w.plot[i] != 0 || w.road[i] != .None { fail Refusal.Occupied }
             lo = std.f32.min(lo, w.height[i])
             hi = std.f32.max(hi, w.height[i])
@@ -390,6 +397,40 @@ pub fn World.place(mut w: World, x: u64, y: u64, kind: Kind, jobs: u16) -> u32 f
     })
 }
 
+/// Takes a building out of use. Its people move out with the next day's sweep, and then the slot is free.
+pub fn World.retire(mut w: World, id: u32) {
+    w.buildings[id].alive = false
+    w.buildings[id].used = 0
+    w.buildings[id].shop_used = 0
+    w.buildings[id].guests = 0
+    w.condemned.push(id)
+    w.build_rev += 1
+}
+
+/// Brings a retired building back in its own slot, with everyone who has not left yet.
+pub fn World.revive(mut w: World, id: u32) {
+    let k: u64 = 0
+    while k < w.condemned.len() {
+        if w.condemned[k] == id { let _ = try w.condemned.swap_remove(k) } else { k += 1 }
+    }
+    let b = w.buildings[id]
+    b.alive = true
+    b.used = 0
+    b.shop_used = 0
+    b.guests = 0
+    if (b.flags & ABANDONED) == 0 {
+        for p in w.residents {
+            if !p.alive { continue }
+            if b.kind == .Homes && p.home == id + 1 { b.used += 1 }
+            if p.work == id + 1 {
+                if p.studies { b.guests += 1 } else if b.kind == .Homes { b.shop_used += 1 } else { b.used += 1 }
+            }
+        }
+    }
+    w.buildings[id] = b
+    w.build_rev += 1
+}
+
 /// Clears whatever stands on a tile: a whole building, a road, or a zone.
 pub fn World.bulldoze(mut w: World, x: u64, y: u64) fails { Refusal } {
     if x >= N || y >= N { fail Refusal.OffMap }
@@ -401,12 +442,7 @@ pub fn World.bulldoze(mut w: World, x: u64, y: u64) fails { Refusal } {
         for ty in b.y.to_u64()..(b.y.to_u64() + size) {
             for tx in b.x.to_u64()..(b.x.to_u64() + size) { w.plot[at(tx, ty)] = 0 }
         }
-        w.buildings[id].alive = false
-        w.buildings[id].used = 0
-        w.buildings[id].shop_used = 0
-        w.buildings[id].guests = 0
-        w.condemned.push(id)
-        w.build_rev += 1
+        w.retire(id)
     } else if w.road[i] != .None {
         w.road[i] = .None
         w.road_rev += 1

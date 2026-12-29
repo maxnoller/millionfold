@@ -1,0 +1,124 @@
+/// What a building or a zone would do at a place, worked out before it is paid for.
+/// Each rule here is the simulation's own, so that the promise is kept.
+namespace millionfold.foresight
+
+/// Residents who live in reach of a service, and those among them who had nothing of the kind.
+@derive(Copy, Eq, Show)
+pub struct Reached { people: u64 = 0, new: u64 = 0 }
+
+/// Counts the residents a service building with its corner at (`x`, `y`) reaches.
+pub fn reached(c: millionfold.city.City, kind: millionfold.world.Kind, x: u64, y: u64) -> Reached {
+    let (layer, radius, _) = millionfold.city.reach(kind)
+    let out = Reached {}
+    if layer == millionfold.city.LAYERS { return out }
+    let half = kind.footprint() / 2
+    for b in c.w.buildings {
+        if !b.alive || b.kind != .Homes { continue }
+        let at = millionfold.ground.centre(b)
+        let cell = millionfold.services.cell_of(at)
+        // Transport is stamped around its stops; every other service is shared out over the cells in reach.
+        let near = if layer == millionfold.city.TRANSIT {
+            let dx = (at % millionfold.world.N).to_i64() - (x + half).to_i64()
+            let dy = (at / millionfold.world.N).to_i64() - (y + half).to_i64()
+            dx * dx + dy * dy < radius * radius
+        } else { millionfold.services.reaches(x + half, y + half, radius.to_f32(), cell) }
+        if !near { continue }
+        out.people += b.used.to_u64()
+        let had = if layer == millionfold.city.TRANSIT { c.f.cover[layer * millionfold.world.TILES + at] } else { c.grid.access[layer * millionfold.services.CELLS + cell] }
+        if had <= 0.0 { out.new += b.used.to_u64() }
+    }
+    out
+}
+
+/// What the buildings on one connected piece of road make and use on a day like today.
+@derive(Copy)
+struct Balance { power: f32 = 0.0, power_need: f32 = 0.0, water: f32 = 0.0, water_need: f32 = 0.0 }
+
+/// Power and water of each connected piece of road, kept until the city changes.
+pub struct Mains { key: (u64, u64, u64), net: millionfold.traffic.Net, pieces: Vec<Balance> }
+
+pub fn key(c: millionfold.city.City) -> (u64, u64, u64) { (c.w.build_rev, c.w.road_rev, c.w.day) }
+
+pub fn Mains.new(mut c: millionfold.city.City) -> Mains {
+    let net = millionfold.traffic.Net.build(c.w.road)
+    let m = Mains { key: key(c), pieces: Vec.filled<Balance>(net.pieces, Balance {}), net: move net }
+    // The city's own network may be a day old; it is put back untouched, with its traffic.
+    std.mem.swap(mut c.net, mut m.net)
+    let loads = c.loads()
+    for i in 0..loads.len() {
+        if !c.w.buildings[i].alive { continue }
+        let d = c.door(c.w.buildings[i])
+        if d == millionfold.traffic.NONE { continue }
+        let k = c.net.piece[d]
+        let l = loads[i]
+        let b = m.pieces[k]
+        m.pieces[k] = Balance {
+            power: b.power + l.makes_power, power_need: b.power_need + l.power
+            water: b.water + l.makes_water, water_need: b.water_need + l.water
+        }
+    }
+    std.mem.swap(mut c.net, mut m.net)
+    m
+}
+
+/// What a plant makes, and what the road it stands at would then have and need.
+@derive(Copy, Show)
+pub struct Supply { water: bool, makes: f32, joined: bool, have: f32 = 0.0, need: f32 = 0.0 }
+
+/// What a plant or pump would do on a day like today, with all its staff.
+pub fn Mains.supply(mut m: Mains, mut c: millionfold.city.City, kind: millionfold.world.Kind, x: u64, y: u64) -> Option<Supply> {
+    let water = millionfold.city.makes_water(kind) > 0.0
+    if !water && millionfold.city.makes_power(kind) <= 0.0 { return .None }
+    let staff = millionfold.services.staff(kind)
+    let b = millionfold.world.Building {
+        x: x.to_u16(), y: y.to_u16(), kind, zone: .None, size: kind.footprint().to_u8(), level: 1, cap: staff, used: staff, flags: 7, seed: 0
+    }
+    let l = c.load(b, 1.0)
+    let makes = if water { l.makes_water } else { l.makes_power }
+    std.mem.swap(mut c.net, mut m.net)
+    let d = c.door(b)
+    let k: u64 = if d == millionfold.traffic.NONE { 0 } else { c.net.piece[d].to_u64() }
+    std.mem.swap(mut c.net, mut m.net)
+    if d == millionfold.traffic.NONE { return .Some(Supply { water, makes, joined: false }) }
+    let now = m.pieces[k]
+    .Some(if water { Supply { water, makes, joined: true, have: now.water + makes, need: now.water_need + l.water } }
+        else { Supply { water, makes, joined: true, have: now.power + makes, need: now.power_need + l.power } })
+}
+
+/// The grade buildings can reach on land of this value.
+pub fn grade(value: f32) -> u8 {
+    let g: u8 = 1
+    while g < 5 && value > 0.22 + 0.1 * g.to_f32() { g += 1 }
+    g
+}
+
+/// What a stretch of zoned land would hold. Every building needs a road at its side, so `first` counts the
+/// smallest buildings along the roads, and `best` the largest ones as deep as they reach, at the grade the
+/// land is good for.
+@derive(Copy, Show)
+pub struct Prospect { zone: millionfold.world.Zone, grade: u8 = 1, first: u64 = 0, best: u64 = 0, spoiled: bool = false }
+
+pub fn prospect(c: millionfold.city.City, zone: millionfold.world.Zone, tiles: Vec<(u16, u16, bool)>) -> Option<Prospect> {
+    if zone == .None { return .None }
+    let wide = millionfold.ground.widest(zone)
+    let n: u64 = 0
+    let front: u64 = 0
+    let deep: u64 = 0
+    let value: f32 = 0.0
+    let spoil: f32 = 0.0
+    for t in tiles {
+        if !t.2 { continue }
+        let i = millionfold.world.at(t.0.to_u64(), t.1.to_u64())
+        n += 1
+        let away = millionfold.ground.from_road(c.w, i)
+        if away == 1 { front += 1 }
+        if away <= wide { deep += 1 }
+        value += c.f.value[i]
+        spoil += std.f32.min(c.f.smoke[i] * 0.5, 0.5) + std.f32.min(c.f.noise[i] * 0.2, 0.2)
+    }
+    if n == 0 { return .None }
+    let g = grade(value / n.to_f32())
+    let first = front * millionfold.city.capacity(zone, 1, 1).to_u64()
+    let best = millionfold.city.capacity(zone, wide.to_u8(), g).to_u64() * deep / (wide * wide)
+    .Some(Prospect { zone, grade: g, first, best: std.num.max(best, first), spoiled: spoil / n.to_f32() > 0.05 })
+}
