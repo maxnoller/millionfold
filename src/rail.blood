@@ -5,6 +5,10 @@
 /// nothing at all: a platform, or the end of a block on a one-way track. So no two trains are ever
 /// in one block, and trains do not meet head-on between two passing places.
 ///
+/// A train leaves only for a platform that is its own from then on, and only if every train could
+/// still get round its line afterwards. So trains cannot fill the stations in a circle and wait for
+/// each other. Whoever has waited longest for a stretch of track gets it next.
+///
 /// Lengths are in tiles and times in seconds of the movement clock, which `tick` moves on.
 namespace millionfold.rail
 
@@ -15,8 +19,18 @@ const BLOCK: f32 = 26.0
 const SNAP: f32 = 0.7
 const LEAD: f32 = 12.0
 const PITCH: f32 = 0.8
-/// Seconds without a way ahead before a train is taken off the line and put back later.
-const PATIENCE: f32 = 300.0
+/// Seconds after which a waiting train keeps the track it needs from trains that came later.
+const TURN: f32 = 90.0
+/// Seconds after which the others let a train go first that has been held back for their sake.
+const STARVED: f64 = 600.0
+/// Seconds without any way ahead, as when its track was torn up, before a train is given up.
+const LOST: f32 = 1800.0
+/// Times each train must be able to move on in the look ahead of `Board.play`.
+const ROUNDS: u32 = 8
+/// What `Board.play` answers when all of them were.
+const GOOD: u64 = 1_000_000
+/// Stands for a train that is only planned, which finds every track free.
+const NOBODY: u32 = 4294967294
 /// The tightest curve in tiles, and the steepest climb in metres per metre.
 pub const RADIUS: f32 = 11.0
 pub const CLIMB: f32 = 0.04
@@ -83,6 +97,10 @@ pub struct Line {
     trains: u32 = 0
     late: f32 = 0.0
     alive: bool = true
+    /// Lines that share a station, directly or through others, have the same group.
+    group: u32 = 0
+    /// For each call, the stations a train passes without stopping on its way to the next.
+    passes: Vec<Vec<u32>> = []
 }
 
 @derive(Copy)
@@ -98,7 +116,7 @@ pub struct Step {
     margin: f32 = 0.2
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum State { Depot, Standing, Running, Away }
 
 pub struct Train {
@@ -118,6 +136,12 @@ pub struct Train {
     /// When it may leave, in seconds.
     ready: f64 = 0.0
     waited: f32 = 0.0
+    /// When it last set out.
+    left: f64 = 0.0
+    /// The blocks it has waited for longer than `TURN`.
+    wish: Vec<u32> = []
+    /// `Rail.shifts` when it was last told to stay for the sake of the others.
+    told: u64 = 0
     /// It runs with its engine at the back, having turned round at a platform.
     flipped: bool = false
     hold: Vec<millionfold.regional.Party>
@@ -144,11 +168,15 @@ pub struct Rail {
     first: Vec<u32>
     /// Track times two, plus one when it leaves the joint against its direction.
     ends: Vec<u32>
+    /// Counts every train that stops, sets out, comes or goes.
+    shifts: u64 = 1
+    /// Trains given up because they had no way at all, and who was on board, for the caller to put down.
     withdrawn: u32 = 0
+    stranded: Vec<millionfold.regional.Party>
 }
 
 pub fn Rail.new() -> Rail {
-    Rail { joints: [], tracks: [], stations: [], lines: [], trains: [], owner: [], calls: [], first: [], ends: [] }
+    Rail { joints: [], tracks: [], stations: [], lines: [], trains: [], owner: [], calls: [], first: [], ends: [], stranded: [] }
 }
 
 /// Tiles a second, tiles a second each second, and length in tiles.
@@ -209,6 +237,10 @@ pub fn tightest(c: millionfold.roads.Curve) -> f32 {
     least
 }
 
+/// Tiles a second that a curve allows: two thirds of a metre a second each second is what passengers
+/// put up with in a bend.
+priv fn pace(c: millionfold.roads.Curve) -> f32 { std.f32.clamp(std.f32.sqrt(0.06 * tightest(c)), 0.5, 5.0) }
+
 /// A smooth curve that leaves `a` along `ha` and arrives at `d` along `hd`; both are unit directions.
 pub fn ease(a: millionfold.roads.Point, ha: millionfold.roads.Point, d: millionfold.roads.Point, hd: millionfold.roads.Point) -> millionfold.roads.Curve {
     let k = millionfold.siting.distance(a, d) * 0.38
@@ -243,11 +275,9 @@ priv fn Rail.add_track(
     let length = arc[16]
     let blocks = if platform || station != NONE { 1 } else { std.num.max((length / BLOCK).to_u32(), 1) }
     let block = r.add_block(blocks)
-    let bend = tightest(curve)
     r.tracks.push(Track {
         from, to, curve, form, one_way, station, platform, length, arc, block, blocks
-        // Two thirds of a metre a second each second is what passengers put up with in a bend.
-        limit: std.f32.clamp(std.f32.sqrt(0.06 * bend), 0.5, 5.0)
+        limit: pace(curve)
     })
     r.rev += 1
     (r.tracks.len() - 1).to_u32()
@@ -341,10 +371,10 @@ pub fn cross(u: millionfold.roads.Curve, v: millionfold.roads.Curve) -> Option<(
 }
 
 /// A track ready to be built: what `lay` checks before it pays.
-priv struct Draft { curve: millionfold.roads.Curve, tiles: Vec<u32>, y0: f32, y1: f32, price: i64, from: u32, to: u32 }
+priv struct Draft { curve: millionfold.roads.Curve, tiles: Vec<u32>, y0: f32, y1: f32, price: i64, from: u32, to: u32, ground: millionfold.earthwork.Plan }
 
 priv fn Rail.draft(
-    r: Rail, w: millionfold.world.World, land: millionfold.siting.Land
+    r: Rail, w: millionfold.world.World
     want: millionfold.roads.Curve, form: millionfold.roads.Form
 ) -> Draft fails { millionfold.siting.Refusal } {
     let c = want
@@ -380,13 +410,13 @@ priv fn Rail.draft(
         tiles.push(tile.to_u32())
         if w.plot[tile] != 0 { fail millionfold.siting.Refusal.Occupied }
         let near_end = millionfold.siting.distance(p, c.a) < 2.0 || millionfold.siting.distance(p, c.d) < 2.0
-        match land.claim[tile] {
+        match w.land.claim[tile] {
             .Free | .Rail => {}
             .Station => if !near_end { fail millionfold.siting.Refusal.Occupied }
             _ => fail millionfold.siting.Refusal.Occupied
         }
         if form == .Bridge { continue }
-        if w.height[tile] < millionfold.world.SEA { fail millionfold.siting.Refusal.Water }
+        if w.wet(tile) { fail millionfold.siting.Refusal.Water }
         if std.f32.abs(w.height[tile] - std.f32.lerp(y0, y1, t)) > 8.0 { fail millionfold.siting.Refusal.Steep }
         match w.road[tile] {
             .None => run = 0
@@ -411,7 +441,12 @@ priv fn Rail.draft(
         }
     }
     let rate: f32 = match form { .Ground => 1.0, .Bridge => 3.5, .Tunnel => 5.0 }
-    Draft { curve: c, tiles: move tiles, y0, y1, from, to, price: (length * rate * TRACK_PRICE.to_f32()).to_i64() }
+    let legs = if form == .Ground { millionfold.earthwork.along(c, y0, y1) } else { [] }
+    // The ground of a station it joins is level already.
+    let own = [i for i in tiles if w.land.claim[i] != .Station]
+    let ground = millionfold.earthwork.survey(w, legs, own, 1.65)
+    let price = (length * rate * TRACK_PRICE.to_f32()).to_i64() + ground.price()
+    Draft { curve: c, tiles: move tiles, y0, y1, from, to, price, ground: move ground }
 }
 
 /// True when a track leaving `joint` along `h` runs on smoothly from some track there, or it is free.
@@ -431,29 +466,31 @@ priv fn Rail.fits(r: Rail, joint: u32, h: millionfold.roads.Point, sign: f32) ->
 
 /// What `lay` would charge.
 pub fn Rail.quote(
-    r: Rail, w: millionfold.world.World, land: millionfold.siting.Land
+    r: Rail, w: millionfold.world.World
     curve: millionfold.roads.Curve, form: millionfold.roads.Form
-) -> i64 fails { millionfold.siting.Refusal } { r.draft(w, land, curve, form)?.price }
+) -> i64 fails { millionfold.siting.Refusal } { r.draft(w, curve, form)?.price }
 
 /// Lays a track. Its ends join onto joints within reach, or split a track they come to lie on.
 pub fn Rail.lay(
-    mut r: Rail, mut w: millionfold.world.World, mut land: millionfold.siting.Land
+    mut r: Rail, mut w: millionfold.world.World
     curve: millionfold.roads.Curve, form: millionfold.roads.Form, one_way: bool
 ) -> u32 fails { millionfold.siting.Refusal } {
     // Refuse before anything is split.
-    let price = r.quote(w, land, curve, form)?
+    let price = r.quote(w, curve, form)?
     millionfold.siting.afford(w, price)?
     for p in [curve.a, curve.d] {
         if r.joint_near(p, SNAP) != NONE { continue }
         let (t, s) = r.track_near(p, SNAP)
         if t != NONE { r.split(t, s)? }
     }
-    let d = r.draft(w, land, curve, form)?
+    let d = r.draft(w, curve, form)?
+    millionfold.siting.afford(w, d.price)?
+    millionfold.earthwork.dig(mut w, d.ground.clone())?
     millionfold.siting.pay(mut w, d.price)?
     let from = if d.from != NONE { d.from } else { r.add_joint(d.curve.a, d.y0, NONE, NONE) }
     let to = if d.to != NONE { d.to } else { r.add_joint(d.curve.d, d.y1, NONE, NONE) }
-    let free = [i for i in d.tiles if land.claim[i] != .Station]
-    if form == .Ground { land.take(mut w, free, .Rail) }
+    let free = [i for i in d.tiles if w.land.claim[i] != .Station]
+    if form == .Ground { millionfold.siting.take(mut w, free, .Rail) }
     r.add_track(from, to, d.curve, form, one_way, NONE, false)
 }
 
@@ -497,14 +534,14 @@ priv fn Rail.is_planned(r: Rail, track: u32) -> bool {
     false
 }
 
-pub fn Rail.remove_track(mut r: Rail, mut land: millionfold.siting.Land, track: u32) fails { millionfold.siting.Refusal } {
+pub fn Rail.remove_track(mut r: Rail, mut w: millionfold.world.World, track: u32) fails { millionfold.siting.Refusal } {
     if track.to_u64() >= r.tracks.len() || !r.tracks[track].alive { fail millionfold.siting.Refusal.NothingThere }
     let t = r.tracks[track]
     if t.station != NONE { fail millionfold.siting.Refusal.Occupied }
     if r.is_busy(track) || r.is_planned(track) { fail millionfold.siting.Refusal.InUse }
     r.tracks[track].alive = false
     r.rev += 1
-    if t.form == .Ground { r.reclaim(mut land) }
+    if t.form == .Ground { r.reclaim(mut w) }
     for j in [t.from, t.to] {
         let used = r.joints[j].town != NONE || r.joints[j].station != NONE
         for o in r.tracks { if o.alive && (o.from == j || o.to == j) { used = true } }
@@ -513,12 +550,12 @@ pub fn Rail.remove_track(mut r: Rail, mut land: millionfold.siting.Land, track: 
 }
 
 /// Works out afresh which tiles tracks lie on.
-priv fn Rail.reclaim(r: Rail, mut land: millionfold.siting.Land) {
-    let n = land.claim.len()
+priv fn Rail.reclaim(r: Rail, mut w: millionfold.world.World) {
+    let n = w.land.claim.len()
     for i in 0..n {
-        if land.claim[i] == .Rail {
-            land.claim[i] = .Free
-            land.uses[i] = 0
+        if w.land.claim[i] == .Rail {
+            w.land.claim[i] = .Free
+            w.land.uses[i] = 0
         }
     }
     for t in r.tracks {
@@ -526,9 +563,9 @@ priv fn Rail.reclaim(r: Rail, mut land: millionfold.siting.Land) {
         let steps = (t.length * 2.0).to_u64() + 1
         for k in 0..=steps {
             if millionfold.siting.tile(t.curve.at(k.to_f32() / steps.to_f32())) is .Some(i) {
-                if land.claim[i] == .Free {
-                    land.claim[i] = .Rail
-                    land.uses[i] = 1
+                if w.land.claim[i] == .Free {
+                    w.land.claim[i] = .Rail
+                    w.land.uses[i] = 1
                 }
             }
         }
@@ -548,7 +585,7 @@ pub fn station_size(freight: bool, platforms: u64) -> (f32, f32) {
 /// Builds a station or freight yard of parallel tracks that come together in one joint at each end,
 /// `(ends[0], ends[1])`, where the player's tracks connect.
 pub fn Rail.build_station(
-    mut r: Rail, mut w: millionfold.world.World, mut land: millionfold.siting.Land
+    mut r: Rail, mut w: millionfold.world.World
     at: millionfold.roads.Point, turn: f32, freight: bool, platforms: u64
 ) -> u32 fails { millionfold.siting.Refusal } {
     if platforms == 0 || platforms > 8 { fail millionfold.siting.Refusal.Full }
@@ -556,11 +593,15 @@ pub fn Rail.build_station(
     let along = millionfold.siting.point(cos, sin)
     let (length, width) = station_size(freight, platforms)
     let tiles = millionfold.siting.rectangle(at, along, length, width)?
-    land.clear_site(w, tiles, 8.0)?
-    millionfold.siting.pay(mut w, station_price(freight, platforms))?
-    land.take(mut w, tiles, .Station)
-    let y: f32 = 0.0
-    for i in tiles { y += w.height[i] / tiles.len().to_f32() }
+    millionfold.siting.clear_site(w, tiles, 8.0)?
+    let (y, _) = millionfold.siting.survey(w, tiles)
+    let site = millionfold.earthwork.site(at, along, length, width, y)
+    let ground = millionfold.earthwork.survey(w, [site], tiles, millionfold.earthwork.WHOLE)
+    let price = station_price(freight, platforms) + ground.price()
+    millionfold.siting.afford(w, price)?
+    millionfold.earthwork.dig(mut w, move ground)?
+    millionfold.siting.pay(mut w, price)?
+    millionfold.siting.take(mut w, tiles, .Station)
     let id = r.stations.len().to_u32()
     let half = platform_length(freight) / 2.0
     let west = r.add_joint(millionfold.siting.beside(at, along, 0.0 - length / 2.0, 0.0), y, NONE, id)
@@ -580,7 +621,7 @@ pub fn Rail.build_station(
     id
 }
 
-pub fn Rail.remove_station(mut r: Rail, mut land: millionfold.siting.Land, station: u32) fails { millionfold.siting.Refusal } {
+pub fn Rail.remove_station(mut r: Rail, mut w: millionfold.world.World, station: u32) fails { millionfold.siting.Refusal } {
     if station.to_u64() >= r.stations.len() || !r.stations[station].alive { fail millionfold.siting.Refusal.NothingThere }
     for l in r.lines {
         if !l.alive { continue }
@@ -599,7 +640,7 @@ pub fn Rail.remove_station(mut r: Rail, mut land: millionfold.siting.Land, stati
         if !used { r.joints[i].alive = false }
     }
     r.stations[station].alive = false
-    land.give_back(r.stations[station].tiles)
+    millionfold.siting.give_back(mut w, r.stations[station].tiles)
     r.rev += 1
 }
 
@@ -631,6 +672,43 @@ priv fn Rail.refresh(mut r: Rail) {
     r.first = move first
     r.ends = move ends
     r.measure_joints()
+    for i in 0..r.lines.len() { r.sort_out(i) }
+}
+
+/// Notes which stations a line passes and which lines it shares stations with.
+priv fn Rail.sort_out(mut r: Rail, i: u64) {
+    if !r.lines[i].alive { return }
+    let calls = r.lines[i].calls().to_u32()
+    let passes: Vec<Vec<u32>> = []
+    for call in 0..calls {
+        let goal = r.lines[i].stop((call + 1) % calls)
+        let past: Vec<u32> = []
+        for e in r.trip(r.lines[i].stop(call), goal) {
+            let t = r.tracks[e / 2]
+            if t.platform && (goal.town || t.station != goal.id) { past.push(t.station) }
+        }
+        passes.push(move past)
+    }
+    r.lines[i].passes = move passes
+    let mine = i.to_u32()
+    r.lines[i].group = mine
+    let here = r.lines[i].touches()
+    for k in 0..i {
+        if !r.lines[k].alive || r.lines[k].group == mine { continue }
+        let there = r.lines[k].touches()
+        let shared = false
+        for s in here { if there.contains(s) { shared = true } }
+        if !shared { continue }
+        let old = r.lines[k].group
+        for l in mut r.lines { if l.alive && l.group == old { l.group = mine } }
+    }
+}
+
+/// The stations a line stops at or passes.
+priv fn Line.touches(l: Line) -> Vec<u32> {
+    let out = [s.id for s in l.stops if !s.town]
+    for p in l.passes { for s in p { out.push(s) } }
+    out
 }
 
 /// Finds how far from each joint the tracks that part there stay within a train's width.
@@ -730,12 +808,24 @@ priv fn Rail.way(r: Rail, me: u32, from: u32, gate: u32, stop: Stop) -> Vec<u32>
 priv fn Rail.toll(r: Rail, me: u32, e: u32, stop: Stop) -> f32 {
     let t = r.tracks[e / 2]
     let c = t.length
+    let foreign = t.platform && (stop.town || t.station != stop.id)
+    if me == NOBODY { return if foreign { c + 60.0 } else { c } }
+    if t.platform && !foreign && r.is_booked(me, e / 2) { c += 20000.0 }
     let taken = false
     for b in t.block..(t.block + t.blocks) { if r.owner[b] != 0 && r.owner[b] != me + 1 { taken = true } }
     if taken { c += if t.platform { 4000.0 } else { 60.0 } }
     // Leave other stations' platforms to those who stop there.
-    if t.platform && (stop.town || t.station != stop.id) { c += 60.0 }
+    if foreign { c += 60.0 }
     c
+}
+
+/// True when another train on its way is going to stop at this platform.
+priv fn Rail.is_booked(r: Rail, me: u32, track: u32) -> bool {
+    for i in 0..r.trains.len() {
+        let t = r.trains[i]
+        if t.alive && t.state == .Running && i.to_u32() != me && t.route[t.route.len() - 1].track == track { return true }
+    }
+    false
 }
 
 priv fn heap_push(mut h: Vec<(f32, u32)>, key: f32, id: u32) {
@@ -822,13 +912,17 @@ pub fn Rail.open_line(mut r: Rail, stops: [Stop], freight: bool) -> u32 fails { 
     let length: f32 = 0.0
     for call in 0..line.calls() {
         let next = ((call + 1) % line.calls()).to_u32()
-        length += r.trip(line.stop(call.to_u32()), line.stop(next))?
+        let way = r.trip(line.stop(call.to_u32()), line.stop(next))
+        if way.len() == 0 { fail millionfold.siting.Refusal.NoWay }
+        for e in way { length += r.tracks[e / 2].length }
         line.due.push(r.now)
     }
     // Room for stops, starts and the time away.
     line.headway = length / figures(freight).0 * 1.3 + line.calls().to_f32() * 60.0
     r.lines.push(move line)
-    (r.lines.len() - 1).to_u32()
+    let id = r.lines.len() - 1
+    r.sort_out(id)
+    id.to_u32()
 }
 
 pub fn Rail.gate_of(r: Rail, town: u32) -> u32 {
@@ -836,31 +930,37 @@ pub fn Rail.gate_of(r: Rail, town: u32) -> u32 {
     NONE
 }
 
-/// Tiles from one stop to another.
-priv fn Rail.trip(r: Rail, a: Stop, b: Stop) -> f32 fails { millionfold.siting.Refusal } {
-    let best: f32 = 0.0
+/// The shortest way from one stop to another on an empty railway, or nothing.
+priv fn Rail.trip(r: Rail, a: Stop, b: Stop) -> Vec<u32> {
     if a.town {
-        for e in r.way(NONE - 1, NONE, r.gate_of(a.id), b) { best += r.tracks[e / 2].length }
-    } else {
-        let p = r.stations[a.id].tracks[0] * 2
-        for side in 0u32..2 {
-            let sum: f32 = 0.0
-            for e in r.way(NONE - 1, p + side, NONE, b) { sum += r.tracks[e / 2].length }
-            if sum > 0.0 && (best == 0.0 || sum < best) { best = sum }
-        }
+        let gate = r.gate_of(a.id)
+        return if gate == NONE { [] } else { r.way(NOBODY, NONE, gate, b) }
     }
-    if best == 0.0 { fail millionfold.siting.Refusal.NoWay }
-    best
+    if !r.stations[a.id].alive { return [] }
+    let p = r.stations[a.id].tracks[0] * 2
+    let one = r.way(NOBODY, p, NONE, b)
+    let two = r.way(NOBODY, p + 1, NONE, b)
+    let (long, short) = (r.tiles_of(one), r.tiles_of(two))
+    if two.len() > 0 && (one.len() == 0 || short < long) { two } else { one }
+}
+
+priv fn Rail.tiles_of(r: Rail, way: [u32]) -> f32 {
+    let sum: f32 = 0.0
+    for e in way { sum += r.tracks[e / 2].length }
+    sum
 }
 
 /// Buys or sells trains until the line has `count`. Sold trains are those in the depot or at a
-/// platform and empty; when too few are, the rest stay and the command says `InUse`.
+/// platform and empty; when too few are, the rest stay and the command says `InUse`. A train that
+/// would find no room at the stations beside those already there is refused as `Full`.
 pub fn Rail.set_trains(mut r: Rail, mut w: millionfold.world.World, line: u32, count: u32) fails { millionfold.siting.Refusal } {
     if line.to_u64() >= r.lines.len() || !r.lines[line].alive { fail millionfold.siting.Refusal.NothingThere }
     if count > 60 { fail millionfold.siting.Refusal.Full }
+    r.refresh()
     let round = r.lines[line].headway * std.num.max(r.lines[line].trains, 1).to_f32()
     let freight = r.lines[line].freight
     while r.lines[line].trains < count {
+        if !r.has_room(line) { fail millionfold.siting.Refusal.Full }
         millionfold.siting.pay(mut w, train_price(freight))?
         r.trains.push(Train { line, length: figures(freight).2, route: [], hold: [] })
         r.lines[line].trains += 1
@@ -872,6 +972,7 @@ pub fn Rail.set_trains(mut r: Rail, mut w: millionfold.world.World, line: u32, c
         if t.alive && t.line == line && (t.state == .Depot || t.state == .Standing) && t.hold.len() == 0 {
             r.free_all(i)
             r.trains[i].alive = false
+            r.shifts += 1
             r.lines[line].trains -= 1
             r.lines[line].headway = round / std.num.max(r.lines[line].trains, 1).to_f32()
         }
@@ -898,6 +999,9 @@ pub fn Rail.close_line(mut r: Rail, line: u32) -> Vec<millionfold.regional.Party
     }
     r.lines[line].alive = false
     r.lines[line].trains = 0
+    r.shifts += 1
+    // The lines it held together may now be apart.
+    for i in 0..r.lines.len() { r.sort_out(i) }
     left
 }
 
@@ -957,15 +1061,14 @@ priv fn Rail.enter(mut r: Rail, i: u64) {
     while r.lines[line].stop(call).town { call = (call + 1) % calls }
     let stop = r.lines[line].stop(call)
     let track = NONE
-    let free: u32 = 0
     for t in r.stations[stop.id].tracks {
-        if r.owner[r.tracks[t].block] == 0 {
-            free += 1
-            if track == NONE { track = t }
-        }
+        if track == NONE && r.owner[r.tracks[t].block] == 0 && !r.is_booked(i.to_u32(), t) { track = t }
     }
-    // Leave a platform for trains already on the line, where there is more than one.
-    if track == NONE || (free < 2 && r.stations[stop.id].tracks.len() > 1) { return }
+    if track == NONE || r.trains[i].told == r.shifts { return }
+    if !r.may_go(i, call) {
+        r.trains[i].told = r.shifts
+        return
+    }
     r.trains[i].call = call
     r.trains[i].route.clear()
     let route: Vec<Step> = []
@@ -974,7 +1077,7 @@ priv fn Rail.enter(mut r: Rail, i: u64) {
     r.trains[i].route = move route
     r.trains[i].held = 0
     r.trains[i].granted = 0
-    r.trains[i].waited = 0.0
+    r.trains[i].left = r.now
     if r.extend(i) { r.stand(i, stop) }
 }
 
@@ -986,6 +1089,7 @@ priv fn Rail.stand(mut r: Rail, i: u64, stop: Stop) {
     // Beyond the map edge a train still has some way to go and turn round.
     let stay: f64 = if stop.town { 90.0 } else if r.lines[line].freight { 70.0 } else { 40.0 }
     r.trains[i].ready = r.now + stay
+    r.shifts += 1
     r.calls.push(Call { train: i.to_u32(), stop, leaving: false })
 }
 
@@ -993,10 +1097,16 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
     let line = r.trains[i].line
     let call = r.trains[i].call
     let due = std.f64.max(r.trains[i].ready, r.lines[line].due[call])
-    if r.now < due { return }
+    if r.now < due || !r.is_first(i) { return }
     let next = (call + 1) % r.lines[line].calls().to_u32()
     let here = r.lines[line].stop(call)
     let goal = r.lines[line].stop(next)
+    if r.trains[i].told == r.shifts { return }
+    if !r.may_go(i, next) {
+        r.trains[i].told = r.shifts
+        r.trains[i].wish.clear()
+        return
+    }
     r.trains[i].waited += TICK * 4.0
     let route = if here.town { r.plan_in(i, here, goal) } else { r.plan_out(i, goal) }
     let length = r.trains[i].length
@@ -1009,7 +1119,7 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
         r.trains[i].held = 0
         // The platform or the open country the train stands in is already its own.
         r.trains[i].granted = 1
-        if r.extend(i) {
+        if r.waits_its_turn(i) && r.extend(i) {
             let last = r.trains[i].route[r.trains[i].route.len() - 1]
             r.trains[i].goal = if goal.town { last.end } else { last.start + (last.end - last.start + length) / 2.0 }
             r.trains[i].head = start
@@ -1019,6 +1129,9 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
             else if r.trains[i].route[0].back != was_back { r.trains[i].flipped = !r.trains[i].flipped }
             r.trains[i].call = next
             r.trains[i].waited = 0.0
+            r.trains[i].left = r.now
+            r.trains[i].wish.clear()
+            r.shifts += 1
             let late = (r.now - due).to_f32()
             r.lines[line].late += (late - r.lines[line].late) * 0.1
             let gap = r.lines[line].headway.to_f64()
@@ -1026,6 +1139,7 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
             r.calls.push(Call { train: i.to_u32(), stop: here, leaving: true })
             return
         }
+        if r.trains[i].waited >= TURN { r.trains[i].wish = r.first_blocks(i) }
         r.trains[i].route = move old
         r.trains[i].held = held
         r.trains[i].granted = granted
@@ -1033,14 +1147,248 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
     r.lose_patience(i)
 }
 
-/// Takes a train off the line when it has blocked the way for minutes. What it carries stays on board.
+/// Gives up a train that has had no way ahead for half an hour. Whoever is on board gets out.
 priv fn Rail.lose_patience(mut r: Rail, i: u64) {
-    if r.trains[i].waited < PATIENCE || r.trains[i].state == .Away { return }
+    if r.trains[i].waited < LOST || r.trains[i].state == .Away { return }
     r.free_all(i)
     r.trains[i].state = .Depot
     r.trains[i].speed = 0.0
     r.trains[i].waited = 0.0
+    r.trains[i].wish.clear()
+    r.stranded.append_move(std.mem.take(mut r.trains[i].hold))
+    r.shifts += 1
     r.withdrawn += 1
+}
+
+/// The blocks up to the first place on its route where the train may wait.
+priv fn Rail.first_blocks(r: Rail, i: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 1..r.trains[i].route.len() {
+        let s = r.trains[i].route[k]
+        if s.block != NONE { out.push(s.block) }
+        if s.safe { break }
+    }
+    out
+}
+
+/// Trains of one line leave a stop in the order they were ready.
+priv fn Rail.is_first(r: Rail, i: u64) -> bool {
+    let me = r.trains[i]
+    for k in 0..r.trains.len() {
+        let t = r.trains[k]
+        if !t.alive || k == i || t.line != me.line || t.call != me.call || t.state != me.state { continue }
+        if t.ready < me.ready || (t.ready == me.ready && k < i) { return false }
+    }
+    true
+}
+
+/// True when no train that has waited longer wishes for the same track.
+priv fn Rail.waits_its_turn(r: Rail, i: u64) -> bool {
+    let need: Vec<u32> = []
+    for k in 0..r.trains.len() {
+        let t = r.trains[k]
+        if !t.alive || k == i || t.wish.len() == 0 { continue }
+        if t.ready > r.trains[i].ready || (t.ready == r.trains[i].ready && k > i) { continue }
+        if need.len() == 0 { need = r.first_blocks(i) }
+        for b in need { if t.wish.contains(b) { return false } }
+    }
+    true
+}
+
+// ---- Looking ahead -------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Token { line: u32, call: u32, left: f64, moves: u32 = 0 }
+
+/// The trains of one group of lines as if each stood where it is heading, for playing on in thought.
+priv struct Board { room: Vec<i32>, trains: Vec<Token>, order: Vec<u32> }
+
+/// The board with train `i` already at `call`, or as things are when that is `NONE`. Trains in the
+/// depot are not on it.
+priv fn Rail.board(r: Rail, i: u64, call: u32) -> Board {
+    let group = r.lines[r.trains[i].line].group
+    let moved = call != NONE
+    let b = Board { room: [if s.alive { s.tracks.len().to_i32() } else { 1 } for s in r.stations], trains: [], order: [] }
+    for k in 0..r.trains.len() {
+        let t = r.trains[k]
+        if !t.alive || r.lines[t.line].group != group || (t.state == .Depot && !(moved && k == i)) { continue }
+        b.put(r, if moved && k == i { Token { line: t.line, call, left: r.now } } else { Token { line: t.line, call: t.call, left: t.left } })
+    }
+    let trains = b.trains.view_of()
+    b.order.sort_by { x, y => if trains[x].left == trains[y].left { x.cmp(y) } else if trains[x].left < trains[y].left { .Less } else { .Greater } }
+    b
+}
+
+priv fn Board.put(mut b: Board, r: Rail, t: Token) {
+    let s = r.lines[t.line].stop(t.call)
+    if !s.town { b.room[s.id] -= 1 }
+    b.order.push(b.trains.len().to_u32())
+    b.trains.push(t)
+}
+
+/// True when a train on `line` at `call` finds room at its next stop and at the stations between.
+priv fn Board.can_move(b: Board, r: Rail, t: Token) -> bool {
+    let l = r.lines[t.line]
+    let goal = l.stop((t.call + 1) % l.calls().to_u32())
+    if !goal.town && b.room[goal.id] <= 0 { return false }
+    for s in l.passes[t.call] { if b.room[s] <= 0 { return false } }
+    true
+}
+
+priv fn Board.step(mut b: Board, r: Rail, k: u32, back: bool) {
+    let t = b.trains[k]
+    let calls = r.lines[t.line].calls().to_u32()
+    let here = r.lines[t.line].stop(t.call)
+    let call = if back { (t.call + calls - 1) % calls } else { (t.call + 1) % calls }
+    let goal = r.lines[t.line].stop(call)
+    if !here.town { b.room[here.id] += 1 }
+    if !goal.town { b.room[goal.id] -= 1 }
+    b.trains[k].call = call
+}
+
+/// True when some full stations hold only trains that want to go to one another.
+priv fn Board.is_jammed(b: Board, r: Rail) -> bool {
+    let full: u64 = 0
+    for n in b.room { if n <= 0 { full += 1 } }
+    if full < 2 { return false }
+    let open = [n > 0 for n in b.room]
+    let on = Vec.filled<bool>(b.room.len(), false)
+    while true {
+        let more = false
+        for t in b.trains {
+            let l = r.lines[t.line]
+            let here = l.stop(t.call)
+            if here.town { continue }
+            on[here.id] = true
+            if open[here.id] { continue }
+            let goal = l.stop((t.call + 1) % l.calls().to_u32())
+            let free = goal.town || open[goal.id]
+            for s in l.passes[t.call] { if !open[s] { free = false } }
+            if free {
+                open[here.id] = true
+                more = true
+            }
+        }
+        if !more { break }
+    }
+    for s in 0..open.len() { if on[s] && !open[s] { return true } }
+    false
+}
+
+/// True when a way is found for all trains to go on moving.
+priv fn Board.goes_on(b: Board, r: Rail) -> bool { b.lasts(r, false) == GOOD || b.lasts(r, true) == GOOD }
+
+priv fn Board.lasts(b: Board, r: Rail, roomy: bool) -> u64 {
+    if b.is_jammed(r) { return 0 }
+    let trial = b.clone()
+    trial.play(r, roomy)
+}
+
+/// Plays on until every train has moved `ROUNDS` times: whoever has stood longest goes first, or when
+/// `roomy` whoever finds most room where it is going. Answers `GOOD`, or the moves until nobody could.
+priv fn Board.play(mut b: Board, r: Rail, roomy: bool) -> u64 {
+    let left = b.trains.len()
+    let most = left * ROUNDS.to_u64() * 4
+    for turn in 0..most {
+        if left == 0 { return GOOD }
+        if !b.advance(r, roomy) { return turn }
+        let k = b.order[b.order.len() - 1]
+        b.trains[k].moves += 1
+        if b.trains[k].moves == ROUNDS { left -= 1 }
+    }
+    if left == 0 { GOOD } else { most }
+}
+
+/// The line and call of the train that moves first in the play that carries furthest from here.
+priv fn Board.leader(b: Board, r: Rail) -> Option<(u32, u32)> {
+    let (plain, roomy) = (b.lasts(r, false), b.lasts(r, true))
+    let trial = b.clone()
+    if !trial.advance(r, roomy > plain) { return .None }
+    let t = b.trains[trial.order[trial.order.len() - 1]]
+    .Some((t.line, t.call))
+}
+
+/// Moves one train and puts it last in the order; false when none can without a jam.
+priv fn Board.advance(mut b: Board, r: Rail, roomy: bool) -> bool {
+    let best = b.order.len()
+    let most: i32 = 0
+    for at in 0..b.order.len() {
+        let k = b.order[at]
+        let t = b.trains[k]
+        if !b.can_move(r, t) { continue }
+        let goal = r.lines[t.line].stop((t.call + 1) % r.lines[t.line].calls().to_u32())
+        let room = if goal.town { 100i32 } else { b.room[goal.id] }
+        if room <= most { continue }
+        b.step(r, k, false)
+        let jammed = b.is_jammed(r)
+        b.step(r, k, true)
+        if jammed { continue }
+        most = room
+        best = at
+        if !roomy { break }
+    }
+    if best == b.order.len() { return false }
+    let k = b.order[best]
+    b.step(r, k, false)
+    for j in best..b.order.len() - 1 { b.order[j] = b.order[j + 1] }
+    let end = b.order.len() - 1
+    b.order[end] = k
+    true
+}
+
+/// True when train `i` may set out for `call`, or come out of the depot there: a platform is left for
+/// it, and afterwards all trains can go on for good.
+priv fn Rail.may_go(r: Rail, i: u64, call: u32) -> bool {
+    let line = r.lines[r.trains[i].line]
+    let goal = line.stop(call)
+    let b = r.board(i, call)
+    // The board has the train there already.
+    if !goal.town && b.room[goal.id] < 0 { return false }
+    // Without room at the stations it runs past, it would only keep the track from those standing there.
+    if r.trains[i].state != .Depot { for s in line.passes[r.trains[i].call] { if b.room[s] <= 0 { return false } } }
+    if !r.is_somebody_starved(i) && b.goes_on(r) { return true }
+    // One train may always go, whatever is to come, or all would stand for ever. A train from the
+    // depot only adds to the crowd.
+    let me = r.trains[i]
+    if me.state == .Depot { return false }
+    if r.board(i, NONE).leader(r) is .Some(first) { first.0 == me.line && first.1 == me.call } else { false }
+}
+
+/// While a train of the group has been held back for very long, the others move only as the play has it
+/// that gets everybody moving, step by step.
+priv fn Rail.is_somebody_starved(r: Rail, i: u64) -> bool {
+    let group = r.lines[r.trains[i].line].group
+    for k in 0..r.trains.len() {
+        let t = r.trains[k]
+        if !t.alive || k == i || r.lines[t.line].group != group || (t.state != .Standing && t.state != .Away) { continue }
+        if r.now - std.f64.max(t.ready, r.lines[t.line].due[t.call]) > STARVED { return true }
+    }
+    false
+}
+
+/// True when one more train on `line` could run beside all others of its group.
+priv fn Rail.has_room(r: Rail, line: u32) -> bool {
+    let group = r.lines[line].group
+    let depot: Vec<u32> = [line]
+    for t in r.trains { if t.alive && r.lines[t.line].group == group { depot.push(t.line) } }
+    let b = Board { room: [if s.alive { s.tracks.len().to_i32() } else { 1 } for s in r.stations], trains: [], order: [] }
+    let turns = depot.len() * 24
+    for turn in 0..turns {
+        for k in 0..depot.len() {
+            let l = depot[k]
+            let call = if r.lines[l].stop(0).town { 1u32 } else { 0 }
+            if b.room[r.lines[l].stop(call).id] <= 0 { continue }
+            let next = b.clone()
+            next.put(r, Token { line: l, call, left: 0.0 })
+            if !next.goes_on(r) { continue }
+            b = move next
+            let _ = try depot.remove(k)
+            break
+        }
+        if depot.len() == 0 { return true }
+        let _ = b.advance(r, turn % 2 == 1)
+    }
+    false
 }
 
 priv fn Rail.plan_in(r: Rail, i: u64, here: Stop, goal: Stop) -> Vec<Step> {
@@ -1049,7 +1397,14 @@ priv fn Rail.plan_in(r: Rail, i: u64, here: Stop, goal: Stop) -> Vec<Step> {
     if way.len() == 0 { return move route }
     route.push(Step { block: NONE, start: 0.0, end: r.trains[i].length + 1.0, track: way[0] / 2, back: way[0] & 1 == 1, safe: true })
     for e in way { r.add_steps(mut route, e, true) }
+    r.pass_through(mut route)
     route
+}
+
+/// Platforms on the way are no place to wait: somebody may need them to stop at.
+priv fn Rail.pass_through(r: Rail, mut route: Vec<Step>) {
+    let last = route[route.len() - 1].track
+    for k in 1..route.len() { if r.tracks[route[k].track].platform && route[k].track != last { route[k].safe = false } }
 }
 
 priv fn Rail.plan_out(r: Rail, i: u64, goal: Stop) -> Vec<Step> {
@@ -1070,6 +1425,7 @@ priv fn Rail.plan_out(r: Rail, i: u64, goal: Stop) -> Vec<Step> {
         route.push(Step { block: r.joints[if last.back { t.from } else { t.to }].block, start: last.end, end: last.end, track: last.track, back: last.back, safe: false, margin: r.joints[if last.back { t.from } else { t.to }].clear })
         route.push(Step { block: NONE, start: last.end, end: last.end + r.trains[i].length + 1.0, track: last.track, back: last.back, safe: true })
     }
+    r.pass_through(mut route)
     route
 }
 
@@ -1166,6 +1522,66 @@ pub fn Rail.draw(r: Rail, mut out: Vec<millionfold.craft.Drawn>) {
     }
 }
 
+/// Every place where a track parts into two, for each end the straighter one going through. Lengths and
+/// positions are up to date after this call.
+pub fn Rail.turnouts(mut r: Rail) -> Vec<millionfold.craft.Turnout> {
+    r.refresh()
+    let at = Vec.filled<Vec<u32>>(r.joints.len(), [])
+    for i in 0..r.tracks.len() {
+        if !r.tracks[i].alive { continue }
+        at[r.tracks[i].from].push(i.to_u32() * 2)
+        at[r.tracks[i].to].push(i.to_u32() * 2 + 1)
+    }
+    let out: Vec<millionfold.craft.Turnout> = []
+    for j in 0..at.len() {
+        if at[j].len() < 2 { continue }
+        let done = Vec.filled<bool>(at[j].len(), false)
+        for a in 0..at[j].len() {
+            if done[a] { continue }
+            let h = r.tracks[at[j][a] / 2].bearing(at[j][a] & 1 == 1, false)
+            // All that leave to the same side, and of them the one that bends least.
+            let side: Vec<u32> = []
+            let through = at[j][a]
+            for b in a..at[j].len() {
+                let g = r.tracks[at[j][b] / 2].bearing(at[j][b] & 1 == 1, false)
+                if done[b] || h.x * g.x + h.z * g.z < 0.3 { continue }
+                done[b] = true
+                side.push(at[j][b])
+                if tightest(r.tracks[at[j][b] / 2].curve) > tightest(r.tracks[through / 2].curve) { through = at[j][b] }
+            }
+            for e in side {
+                if e == through { continue }
+                let (p, q) = (r.tracks[through / 2], r.tracks[e / 2])
+                let far = std.f32.min(std.f32.min(p.length, q.length), 12.0)
+                let u = p.curve.at(p.param(if through & 1 == 1 { p.length - far } else { far }))
+                let v = q.curve.at(q.param(if e & 1 == 1 { q.length - far } else { far }))
+                let way = p.bearing(through & 1 == 1, false)
+                out.push(millionfold.craft.Turnout {
+                    at: r.joints[j].at, y: r.joints[j].y, heading: way, through: through / 2, branch: e / 2, length: r.joints[j].clear, id: j.to_u32()
+                    right: way.x * (v.z - u.z) - way.z * (v.x - u.x) > 0.0, thrown: r.is_thrown(j.to_u32(), e / 2)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// True when the train that has the joint runs over the track.
+priv fn Rail.is_thrown(r: Rail, joint: u32, track: u32) -> bool {
+    let block = r.joints[joint].block
+    let owner = r.owner[block]
+    if owner == 0 { return false }
+    let t = r.trains[owner - 1]
+    for k in t.held..t.granted {
+        if t.route[k].block != block { continue }
+        // The joint lies between the tracks before and after it on the route.
+        if t.route[k].track == track { return true }
+        if k > 0 && t.route[k - 1].track == track { return true }
+        if k.to_u64() + 1 < t.route.len() && t.route[k + 1].track == track { return true }
+    }
+    false
+}
+
 /// The place `s` tiles along a route, which must lie in or near `step`.
 priv fn Rail.spot(r: Rail, step: Step, s: f32) -> millionfold.craft.Placed {
     let t = r.tracks[step.track]
@@ -1251,4 +1667,81 @@ pub fn Rail.upkeep(r: Rail) -> i64 {
     for s in r.stations { if s.alive { rest += station_price(s.freight, s.tracks.len()) / 90 } }
     for t in r.trains { if t.alive { rest += train_upkeep(r.lines[t.line].freight) } }
     sum.to_i64() + rest
+}
+
+// ---- After loading -------------------------------------------------------------------------------
+
+/// Measures the tracks again and answers whether everything fits together, for a railway that comes
+/// from a file and a region with `towns` towns.
+pub fn Rail.sound(mut r: Rail, towns: u64) -> bool {
+    let (joints, tracks, stations, blocks) = (r.joints.len(), r.tracks.len(), r.stations.len(), r.owner.len())
+    if !millionfold.siting.is_time(r.now) || r.beat > millionfold.siting.PLENTY || r.shifts > millionfold.siting.PLENTY || r.withdrawn > millionfold.siting.HEAP { return false }
+    if !millionfold.siting.all_below(r.owner, r.trains.len() + 1) { return false }
+    for j in r.joints {
+        if !millionfold.siting.is_near(j.at) || !millionfold.siting.is_height(j.y) || j.block.to_u64() >= blocks { return false }
+        if !millionfold.siting.is_one_of(j.town, towns) || !millionfold.siting.is_one_of(j.station, stations) { return false }
+    }
+    for t in mut r.tracks {
+        for q in [t.curve.a, t.curve.b, t.curve.c, t.curve.d] { if !millionfold.siting.is_near(q) { return false } }
+        if t.from.to_u64() >= joints || t.to.to_u64() >= joints || !millionfold.siting.is_one_of(t.station, stations) { return false }
+        if t.platform && t.station == NONE { return false }
+        if t.blocks == 0 || t.block.to_u64() + t.blocks.to_u64() > blocks || t.runs > 1_000_000 { return false }
+        t.arc = measure(t.curve)
+        t.length = t.arc[16]
+        t.limit = pace(t.curve)
+        if !(t.length > 0.01) { return false }
+    }
+    for s in r.stations {
+        if !millionfold.siting.is_near(s.at) || !millionfold.siting.is_near(s.along) || !millionfold.siting.is_height(s.y) || (s.alive && s.tracks.len() == 0) { return false }
+        if !millionfold.siting.all_below(s.tracks, tracks) || !millionfold.siting.all_below(s.tiles, millionfold.world.TILES) { return false }
+        if !millionfold.siting.all_below(s.ends, joints) { return false }
+    }
+    let count = Vec.filled<u32>(r.lines.len(), 0)
+    for i in 0..r.trains.len() {
+        let t = r.trains[i]
+        if t.line.to_u64() >= r.lines.len() { return false }
+        if !t.alive { continue }
+        count[t.line] += 1
+        if !r.is_sound_train(t) { return false }
+    }
+    for i in 0..r.lines.len() { if r.lines[i].alive && (r.lines[i].trains != count[i] || !r.is_sound_line(r.lines[i], towns)) { return false } }
+    true
+}
+
+priv fn Rail.is_sound_line(r: Rail, l: Line, towns: u64) -> bool {
+    let n = l.stops.len()
+    if n < 2 || n > 24 || l.due.len() != l.calls() || l.trains > 60 || !millionfold.siting.within(l.headway, 0.5, 1.0e8) || !millionfold.siting.within(l.late, -1.0e9, 1.0e9) { return false }
+    for d in l.due { if !millionfold.siting.is_time(d) { return false } }
+    let stations: u64 = 0
+    for i in 0..n {
+        let s = l.stops[i]
+        if i > 0 && s == l.stops[i - 1] { return false }
+        if s.town {
+            if (i != 0 && i + 1 != n) || s.id.to_u64() >= towns || r.gate_of(s.id) == NONE { return false }
+        } else {
+            if s.id.to_u64() >= r.stations.len() || !r.stations[s.id].alive { return false }
+            stations += 1
+        }
+    }
+    stations > 0
+}
+
+priv fn Rail.is_sound_train(r: Rail, t: Train) -> bool {
+    let l = r.lines[t.line]
+    if !l.alive || l.stops.len() < 2 || t.call.to_u64() >= l.calls() || t.told > millionfold.siting.PLENTY { return false }
+    if !millionfold.siting.within(t.length, 1.0, 100.0) || !millionfold.siting.within(t.head, 0.0, 1.0e6) || !millionfold.siting.within(t.goal, 0.0, 1.0e6) { return false }
+    if !millionfold.siting.within(t.speed, 0.0, 10.0) || !millionfold.siting.within(t.waited, 0.0, 1.0e9) || !millionfold.siting.is_time(t.ready) || !millionfold.siting.is_time(t.left) { return false }
+    if t.state == .Depot { return t.held == 0 && t.granted == 0 && t.route.len() == 0 }
+    if t.held >= t.granted || t.granted.to_u64() > t.route.len() { return false }
+    let last: f32 = 0.0
+    for s in t.route {
+        if s.track.to_u64() >= r.tracks.len() || !millionfold.siting.within(s.margin, 0.0, 1.0e5) { return false }
+        if !millionfold.siting.within(s.start, last - 1.0, 1.0e6) || !millionfold.siting.within(s.end, s.start, 1.0e6) { return false }
+        last = s.end
+        if s.block == NONE { continue }
+        if s.block.to_u64() >= r.owner.len() { return false }
+        let on = r.tracks[s.track]
+        if s.start < s.end && (s.block < on.block || s.block >= on.block + on.blocks) { return false }
+    }
+    true
 }

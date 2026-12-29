@@ -1,0 +1,121 @@
+/// Shapes the ground for railways and airports: cut where it stands higher than they lie, banked where it is
+/// lower, by the same slopes as beside roads. The new heights are those of `World.height`, and water follows.
+///
+/// Ground under buildings, roads and other people's claims never moves, nor does any under water.
+namespace millionfold.earthwork
+
+/// A straight piece with its heights in metres; `half` is half its width in tiles.
+@derive(Copy)
+pub struct Leg { a: millionfold.roads.Point, b: millionfold.roads.Point, y0: f32, y1: f32, half: f32 }
+
+/// New heights by tile, and how many tile-metres of earth that moves.
+pub struct Plan { heights: Vec<(u32, f32)>, earth: f32 }
+
+/// Half the width of a track with its ballast, in tiles.
+const TRACK: f32 = 0.18
+/// Tiles beyond the edge of a leg where the slopes have run out.
+const RUN: f32 = 5.0
+/// Buildings on banks need them whole; a raised track brings a dam of its own.
+pub const WHOLE: f32 = 100.0
+/// Roads keep the ground this far below them; tracks and runways lie right on it.
+const UNDER: f32 = 0.22
+const FREE: f32 = 1.0e9
+
+/// The pieces of a track that rises evenly along its curve.
+pub fn along(c: millionfold.roads.Curve, y0: f32, y1: f32) -> Vec<Leg> {
+    let n = std.num.max((c.length() / 2.0).to_u64(), 1)
+    let last = c.a
+    let run: f32 = 0.0
+    let out: Vec<Leg> = []
+    let whole = std.f32.max(c.length(), 0.01)
+    for k in 1..=n {
+        let p = c.at(k.to_f32() / n.to_f32())
+        let step = millionfold.siting.distance(last, p)
+        let from = std.f32.lerp(y0, y1, std.f32.min(run / whole, 1.0))
+        run += step
+        out.push(Leg { a: last, b: p, y0: from, y1: std.f32.lerp(y0, y1, std.f32.min(run / whole, 1.0)), half: TRACK })
+        last = p
+    }
+    out
+}
+
+/// A level site of `length` by `width` tiles around `at`.
+pub fn site(at: millionfold.roads.Point, along: millionfold.roads.Point, length: f32, width: f32, y: f32) -> Leg {
+    // The ends are round, so that the middle line runs right to them to fill the corners.
+    let half = length / 2.0
+    Leg { a: millionfold.siting.beside(at, along, 0.0 - half, 0.0), b: millionfold.siting.beside(at, along, half, 0.0), y0: y, y1: y, half: width / 2.0 }
+}
+
+/// What has to move for `legs`. `own` are the tiles they lie on, which move whatever else is there, such as a
+/// street that crosses.
+pub fn survey(w: millionfold.world.World, legs: [Leg], own: [u32], raise: f32) -> Plan {
+    let none = Plan { heights: [], earth: 0.0 }
+    if legs.len() == 0 { return move none }
+    let n = millionfold.world.N
+    let (left, top, right, low) = (FREE, FREE, 0.0f32, 0.0f32)
+    for l in legs {
+        for p in [l.a, l.b] {
+            left = std.f32.min(left, p.x - l.half - RUN)
+            top = std.f32.min(top, p.z - l.half - RUN)
+            right = std.f32.max(right, p.x + l.half + RUN)
+            low = std.f32.max(low, p.z + l.half + RUN)
+        }
+    }
+    let x0 = std.f32.max(left, 0.0).to_u64()
+    let z0 = std.f32.max(top, 0.0).to_u64()
+    let x1 = std.num.min(right.to_u64() + 1, n)
+    let z1 = std.num.min(low.to_u64() + 1, n)
+    if x1 <= x0 || z1 <= z0 { return move none }
+    let across = x1 - x0
+    let lo = Vec.filled<f32>(across * (z1 - z0), 0.0 - FREE)
+    let hi = Vec.filled<f32>(across * (z1 - z0), FREE)
+    for l in legs {
+        // The frame is wide enough for every tile that `strip` looks at but those off the map.
+        let from = corner(l.a, l.y0)
+        let to = corner(l.b, l.y1)
+        millionfold.roadmesh.strip(mut lo, mut hi, (x0, z0, across), w.height, n, from, to, l.half * 16.0, (0.0, 0.0), false, [], raise)
+    }
+    let built = millionfold.terraform.built(w, x0, z0, x1, z1)
+    let mine: Set<u32> = Set.new()
+    for i in own { mine.insert(i) }
+    let plan = move none
+    for k in 0..lo.len() {
+        let i = (z0 + k / across) * n + x0 + k % across
+        // The outermost tiles stay as they are, for rivers enter and leave the map there.
+        if i % n == 0 || i % n + 1 == n || i / n == 0 || i / n + 1 == n { continue }
+        let h = std.f32.min(std.f32.max(w.height[i], lo[k]), hi[k])
+        if std.f32.abs(h - w.height[i]) < 0.01 || w.wet(i) { continue }
+        if built.has(x0 + k % across, z0 + k / across) && !mine.contains(i.to_u32()) { continue }
+        plan.earth += std.f32.abs(h - w.height[i])
+        plan.heights.push((i.to_u32(), h))
+    }
+    plan
+}
+
+priv fn corner(p: millionfold.roads.Point, y: f32) -> millionfold.roadmesh.Station {
+    millionfold.roadmesh.Station { s: 0.0, x: p.x * 16.0, y: y + UNDER, z: p.z * 16.0, hx: 1.0, hz: 0.0 }
+}
+
+pub fn Plan.price(p: Plan) -> i64 { (p.earth * millionfold.siting.EARTH).to_i64() }
+
+/// Moves the earth. Refuses, changing nothing, when that would let water run over something built.
+pub fn dig(mut w: millionfold.world.World, move p: Plan) fails { millionfold.siting.Refusal } {
+    if p.heights.len() == 0 { return }
+    let heights = move p.heights
+    let report = millionfold.terraform.Report {}
+    if (try millionfold.terraform.pour(mut w, mut heights, mut report)).is_err() { fail millionfold.siting.Refusal.Water }
+}
+
+/// Fells the trees within `reach` tiles of a straight line, as under cables.
+pub fn clear_trees(mut w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point, reach: f32) {
+    let long = std.f32.max(millionfold.siting.distance(a, b), 0.01)
+    let along = millionfold.siting.point((b.x - a.x) / long, (b.z - a.z) / long)
+    let steps = (long * 2.0).to_u64() + 1
+    let rows = (reach * 4.0).to_u64() + 1
+    for i in 0..=steps {
+        for k in 0..=rows {
+            let p = millionfold.siting.beside(a, along, long * i.to_f32() / steps.to_f32(), (k.to_f32() / rows.to_f32() * 2.0 - 1.0) * reach)
+            if millionfold.siting.tile(p) is .Some(t) { w.trees[t] = 0 }
+        }
+    }
+}
