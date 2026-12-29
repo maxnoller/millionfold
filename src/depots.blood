@@ -106,13 +106,15 @@ pub struct Care {
     priv done: u64 = 0
     priv order: Vec<u32>
     priv shifts: Vec<Shift>
+    /// What crews do on each segment.
+    priv visits: Vec<Done>
 }
 
 pub fn Care.new() -> Care {
     Care {
         graph: millionfold.reach.Graph.new(), ways: [], yards: [[], [], []]
         reach: [millionfold.reach.Reach.new(), millionfold.reach.Reach.new(), millionfold.reach.Reach.new()]
-        sources: [[], [], []], rounds: [], stops: [], cleared: [], jobs: [], mine: [], start: [0], order: [], shifts: []
+        sources: [[], [], []], rounds: [], stops: [], cleared: [], jobs: [], mine: [], start: [0], order: [], shifts: [], visits: []
     }
 }
 
@@ -286,7 +288,7 @@ pub fn Care.catch_up(mut c: Care, r: millionfold.roads.Roads, w: millionfold.wor
 
 /// A segment that needs a crew: how long it takes without extra skill, and how urgent it is, 0 for not at all.
 @derive(Copy)
-pub struct Job { segment: u32 = 0, yard: u32 = 4294967295, hours: f32 = 0.0, score: u8 = 0 }
+pub struct Job { segment: u32 = 0, near: millionfold.reach.Known = millionfold.reach.Known {}, yard: u32 = 4294967295, hours: f32 = 0.0, score: u8 = 0 }
 
 /// The hours a yard still has to give, and what decides who gets them.
 @derive(Copy)
@@ -326,8 +328,9 @@ priv struct Shift { rounds: Vec<Round>, stops: Vec<Stop> }
 @derive(Copy)
 priv struct Piece { segment: u32, hours: f32 }
 
-/// Steps of `work`: finding the jobs, sharing them out, three parts of the crews' ways, and the work itself.
-pub const WORK_STEPS: u64 = 6
+/// Steps of `work`: finding the jobs, sharing them out, three parts of the crews' ways, putting these together, and
+/// the work itself.
+pub const WORK_STEPS: u64 = 7
 priv const DRIVES: u64 = 3
 
 /// One step of a day's work on a task. What has not been done of the steps before it is done as well, so a city
@@ -344,6 +347,7 @@ pub fn Care.work(mut c: Care, t: Task, step: u64, r: millionfold.roads.Roads, di
         if now == 0 { c.seek(t, r) }
         else if now == 1 { c.plan(t, district) }
         else if now < 2 + DRIVES { c.drive(t, now - 2) }
+        else if now == 2 + DRIVES { c.gather(t, purse) }
         else { c.mend(t, r, mut purse) }
     }
     if step + 1 == WORK_STEPS { c.doing = 3 }
@@ -373,7 +377,7 @@ priv fn Care.seek(mut c: Care, t: Task, r: millionfold.roads.Roads) needs { std.
             // Without a depot in reach it stays on the list, but nobody can be sent.
             let near: f32 = if all == 0 { -1.0 } else { match c.reach[k].at(g.from, 0) { .Some((_, secs)) => secs, .None => -1.0 } }
             out[n] = Job {
-                segment: i.to_u32(), yard: if near < 0.0 { millionfold.reach.NOWHERE } else { 0 }
+                segment: i.to_u32(), near: if all == 0 { millionfold.reach.Known {} } else { c.reach[k].near[g.from] }, yard: if near < 0.0 { millionfold.reach.NOWHERE } else { 0 }
                 hours: hours_of(t, s, c.ways[i], g.tiles)
                 score: std.f32.clamp(need * 255.0 / (1.0 + std.f32.max(near, 0.0) / 900.0), 1.0, 255.0).to_u8()
             }
@@ -417,7 +421,7 @@ priv fn Care.plan(mut c: Care, t: Task, district: [u8]) {
         let place: u8 = if j.segment.to_u64() < district.len() { district[j.segment] } else { 0 }
         jobs[i].yard = millionfold.reach.NOWHERE
         for n in 0..millionfold.reach.KNOWN {
-            let .Some((y, secs)) = c.reach[k].at(c.graph.segments[j.segment].from, n) else { break }
+            let .Some((y, secs)) = j.near.get(n) else { break }
             if offers[y].left <= 0.0 || !offers[y].facility.serves(place) { continue }
             offers[y].left -= j.hours / offers[y].skill + secs / 3600.0 * trip
             jobs[i].yard = y
@@ -465,19 +469,19 @@ priv fn Care.drive(mut c: Care, t: Task, part: u64) needs { std.tasks.Tasks } {
 /// Yards that one thread plans in a row.
 priv const YARDS: u64 = 4
 
-/// Puts the roads right where the crews get to, and pays for it. A city without money for materials sends nobody.
-priv fn Care.mend(mut c: Care, t: Task, r: millionfold.roads.Roads, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
+/// Puts the ways of all crews into one list, and notes for each segment who comes when. A city without money for
+/// materials sends nobody.
+priv fn Care.gather(mut c: Care, t: Task, purse: millionfold.purse.Purse) {
     let k = t.index()
+    c.visits.clear()
     if c.mine.len() == 0 { return }
     if !purse.solvent() {
         c.tally.broke = true
         return
     }
     let shifts = std.mem.take(mut c.shifts)
-    let all = shifts.len()
-    if all == 0 { return }
     let done = Vec.filled<Done>(c.ways.len(), Done {})
-    for y in 0..all {
+    for y in 0..shifts.len() {
         let base = c.stops.len().to_u32()
         for stop in shifts[y].stops {
             c.stops.push(stop)
@@ -493,6 +497,14 @@ priv fn Care.mend(mut c: Care, t: Task, r: millionfold.roads.Roads, mut purse: m
             c.tally.hours[k] += round.hours
         }
     }
+    c.visits = move done
+}
+
+/// Puts the roads right where the crews get to, and pays for it.
+priv fn Care.mend(mut c: Care, t: Task, r: millionfold.roads.Roads, mut purse: millionfold.purse.Purse) needs { std.tasks.Tasks } {
+    if c.visits.len() == 0 { return }
+    let k = t.index()
+    let done = std.mem.take(mut c.visits)
     let ways = std.mem.take(mut c.ways)
     std.tasks.par_for_chunks_mut(mut ways, CHUNK) { ci, mut out =>
         for n in 0..out.len() {
