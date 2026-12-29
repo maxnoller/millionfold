@@ -21,11 +21,11 @@ pub enum Tool {
 
 /// The sheet docked at the right.
 @derive(Copy, Eq, Show)
-pub enum Panel { None, Steps, Budget, Trade, Districts, Progress, News, Statistics, Maps, Advisor, Building, Person, Sign }
+pub enum Panel { None, Steps, Budget, Trade, Districts, Progress, News, Statistics, Maps, Advisor, Services, Building, Person, Sign, Working }
 
 /// A window that holds everything else back.
 @derive(Copy, Eq, Show)
-pub enum Modal { None, Start, Menu, Found, Cities, Keep, Settings, Mods, Help, Search, Book, Scenarios, Verdict, Honours, Stories }
+pub enum Modal { None, Start, Menu, Found, Cities, Keep, Settings, Mods, Help, Search, Book, Scenarios, Verdict, Honours, Stories, Photo, Film, MakeMap, KeepMap }
 
 /// A change to the city. All of them pass through `App.order`, because the city may be away living its day.
 pub enum Command {
@@ -40,6 +40,8 @@ pub enum Command {
     Redo
     /// To a building the player placed, see `service_panel.blood`.
     Service(Order)
+    /// Of the map editor, see `mapmaker.blood`.
+    Make(Making)
     /// About lines, signs and junctions, see `traffic_orders.blood`.
     Traffic(Works)
     /// To railways, harbours, airports, lines, pipes and contracts, see `region_panel.blood`.
@@ -67,6 +69,11 @@ pub struct Plan {
     refusal: Option<millionfold.world.Refusal> = .None
     /// Something the player should know, though it does not stop them.
     caution: str = ""
+    /// What to do about a refused site, and how far and in which direction the nearest good one is.
+    advice: str = ""
+    better: Option<(u64, str)> = .None
+    /// No road leads to that place yet.
+    bare: bool = false
 }
 
 /// What the last plan answered, so it is worked out again only when something changed.
@@ -111,6 +118,8 @@ pub struct Draft {
     free: bool = false, wide: bool = false, open: bool = false
     /// The chosen land, as `grow` in `errand.blood` reads it.
     ground: str = "valley"
+    /// For the map editor, not for a city.
+    making: bool = false
     /// Which land the map shows, how much of it can be built on, and roads that lead out.
     drawn: str = "", asked: str = "", chart: Vec<Run>, dry: f32 = 0.0, gates: u64 = 0
 }
@@ -145,6 +154,8 @@ pub struct App {
     tool: Tool = .Inspect
     /// The tool the map last saw, to notice when another is taken.
     in_hand: Tool = .Inspect
+    /// The game controller, see `gamepad_panel.blood`.
+    hands: Hands = Hands {}
     tape: Option<Tape> = .None
     study: Study = Study {}
     /// The groups of the toolbox. They never change, and making them for every frame would cost more than drawing them.
@@ -247,6 +258,7 @@ pub struct App {
     facts_due: bool = false
     /// The sheet of a service building.
     desk: Desk = Desk {}
+    roster: Roster = Roster {}
     /// The tools for lines, signs and traffic, see `traffic_panel.blood`.
     reins: Reins = Reins {}
     /// What the tools for railways, ports and grids have in mind, see `region_panel.blood`.
@@ -292,6 +304,12 @@ pub struct App {
     /// What mods that are not there have kept with this city.
     stray_rules: str = ""
     stray_scripts: str = ""
+    /// The time lapse of this city, from its first day here on; it goes along with the city when that is away.
+    footage: Option<millionfold.timelapse.Tape> = .None
+    /// Photo mode and the time lapse, see `studio_panel.blood`.
+    studio: Studio = Studio {}
+    /// The map editor, see `mapmaker.blood`.
+    maker: Maker = Maker {}
     /// Everything scripts have said, the newest last.
     log: Vec<millionfold.script.News> = []
     mods_page: u64 = 0
@@ -487,18 +505,17 @@ pub fn draw_up(w: millionfold.world.World, r: millionfold.rules.Rules, tool: Too
             let (x, y) = plot_at(size, to)
             p.cost = b.price
             p.count = 1
-            let refused = (try w.can_place(x, y, size)).err()
+            let refused = (try millionfold.facilities.may_stand(w, b.kind, x, y, size)).err()
             let near = false
             for ty in y..std.num.min(y + size, millionfold.world.N) {
                 for tx in x..std.num.min(x + size, millionfold.world.N) {
-                    let i = millionfold.world.at(tx, ty)
                     if w.near_road(tx, ty) { near = true }
-                    let clear = w.is_ours(tx, ty) && w.plot[i] == 0 && !w.is_claimed(i) && w.road[i] == .None && w.height[i] >= millionfold.world.SEA
+                    let clear = millionfold.facilities.tile_suits(w, b.kind, tx, ty)
                     p.tiles.push((tx.to_u16(), ty.to_u16(), clear && !(refused is .Some(.Steep))))
                 }
             }
             p.refusal = refused
-            if !near { p.caution = "No road within three tiles: it will not work" }
+            if !near && millionfold.facilities.wants_road(b.kind) { p.caution = "No road within three tiles: it will not work" }
         }
         .Raze => {
             let (x0, x1) = span(from.0, to.0)
@@ -550,6 +567,7 @@ priv fn label(r: millionfold.rules.Rules, k: Command) -> str {
         .Dab { brush, .. } => Tool.Shape(brush.tool).name()
         .Ramp { .. } => Tool.Ramp.name()
         .Service(o) => o.name()
+        .Make(m) => m.name()
         .Traffic(o) => o.name()
         .Works(o) => o.name()
         .Rule(d) => d.name()
@@ -586,6 +604,7 @@ priv fn carry_out(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, 
         }
         .Undo | .Redo => {}
         .Service(o) => serve(mut c, o) catch { _ => fail millionfold.world.Refusal.NothingThere }
+        .Make(m) => if m.buries() { bury(mut c, m)? } else { make(mut c.w, m)? }
         .Traffic(o) => arrange(mut c, o) catch { _ => fail millionfold.world.Refusal.NothingThere }
         .Works(o) => { let _ = millionfold.works.perform(mut c, o) catch { why => fail millionfold.works.plainly(why) } }
         .Rule(d) => rule(mut c, d) catch { _ => fail millionfold.world.Refusal.NothingThere }
@@ -601,10 +620,12 @@ pub fn enact(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, mut h
     match k {
         .Undo => {
             let o = h.undo_city(mut c)?
+            r.recall(c)
             Done { label: o.label.clone(), cost: before - c.w.money, kept: o.kept }
         }
         .Redo => {
             let o = h.redo_city(mut c)?
+            r.recall(c)
             Done { label: o.label.clone(), cost: before - c.w.money, kept: o.kept }
         }
         .Taxes(_) => {
@@ -629,8 +650,9 @@ pub fn enact(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, mut h
         _ => {
             let name = label(r, k)
             h.begin_city(c)
+            if k is .Make(m) && m.buries() { h.mind_ground(c) }
             let went: Result<(), millionfold.world.Refusal> = try carry_out(mut c, mut r, k)
-            let _ = h.finish_city(c, name, match k { .Dab { stroke, .. } => stroke, _ => 0 })
+            let _ = h.finish_city(c, name, match k { .Dab { stroke, .. } => stroke, .Make(m) => m.stroke(), _ => 0 })
             if went is .Err(why) { fail why }
             Done { label: name, cost: before - c.w.money }
         }
@@ -639,12 +661,17 @@ pub fn enact(mut c: millionfold.city.City, mut r: millionfold.rules.Rules, mut h
 
 /// True for commands that the picture for the next day cannot simply repeat, or that cost less to copy: an order about
 /// lines and signs would make the road network anew there as well.
-pub fn Command.unique(k: Command) -> bool { k is .Undo | .Redo | .Dab { .. } | .Ramp { .. } | .Traffic(_) }
+pub fn Command.unique(k: Command) -> bool { k is .Undo | .Redo | .Dab { .. } | .Ramp { .. } | .Make(_) | .Traffic(_) }
+
+/// True for one of many touches of a brush.
+pub fn Command.touch(k: Command) -> bool { match k { .Dab { .. } => true, .Make(m) => m.stroke() != 0, _ => false } }
 
 /// Does to the next day's picture what was done to the city.
 pub fn App.repeat(mut a: App, k: Command) {
     if k.unique() {
         a.stale = true
+        // `freshen` does not look into the ground, which only the maker of a map changes.
+        if a.maker.on { a.spare.clear() }
         return
     }
     for s in mut a.spare { let _ = try carry_out(mut s, mut a.rules, k) }
@@ -661,10 +688,10 @@ pub fn App.order(mut a: App, k: Command) -> bool {
         .Err(why) => {
             if k is .Undo | .Redo && why == .NothingThere { a.say(if k is .Undo { "Nothing to take back" } else { "Nothing to do again" }, false) }
             // A brush over even or finished ground is no mistake.
-            else if !(k is .Dab { .. } && why == .NothingThere) {
+            else if !(k.touch() && why == .NothingThere) {
                 a.say(millionfold.names.refusal(why), true)
                 a.mentor.guide.refused(why)
-                if !(k is .Dab { .. }) { a.sounds.push(.Refuse) }
+                if !k.touch() { a.sounds.push(.Refuse) }
             }
             false
         }
@@ -682,7 +709,7 @@ pub fn App.order(mut a: App, k: Command) -> bool {
             if !(k is .Taxes(_) | .Policy { .. }) {
                 a.survey_due = true
                 // A brush touches the land many times a second; the day after sees what became of it.
-                if !(k is .Dab { .. }) { a.facts_due = true }
+                if !k.touch() { a.facts_due = true }
             }
             true
         }
@@ -1110,7 +1137,7 @@ priv fn App.steer(mut a: App, dt: f32) {
 }
 
 /// Turns the wheel: the place under the pointer stays where it is.
-priv fn App.zoom(mut a: App, notches: f32) {
+pub fn App.zoom(mut a: App, notches: f32) {
     let before = a.aim.dist
     a.aim.dist = std.f32.clamp(before * std.f32.pow(0.86, notches), 5.0, FAR)
     if a.hover is .Some(p) {
@@ -1211,6 +1238,7 @@ priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
                 a.held = Held {}
                 a.ui.capital = false
             }
+            .Focus => {}
             .Close => a.leave()
         }
     }
@@ -1221,7 +1249,9 @@ priv fn App.listen(mut a: App, mut inbox: Vec<millionfold.gl.Input>) {
 
 /// Steps back once: out of a drag, a tool, a drawer, a map, a sheet, and at last to the menu.
 pub fn App.back_out(mut a: App) {
-    if a.ask is .Some(_) { a.ask = .None }
+    if a.in_studio() { a.rise() }
+    else if a.maker.on { a.maker_back() }
+    else if a.ask is .Some(_) { a.ask = .None }
     else if a.modal != .None {
         a.modal = .None
         a.ui.focus = ""
@@ -1247,6 +1277,7 @@ pub fn App.look_through(mut a: App, o: millionfold.scene.Overlay) {
 /// The map on the ground: the chosen one, or the reach of the service in hand.
 pub fn App.shown(a: App) -> millionfold.scene.Overlay {
     if a.overlay != .None { return a.overlay }
+    if a.maker.on && a.maker.hand is .Bury { stock } { return stock_map(stock) }
     if craft(a.tool) is .Some(c) { return c.map }
     // An empty land would be one warning colour.
     if a.city.stats.people == 0 { return .None }
@@ -1306,6 +1337,7 @@ priv fn App.catch_key(mut a: App, sym: u64) {
 
 /// Does what a key, a search or a menu asks for.
 pub fn App.perform(mut a: App, act: Act) {
+    if a.maker.on && a.maker_act(act) { return }
     match act {
         .Pause => a.set_speed(0)
         .Speed(s) => a.set_speed(s)
@@ -1317,6 +1349,7 @@ pub fn App.perform(mut a: App, act: Act) {
         .Load => a.show_cities(0)
         .Wider => if !a.easel_step(true) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius * 1.25 + 0.5), 1.0, 40.0) }
         .Narrower => if !a.easel_step(false) { a.brush.radius = std.f32.clamp(std.f32.round(a.brush.radius / 1.25 - 0.5), 1.0, 40.0) }
+        .Photo => a.sit(.Photo)
         .FullScreen => a.settings.full = !a.settings.full
         .Start => {
             let at = homestead(a.city.w) ?? heart(a.city.w)
@@ -1369,6 +1402,7 @@ priv fn App.foresee(mut a: App, to: (u64, u64)) {
             let .Some(b) = pad(a.rules, a.tool) else { return }
             let k = b.kind
             let at = plot_at(b.size, to)
+            a.guide_site(k, at, b.size)
             if millionfold.city.reach(k).0 != millionfold.city.LAYERS { a.reached = .Some(millionfold.foresight.reached(a.city, k, at.0, at.1)) }
             if millionfold.city.makes_power(k) + millionfold.city.makes_water(k) > 0.0 {
                 let m = match std.mem.replace(mut a.mains, .None) {
@@ -1449,10 +1483,15 @@ priv fn App.work(mut a: App, dt: f32) {
         return
     }
     if a.tool == .Inspect {
+        // The map editor has no sheets, and its own hands work here.
+        if a.maker.on { return }
         if a.click_sign(l) { return }
         match a.building_at(l, a.ui.x, a.ui.y) {
             .Some(id) => a.open_building(id)
-            .None => if a.panel == .Building || a.panel == .Person { a.panel = .None }
+            .None => {
+                let marked = if a.hover is .Some(p) { a.open_area(p.0, p.1) } else { false }
+                if !marked && (a.panel == .Building || a.panel == .Person || a.panel == .Working) { a.panel = .None }
+            }
         }
         return
     }
@@ -1468,13 +1507,26 @@ pub fn App.open_building(mut a: App, id: u32) {
 
 /// One frame: takes the input, moves the game on by `dt` seconds and draws the interface into `a.ui`.
 pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width: i32, height: i32) {
+    a.use_pad(mut inbox, dt, width, height)
     a.ui.begin(width, height, a.settings.size)
     if dt > 0.0 { a.rate += (1.0 / dt - a.rate) * 0.05 }
+    if a.in_studio() && (a.modal != .None || a.ask is .Some(_) || a.busy) { a.rise() }
+    if a.in_studio() {
+        // The mouse turns the free camera instead of the usual one.
+        let (turn, tilt) = (a.aim.turn, a.aim.tilt)
+        a.hold_height(inbox)
+        a.listen(mut inbox)
+        let (dx, dy) = (a.aim.turn - turn, a.aim.tilt - tilt)
+        a.aim.turn = turn
+        a.aim.tilt = tilt
+        a.studio_frame(dt, dx, dy)
+        return
+    }
     a.listen(mut inbox)
     a.keys()
     a.mind_keys()
     if a.survey_due { a.look_over() } else if a.facts_due { a.mentor_look() }
-    a.mentor_frame(dt)
+    if !a.maker.on { a.mentor_frame(dt) }
     a.count_crowd()
     // Without a city there is only the start screen and what it leads to.
     if !a.begun {
@@ -1496,14 +1548,17 @@ pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width
     for k in 0..std.num.min(a.toasts.len(), TOASTS) { a.toasts[k].left -= dt }
     a.toasts.retain { t => t.left > 0.0 }
     let begun = std.perf.now_ns()
-    a.panels()
+    if a.maker.on { a.maker_panels() } else { a.panels() }
+    a.letters()
     let front = std.mem.take(mut a.ui.out)
     let cuts = std.mem.take(mut a.ui.cuts)
     if a.begun {
         a.paper = std.perf.now_ns() - begun
         a.work(dt)
+        if a.maker.on { a.maker_work(dt) }
         begun = std.perf.now_ns()
         a.marks()
+        if a.maker.on { a.maker_marks() }
         a.paper += std.perf.now_ns() - begun
     }
     if a.shown() != a.painted {
@@ -1511,7 +1566,8 @@ pub fn App.step(mut a: App, mut inbox: Vec<millionfold.gl.Input>, dt: f32, width
         a.fresh = true
     }
     a.ui.on_top(move front, cuts)
-    if a.ui.over || a.modal != .None { a.ui.show_tip() } else { a.tool_label() }
+    if a.ui.over || a.modal != .None { a.ui.show_tip() } else if a.maker.on { a.maker_label() } else { a.tool_label() }
+    a.show_pad()
     a.notice_sounds()
     a.ui.finish()
 }
@@ -1523,6 +1579,9 @@ priv fn App.covered(a: App) -> Vec<millionfold.label_place.Box> {
     all
 }
 
+/// Whether names stand on the map; a click finds them only then.
+pub fn App.names_shown(a: App) -> bool { a.settings.names && a.begun && !a.quarters_shown() }
+
 /// What the scene should show this frame.
 pub fn App.view(a: App, width: i32, height: i32) -> millionfold.scene.View {
     let zoning = match a.tool { .Zone(_) => true, _ => false }
@@ -1531,7 +1590,7 @@ pub fn App.view(a: App, width: i32, height: i32) -> millionfold.scene.View {
         zones: zoning || a.settings.zones, cursor: if a.tool == .Inspect { a.hover } else { .None }
         width, height, fresh: a.fresh, quality: a.settings.quality, sky: a.city.weather.sky(a.city.w.day)
         language: if a.settings.german { .German } else { .English }
-        names: a.settings.names && !a.quarters_shown(), covered: a.covered(), layers: millionfold.groundpaint.Layers { contours: a.settings.contours, grid: a.settings.grid, borders: a.settings.borders }
+        names: a.names_shown(), covered: a.covered(), layers: millionfold.groundpaint.Layers { contours: a.settings.contours, grid: a.settings.grid, borders: a.settings.borders }
     }
 }
 
@@ -1541,6 +1600,17 @@ pub fn App.view(a: App, width: i32, height: i32) -> millionfold.scene.View {
 pub fn App.pace(a: App, dt: f32) -> f32 {
     let rate: [f32; 4] = [0.0, 1.0, 1.6, 2.4]
     if a.modal == .None { dt * rate[a.speed] } else { 0.0 }
+}
+
+/// Hands the floods, ruins, smoke and soot of a city to the scene.
+pub fn show_scars(mut s: millionfold.scene.Scene, c: millionfold.city.City) needs { millionfold.gl.G } {
+    s.guests[0].hazards.pour(millionfold.aftermath.sheet(c))
+    s.guests[0].hazards.set_smoke(millionfold.aftermath.plumes(c))
+    s.guests[0].hazards.set_stains(millionfold.aftermath.marks(c, s.guests[0].land))
+    s.guests[0].scorch(millionfold.aftermath.snags(c, s.guests[0].land))
+    let w = millionfold.aftermath.Wreckage {}
+    w.take(millionfold.aftermath.harms(c, s.guests[0].land, s.buildings.library))
+    if w.step(0.0, 0.0, 1_000_000_000) is .Some(ruins) { s.guests[0].hazards.set_ruins(ruins) }
 }
 
 /// Draws one frame of the game into the window's back buffer.
@@ -1581,10 +1651,7 @@ pub fn App.paint(mut a: App, mut s: millionfold.scene.Scene, width: i32, height:
     }
     s.draw(a.city, a.view(width, height), a.pace(dt))
     a.fresh = false
-    a.signs.clear()
-    if a.settings.names {
-        for q in s.labels.signs() { a.signs.push(Post { kind: q.0, id: q.1, x0: q.2.x0 / a.ui.scale, y0: q.2.y0 / a.ui.scale, x1: q.2.x1 / a.ui.scale, y1: q.2.y1 / a.ui.scale }) }
-    }
+    a.see_signs(s.labels.signs())
     a.ui.show(mut s, width, height)
 }
 
@@ -1598,7 +1665,10 @@ struct Stage {
     life: millionfold.streetlife.town.Life
     inbox: Vec<millionfold.gl.Input>
     news: Vec<millionfold.gl.Input>
+    dark: Darkroom = Darkroom {}
     last: u64
+    /// Seconds the last frame took.
+    dt: f32 = 0.0
     /// What the window was last told to be.
     full: bool = false
     size: u64
@@ -1614,18 +1684,23 @@ priv fn Stage.obey(mut t: Stage, a: App) needs { millionfold.gl.X } {
     t.size = a.settings.window
 }
 
-priv fn Stage.frame(mut t: Stage, mut a: App) needs { std.sys.Clock, std.tasks.Tasks, millionfold.gl.X, millionfold.gl.G } {
+priv fn Stage.frame(mut t: Stage, mut a: App) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, millionfold.gl.X, millionfold.gl.G, millionfold.post.P } {
     t.window.inputs(mut t.news)
     t.inbox.append_copy(t.news)
     let now = std.sys.Clock.now()
     let dt = std.f32.min((now - t.last).to_f32() / 1.0e9, 0.1)
     t.last = now
+    t.dt = dt
     a.step(mut t.inbox, dt, t.window.width, t.window.height)
     t.obey(a)
+    t.window.veil(a.hands.using)
     a.look_into()
     if a.reset { t.life.forget() }
-    t.life.play(mut t.scene, a.city, a.view(t.window.width, t.window.height), a.pace(dt))
-    a.paint(mut t.scene, t.window.width, t.window.height, dt)
+    if a.in_studio() { t.dark.paint(mut t.scene, mut t.life, mut a, t.window.width, t.window.height) } else {
+        t.dark.close()
+        t.life.play(mut t.scene, a.city, a.view(t.window.width, t.window.height), a.pace(dt))
+        a.paint(mut t.scene, t.window.width, t.window.height, dt)
+    }
     millionfold.gl.X.swap(t.window.display, t.window.handle)
     let limit = LIMITS[a.settings.limit]
     if limit == 0 { return }
@@ -1643,7 +1718,7 @@ priv fn keep(s: Settings, mut kept: str) needs { std.sys.Env, std.sys.Fs, std.sy
 }
 
 /// Opens the window and plays until the player leaves.
-pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, millionfold.gl.X, millionfold.gl.G, millionfold.sound.Alsa } {
+pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, millionfold.gl.X, millionfold.gl.G, millionfold.post.P, millionfold.sound.Alsa, millionfold.gamepad.Evdev } {
     try {
         let known = recall()
         let chosen = Settings.new()
@@ -1673,11 +1748,13 @@ pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs
         // The game plays on in silence where there is no such device.
         let device = std.sys.Env.var_non_empty("MILLIONFOLD_SOUND") ?? "default"
         let ears = Ears { player: millionfold.sound.Player.open(device, 7) }
+        let pads = millionfold.gamepad.Pads.new()
         let kept_mods = a.switches.save()
         let t = Stage { window: move window, scene: move scene, life: move life, inbox: [], news: [], last: std.sys.Clock.now(), size: start }
         let shop = millionfold.workshop.Workshop.open()
         let streets = millionfold.surveyor.Surveyor.open()
         while !a.quit {
+            a.hear_pads(mut pads, t.dt)
             t.frame(mut a)
             ears.follow(mut a)
             shop.trade(mut t.scene.buildings)
@@ -1695,6 +1772,7 @@ pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs
                 scope {
                     let work = fork { real.with { mut e => e.run() } }
                     while !work.is_finished() {
+                        a.hear_pads(mut pads, t.dt)
                         t.frame(mut a)
                         shop.trade(mut t.scene.buildings)
                         streets.trade(mut t.life.post)
@@ -1705,6 +1783,14 @@ pub fn play() -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs
                 a.welcome(std.sync.Mutex.into_inner(move real))
             }
         }
+        // A picture that was taken is written, also when the player leaves at once.
+        a.break_off()
+        while a.studio.plates.len() > 0 {
+            let .Some(e) = a.next_errand() else { break }
+            e.run()
+            a.welcome(move e)
+        }
+        pads.close()
         ears.close()
         let _ = millionfold.workshop.Workshop.close(move shop)
         let _ = millionfold.surveyor.Surveyor.close(move streets)

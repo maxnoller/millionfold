@@ -145,7 +145,7 @@ const PIECE: u64 = 2048
 
 priv fn view_of(p: Photo, w: i32, h: i32, part: [f32; 4], fresh: bool) -> millionfold.scene.View {
     millionfold.scene.View {
-        camera: p.pose.camera(), hour: p.hour, overlay: .None, zones: false, cursor: .None, width: w, height: h, fresh, whole: fresh, part, raw: true, still: true, sky: p.sky
+        camera: p.pose.camera(), hour: p.hour, overlay: .None, zones: false, cursor: .None, width: w, height: h, fresh, whole: fresh, part, raw: true, still: true, sky: p.sky, names: false
     }
 }
 
@@ -156,18 +156,46 @@ pub fn shoot(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, c: million
 
 /// The same in pieces of at most `most` pixels, for cards with little memory.
 pub fn shoot_in(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, c: millionfold.city.City, p: Photo, most: u64) -> millionfold.png.Picture needs { millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure } {
+    let e = Exposure.begin(mut s, k, c, p, most)?
+    while e.done < e.pieces() { e.step(mut s, k, c) }
+    e.finish()
+}
+
+/// A picture that is being taken, piece by piece, so that a window can go on between them. The scene and the city must
+/// stay as they are until the last one.
+pub struct Exposure {
+    photo: Photo
+    cut: Cut
+    /// Pieces drawn so far.
+    done: u64 = 0
+    priv look: millionfold.post.Look
+    priv lens: millionfold.post.Lens
+    /// Who is in the street, which the scene forgets after each piece.
+    priv live: Vec<millionfold.render.Piece>
+    priv shining: Vec<millionfold.render.Lamp>
+    /// Light spills across the whole picture, so bloom comes from a small copy of all of it.
+    priv small: millionfold.post.Stage
+    priv halo: u32
+    priv stage: millionfold.post.Stage
+    priv sheet: millionfold.post.Stage
+    priv px: Vec<u8>
+    priv out: millionfold.png.Picture
+}
+
+pub fn Exposure.pieces(e: Exposure) -> u64 { e.cut.across * e.cut.down }
+
+pub fn Exposure.begin(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, c: millionfold.city.City, p: Photo, most: u64) -> Exposure needs { millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure } {
     let cut = Cut.new(p.width, p.height, most)
     let whole: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
-    let off = millionfold.post.Meter.off()
-    let out = millionfold.png.Picture.new(p.width, p.height, 3, 8)
-    // Light spills across the whole picture, so bloom comes from a small copy of all of it.
     let low_h = std.num.min(p.height, 900)
     let low_w = std.num.max(p.width * low_h / p.height, 1)
     let small = millionfold.post.Stage.new(low_w.to_i32(), low_h.to_i32(), .High)?
-    s.draw(c, view_of(p, low_w.to_i32(), low_h.to_i32(), whole, true), 0.0)
     // Snow and rain in the air belong to the whole picture, not to its pieces, so they are laid over it here.
     let look = millionfold.post.Look { rain: std.f32.max(p.look.rain, p.sky.rain), snow: std.f32.max(p.look.snow, p.sky.snow), ..p.look }
     let camera = p.pose.camera()
+    let live = s.stock.live.clone()
+    let shining = s.stock.shining.clone()
+    s.draw(c, view_of(p, low_w.to_i32(), low_h.to_i32(), whole, true), 0.0)
     let lens = millionfold.post.Lens {
         camera, mood: s.mood, near: camera.front, far: millionfold.scene.FAR, aspect: p.width.to_f32() / p.height.to_f32()
     }
@@ -177,25 +205,42 @@ pub fn shoot_in(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, c: mill
     let stage = millionfold.post.Stage.new(side, side, .Photo)?
     let sheet = millionfold.post.Stage.new(side, side, .Off)?
     let inner = cut.side - 2 * cut.border
-    let px = Vec.filled<u8>(inner * inner * 3, 0)
-    for j in 0..cut.down {
-        for i in 0..cut.across {
-            let part = cut.part(i, j, p.width, p.height)
-            s.draw(c, view_of(p, side, side, part, false), 0.0)
-            let (colour, depth) = s.raw()
-            stage.apply(k, colour, depth, look, millionfold.post.Lens { part, ..lens }, sheet.output(), halo, mut off)
-            let w = std.num.min(inner, p.width - i * inner)
-            let h = std.num.min(inner, p.height - j * inner)
-            millionfold.gl.G.bind_frame(0x8D40, sheet.output())
-            millionfold.gl.G.align(0x0D05, 1)
-            millionfold.gl.G.read(cut.border.to_i32(), cut.border.to_i32(), w.to_i32(), h.to_i32(), 0x1907, 0x1401, mut px[0..(w * h * 3)])
-            for y in 0..h {
-                let to = ((p.height - 1 - (j * inner + y)) * p.width + i * inner) * 3
-                let _ = std.slice.copy_bytes(mut out.data[to..(to + w * 3)], px.view_of()[(y * w * 3)..((y + 1) * w * 3)])
-            }
-        }
+    Exposure {
+        photo: p, cut, look, lens, live: move live, shining: move shining, small: move small, halo, stage: move stage, sheet: move sheet
+        px: Vec.filled<u8>(inner * inner * 3, 0), out: millionfold.png.Picture.new(p.width, p.height, 3, 8)
     }
+}
+
+/// Draws the next piece.
+pub fn Exposure.step(mut e: Exposure, mut s: millionfold.scene.Scene, k: millionfold.post.Kit, c: millionfold.city.City) needs { millionfold.gl.G, millionfold.post.P } {
+    if e.done >= e.pieces() { return }
+    let (i, j) = (e.done % e.cut.across, e.done / e.cut.across)
+    let p = e.photo
+    let part = e.cut.part(i, j, p.width, p.height)
+    let side = e.cut.side.to_i32()
+    let inner = e.cut.side - 2 * e.cut.border
+    let off = millionfold.post.Meter.off()
+    s.stock.live = e.live.clone()
+    s.stock.shining = e.shining.clone()
+    s.draw(c, view_of(p, side, side, part, false), 0.0)
+    let (colour, depth) = s.raw()
+    e.stage.apply(k, colour, depth, e.look, millionfold.post.Lens { part, ..e.lens }, e.sheet.output(), e.halo, mut off)
+    let w = std.num.min(inner, p.width - i * inner)
+    let h = std.num.min(inner, p.height - j * inner)
+    millionfold.gl.G.bind_frame(0x8D40, e.sheet.output())
+    millionfold.gl.G.align(0x0D05, 1)
+    millionfold.gl.G.read(e.cut.border.to_i32(), e.cut.border.to_i32(), w.to_i32(), h.to_i32(), 0x1907, 0x1401, mut e.px[0..(w * h * 3)])
     millionfold.gl.G.bind_frame(0x8D40, 0)
+    for y in 0..h {
+        let to = ((p.height - 1 - (j * inner + y)) * p.width + i * inner) * 3
+        let _ = std.slice.copy_bytes(mut e.out.data[to..(to + w * 3)], e.px.view_of()[(y * w * 3)..((y + 1) * w * 3)])
+    }
+    e.done += 1
+}
+
+/// Frees the buffers and hands over the picture, as far as it was drawn.
+pub fn Exposure.finish(move e: Exposure) -> millionfold.png.Picture needs { millionfold.post.P } {
+    let Exposure { small, stage, sheet, out, .. } = move e
     small.drop()
     stage.drop()
     sheet.drop()
