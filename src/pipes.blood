@@ -1,0 +1,566 @@
+/// Fresh water mains and sewers. Both are pipes that can only pass so much, so each day is a
+/// maximum flow in whole units: nothing is made up and nothing gets lost on the way.
+///
+/// A unit is what one resident uses in a day, about 150 litres. Fresh water needs pressure to climb;
+/// waste water runs downhill in pipes that can be buried only so deep, unless a pump lifts it.
+namespace millionfold.pipes
+
+@derive(Copy, Eq, Show)
+pub enum Job {
+    /// Lifts fresh water from the river or the ground, or cleans waste water.
+    Works
+    /// Raises the pressure of a main, or lifts a sewer back up to the surface.
+    Pump
+    /// Holds fresh water for days when the works cannot keep up.
+    Tower
+    /// Serves the streets around it.
+    Hub
+    Joint
+    /// Lets waste water into the river as it is.
+    Outfall
+    Border
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bore { Narrow, Wide, Tunnel }
+
+/// Units a day, price of a tile.
+pub fn Bore.figures(b: Bore) -> (u32, i64) {
+    match b { .Narrow => (30_000, 14), .Wide => (140_000, 42), .Tunnel => (600_000, 130) }
+}
+
+pub const LONGEST: f32 = 90.0
+pub const HUB_REACH: f32 = 34.0
+/// Works serve the streets right beside them without a hub.
+pub const WORKS_REACH: f32 = 16.0
+pub const TOWER_ROOM: u32 = 60_000
+pub const OUTFALL_ROOM: u32 = 26_000
+
+/// Metres of water a works or pump puts behind the water, and the least that must arrive.
+const LIFT: f32 = 70.0
+const TOWER_LIFT: f32 = 32.0
+const ENOUGH: f32 = 10.0
+const FRICTION: f32 = 0.05
+/// Metres below ground where a sewer starts, and the deepest it can be laid.
+const SHALLOW: f32 = 2.0
+const DEEPEST: f32 = 14.0
+const SLOPE: f32 = 0.01
+const DRY: f32 = -100000.0
+
+pub fn Job.price(j: Job) -> i64 {
+    match j { .Works => 0, .Pump => 5_000, .Tower => 12_000, .Hub => 4_500, .Joint => 200, .Outfall => 3_000, .Border => 0 }
+}
+
+@derive(Copy)
+pub struct Knot {
+    at: millionfold.roads.Point
+    /// Height of the ground in metres.
+    y: f32
+    job: Job
+    reach: f32 = 0.0
+    /// What works, outfalls and import contracts at a border can handle in a day. At the border of a
+    /// sewer it is waste water a neighbour sends here to be cleaned.
+    room: u32 = 0
+    /// Building index plus one, when a building of `World` is behind it.
+    owner: u32 = 0
+    /// Pumps and works stand still without power.
+    powered: bool = true
+    /// How foul the water at an intake is, 0..1.
+    taint: f32 = 0.0
+    /// What a tower holds, or what the export contract at a border takes out in a day.
+    stored: u32 = 0
+    alive: bool = true
+    /// Today: asked for, and delivered or taken away, in the streets around it.
+    need: u32 = 0
+    served: u32 = 0
+    /// Units put into the network, below zero when taken out of it, streets apart.
+    made: i64 = 0
+    /// Height the water would rise to in metres, or depth of the sewer; `DRY` when out of reach.
+    head: f32 = -100000.0
+}
+
+@derive(Copy)
+pub struct Pipe { a: u32, b: u32, bore: Bore, tiles: f32, alive: bool = true, flow: i32 = 0 }
+
+/// For fresh water `made + imported + drawn == served + stored + exported`.
+/// For waste water `served + imported == cleaned + raw + exported`, and `backed` stays in the streets.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    asked: i64 = 0
+    unreached: i64 = 0
+    served: i64 = 0
+    made: i64 = 0
+    imported: i64 = 0
+    exported: i64 = 0
+    drawn: i64 = 0
+    stored: i64 = 0
+    cleaned: i64 = 0
+    raw: i64 = 0
+    backed: i64 = 0
+    /// Pollution of what came out of the taps, in thousandths.
+    taint: i64 = 0
+}
+
+pub struct Net {
+    /// True for sewers, false for fresh water.
+    drain: bool
+    knots: Vec<Knot>
+    pipes: Vec<Pipe>
+    /// For each cell of the map, the knot that serves it plus one, or zero.
+    area: Vec<u32>
+    need: Vec<u32>
+    unreached: u64 = 0
+    rev: u64 = 1
+    seen: u64 = 0
+    first: Vec<u32>
+    /// Pipe times two, plus one when it is walked from `b` to `a`.
+    ends: Vec<u32>
+    /// Units each direction of a pipe can still take today.
+    left: Vec<i32>
+    /// The room each direction has at the start of a day.
+    room: Vec<i32>
+    level: Vec<u32>
+    next: Vec<u32>
+    report: Report = Report {}
+}
+
+pub fn Net.new(drain: bool) -> Net {
+    Net { drain, knots: [], pipes: [], area: [], need: [], first: [], ends: [], left: [], room: [], level: [], next: [] }
+}
+
+pub fn Net.has(n: Net, knot: u32) -> bool { knot.to_u64() < n.knots.len() && n.knots[knot].alive }
+
+/// Puts a knot on the map without checks or charges.
+pub fn Net.add(mut n: Net, knot: Knot) -> u32 {
+    n.rev += 1
+    for i in 0..n.knots.len() {
+        if !n.knots[i].alive {
+            n.knots[i] = knot
+            return i.to_u32()
+        }
+    }
+    n.knots.push(knot)
+    (n.knots.len() - 1).to_u32()
+}
+
+/// Links a pump or treatment plant of `World` that handles `room` units a day.
+pub fn Net.add_works(mut n: Net, w: millionfold.world.World, at: millionfold.roads.Point, room: u32, owner: u32) -> u32 {
+    n.add(Knot { at, y: millionfold.siting.ground(w, at), job: .Works, reach: WORKS_REACH, room, owner })
+}
+
+/// Builds a hub, joint, pump, tower or outfall on one tile. Works come with their building.
+pub fn Net.build(
+    mut n: Net, mut w: millionfold.world.World, mut land: millionfold.siting.Land, x: u64, y: u64, job: Job
+) -> u32 fails { millionfold.siting.Refusal } {
+    let fits = match job { .Works | .Border => false, .Tower => !n.drain, .Outfall => n.drain, _ => true }
+    if !fits { fail millionfold.siting.Refusal.NothingThere }
+    let tiles = land.square(w, x, y, 1)?
+    if job == .Outfall && !near_water(w, x, y) { fail millionfold.siting.Refusal.Dry }
+    millionfold.siting.pay(mut w, job.price())?
+    land.take(mut w, tiles, .Utility)
+    let at = millionfold.siting.point(x.to_f32() + 0.5, y.to_f32() + 0.5)
+    n.add(Knot {
+        at, y: millionfold.siting.ground(w, at), job
+        reach: if job == .Hub { HUB_REACH } else { 0.0 }
+        room: if job == .Outfall { OUTFALL_ROOM } else { 0 }
+    })
+}
+
+/// True when open water lies within three tiles.
+pub fn near_water(w: millionfold.world.World, x: u64, y: u64) -> bool {
+    let n = millionfold.world.N
+    for ty in std.num.max(y, 3) - 3..std.num.min(y + 4, n) {
+        for tx in std.num.max(x, 3) - 3..std.num.min(x + 4, n) {
+            if w.height[millionfold.world.at(tx, ty)] < millionfold.world.SEA { return true }
+        }
+    }
+    false
+}
+
+pub fn Net.quote(n: Net, a: u32, b: u32, bore: Bore) -> i64 fails { millionfold.siting.Refusal } {
+    if a == b || !n.has(a) || !n.has(b) { fail millionfold.siting.Refusal.NothingThere }
+    let d = millionfold.siting.distance(n.knots[a].at, n.knots[b].at)
+    if d > LONGEST { fail millionfold.siting.Refusal.TooFar }
+    (d * bore.figures().1.to_f32()).to_i64() + 1
+}
+
+/// Lays a pipe under ground between two knots.
+pub fn Net.connect(mut n: Net, mut w: millionfold.world.World, a: u32, b: u32, bore: Bore) -> u32 fails { millionfold.siting.Refusal } {
+    let price = n.quote(a, b, bore)?
+    millionfold.siting.pay(mut w, price)?
+    let pipe = Pipe { a, b, bore, tiles: millionfold.siting.distance(n.knots[a].at, n.knots[b].at) }
+    n.rev += 1
+    for i in 0..n.pipes.len() {
+        if !n.pipes[i].alive {
+            n.pipes[i] = pipe
+            return i.to_u32()
+        }
+    }
+    n.pipes.push(pipe)
+    (n.pipes.len() - 1).to_u32()
+}
+
+pub fn Net.cut(mut n: Net, pipe: u32) fails { millionfold.siting.Refusal } {
+    if pipe.to_u64() >= n.pipes.len() || !n.pipes[pipe].alive { fail millionfold.siting.Refusal.NothingThere }
+    n.pipes[pipe].alive = false
+    n.rev += 1
+}
+
+/// Takes a knot out with every pipe on it. Works go with their building, borders stay.
+pub fn Net.remove(mut n: Net, mut land: millionfold.siting.Land, knot: u32) fails { millionfold.siting.Refusal } {
+    if !n.has(knot) { fail millionfold.siting.Refusal.NothingThere }
+    let k = n.knots[knot]
+    if k.job == .Border { fail millionfold.siting.Refusal.InUse }
+    if k.job != .Works { if millionfold.siting.tile(k.at) is .Some(i) { land.give_back([i.to_u32()]) } }
+    n.knots[knot].alive = false
+    for p in mut n.pipes { if p.a == knot || p.b == knot { p.alive = false } }
+    n.rev += 1
+}
+
+/// Switches the machines of a knot on or off, and says how foul the water there is.
+pub fn Net.set_state(mut n: Net, knot: u64, powered: bool, taint: f32) {
+    if n.knots[knot].powered != powered { n.rev += 1 }
+    n.knots[knot].powered = powered
+    n.knots[knot].taint = taint
+}
+
+/// Works out again who serves whom and which way each pipe can run, if anything changed.
+pub fn Net.refresh(mut n: Net) {
+    if n.seen == n.rev { return }
+    n.seen = n.rev
+    let servers: Vec<millionfold.siting.Server> = []
+    for i in 0..n.knots.len() {
+        let k = n.knots[i]
+        if k.alive && k.reach > 0.0 { servers.push(millionfold.siting.Server { at: k.at, radius: k.reach, id: i.to_u32() }) }
+    }
+    n.area = millionfold.siting.areas(servers)
+    let count = n.knots.len()
+    let first = Vec.filled<u32>(count + 1, 0)
+    for p in n.pipes {
+        if p.alive {
+            first[p.a.to_u64() + 1] += 1
+            first[p.b.to_u64() + 1] += 1
+        }
+    }
+    for i in 0..count { first[i + 1] += first[i] }
+    let fill = first.clone()
+    let ends = Vec.filled<u32>(first[count].to_u64(), 0)
+    for i in 0..n.pipes.len() {
+        let p = n.pipes[i]
+        if p.alive {
+            ends[fill[p.a]] = i.to_u32() * 2
+            fill[p.a] += 1
+            ends[fill[p.b]] = i.to_u32() * 2 + 1
+            fill[p.b] += 1
+        }
+    }
+    n.first = move first
+    n.ends = move ends
+    n.find_heads()
+    let room = Vec.filled<i32>(n.pipes.len() * 2, 0)
+    for i in 0..n.pipes.len() {
+        let p = n.pipes[i]
+        if !p.alive { continue }
+        let most = p.bore.figures().0.to_i32()
+        if n.runs(p.a, p.b, p.tiles) { room[i * 2] = most }
+        if n.runs(p.b, p.a, p.tiles) { room[i * 2 + 1] = most }
+    }
+    n.room = move room
+}
+
+priv fn Net.runs(n: Net, a: u32, b: u32, tiles: f32) -> bool {
+    let from = n.knots[a].head
+    if from <= DRY { return false }
+    if n.drain { from - tiles * SLOPE >= n.knots[b].y - DEEPEST } else { from - tiles * FRICTION >= n.knots[b].y + ENOUGH }
+}
+
+/// The head a knot has of its own accord, before anything arrives.
+priv fn Net.own_head(n: Net, k: Knot) -> f32 {
+    if !k.alive { return DRY }
+    if n.drain {
+        return match k.job { .Hub | .Works | .Border => k.y - SHALLOW, _ => DRY }
+    }
+    match k.job {
+        .Works => if k.powered { k.y + LIFT } else { DRY }
+        .Border => k.y + LIFT
+        .Tower => k.y + TOWER_LIFT
+        _ => DRY
+    }
+}
+
+/// Spreads heads from the highest down, as in a search for the widest path.
+priv fn Net.find_heads(mut n: Net) {
+    let done = Vec.filled<bool>(n.knots.len(), false)
+    let heap: Vec<(f32, u32)> = []
+    for i in 0..n.knots.len() {
+        let h = n.own_head(n.knots[i])
+        n.knots[i].head = h
+        if h > DRY { heap_push(mut heap, h, i.to_u32()) }
+    }
+    while heap.len() > 0 {
+        let (h, a) = heap_pop(mut heap)
+        if done[a] || h < n.knots[a].head { continue }
+        done[a] = true
+        for i in n.first[a]..n.first[a.to_u64() + 1] {
+            let p = n.pipes[n.ends[i] / 2]
+            let b = if p.a == a { p.b } else { p.a }
+            if done[b] || !n.runs(a, b, p.tiles) { continue }
+            let k = n.knots[b]
+            let arrives = h - p.tiles * (if n.drain { SLOPE } else { FRICTION })
+            if n.drain { arrives = std.f32.min(arrives, k.y - SHALLOW) }
+            if k.job == .Pump && k.powered { arrives = std.f32.max(arrives, if n.drain { k.y - SHALLOW } else { k.y + LIFT }) }
+            if arrives > k.head {
+                n.knots[b].head = arrives
+                heap_push(mut heap, arrives, b)
+            }
+        }
+    }
+}
+
+priv fn heap_push(mut h: Vec<(f32, u32)>, key: f32, id: u32) {
+    h.push((key, id))
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p].0 >= key { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = (key, id)
+}
+
+priv fn heap_pop(mut h: Vec<(f32, u32)>) -> (f32, u32) {
+    let top = h[0]
+    let last = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    let n = h.len()
+    if n == 0 { return top }
+    let i: u64 = 0
+    while i * 2 + 1 < n {
+        let c = i * 2 + 1
+        if c + 1 < n && h[c + 1].0 > h[c].0 { c += 1 }
+        if h[c].0 <= last.0 { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = last
+    top
+}
+
+/// Adds as much flow as fits from knots with something to `give` to knots that still `take`.
+/// Shortest ways first, so in a shortage the far ends of the network run dry before the near ones.
+priv fn Net.push_flow(mut n: Net, mut give: Vec<i32>, mut take: Vec<i32>) {
+    let count = n.knots.len()
+    let queue: Vec<u32> = []
+    let way: Vec<u32> = []
+    loop (go: bool = true) {
+        if !go { break }
+        n.level.clear()
+        for i in 0..count { n.level.push(4294967295) }
+        queue.clear()
+        for i in 0..count {
+            if give[i] > 0 {
+                n.level[i] = 0
+                queue.push(i.to_u32())
+            }
+        }
+        let head: u64 = 0
+        let last: u32 = 4294967295
+        while head < queue.len() {
+            let a = queue[head]
+            head += 1
+            if n.level[a] >= last { break }
+            if take[a] > 0 { last = n.level[a] }
+            for i in n.first[a]..n.first[a.to_u64() + 1] {
+                let e = n.ends[i]
+                if n.left[e] <= 0 { continue }
+                let p = n.pipes[e / 2]
+                let b = if e & 1 == 0 { p.b } else { p.a }
+                if n.level[b] == 4294967295 {
+                    n.level[b] = n.level[a] + 1
+                    queue.push(b)
+                }
+            }
+        }
+        if last == 4294967295 { break }
+        n.next.clear()
+        for i in 0..count { n.next.push(n.first[i]) }
+        for s in 0..count {
+            if n.level[s] != 0 { continue }
+            while give[s] > 0 {
+                way.clear()
+                let at = s.to_u32()
+                let found = false
+                while true {
+                    if take[at] > 0 {
+                        found = true
+                        break
+                    }
+                    let moved = false
+                    while n.next[at] < n.first[at.to_u64() + 1] {
+                        let e = n.ends[n.next[at]]
+                        let p = n.pipes[e / 2]
+                        let b = if e & 1 == 0 { p.b } else { p.a }
+                        if n.left[e] > 0 && n.level[b] == n.level[at] + 1 && n.level[b] <= last {
+                            way.push(e)
+                            at = b
+                            moved = true
+                            break
+                        }
+                        n.next[at] += 1
+                    }
+                    if moved { continue }
+                    if way.len() == 0 { break }
+                    // A dead end: step back and never look here again in this round.
+                    let e = way[way.len() - 1]
+                    way.truncate(way.len() - 1)
+                    let p = n.pipes[e / 2]
+                    at = if e & 1 == 0 { p.a } else { p.b }
+                    n.next[at] += 1
+                }
+                if !found { break }
+                let amount = std.num.min(give[s], take[at])
+                for e in way { amount = std.num.min(amount, n.left[e]) }
+                for e in way {
+                    n.left[e] -= amount
+                    n.left[e ^ 1] += amount
+                }
+                give[s] -= amount
+                take[at] -= amount
+            }
+        }
+        continue(true)
+    }
+}
+
+/// One day of the network. `need` must have been filled by `millionfold.grids.gather`.
+pub fn Net.step(mut n: Net) {
+    n.refresh()
+    let r = Report { unreached: n.unreached.to_i64() }
+    for i in 0..n.knots.len() {
+        n.knots[i].made = 0
+        n.knots[i].served = 0
+        n.knots[i].need = if i < n.need.len() && n.knots[i].alive { n.need[i] } else { 0 }
+        r.asked += n.knots[i].need.to_i64()
+    }
+    n.left = n.room.clone()
+    if n.drain { n.drain_away(mut r) } else { n.supply(mut r) }
+    for i in 0..n.pipes.len() { n.pipes[i].flow = n.room[i * 2] - n.left[i * 2] }
+    for k in n.knots { if k.alive { r.served += k.served.to_i64() } }
+    if n.drain { r.backed = r.asked - r.served }
+    n.report = r
+}
+
+/// What each knot of one kind has to offer or can take.
+priv fn Net.gauge(n: Net, amount: Knot -> u32) -> Vec<i32> {
+    [if k.alive { std.num.min(amount(k), 1_000_000_000).to_i32() } else { 0 } for k in n.knots]
+}
+
+priv fn Net.supply(mut n: Net, mut r: Report) {
+    let streets = n.gauge { k => k.need }
+    let none = Vec.filled<i32>(n.knots.len(), 0)
+    // First the city's own works, then what the towers hold, then what the contracts let in.
+    let works = n.gauge { k => if k.job == .Works && k.powered { k.room } else { 0 } }
+    n.push_flow(mut works, mut streets)
+    let towers = n.gauge { k => if k.job == .Tower { k.stored } else { 0 } }
+    n.push_flow(mut towers, mut streets)
+    let bought = n.gauge { k => if k.job == .Border && k.made == 0 { k.room } else { 0 } }
+    n.push_flow(mut bought, mut streets)
+    // Towers that were not needed fill up from what the works have left, then exports leave.
+    let fill = none.clone()
+    for i in 0..n.knots.len() {
+        let k = n.knots[i]
+        if k.alive && k.job == .Tower && towers[i] == k.stored.to_i32() { fill[i] = (TOWER_ROOM - k.stored).to_i32() }
+    }
+    let before = fill.clone()
+    n.push_flow(mut works, mut fill)
+    let sell = n.gauge { k => if k.job == .Border { k.stored } else { 0 } }
+    let wanted = sell.clone()
+    n.push_flow(mut works, mut sell)
+    let foul: f64 = 0.0
+    for i in 0..n.knots.len() {
+        let k = n.knots[i]
+        if !k.alive { continue }
+        n.knots[i].served = k.need - streets[i].to_u32()
+        match k.job {
+            .Works => {
+                let made: i64 = if k.powered { k.room.to_i64() - works[i].to_i64() } else { 0 }
+                n.knots[i].made = made
+                r.made += made
+                foul += made.to_f64() * k.taint.to_f64()
+            }
+            .Tower => {
+                let change = (before[i] - fill[i]).to_i64()
+                let out = k.stored.to_i64() - towers[i].to_i64()
+                r.stored += change
+                r.drawn += out
+                n.knots[i].made = out - change
+                n.knots[i].stored = (k.stored.to_i64() + change - out).to_u32()
+            }
+            .Border => {
+                let into = k.room.to_i64() - bought[i].to_i64()
+                let out = (wanted[i] - sell[i]).to_i64()
+                r.imported += into
+                r.exported += out
+                n.knots[i].made = into - out
+            }
+            _ => {}
+        }
+    }
+    let all = r.made + r.imported + r.drawn
+    if all > 0 { r.taint = (foul / all.to_f64() * 1000.0).to_i64() }
+}
+
+priv fn Net.drain_away(mut n: Net, mut r: Report) {
+    let streets = n.gauge { k => k.need }
+    // Treatment first, then the neighbour's, and only what is left goes into the river as it is.
+    let works = n.gauge { k => if k.job == .Works && k.powered { k.room } else { 0 } }
+    n.push_flow(mut streets, mut works)
+    let sold = n.gauge { k => if k.job == .Border { k.stored } else { 0 } }
+    n.push_flow(mut streets, mut sold)
+    let guests = n.gauge { k => if k.job == .Border { k.room } else { 0 } }
+    n.push_flow(mut guests, mut works)
+    let raw = n.gauge { k => if k.job == .Outfall { k.room } else { 0 } }
+    n.push_flow(mut streets, mut raw)
+    for i in 0..n.knots.len() {
+        let k = n.knots[i]
+        if !k.alive { continue }
+        n.knots[i].served = k.need - streets[i].to_u32()
+        let took: i64 = match k.job {
+            .Works => if k.powered { k.room.to_i64() - works[i].to_i64() } else { 0 }
+            .Border => (k.stored.to_i64() - sold[i].to_i64()) - (k.room.to_i64() - guests[i].to_i64())
+            .Outfall => k.room.to_i64() - raw[i].to_i64()
+            _ => 0
+        }
+        n.knots[i].made = 0 - took
+        match k.job {
+            .Works => r.cleaned += took
+            .Border => {
+                r.exported += k.stored.to_i64() - sold[i].to_i64()
+                r.imported += k.room.to_i64() - guests[i].to_i64()
+            }
+            .Outfall => r.raw += took
+            _ => {}
+        }
+    }
+}
+
+/// True when a building at `p` gets its water, or gets rid of it. When a hub runs short, some blocks
+/// around it stay dry, the same ones from day to day.
+pub fn Net.flows(n: Net, p: millionfold.roads.Point) -> bool {
+    if n.area.len() == 0 { return false }
+    let c = millionfold.siting.cell(p)
+    if n.area[c] == 0 { return false }
+    let k = n.knots[n.area[c] - 1]
+    if k.need == 0 { return k.head > DRY }
+    let luck = (millionfold.world.mix(c.to_u32()) & 1023).to_u64()
+    luck * k.need.to_u64() < k.served.to_u64() * 1024
+}
+
+pub fn Net.upkeep(n: Net) -> i64 {
+    let sum: i64 = 0
+    for k in n.knots { if k.alive { sum += k.job.price() / 90 } }
+    let laid: f32 = 0.0
+    for p in n.pipes { if p.alive { laid += p.tiles * p.bore.figures().1.to_f32() / 90.0 } }
+    sum + laid.to_i64()
+}

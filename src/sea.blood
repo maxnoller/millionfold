@@ -1,0 +1,601 @@
+/// Harbours with quays, lanes over deep water to the map edge, and the ships that sail them.
+///
+/// Ships keep to the right of their lane, stay behind the one ahead, and wait at anchor until a
+/// berth is free. Lengths are in tiles and times in seconds of the movement clock.
+namespace millionfold.sea
+
+pub const NONE: u32 = 4294967295
+const TICK: f32 = 0.5
+/// Metres of water ferries and freighters need under way.
+const DEPTH: f32 = 1.0
+/// Tiles a quay may reach out into the water to find depth.
+const PIER: u64 = 14
+/// Tiles to the right of the middle of its lane that a ship keeps.
+const KEEP: f32 = 2.4
+/// Tiles from the end of the lane where ships without a berth drop anchor.
+const ANCHORAGE: f32 = 26.0
+
+pub struct Harbour {
+    at: millionfold.roads.Point
+    along: millionfold.roads.Point
+    /// Points from the land to the water.
+    out: millionfold.roads.Point
+    y: f32
+    freight: bool
+    /// Where ships lie, and the ship that has each berth plus one.
+    berths: Vec<millionfold.roads.Point>
+    taken: Vec<u32>
+    /// Where the lanes end, off the quay.
+    roads: millionfold.roads.Point
+    /// The ship that is turning in the basin plus one.
+    basin: u32 = 0
+    pier: f32
+    tiles: Vec<u32>
+    calls: u32 = 0
+    alive: bool = true
+}
+
+/// A way over the water from the map edge to a harbour, with the length up to each point.
+pub struct Lane { points: Vec<millionfold.roads.Point>, sum: Vec<f32> }
+
+pub struct Route {
+    harbour: u32
+    town: u32
+    freight: bool
+    lane: Lane
+    ships: u32 = 0
+    headway: f32 = 0.0
+    due: f64 = 0.0
+    alive: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Away, Inbound, Docking, Berthed, Casting, Outbound }
+
+pub struct Ship {
+    route: u32
+    state: State = .Away
+    /// Tiles from the start of this part of the voyage.
+    along: f32 = 0.0
+    speed: f32 = 0.0
+    berth: u32 = 4294967295
+    ready: f64 = 0.0
+    hold: Vec<millionfold.regional.Party>
+    alive: bool = true
+}
+
+/// A ship that has tied up, cast off, or is out of sight beyond the map edge.
+@derive(Copy)
+pub struct Call { ship: u32, at_town: bool, leaving: bool }
+
+pub struct Sea {
+    harbours: Vec<Harbour>
+    routes: Vec<Route>
+    ships: Vec<Ship>
+    calls: Vec<Call>
+    now: f64 = 0.0
+}
+
+pub fn Sea.new() -> Sea { Sea { harbours: [], routes: [], ships: [], calls: [] } }
+
+/// Tiles a second and length in tiles.
+priv fn figures(freight: bool) -> (f32, f32) { if freight { (0.45, 11.0) } else { (0.8, 4.0) } }
+
+pub fn capacity(freight: bool) -> u32 { if freight { 120_000 } else { 1_800 } }
+
+pub fn ship_price(freight: bool) -> i64 { if freight { 90_000 } else { 34_000 } }
+
+pub fn ship_upkeep(freight: bool) -> i64 { if freight { 420 } else { 160 } }
+
+pub fn harbour_price(freight: bool, berths: u64) -> i64 { (if freight { 24_000 } else { 14_000 }) + berths.to_i64() * 9_000 }
+
+priv fn berth_length(freight: bool) -> f32 { if freight { 13.0 } else { 6.0 } }
+
+/// True when the water at `p` is deep enough to sail.
+pub fn is_deep(w: millionfold.world.World, p: millionfold.roads.Point) -> bool {
+    match millionfold.siting.tile(p) {
+        .Some(i) => w.height[i] < millionfold.world.SEA - DEPTH
+        .None => false
+    }
+}
+
+/// Builds a quay with `berths` places. `turn` is the direction along the shore; the water must lie
+/// to its left (north when the quay runs east), within the length of a pier.
+pub fn Sea.build_harbour(
+    mut s: Sea, mut w: millionfold.world.World, mut land: millionfold.siting.Land
+    at: millionfold.roads.Point, turn: f32, freight: bool, berths: u64
+) -> u32 fails { millionfold.siting.Refusal } {
+    if berths == 0 || berths > 6 { fail millionfold.siting.Refusal.Full }
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let along = millionfold.siting.point(cos, sin)
+    let out = millionfold.siting.point(sin, 0.0 - cos)
+    let length = berth_length(freight) * berths.to_f32()
+    let deep = if freight { 6.0f32 } else { 5.0 }
+    let tiles = millionfold.siting.rectangle(at, along, length, deep)?
+    land.clear_site(w, tiles, 7.0)?
+    let edge = deep / 2.0
+    // Walk out from the quay until the whole row of berths floats.
+    let pier: f32 = 0.0
+    let found = false
+    for k in 1..=PIER {
+        pier = k.to_f32()
+        found = true
+        for i in 0..=(length * 2.0).to_u64() {
+            let p = millionfold.siting.beside(at, along, i.to_f32() / 2.0 - length / 2.0, 0.0 - edge - pier - 1.0)
+            if !is_deep(w, p) { found = false }
+        }
+        if found { break }
+    }
+    if !found { fail millionfold.siting.Refusal.Dry }
+    let (y, earth) = millionfold.siting.survey(w, tiles)
+    let cost = harbour_price(freight, berths) + (earth * millionfold.siting.EARTH).to_i64() + (pier * length * 60.0).to_i64()
+    millionfold.siting.pay(mut w, cost)?
+    let level = std.f32.max(y, 1.5)
+    let _ = millionfold.siting.flatten(mut w, tiles, level)
+    land.take(mut w, tiles, .Harbour)
+    let spots = [
+        millionfold.siting.beside(at, along, (k.to_f32() + 0.5) * berth_length(freight) - length / 2.0, 0.0 - edge - pier - 1.2)
+        for k in 0..berths
+    ]
+    s.harbours.push(Harbour {
+        at, along, out, y: level, freight, berths: move spots, taken: Vec.filled<u32>(berths, 0), pier
+        roads: millionfold.siting.beside(at, along, 0.0, 0.0 - edge - pier - 4.0), tiles: move tiles
+    })
+    (s.harbours.len() - 1).to_u32()
+}
+
+pub fn Sea.remove_harbour(mut s: Sea, mut land: millionfold.siting.Land, harbour: u32) fails { millionfold.siting.Refusal } {
+    if harbour.to_u64() >= s.harbours.len() || !s.harbours[harbour].alive { fail millionfold.siting.Refusal.NothingThere }
+    for r in s.routes { if r.alive && r.harbour == harbour { fail millionfold.siting.Refusal.InUse } }
+    s.harbours[harbour].alive = false
+    land.give_back(s.harbours[harbour].tiles)
+}
+
+// ---- Lanes ---------------------------------------------------------------------------------------
+
+priv fn cell_deep(w: millionfold.world.World, c: u64) -> bool {
+    let k = millionfold.siting.CELL
+    let n = millionfold.world.N
+    let x0 = c % millionfold.siting.SIDE * k
+    let y0 = c / millionfold.siting.SIDE * k
+    for y in y0..std.num.min(y0 + k, n) {
+        for x in x0..std.num.min(x0 + k, n) {
+            if w.height[millionfold.world.at(x, y)] >= millionfold.world.SEA - DEPTH { return false }
+        }
+    }
+    true
+}
+
+/// Cells from each deep cell to the nearest shallow one, up to five; zero where it is shallow.
+/// The map edge does not count as a shore.
+priv fn offing(deep: [bool]) -> Vec<u8> {
+    let side = millionfold.siting.SIDE
+    let far = [if d { 5u8 } else { 0 } for d in deep]
+    for ring in 1u8..5 {
+        for c in 0..deep.len() {
+            if far[c] < ring || !deep[c] || far[c] != 5 { continue }
+            let x = c % side
+            let y = c / side
+            for ny in std.num.max(y, 1) - 1..std.num.min(y + 2, side) {
+                for nx in std.num.max(x, 1) - 1..std.num.min(x + 2, side) {
+                    if far[ny * side + nx] == ring - 1 { far[c] = ring }
+                }
+            }
+        }
+    }
+    far
+}
+
+/// True when the water is deep at `p` and `room` tiles to every side of it.
+priv fn is_wide(w: millionfold.world.World, p: millionfold.roads.Point, room: f32) -> bool {
+    for q in [(0.0f32, 0.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (0.7, -0.7), (-0.7, 0.7), (-0.7, -0.7)] {
+        let o = millionfold.siting.point(p.x + q.0 * room, p.z + q.1 * room)
+        if millionfold.siting.tile(o).is_some() && !is_deep(w, o) { return false }
+    }
+    true
+}
+
+/// A way over deep water from `a` to `b` that keeps to the middle of it, with its corners rounded.
+pub fn chart(w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point) -> Lane fails { millionfold.siting.Refusal } {
+    let side = millionfold.siting.SIDE
+    let deep = [cell_deep(w, c) for c in 0..millionfold.siting.CELLS]
+    let far = offing(deep)
+    let start = anchor(deep, a)?
+    let goal = anchor(deep, b)?
+    let cost = Vec.filled<f32>(deep.len(), 1.0e30)
+    let prev = Vec.filled<u32>(deep.len(), NONE)
+    let heap: Vec<(f32, u32)> = [(0.0, start.to_u32())]
+    cost[start] = 0.0
+    let end = millionfold.siting.cell_centre(goal)
+    while heap.len() > 0 {
+        let top = heap_pop(mut heap)
+        let c = top.1.to_u64()
+        if c == goal { break }
+        let here = cost[c]
+        if top.0 > here + millionfold.siting.distance(millionfold.siting.cell_centre(c), end) / 4.0 + 0.001 { continue }
+        let x = (c % side).to_i64()
+        let y = (c / side).to_i64()
+        for dy in -1i64..2 {
+            for dx in -1i64..2 {
+                let nx = x + dx
+                let ny = y + dy
+                if (dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= side.to_i64() || ny >= side.to_i64() { continue }
+                let m = (ny * side.to_i64() + nx).to_u64()
+                if !deep[m] { continue }
+                // The same fairway for all: down the middle of a river, freely over open water.
+                let shy: f32 = 1.0 + (5 - far[m]).to_f32() * 0.6
+                let g = here + (if dx != 0 && dy != 0 { 1.4142f32 } else { 1.0 }) * shy
+                if g < cost[m] {
+                    cost[m] = g
+                    prev[m] = c.to_u32()
+                    heap_push(mut heap, g + millionfold.siting.distance(millionfold.siting.cell_centre(m), end) / 4.0, m.to_u32())
+                }
+            }
+        }
+    }
+    if cost[goal] > 1.0e29 { fail millionfold.siting.Refusal.NoWay }
+    let cells: Vec<millionfold.roads.Point> = [b]
+    let at = goal.to_u32()
+    while at != NONE {
+        cells.push(millionfold.siting.cell_centre(at.to_u64()))
+        at = prev[at]
+    }
+    cells.push(a)
+    cells.reverse()
+    // Draw the steps from cell to cell out into a smooth line, wherever there is water to do so.
+    let points = move cells
+    for pass in 0u64..40 {
+        for k in 1..points.len() - 1 {
+            let (u, p, v) = (points[k - 1], points[k], points[k + 1])
+            let q = millionfold.siting.point((u.x + p.x * 2.0 + v.x) / 4.0, (u.z + p.z * 2.0 + v.z) / 4.0)
+            if is_wide(w, q, 5.0) || !is_wide(w, p, 5.0) && is_wide(w, q, 2.0) { points[k] = q }
+        }
+    }
+    let sum: Vec<f32> = [0.0]
+    for k in 1..points.len() { sum.push(sum[k - 1] + millionfold.siting.distance(points[k - 1], points[k])) }
+    Lane { points: move points, sum: move sum }
+}
+
+/// The deep cell nearest to `p` within a few cells.
+priv fn anchor(deep: [bool], p: millionfold.roads.Point) -> u64 fails { millionfold.siting.Refusal } {
+    let side = millionfold.siting.SIDE.to_i64()
+    let c = millionfold.siting.cell(p).to_i64()
+    let best: Option<u64> = .None
+    let near: f32 = 1.0e30
+    for y in std.num.max(c / side - 5, 0)..std.num.min(c / side + 6, side) {
+        for x in std.num.max(c % side - 5, 0)..std.num.min(c % side + 6, side) {
+            let m = (y * side + x).to_u64()
+            let d = millionfold.siting.distance(millionfold.siting.cell_centre(m), p)
+            if deep[m] && d < near {
+                near = d
+                best = .Some(m)
+            }
+        }
+    }
+    match best { .Some(m) => m, .None => fail millionfold.siting.Refusal.Dry }
+}
+
+priv fn heap_push(mut h: Vec<(f32, u32)>, key: f32, id: u32) {
+    h.push((key, id))
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p].0 <= key { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = (key, id)
+}
+
+priv fn heap_pop(mut h: Vec<(f32, u32)>) -> (f32, u32) {
+    let top = h[0]
+    let last = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    let n = h.len()
+    if n == 0 { return top }
+    let i: u64 = 0
+    while i * 2 + 1 < n {
+        let c = i * 2 + 1
+        if c + 1 < n && h[c + 1].0 < h[c].0 { c += 1 }
+        if h[c].0 >= last.0 { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = last
+    top
+}
+
+pub fn Lane.length(l: Lane) -> f32 { l.sum[l.sum.len() - 1] }
+
+/// The point `s` tiles along.
+pub fn Lane.point(l: Lane, s: f32) -> millionfold.roads.Point {
+    let lo: u64 = 0
+    let hi = l.sum.len() - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if l.sum[m] <= s { lo = m } else { hi = m }
+    }
+    let a = l.points[lo]
+    let b = l.points[hi]
+    let t = std.f32.clamp((s - l.sum[lo]) / std.f32.max(l.sum[hi] - l.sum[lo], 0.0001), 0.0, 1.0)
+    millionfold.siting.point(std.f32.lerp(a.x, b.x, t), std.f32.lerp(a.z, b.z, t))
+}
+
+/// The point `s` tiles along and the direction there, taken over a ship's length so that it turns
+/// gently at the corners.
+pub fn Lane.spot(l: Lane, s: f32) -> (millionfold.roads.Point, millionfold.roads.Point) {
+    let a = l.point(std.f32.max(s - 5.0, 0.0))
+    let b = l.point(std.f32.min(s + 5.0, l.length()))
+    let d = std.f32.max(millionfold.siting.distance(a, b), 0.0001)
+    (l.point(s), millionfold.siting.point((b.x - a.x) / d, (b.z - a.z) / d))
+}
+
+// ---- Routes and ships ------------------------------------------------------------------------------
+
+/// Opens a route between a harbour and a town whose ships come in at `gate` on the map edge.
+pub fn Sea.open_route(
+    mut s: Sea, w: millionfold.world.World, harbour: u32, town: u32, gate: millionfold.roads.Point
+) -> u32 fails { millionfold.siting.Refusal } {
+    if harbour.to_u64() >= s.harbours.len() || !s.harbours[harbour].alive { fail millionfold.siting.Refusal.NothingThere }
+    for r in s.routes { if r.alive && r.harbour == harbour && r.town == town { fail millionfold.siting.Refusal.Occupied } }
+    let lane = chart(w, gate, s.harbours[harbour].roads)?
+    if lane.length() < ANCHORAGE + 10.0 { fail millionfold.siting.Refusal.TooNear }
+    let freight = s.harbours[harbour].freight
+    s.routes.push(Route { harbour, town, freight, lane: move lane, due: s.now })
+    (s.routes.len() - 1).to_u32()
+}
+
+/// Buys or sells ships until the route has `count`. Ships are sold empty and out of sight.
+pub fn Sea.set_ships(mut s: Sea, mut w: millionfold.world.World, route: u32, count: u32) fails { millionfold.siting.Refusal } {
+    if route.to_u64() >= s.routes.len() || !s.routes[route].alive { fail millionfold.siting.Refusal.NothingThere }
+    if count > 30 { fail millionfold.siting.Refusal.Full }
+    let freight = s.routes[route].freight
+    while s.routes[route].ships < count {
+        millionfold.siting.pay(mut w, ship_price(freight))?
+        s.ships.push(Ship { route, hold: [] })
+        s.routes[route].ships += 1
+    }
+    for h in mut s.ships {
+        if s.routes[route].ships <= count { break }
+        if h.alive && h.route == route && h.state == .Away && h.hold.len() == 0 {
+            h.alive = false
+            s.routes[route].ships -= 1
+        }
+    }
+    let round = s.routes[route].lane.length() * 2.0 / figures(freight).0 + 400.0
+    s.routes[route].headway = round / std.num.max(s.routes[route].ships, 1).to_f32()
+    if s.routes[route].ships > count { fail millionfold.siting.Refusal.InUse }
+}
+
+/// Closes a route and scraps its ships. Answers what was on board, for the caller to put down.
+pub fn Sea.close_route(mut s: Sea, route: u32) -> Vec<millionfold.regional.Party> fails { millionfold.siting.Refusal } {
+    if route.to_u64() >= s.routes.len() || !s.routes[route].alive { fail millionfold.siting.Refusal.NothingThere }
+    let left: Vec<millionfold.regional.Party> = []
+    let harbour = s.routes[route].harbour
+    for i in 0..s.ships.len() {
+        if !s.ships[i].alive || s.ships[i].route != route { continue }
+        s.ships[i].alive = false
+        let me = i.to_u32() + 1
+        for t in mut s.harbours[harbour].taken { if t == me { t = 0 } }
+        if s.harbours[harbour].basin == me { s.harbours[harbour].basin = 0 }
+        left.append_move(std.mem.take(mut s.ships[i].hold))
+    }
+    s.routes[route].alive = false
+    s.routes[route].ships = 0
+    left
+}
+
+/// Tiles between the end of the lane and berth `k`, by the curve ships turn on.
+priv fn Harbour.turn_in(h: Harbour, k: u32, from: millionfold.roads.Point, heading: millionfold.roads.Point) -> millionfold.roads.Curve {
+    let to = h.berths[k]
+    // Ships lie along the quay whichever way they came.
+    let sign: f32 = if heading.x * h.along.x + heading.z * h.along.z >= 0.0 { 1.0 } else { -1.0 }
+    millionfold.rail.ease(from, heading, to, millionfold.siting.point(h.along.x * sign, h.along.z * sign))
+}
+
+/// The right-hand side of a lane.
+priv fn on_right(p: (millionfold.roads.Point, millionfold.roads.Point)) -> (millionfold.roads.Point, millionfold.roads.Point) {
+    (millionfold.siting.beside(p.0, p.1, 0.0, KEEP), p.1)
+}
+
+/// Where a ship is and which way its bow points.
+priv fn Sea.pose(s: Sea, i: u64, ahead: f32) -> (millionfold.roads.Point, millionfold.roads.Point) {
+    let h = s.ships[i]
+    let r = s.routes[h.route]
+    let g = s.harbours[r.harbour]
+    let total = r.lane.length()
+    let at = h.along + h.speed * ahead
+    match h.state {
+        .Away | .Inbound => on_right(r.lane.spot(std.f32.min(at, total)))
+        .Outbound => {
+            let p = r.lane.spot(std.f32.max(total - at, 0.0))
+            on_right((p.0, millionfold.siting.point(0.0 - p.1.x, 0.0 - p.1.z)))
+        }
+        .Docking | .Berthed => {
+            let e = on_right(r.lane.spot(total))
+            let c = g.turn_in(h.berth, e.0, e.1)
+            let t = if h.state == .Berthed { 1.0 } else { std.f32.clamp(at / c.length(), 0.0, 1.0) }
+            (c.at(t), c.heading(t))
+        }
+        .Casting => {
+            // Out the way it came lay, turning about on the spot off the quay.
+            let e = r.lane.spot(total)
+            let away = millionfold.siting.point(0.0 - e.1.x, 0.0 - e.1.z)
+            let from = on_right(e)
+            let lay = g.turn_in(h.berth, from.0, from.1)
+            let to = on_right((e.0, away))
+            let c = millionfold.rail.ease(lay.d, lay.heading(1.0), to.0, away)
+            let t = std.f32.clamp(at / c.length(), 0.0, 1.0)
+            (c.at(t), c.heading(t))
+        }
+    }
+}
+
+/// One tick of the movement clock.
+pub fn Sea.tick(mut s: Sea) {
+    s.now += TICK.to_f64()
+    let poses = [if s.ships[i].alive { s.pose(i, 0.0) } else { (s.harbours[0].at, s.harbours[0].along) } for i in 0..s.ships.len()]
+    for i in 0..s.ships.len() {
+        if !s.ships[i].alive { continue }
+        let route = s.ships[i].route
+        let (top, _) = figures(s.routes[route].freight)
+        let harbour = s.routes[route].harbour
+        let me = i.to_u32() + 1
+        let total = s.routes[route].lane.length()
+        match s.ships[i].state {
+            .Away => if s.now >= s.ships[i].ready && s.now >= s.routes[route].due && s.gap_ahead(i, true, poses) > 16.0 {
+                s.ships[i].state = .Inbound
+                s.ships[i].along = 0.0
+                s.ships[i].speed = top
+                s.routes[route].due = std.f64.max(s.routes[route].due + s.routes[route].headway.to_f64(), s.now + s.routes[route].headway.to_f64() * 0.5)
+                s.calls.push(Call { ship: i.to_u32(), at_town: true, leaving: true })
+            }
+            .Inbound => {
+                let left = total - s.ships[i].along
+                if s.ships[i].berth == NONE && left < ANCHORAGE + 12.0 {
+                    for k in 0..s.harbours[harbour].taken.len() {
+                        if s.harbours[harbour].taken[k] == 0 {
+                            s.harbours[harbour].taken[k] = me
+                            s.ships[i].berth = k.to_u32()
+                            break
+                        }
+                    }
+                }
+                let stop = if s.ships[i].berth == NONE { left - ANCHORAGE } else { left }
+                if stop <= 0.01 && s.ships[i].berth != NONE {
+                    if s.harbours[harbour].basin == 0 {
+                        s.harbours[harbour].basin = me
+                        s.ships[i].state = .Docking
+                        s.ships[i].along = 0.0
+                    }
+                    s.ships[i].speed = 0.0
+                    continue
+                }
+                s.sail(i, top, std.f32.min(stop, s.gap_ahead(i, true, poses) - 13.0))
+            }
+            .Docking => {
+                let e = s.routes[route].lane.spot(total)
+                let from = millionfold.siting.beside(e.0, e.1, 0.0, KEEP)
+                let length = s.harbours[harbour].turn_in(s.ships[i].berth, from, e.1).length()
+                s.sail(i, 0.3, length - s.ships[i].along)
+                if length - s.ships[i].along < 0.02 {
+                    s.ships[i].state = .Berthed
+                    s.ships[i].speed = 0.0
+                    s.ships[i].ready = s.now + (if s.routes[route].freight { 160.0 } else { 80.0 })
+                    s.harbours[harbour].basin = 0
+                    s.harbours[harbour].calls += 1
+                    s.calls.push(Call { ship: i.to_u32(), at_town: false, leaving: false })
+                }
+            }
+            .Berthed => if s.now >= s.ships[i].ready && s.harbours[harbour].basin == 0 {
+                s.harbours[harbour].basin = me
+                s.ships[i].state = .Casting
+                s.ships[i].along = 0.0
+                s.calls.push(Call { ship: i.to_u32(), at_town: false, leaving: true })
+            }
+            .Casting => {
+                let e = s.routes[route].lane.spot(total)
+                let from = millionfold.siting.beside(e.0, e.1, 0.0, KEEP)
+                let lay = s.harbours[harbour].turn_in(s.ships[i].berth, from, e.1)
+                let away = millionfold.siting.point(0.0 - e.1.x, 0.0 - e.1.z)
+                let length = millionfold.rail.ease(lay.d, lay.heading(1.0), millionfold.siting.beside(e.0, away, 0.0, KEEP), away).length()
+                s.sail(i, 0.3, length - s.ships[i].along)
+                if length - s.ships[i].along < 0.02 {
+                    let berth = s.ships[i].berth
+                    s.harbours[harbour].taken[berth] = 0
+                    s.harbours[harbour].basin = 0
+                    s.ships[i].berth = NONE
+                    s.ships[i].state = .Outbound
+                    s.ships[i].along = 0.0
+                }
+            }
+            .Outbound => {
+                s.sail(i, top, std.f32.min(total - s.ships[i].along, s.gap_ahead(i, false, poses) - 13.0))
+                if total - s.ships[i].along < 0.02 {
+                    s.ships[i].state = .Away
+                    s.ships[i].speed = 0.0
+                    s.ships[i].ready = s.now + 120.0
+                    s.calls.push(Call { ship: i.to_u32(), at_town: true, leaving: false })
+                }
+            }
+        }
+    }
+}
+
+/// Moves a ship on, slowing down before the end of `room`.
+priv fn Sea.sail(mut s: Sea, i: u64, top: f32, room: f32) {
+    let left = std.f32.max(room, 0.0)
+    let v = std.f32.min(std.f32.min(top, s.ships[i].speed + 0.01 * TICK), std.f32.sqrt(0.02 * left) + 0.02)
+    let step = std.f32.min(v * TICK, left)
+    s.ships[i].along += step
+    s.ships[i].speed = step / TICK
+}
+
+/// Tiles to the next ship ahead on the same course: along the lane for those of the same route, and
+/// by the bow for others that share the water. `poses` are the places at the start of the tick.
+priv fn Sea.gap_ahead(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> f32 {
+    let me = s.ships[i]
+    let near: f32 = 1.0e9
+    let from = if me.state == .Away { 0.0 } else { me.along }
+    let (p, h) = poses[i]
+    for k in 0..s.ships.len() {
+        let o = s.ships[k]
+        if k == i || !o.alive || o.state != (if inbound { State.Inbound } else { State.Outbound }) { continue }
+        if o.route == me.route {
+            // Ships level with each other: the one with the lower number goes first.
+            if o.along > from || (o.along == from && k < i) { near = std.f32.min(near, o.along - from) }
+            continue
+        }
+        let (q, g) = poses[k]
+        if h.x * g.x + h.z * g.z < 0.5 { continue }
+        let ahead = (q.x - p.x) * h.x + (q.z - p.z) * h.z
+        let aside = std.f32.abs((q.z - p.z) * h.x - (q.x - p.x) * h.z)
+        if ahead > 20.0 || aside > 3.0 || ahead < -1.0 { continue }
+        if ahead > 1.0 || k < i { near = std.f32.min(near, std.f32.max(ahead, 0.0)) }
+    }
+    near
+}
+
+/// Appends every ship on the map, `ahead` seconds after the last tick.
+pub fn Sea.place_all(s: Sea, ahead: f32, mut out: Vec<millionfold.craft.Placed>) {
+    for i in 0..s.ships.len() {
+        let h = s.ships[i]
+        if !h.alive || h.state == .Away { continue }
+        let (at, heading) = s.pose(i, ahead)
+        let r = s.routes[h.route]
+        out.push(millionfold.craft.Placed {
+            at, y: millionfold.world.SEA, heading, id: i.to_u32(), tint: millionfold.siting.tint(r.town + 100)
+            kind: if r.freight { .Freighter } else { .Ferry }
+        })
+    }
+}
+
+/// Appends quays and lanes; a lane is cut into straight pieces.
+pub fn Sea.draw(s: Sea, mut out: Vec<millionfold.craft.Drawn>) {
+    for i in 0..s.harbours.len() {
+        let h = s.harbours[i]
+        if !h.alive { continue }
+        let half = berth_length(h.freight) * h.berths.len().to_f32() / 2.0
+        let edge = 0.0 - (if h.freight { 3.0f32 } else { 2.5 }) - h.pier / 2.0
+        out.push(millionfold.craft.Drawn {
+            curve: millionfold.roads.straight(millionfold.siting.beside(h.at, h.along, 0.0 - half, edge), millionfold.siting.beside(h.at, h.along, half, edge))
+            y0: h.y, y1: h.y, kind: .Quay, width: h.pier, id: i.to_u32()
+        })
+    }
+    for i in 0..s.routes.len() {
+        if !s.routes[i].alive { continue }
+        for k in 1..s.routes[i].lane.points.len() {
+            out.push(millionfold.craft.Drawn {
+                curve: millionfold.roads.straight(s.routes[i].lane.points[k - 1], s.routes[i].lane.points[k])
+                y0: 0.0, y1: 0.0, kind: .ShippingLane, width: 6.0, id: i.to_u32()
+            })
+        }
+    }
+}
+
+pub fn Sea.upkeep(s: Sea) -> i64 {
+    let sum: i64 = 0
+    for h in s.harbours { if h.alive { sum += harbour_price(h.freight, h.berths.len()) / 90 } }
+    for h in s.ships { if h.alive { sum += ship_upkeep(s.routes[h.route].freight) } }
+    sum
+}
