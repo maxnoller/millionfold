@@ -1,0 +1,292 @@
+/// The road network as depots and car parks see it: which joints a segment joins, how long it is, and
+/// which buildings of one kind are nearest to every joint by road.
+namespace millionfold.reach
+
+pub const NOWHERE: u32 = 4294967295
+
+/// Kept in step with `Roads` by `refresh`; numbers of joints and segments are the same as there.
+pub struct Graph {
+    rev: u64 = 0
+    /// The roads that leave joint `j` are `roads[first[j]..first[j + 1]]`.
+    first: Vec<u32>
+    roads: Vec<Road>
+    /// Length of each segment in tiles.
+    tiles: Vec<f32>
+    middle: Vec<millionfold.roads.Point>
+    /// Every joint; those that no road leads to stay in it.
+    joints: Index
+}
+
+/// A segment seen from one of its ends: the joint at the other, and the seconds a yard's lorry takes.
+@derive(Copy)
+pub struct Road { to: u32, drive: u32 }
+
+pub fn Graph.new() -> Graph {
+    Graph { first: [0], roads: [], tiles: [], middle: [], joints: Index.new() }
+}
+
+@derive(Copy)
+priv struct Shape { tiles: f32, middle: millionfold.roads.Point }
+
+/// Length of a curve by Gauss's rule with five points: as good as many short chords, and much quicker.
+pub fn length(c: millionfold.roads.Curve) -> f32 {
+    let at: [f32; 5] = [0.046910077, 0.23076534, 0.5, 0.76923466, 0.9530899]
+    let weight: [f32; 5] = [0.11846344, 0.23931434, 0.28444445, 0.23931434, 0.11846344]
+    let sum: f32 = 0.0
+    for k in 0u64..5 {
+        let t = at[k]
+        let u = 1.0 - t
+        let (p, q, r) = (3.0 * u * u, 6.0 * u * t, 3.0 * t * t)
+        let dx = p * (c.b.x - c.a.x) + q * (c.c.x - c.b.x) + r * (c.d.x - c.c.x)
+        let dz = p * (c.b.z - c.a.z) + q * (c.c.z - c.b.z) + r * (c.d.z - c.c.z)
+        sum += weight[k] * std.f32.sqrt(dx * dx + dz * dz)
+    }
+    sum
+}
+
+/// Seconds a lorry takes along a segment, at most 1000.
+priv fn seconds(kind: millionfold.world.Road, tiles: f32) -> u32 {
+    std.f32.clamp(tiles / std.f32.min(kind.speed(), 1.3) + 2.0, 2.0, 1000.0).to_u32()
+}
+
+/// Takes the roads in again if they changed, and answers whether they had.
+pub fn Graph.refresh(mut g: Graph, r: millionfold.roads.Roads) -> bool needs { std.tasks.Tasks } {
+    if g.rev == r.rev { return false }
+    g.rev = r.rev
+    let joints = r.joints.len()
+    let none = Shape { tiles: 0.0, middle: millionfold.roads.Point { x: 0.0, z: 0.0 } }
+    let shapes = Vec.filled<Shape>(r.segments.len(), none)
+    std.tasks.par_for_chunks_mut(mut shapes, 1024) { ci, mut out =>
+        for k in 0..out.len() {
+            let s = r.segments[ci * 1024 + k]
+            if s.alive { out[k] = Shape { tiles: length(s.curve), middle: s.curve.at(0.5) } }
+        }
+    }
+    g.tiles.clear()
+    g.middle.clear()
+    for s in shapes {
+        g.tiles.push(s.tiles)
+        g.middle.push(s.middle)
+    }
+    g.first = Vec.filled<u32>(joints + 1, 0)
+    let ends: u64 = 0
+    for s in r.segments {
+        if !s.alive { continue }
+        g.first[s.from.to_u64() + 1] += 1
+        g.first[s.to.to_u64() + 1] += 1
+        ends += 2
+    }
+    for j in 0..joints { g.first[j + 1] += g.first[j] }
+    let fill = g.first.clone()
+    g.roads = Vec.filled<Road>(ends, Road { to: 0, drive: 0 })
+    for i in 0..r.segments.len() {
+        let s = r.segments[i]
+        if !s.alive { continue }
+        let drive = seconds(s.kind, g.tiles[i])
+        g.roads[fill[s.from]] = Road { to: s.to, drive }
+        fill[s.from] += 1
+        g.roads[fill[s.to]] = Road { to: s.from, drive }
+        fill[s.to] += 1
+    }
+    let at: Vec<millionfold.roads.Point> = [j.at for j in r.joints]
+    g.joints = Index.build(move at, 8.0)
+    true
+}
+
+/// Tiles between two points as the crow flies.
+pub fn apart(a: millionfold.roads.Point, b: millionfold.roads.Point) -> f32 {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    std.f32.sqrt(dx * dx + dz * dz)
+}
+
+/// The joint nearest to a point, or `NOWHERE` if none lies within `most` tiles.
+pub fn Graph.nearest(g: Graph, p: millionfold.roads.Point, most: f32) -> u32 {
+    g.joints.nearest(p, most) { j => g.first[j] != g.first[j.to_u64() + 1] }
+}
+
+/// Places on the map sorted into squares, to find the nearest of them quickly.
+pub struct Index {
+    cell: f32
+    side: u64
+    /// Places in square `c` are `items[first[c]..last[c]]`, as numbers in `at`.
+    first: Vec<u32>
+    last: Vec<u32>
+    /// How many have not been dropped.
+    count: u64
+    items: Vec<u32>
+    at: Vec<millionfold.roads.Point>
+}
+
+pub fn Index.new() -> Index { Index { cell: 16.0, side: 1, first: [0, 0], last: [0], count: 0, items: [], at: [] } }
+
+/// `cell` is the width of a square in tiles: about the distance between two places is best.
+pub fn Index.build(move at: Vec<millionfold.roads.Point>, cell: f32) -> Index {
+    let side = (millionfold.world.N.to_f32() / cell).to_u64() + 1
+    let count = at.len()
+    let x = Index { cell, side, first: Vec.filled<u32>(side * side + 1, 0), last: [], count, items: Vec.filled<u32>(count, 0), at: move at }
+    for p in x.at { x.first[x.square(p) + 1] += 1 }
+    for c in 0..side * side { x.first[c + 1] += x.first[c] }
+    x.last = x.first.clone()
+    for i in 0..count {
+        let c = x.square(x.at[i])
+        x.items[x.last[c]] = i.to_u32()
+        x.last[c] += 1
+    }
+    x
+}
+
+/// Takes a place out, so that later searches need not pass it by.
+pub fn Index.drop(mut x: Index, i: u32) {
+    let c = x.square(x.at[i])
+    for k in x.first[c]..x.last[c] {
+        if x.items[k] != i { continue }
+        x.last[c] -= 1
+        x.items[k] = x.items[x.last[c]]
+        x.count -= 1
+        return
+    }
+}
+
+priv fn Index.line(x: Index, v: f32) -> u64 { std.f32.clamp(v / x.cell, 0.0, (x.side - 1).to_f32()).to_u64() }
+
+priv fn Index.square(x: Index, p: millionfold.roads.Point) -> u64 { x.line(p.z) * x.side + x.line(p.x) }
+
+/// Visits every place within `most` tiles, with its distance.
+pub fn Index.each_within(x: Index, p: millionfold.roads.Point, most: f32, visit: (u32, f32) -> ()) {
+    for cz in x.line(p.z - most)..=x.line(p.z + most) {
+        for cx in x.line(p.x - most)..=x.line(p.x + most) {
+            let c = cz * x.side + cx
+            for k in x.first[c]..x.last[c] {
+                let d = apart(p, x.at[x.items[k]])
+                if d <= most { visit(x.items[k], d) }
+            }
+        }
+    }
+}
+
+/// The nearest place within `most` tiles that `fits`, or `NOWHERE`. The lower number wins a tie.
+pub fn Index.nearest(x: Index, p: millionfold.roads.Point, most: f32, fits: u32 -> bool) -> u32 {
+    x.look(p, most, std.u64.MAX, fits)
+}
+
+/// The same, but gives up after a look at about `patience` places that are all unfit.
+pub fn Index.look(x: Index, p: millionfold.roads.Point, most: f32, patience: u64, fits: u32 -> bool) -> u32 {
+    let seen: u64 = 0
+    let best = NOWHERE
+    if x.count == 0 { return best }
+    let near = most
+    let px = x.line(p.x)
+    let pz = x.line(p.z)
+    for ring in 0..=std.num.min((most / x.cell).to_u64() + 1, x.side) {
+        // Everything in this ring is at least this far away.
+        if ring > 0 && (ring - 1).to_f32() * x.cell > near || seen > patience { break }
+        for cz in std.num.max(pz, ring) - ring..std.num.min(pz + ring + 1, x.side) {
+            let whole = cz + ring == pz || cz == pz + ring
+            let cx = std.num.max(px, ring) - ring
+            while cx <= px + ring && cx < x.side {
+                // Rows between the first and the last touch the ring only at their ends.
+                if whole || cx + ring == px || cx == px + ring {
+                    let c = cz * x.side + cx
+                    seen += (x.last[c] - x.first[c]).to_u64()
+                    for k in x.first[c]..x.last[c] {
+                        let i = x.items[k]
+                        let d = apart(p, x.at[i])
+                        if (d < near || (d == near && i < best)) && fits(i) {
+                            near = d
+                            best = i
+                        }
+                    }
+                }
+                cx += 1
+            }
+        }
+    }
+    best
+}
+
+/// How many sources each joint knows.
+pub const KNOWN: u64 = 3
+/// Nobody sets out for a place further than this many seconds away.
+pub const FAR: u32 = 1800
+
+/// The nearest sources of every joint by road, the closest first. Each entry has the seconds in its upper half
+/// and the source in its lower half, so that entries sort by time and then by number; `NOWHERE` is empty.
+pub struct Reach { near: Vec<Known> }
+
+@derive(Copy)
+pub struct Known { a: u32 = 4294967295, b: u32 = 4294967295, c: u32 = 4294967295 }
+
+pub fn Reach.new() -> Reach { Reach { near: [] } }
+
+/// The `n`th nearest source of a joint and the seconds it is away.
+pub fn Reach.at(r: Reach, joint: u32, n: u64) -> Option<(u32, f32)> {
+    let k = r.near[joint]
+    let e = if n == 0 { k.a } else if n == 1 { k.b } else { k.c }
+    if e == NOWHERE { .None } else { .Some((e & 65535, (e >> 16).to_f32())) }
+}
+
+/// Enters a source among the nearest three, and answers whether that is news.
+priv fn Known.enter(mut k: Known, e: u32) -> bool {
+    if e >= k.c { return false }
+    let who = e & 65535
+    if e < k.a {
+        if (k.a & 65535) != who {
+            if (k.b & 65535) != who { k.c = k.b }
+            k.b = k.a
+        }
+        k.a = e
+        return true
+    }
+    if (k.a & 65535) == who { return false }
+    if e < k.b {
+        if (k.b & 65535) != who { k.c = k.b }
+        k.b = e
+        return true
+    }
+    if (k.b & 65535) == who { return false }
+    k.c = e
+    true
+}
+
+@derive(Copy)
+priv struct Step { joint: u32, entry: u32, next: u32 }
+
+/// Spreads out from all sources at once, in order of time. `sources[i]` is the joint of source `i`; there may be
+/// 65,000 of them.
+pub fn Graph.flood(g: Graph, sources: [u32], mut out: Reach) {
+    out.near = Vec.filled<Known>(g.first.len() - 1, Known {})
+    // A wheel of one list per second; no road takes longer than the wheel is round.
+    let wheel = Vec.filled<u32>(1024, NOWHERE)
+    let steps = Vec.with_capacity<Step>(out.near.len() * 5)
+    let waiting: u64 = 0
+    for i in 0..std.num.min(sources.len(), 65000) {
+        if !out.near[sources[i]].enter(i.to_u32()) { continue }
+        steps.push(Step { joint: sources[i], entry: i.to_u32(), next: wheel[0] })
+        wheel[0] = (steps.len() - 1).to_u32()
+        waiting += 1
+    }
+    let now: u32 = 0
+    while waiting > 0 {
+        let k = wheel[now & 1023]
+        wheel[now & 1023] = NOWHERE
+        while k != NOWHERE {
+            let s = steps[k]
+            k = s.next
+            waiting -= 1
+            // Pushed out by nearer sources, or reached sooner another way.
+            let here = out.near[s.joint]
+            if s.entry != here.a && s.entry != here.b && s.entry != here.c { continue }
+            for e in g.first[s.joint]..g.first[s.joint.to_u64() + 1] {
+                let r = g.roads[e]
+                let then = now + r.drive
+                let entry = (then << 16) | (s.entry & 65535)
+                if then > FAR || !out.near[r.to].enter(entry) { continue }
+                steps.push(Step { joint: r.to, entry, next: wheel[then & 1023] })
+                wheel[then & 1023] = (steps.len() - 1).to_u32()
+                waiting += 1
+            }
+        }
+        now += 1
+    }
+}

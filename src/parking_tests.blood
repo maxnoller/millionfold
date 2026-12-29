@@ -1,0 +1,150 @@
+namespace millionfold.parking
+
+priv struct Town {
+    w: millionfold.world.World
+    fs: millionfold.facilities.Facilities
+    r: millionfold.roads.Roads
+    g: millionfold.reach.Graph
+    p: Parking
+    purse: millionfold.purse.Purse
+}
+
+/// A centre of 10 by 10 joints, 6 tiles apart, with parking on one side of every street.
+priv fn town() -> Town needs { std.tasks.Tasks } {
+    let r = millionfold.service_bench.streets(10, 6.0, 100.0)
+    let g = millionfold.reach.Graph.new()
+    let _ = g.refresh(r)
+    Town {
+        w: millionfold.service_bench.meadow(), fs: millionfold.facilities.Facilities.new(), r: move r, g: move g
+        p: Parking.new(), purse: millionfold.purse.Purse.open(0, false)
+    }
+}
+
+priv fn Town.day(mut t: Town, cars: [u32]) needs { std.tasks.Tasks } {
+    t.fs.sync(t.w)
+    t.p.muster(t.w, t.fs, t.g, t.r)
+    t.p.settle(cars, [], mut t.purse)
+}
+
+/// Every car is somewhere, no garage holds more than it has room for, and every cent is booked.
+priv fn Town.adds_up(t: Town, cars: [u32]) -> bool {
+    let all: u64 = 0
+    for n in cars { all += n.to_u64() }
+    let inside: u64 = 0
+    let cents: i64 = 0
+    for k in t.p.parks {
+        if k.taken > k.spaces { return false }
+        inside += k.taken.to_u64()
+        cents += k.taken.to_i64() * k.price.to_i64()
+    }
+    let left: u64 = 0
+    for n in t.p.gave_up { left += n.to_u64() }
+    let y = t.p.tally
+    y.cars == all && y.kerb + y.parked + y.gave_up + y.circling == all && inside == y.parked && cents == y.cents && left == y.gave_up
+}
+
+test "in a full centre a new garage fills up and the search gets shorter" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        let cars = Vec.filled<u32>(100, 60)
+        t.day(cars)
+        let before = t.p.tally
+        assert t.adds_up(cars)
+        assert before.circling > 1000
+        assert t.purse.coins == 0
+        let id = millionfold.service_bench.found(mut t.fs, mut t.w, .Garage, .TownHall, 125, 125)
+        t.day(cars)
+        assert t.adds_up(cars)
+        assert t.p.parks[0].taken == 640
+        assert t.p.parks[0].turned_away > 0
+        assert t.p.tally.search < before.search
+        assert t.purse.coins == 640 * 150 / 100
+        // Two more decks hold more cars.
+        let purse = millionfold.purse.Purse.open(100_000, false)
+        let _ = t.fs.extend(mut t.w, id, 46, 0, mut purse)?
+        t.day(cars)
+        assert t.p.parks[0].taken == 896
+    }
+}
+
+test "a higher price sends people to the bus and leaves spaces free" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        let cars = Vec.filled<u32>(100, 24)
+        for y in [110u64, 135] {
+            for x in [110u64, 135] { let _ = millionfold.service_bench.found(mut t.fs, mut t.w, .Garage, .TownHall, x, y) }
+        }
+        t.day(cars)
+        assert t.adds_up(cars)
+        let cheap = t.p.tally
+        for id in 0u32..4 { set_price(mut t.fs, t.w, id, 900)? }
+        t.day(cars)
+        assert t.adds_up(cars)
+        let dear = t.p.tally
+        assert dear.gave_up > cheap.gave_up
+        assert dear.parked < cheap.parked
+        assert dear.cents > 0
+        // One cheap garage among dear ones draws the crowd.
+        set_price(mut t.fs, t.w, 3, 0)?
+        t.day(cars)
+        assert t.adds_up(cars)
+        assert t.p.parks[3].taken > t.p.parks[0].taken
+    }
+}
+
+test "prices are refused where they make no sense" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        let garage = millionfold.service_bench.found(mut t.fs, mut t.w, .Garage, .TownHall, 125, 125)
+        let school = millionfold.service_bench.found(mut t.fs, mut t.w, .School, .School, 135, 125)
+        assert (try set_price(mut t.fs, t.w, garage, DEAREST + 1)).err() == .Some(.OutOfRange)
+        assert (try set_price(mut t.fs, t.w, garage, 150)).err() == .Some(.NoChange)
+        assert (try set_price(mut t.fs, t.w, school, 100)).err() == .Some(.WrongBuilding)
+        assert (try set_price(mut t.fs, t.w, 99, 100)).err() == .Some(.NotAService)
+        set_price(mut t.fs, t.w, garage, DEAREST)?
+    }
+}
+
+test "a garage serves its own neighbourhood, and none when it is shut" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        // Cars in the north-west corner only; the garage is far away in the south-east.
+        let cars = Vec.filled<u32>(100, 0)
+        cars[0] = 200
+        let id = millionfold.service_bench.found(mut t.fs, mut t.w, .Garage, .TownHall, 148, 148)
+        t.day(cars)
+        assert t.adds_up(cars)
+        assert t.p.parks.len() == 1
+        assert t.p.tally.parked == 0
+        assert t.p.tally.circling > 0
+        cars[99] = 200
+        t.day(cars)
+        assert t.p.tally.parked > 0
+        t.fs.switch(mut t.w, id, false)?
+        t.day(cars)
+        assert t.p.parks.len() == 0
+        assert t.p.tally.parked == 0
+        assert t.adds_up(cars)
+    }
+}
+
+test "without cars nothing happens, and a quiet street has room at the kerb" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        t.day(Vec.filled<u32>(100, 0))
+        assert t.p.tally.cars == 0 && t.p.tally.cents == 0
+        let cars = Vec.filled<u32>(100, 5)
+        t.day(cars)
+        assert t.p.tally.kerb == 500
+        assert t.p.tally.search < 1.0
+        assert t.p.burden(3) < 6000
+        // Without parking at the kerb they all go round and round.
+        for s in mut t.r.segments { s.right = 0 }
+        t.r.rev += 1
+        let _ = t.g.refresh(t.r)
+        t.day(cars)
+        assert t.p.tally.kerb == 0
+        assert t.p.tally.search > 10.0
+        assert t.adds_up(cars)
+    }
+}
