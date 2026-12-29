@@ -1,0 +1,409 @@
+/// Draws the regional view: railways, trams, harbours, ships, airports, aircraft, power and water works.
+///
+/// Every shape is modelled once in three levels of detail and drawn as instances. Things that stand still go in
+/// with `Regionview.settle`, moving ones are shown again each frame. Panels of track, quay or runway are bent
+/// along their line by the vertex program, so a kilometre of track costs a few dozen numbers per 16 m.
+///
+///     let r = Regionview.new(HEAD)?
+///     r.settle(items)                      // when something was built
+///     r.begin(); r.show(m, seconds)        // each frame, for every vehicle
+///     r.plan(look); r.send(); r.cast(m); r.draw(look)
+namespace millionfold.regionview
+
+/// The camera of one frame.
+@derive(Copy)
+pub struct Look {
+    view: [f32; 16]
+    eye: [f32; 3]
+    /// The angle a pixel covers, in radians.
+    pixel: f32
+    /// 1 is normal; 2 keeps full detail twice as far.
+    detail: f32 = 1.0
+}
+
+/// What the last frame took.
+@derive(Copy)
+pub struct Cost { plan_ns: u64 = 0, drawn: u64 = 0, looked_at: u64 = 0, triangles: u64 = 0, calls: u64 = 0 }
+
+struct Block { from: u64, to: u64, low: f32, high: f32, x0: f32, z0: f32, x1: f32, z1: f32, reach: f32 }
+
+/// A run of equal shapes in the buffer of the frame.
+@derive(Copy)
+struct Run { shape: u32, level: u32, first: u64, many: u64 }
+
+/// Where the models lie in one long mesh.
+pub struct Library {
+    data: Vec<f32>
+    /// First vertex and number of vertices for each shape and level.
+    at: Vec<(u32, u32)>
+    /// The farthest corner from the origin; for panels the farthest one from the line.
+    reach: Vec<f32>
+}
+
+pub fn Library.new() -> Library {
+    let l = Library { data: [], at: [], reach: [] }
+    for s in SHAPES {
+        let far: f32 = 0.0
+        for level in 0u64..3 {
+            let m = model(s, level)
+            l.at.push(((l.data.len() / millionfold.mesh.FLOATS).to_u32(), m.vertices().to_u32()))
+            for i in 0..m.vertices() {
+                let k = i * millionfold.mesh.FLOATS
+                let z = if s.sort() == .Single || s.sort() == .Wide { m.data[k + 2] } else { 0.0 }
+                far = std.f32.max(far, m.data[k] * m.data[k] + m.data[k + 1] * m.data[k + 1] + z * z)
+            }
+            Vec.append_copy(mut l.data, m.data)
+        }
+        l.reach.push(std.f32.sqrt(far))
+    }
+    // The parts of a track change their level together: the far bed has the sleepers and rails painted on.
+    for s in [Shape.Rails, Shape.Ties] { l.reach[s.id()] = l.reach[Shape.Bed.id()] }
+    l
+}
+
+/// The part that only decides what to draw; it needs no graphics card.
+pub struct Planner {
+    library: Library
+    still: Vec<Item>
+    blocks: Vec<Block>
+    moving: Vec<Item>
+    bins: Vec<Vec<f32>>
+    out: Vec<f32>
+    runs: Vec<Run>
+    cost: Cost
+}
+
+/// Tiles along one side of a block of still things.
+const BLOCK: f32 = 24.0
+
+pub fn Planner.new() -> Planner {
+    let bins: Vec<Vec<f32>> = []
+    for i in 0..SHAPES.len() * 3 { bins.push([]) }
+    Planner { library: Library.new(), still: [], blocks: [], moving: [], bins: move bins, out: [], runs: [], cost: Cost {} }
+}
+
+/// Replaces everything that stands still.
+pub fn Planner.settle(mut p: Planner, items: [Item]) {
+    let keyed: Vec<(u64, u32)> = []
+    for i in 0..items.len() {
+        let q = items[i]
+        let bx = std.f32.max(q.x / BLOCK, 0.0).to_u64()
+        let bz = std.f32.max(q.z / BLOCK, 0.0).to_u64()
+        // Equal shapes lie side by side, so that the inner loop rarely changes its mind.
+        keyed.push(((bz * 4096 + bx) * 256 + q.shape.id(), i.to_u32()))
+    }
+    keyed.sort_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    p.still.clear()
+    p.blocks.clear()
+    let key: u64 = std.u64.MAX
+    for k in keyed {
+        let q = items[k.1]
+        let (c, r) = ball(q, p.library.reach[q.shape.id()])
+        // Shapes of a kind stay together, so that small ones far away are passed over at once.
+        if k.0 != key {
+            key = k.0
+            p.blocks.push(Block { from: p.still.len(), to: p.still.len(), low: c[1] - r, high: c[1] + r, x0: c[0] - r, x1: c[0] + r, z0: c[2] - r, z1: c[2] + r, reach: r })
+        }
+        p.still.push(q)
+        let last = p.blocks.len() - 1
+        let b = p.blocks[last]
+        p.blocks[last] = Block {
+            from: b.from, to: p.still.len(), low: std.f32.min(b.low, c[1] - r), high: std.f32.max(b.high, c[1] + r)
+            x0: std.f32.min(b.x0, c[0] - r), x1: std.f32.max(b.x1, c[0] + r)
+            z0: std.f32.min(b.z0, c[2] - r), z1: std.f32.max(b.z1, c[2] + r), reach: std.f32.max(b.reach, r)
+        }
+    }
+}
+
+/// A ball around an item.
+priv fn ball(q: Item, reach: f32) -> ([f32; 3], f32) {
+    match q.shape.sort() {
+        .Single => ([q.x, q.y, q.z], reach * std.f32.max(q.c, 0.0) * std.f32.max(q.d, 1.0))
+        .Wide => ([q.x, q.y, q.z], reach * std.f32.max(q.d, 1.0))
+        _ => {
+            let (s, c) = std.f32.sin_cos(q.yaw)
+            let half = q.d / 2.0
+            ([q.x + s * half, q.y + q.a * half, q.z + c * half], half * (1.0 + std.f32.abs(q.a)) + reach)
+        }
+    }
+}
+
+/// The four sides and the near side of what the camera sees, looking inwards, each of unit length.
+priv fn planes(m: [f32; 16]) -> [[f32; 4]; 5] {
+    let out: [[f32; 4]; 5] = [[0.0; 4]; 5]
+    for i in 0u64..5 {
+        let row = [0u64, 0, 1, 1, 2][i]
+        let sign = [1.0f32, -1.0, 1.0, -1.0, 1.0][i]
+        for c in 0u64..4 { out[i][c] = m[c * 4 + 3] + sign * m[c * 4 + row] }
+        let l = std.f32.sqrt(out[i][0] * out[i][0] + out[i][1] * out[i][1] + out[i][2] * out[i][2])
+        for c in 0u64..4 { out[i][c] = out[i][c] / l }
+    }
+    out
+}
+
+/// Shadows fall into the picture from things just outside of it.
+const MARGIN: f32 = 2.0
+
+/// Smallest size on the screen, as a radius in pixels, for levels 0, 1 and 2.
+const LEVELS: [f32; 3] = [95.0, 17.0, 1.3]
+
+/// Sorts what shows by shape and level into one list of instances. Items below ground are drawn only if `under`.
+pub fn Planner.plan(mut p: Planner, look: Look) {
+    let t = std.perf.now_ns()
+    for i in 0..p.bins.len() { p.bins[i].clear() }
+    let side = planes(look.view)
+    let gain = look.detail / look.pixel
+    let looked: u64 = 0
+    let bins = std.mem.take(mut p.bins)
+    for b in p.blocks {
+        let hidden = false
+        for q in side {
+            let x = if q[0] > 0.0 { b.x1 } else { b.x0 }
+            let y = if q[1] > 0.0 { b.high } else { b.low }
+            let z = if q[2] > 0.0 { b.z1 } else { b.z0 }
+            if q[0] * x + q[1] * y + q[2] * z + q[3] < - MARGIN { hidden = true }
+        }
+        if hidden { continue }
+        let ex = std.f32.max(std.f32.max(b.x0 - look.eye[0], look.eye[0] - b.x1), 0.0)
+        let ey = std.f32.max(std.f32.max(b.low - look.eye[1], look.eye[1] - b.high), 0.0)
+        let ez = std.f32.max(std.f32.max(b.z0 - look.eye[2], look.eye[2] - b.z1), 0.0)
+        if b.reach * gain < LEVELS[2] * std.f32.sqrt(ex * ex + ey * ey + ez * ez) { continue }
+        looked += b.to - b.from
+        for i in b.from..b.to { sift(mut bins, p.still[i], p.library.reach, side, look.eye, gain) }
+    }
+    looked += p.moving.len()
+    for q in p.moving { sift(mut bins, q, p.library.reach, side, look.eye, gain) }
+    p.out.clear()
+    p.runs.clear()
+    let triangles: u64 = 0
+    for i in 0..bins.len() {
+        let many = bins[i].len() / PER
+        if many == 0 { continue }
+        p.runs.push(Run { shape: (i / 3).to_u32(), level: (i % 3).to_u32(), first: p.out.len() / PER, many })
+        triangles += many * p.library.at[i].1.to_u64() / 3
+        Vec.append_copy(mut p.out, bins[i])
+    }
+    p.bins = move bins
+    p.cost = Cost { plan_ns: std.perf.now_ns() - t, drawn: p.out.len() / PER, looked_at: looked, triangles, calls: p.runs.len() }
+}
+
+/// Floats of an instance.
+const PER: u64 = 12
+
+priv fn sift(mut bins: Vec<Vec<f32>>, q: Item, reach: Vec<f32>, side: [[f32; 4]; 5], eye: [f32; 3], gain: f32) {
+    let id = q.shape.id()
+    let (c, r) = ball(q, reach[id])
+    for s in side { if s[0] * c[0] + s[1] * c[1] + s[2] * c[2] + s[3] < - r - MARGIN { return } }
+    let dx = c[0] - eye[0]
+    let dy = c[1] - eye[1]
+    let dz = c[2] - eye[2]
+    let big = r * gain
+    let far = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let level: u64 = if big > LEVELS[0] * far { 0 } else if big > LEVELS[1] * far { 1 } else if big > LEVELS[2] * far { 2 } else { return }
+    let k = id * 3 + level
+    let data: [f32; 12] = [q.x, q.y, q.z, q.yaw, q.a, q.b, q.c, q.d, q.main.to_f32(), q.trim.to_f32(), q.lit, q.more]
+    for f in data { bins[k].push(f) }
+}
+
+/// Finished meshes in world coordinates, one near and one far for each stretch of land, for things that are
+/// each unlike the other, such as ruins.
+pub struct Fixed {
+    vao: u32 = 0
+    buffer: u32 = 0
+    one: u32 = 0
+    /// First vertex and number for near and far, and a ball around the stretch.
+    parts: Vec<(u32, u32, u32, u32, [f32; 4])>
+    /// What of it the frame shows.
+    chosen: Vec<(u32, u32)>
+}
+
+/// One stretch of land with its near and far mesh.
+pub struct Chunk { near: millionfold.mesh.Mesh, far: millionfold.mesh.Mesh }
+
+pub fn Fixed.new() -> Fixed needs { millionfold.gl.G } {
+    let f = Fixed { parts: [], chosen: [] }
+    millionfold.gl.G.gen_vaos(1, mut f.vao)
+    millionfold.gl.G.gen_buffers(1, mut f.buffer)
+    millionfold.gl.G.gen_buffers(1, mut f.one)
+    millionfold.gl.G.bind_vao(f.vao)
+    millionfold.gl.G.bind_buffer(0x8892, f.buffer)
+    for i in 0u32..3 {
+        millionfold.gl.G.attrib(i)
+        millionfold.gl.G.pointer(i, 4, 0x1406, 0, 48, i.to_u64() * 16)
+    }
+    let still: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 12105411.0, 9079434.0, 0.0, 0.0]
+    millionfold.gl.G.bind_buffer(0x8892, f.one)
+    millionfold.gl.G.buffer_data(0x8892, 48, still, 0x88E4)
+    for i in 0u32..3 {
+        millionfold.gl.G.attrib(i + 3)
+        millionfold.gl.G.pointer(i + 3, 4, 0x1406, 0, 48, i.to_u64() * 16)
+        millionfold.gl.G.divisor(i + 3, 1)
+    }
+    f
+}
+
+pub fn Fixed.fill(mut f: Fixed, chunks: Vec<Chunk>) needs { millionfold.gl.G } {
+    let data: Vec<f32> = []
+    f.parts.clear()
+    f.chosen.clear()
+    for c in chunks {
+        if c.near.data.len() == 0 { continue }
+        let lo: [f32; 3] = [1000000.0; 3]
+        let hi: [f32; 3] = [-1000000.0; 3]
+        for i in 0..c.near.vertices() {
+            for k in 0u64..3 {
+                lo[k] = std.f32.min(lo[k], c.near.data[i * 12 + k])
+                hi[k] = std.f32.max(hi[k], c.near.data[i * 12 + k])
+            }
+        }
+        let r = std.f32.sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2])) / 2.0
+        let first = (data.len() / 12).to_u32()
+        Vec.append_copy(mut data, c.near.data)
+        let second = (data.len() / 12).to_u32()
+        Vec.append_copy(mut data, c.far.data)
+        f.parts.push((first, second - first, second, (data.len() / 12).to_u32() - second, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0, r]))
+    }
+    millionfold.gl.G.bind_buffer(0x8892, f.buffer)
+    millionfold.gl.G.buffer_data(0x8892, (data.len() * 4).to_i64(), data, 0x88E4)
+}
+
+/// Chooses what shows. Returns the number of triangles.
+pub fn Fixed.plan(mut f: Fixed, look: Look) -> u64 {
+    let side = planes(look.view)
+    let sum: u64 = 0
+    f.chosen.clear()
+    for p in f.parts {
+        let c = p.4
+        let hidden = false
+        for s in side { if s[0] * c[0] + s[1] * c[1] + s[2] * c[2] + s[3] < - c[3] - MARGIN { hidden = true } }
+        if hidden { continue }
+        let dx = c[0] - look.eye[0]
+        let dy = c[1] - look.eye[1]
+        let dz = c[2] - look.eye[2]
+        let far = std.f32.max(std.f32.sqrt(dx * dx + dy * dy + dz * dz) - c[3], 0.0)
+        // Rubble is made of pieces of about a metre, which need four pixels.
+        let pick = if METRE * look.detail > far * look.pixel * 4.0 { (p.0, p.1) } else { (p.2, p.3) }
+        if pick.1 == 0 { continue }
+        f.chosen.push(pick)
+        sum += pick.1.to_u64() / 3
+    }
+    sum
+}
+
+/// Draws with the program of the regional view, or into the shadow map that is bound.
+pub fn Fixed.draw(f: Fixed, p: u32) needs { millionfold.gl.G } {
+    if f.chosen.len() == 0 { return }
+    millionfold.gl.G.use_program(p)
+    millionfold.gl.G.set_i(millionfold.gl.G.uniform(p, c"sort"), 0)
+    millionfold.gl.G.bind_vao(f.vao)
+    for c in f.chosen { millionfold.gl.G.draw_many(4, c.0.to_i32(), c.1.to_i32(), 1) }
+}
+
+/// The drawing part.
+pub struct Regionview {
+    planner: Planner
+    under: bool = false
+    solid: u32
+    shade: u32
+    vao: u32
+    corners: u32
+    instances: u32
+}
+
+priv fn number(s: Sort) -> i32 { match s { .Single => 0, .Panel => 1, .Wire => 2, .Wide => 3 } }
+
+/// `head` decides the light, see `regionview_shaders`; pass `HEAD` for the plain one.
+pub fn Regionview.new(head: str) -> Regionview needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    let solid = millionfold.gl.program(joined(head, "", SOLID_V), joined(head, "", SOLID_F))?
+    let shade = millionfold.gl.program(joined("#version 430 core\n", "#define CAST\n", SOLID_V), joined("#version 430 core\n", "", CAST_F))?
+    let planner = Planner.new()
+    let vao: u32 = 0
+    let corners: u32 = 0
+    let instances: u32 = 0
+    millionfold.gl.G.gen_vaos(1, mut vao)
+    millionfold.gl.G.gen_buffers(1, mut corners)
+    millionfold.gl.G.gen_buffers(1, mut instances)
+    millionfold.gl.G.bind_vao(vao)
+    millionfold.gl.G.bind_buffer(0x8892, corners)
+    millionfold.gl.G.buffer_data(0x8892, (planner.library.data.len() * 4).to_i64(), planner.library.data, 0x88E4)
+    for i in 0u32..3 {
+        millionfold.gl.G.attrib(i)
+        millionfold.gl.G.pointer(i, 4, 0x1406, 0, 48, i.to_u64() * 16)
+    }
+    for i in 3u32..6 {
+        millionfold.gl.G.attrib(i)
+        millionfold.gl.G.divisor(i, 1)
+    }
+    Regionview { planner: move planner, solid, shade, vao, corners, instances }
+}
+
+/// A program's text: the head, its switches and the body.
+pub fn joined(head: str, define: str, body: str) -> str {
+    let s = head.clone()
+    s.push(define)
+    s.push(body)
+    s
+}
+
+/// Replaces everything that stands still.
+pub fn Regionview.settle(mut r: Regionview, items: [Item]) { r.planner.settle(items) }
+
+/// Forgets the vehicles of the last frame.
+pub fn Regionview.begin(mut r: Regionview) { r.planner.moving.clear() }
+
+/// Shows items in the next frame only.
+pub fn Regionview.add(mut r: Regionview, items: Vec<Item>) { r.planner.moving.append_copy(items) }
+
+/// Shows one vehicle in the next frame. Those below ground show only while `under` is set, and then alone.
+pub fn Regionview.show(mut r: Regionview, m: Mover, seconds: f32) {
+    if m.under == r.under { expand(mut r.planner.moving, m, seconds) }
+}
+
+/// Shows a train on its curve in the next frame, its middle `s` tiles from the start.
+pub fn Regionview.show_on(mut r: Regionview, w: Way, s: f32, backwards: bool, m: Mover) {
+    if m.under == r.under { on_way(mut r.planner.moving, w, s, backwards, m) }
+}
+
+/// Decides what the frame shows. No graphics calls, so it may run beside other work.
+pub fn Regionview.plan(mut r: Regionview, look: Look) { r.planner.plan(look) }
+
+/// Hands the instances to the card, once a frame.
+pub fn Regionview.send(mut r: Regionview) needs { millionfold.gl.G } {
+    if r.planner.out.len() == 0 { return }
+    millionfold.gl.G.bind_buffer(0x8892, r.instances)
+    millionfold.gl.G.buffer_data(0x8892, (r.planner.out.len() * 4).to_i64(), r.planner.out, 0x88E0)
+}
+
+priv fn Regionview.runs(r: Regionview, p: u32, wires: bool) needs { millionfold.gl.G } {
+    millionfold.gl.G.bind_vao(r.vao)
+    millionfold.gl.G.bind_buffer(0x8892, r.instances)
+    let slot = millionfold.gl.G.uniform(p, c"sort")
+    for q in r.planner.runs {
+        let sort = SHAPES[q.shape].sort()
+        if (sort == .Wire) != wires { continue }
+        for i in 0u64..3 { millionfold.gl.G.pointer(i.to_u32() + 3, 4, 0x1406, 0, 48, q.first * 48 + i * 16) }
+        let (first, count) = r.planner.library.at[q.shape.to_u64() * 3 + q.level.to_u64()]
+        millionfold.gl.G.set_i(slot, number(sort))
+        millionfold.gl.G.draw_many(4, first.to_i32(), count.to_i32(), q.many.to_i32())
+    }
+}
+
+/// Draws into the shadow map that is bound, seen through `from`.
+pub fn Regionview.cast(r: Regionview, from: [f32; 16]) needs { millionfold.gl.G } {
+    millionfold.gl.G.use_program(r.shade)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(r.shade, c"cast_from"), 1, 0, from)
+    r.runs(r.shade, false)
+}
+
+/// Draws into the frame that is bound. Depth testing must be on; the head's own values must be set.
+pub fn Regionview.draw(r: Regionview, look: Look) needs { millionfold.gl.G } {
+    millionfold.gl.G.use_program(r.solid)
+    millionfold.gl.G.set_f(millionfold.gl.G.uniform(r.solid, c"pixel"), look.pixel)
+    millionfold.gl.G.enable(0x0B44)
+    r.runs(r.solid, false)
+    millionfold.gl.G.disable(0x0B44)
+    millionfold.gl.G.enable(0x0BE2)
+    millionfold.gl.G.blend(0x0302, 0x0303)
+    r.runs(r.solid, true)
+    millionfold.gl.G.disable(0x0BE2)
+}

@@ -1,0 +1,233 @@
+/// Helping the pointer: where a road would best begin or end near the place the player points at.
+namespace millionfold.roads
+
+/// What the pointer may be drawn to. Each can be switched off.
+@derive(Copy)
+pub struct Snaps {
+    joints: bool = true
+    segments: bool = true
+    /// Right angles to the road at the start, or to the last stroke.
+    square: bool = true
+    /// Straight on from the road at the start.
+    tangent: bool = true
+    /// Whole tiles from the start.
+    lengths: bool = true
+    /// Lines that carry on roads nearby, stand square on their ends, or run beside them at the depth of two lots.
+    guides: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Pull { Free, Joint, Segment, Square, Tangent, Length, Guide, Crossing }
+
+/// A line that the interface may draw to explain a pull.
+@derive(Copy)
+pub struct Ray { from: Point, dir: Point, pull: Pull }
+
+@derive(Copy)
+pub struct Snap {
+    at: Point
+    pull: Pull
+    /// The joint or segment that was hit, or `NONE`.
+    joint: u32 = NONE
+    segment: u32 = NONE
+    /// The lines that met here.
+    first: Option<Ray> = .None
+    second: Option<Ray> = .None
+}
+
+/// Tiles between a street and a guide beside it: room for two rows of lots.
+pub const BLOCK: f32 = 6.0
+
+/// Where a stroke began: a point, and the direction it leaves in when it carries on another one.
+@derive(Copy)
+pub struct Start { at: Point, heading: Option<Point> = .None }
+
+priv fn Ray.gap(l: Ray, p: Point) -> f32 { std.f32.abs(l.dir.cross(p.minus(l.from))) }
+
+priv fn Ray.foot(l: Ray, p: Point) -> Point { l.from.beyond(l.dir, l.dir.dot(p.minus(l.from))) }
+
+/// Directions in which roads leave the place where a stroke begins.
+priv fn roots(r: Roads, s: Start) -> Vec<Point> {
+    let out: Vec<Point> = []
+    if s.heading is .Some(h) { out.push(h.unit()) }
+    if r.nearest_joint(s.at, 0.1) is .Some(j) {
+        for id in r.index.links[j] { out.push(r.segments[id].leaving(j).times(-1.0)) }
+    } else if r.nearest_segment(s.at, 0.1) is .Some(n) { out.push(r.segments[n.segment].curve.heading(n.t)) }
+    if out.len() == 0 { out.push(Point { x: 1.0, z: 0.0 }) }
+    out
+}
+
+/// The place near `p`, at most `reach` tiles away, where the pointer should settle.
+pub fn Roads.snap(r: Roads, p: Point, start: Option<Start>, reach: f32, on: Snaps) -> Snap {
+    if on.joints && r.nearest_joint(p, reach) is .Some(j) { return Snap { at: r.joints[j].at, pull: .Joint, joint: j } }
+    let lines: Vec<Ray> = []
+    let add = reach
+    if start is .Some(s) {
+        for h in roots(r, s) {
+            if on.tangent { lines.push(Ray { from: s.at, dir: h, pull: .Tangent }) }
+            if on.square { lines.push(Ray { from: s.at, dir: h.right(), pull: .Square }) }
+        }
+        lines.retain { l => l.gap(p) <= add && p.gap(s.at) > 0.3 }
+    }
+    if on.guides {
+        for j in r.index.joints.find(Bounds.around(p, 20.0)) {
+            for id in r.index.links[j] {
+                let h = r.segments[id].leaving(j)
+                let at = r.joints[j].at
+                for l in [Ray { from: at, dir: h, pull: .Guide }, Ray { from: at, dir: h.right(), pull: .Guide }] { if l.gap(p) <= add { lines.push(l) } }
+            }
+        }
+        for id in r.index.segments.find(Bounds.around(p, BLOCK + 2.0)) {
+            let s = r.segments[id]
+            if !s.curve.is_straight() { continue }
+            let h = s.curve.heading(0.5)
+            for side in [1.0f32, -1.0] {
+                let l = Ray { from: s.curve.a.beyond(h.right(), side * (s.width + BLOCK)), dir: h, pull: .Guide }
+                if l.gap(p) <= add { lines.push(l) }
+            }
+        }
+    }
+    // The nearest line leads; those that say the same are one.
+    lines.sort_by { a, b => if rank(a, p) < rank(b, p) { .Less } else if rank(a, p) > rank(b, p) { .Greater } else { .Equal } }
+    let near: Option<Near> = if on.segments { r.nearest_segment(p, reach) } else { .None }
+    if near is .Some(n) {
+        // Where a line crosses the road beats the nearest point of the road.
+        let track = r.index.tracks[n.segment]
+        for l in lines {
+            for i in 0..track.n {
+                let a = track.points[i]
+                let v = track.points[i + 1].minus(a)
+                let q = l.dir.cross(v)
+                if std.f32.abs(q) < 0.02 * v.size() { continue }
+                let f = l.dir.cross(l.from.minus(a)) / q
+                if f < 0.0 || f > 1.0 { continue }
+                let t = (i.to_f32() + f) / track.n.to_f32()
+                let at = r.segments[n.segment].curve.at(t)
+                if at.gap(p) <= reach * 1.4 { return Snap { at, pull: .Segment, segment: n.segment, first: .Some(l) } }
+            }
+        }
+        return Snap { at: n.at, pull: .Segment, segment: n.segment }
+    }
+    if lines.len() == 0 {
+        if on.lengths && start is .Some(s) {
+            let v = p.minus(s.at)
+            let l = std.f32.round(v.size())
+            if l >= 1.0 { return Snap { at: s.at.beyond(v.unit(), l), pull: .Length } }
+        }
+        return Snap { at: p, pull: .Free }
+    }
+    let one = lines[0]
+    for two in lines {
+        let q = one.dir.cross(two.dir)
+        if std.f32.abs(q) < 0.1 { continue }
+        let at = one.from.beyond(one.dir, two.from.minus(one.from).cross(two.dir) / q)
+        if at.gap(p) <= reach * 1.4 { return Snap { at, pull: .Crossing, first: .Some(one), second: .Some(two) } }
+    }
+    let at = one.foot(p)
+    if on.lengths && start is .Some(s) && one.pull is .Tangent | .Square {
+        let v = at.minus(s.at)
+        let l = std.f32.round(v.size())
+        if l >= 1.0 { at = s.at.beyond(v.unit(), l) }
+    }
+    Snap { at, pull: one.pull, first: .Some(one) }
+}
+
+/// Lines from the start of the stroke win over guides at the same distance.
+priv fn rank(l: Ray, p: Point) -> f32 { l.gap(p) + (if l.pull == .Guide { 0.25 } else { 0.0 }) }
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Mode {
+    /// Two clicks.
+    Straight
+    /// Three clicks: the start, the corner, the end.
+    Bend
+    /// Two clicks: an arc that carries on smoothly from the last stroke or the road at the start.
+    Sweep
+    /// Three clicks: two corners of one side, and how far the grid reaches.
+    Grid
+}
+
+/// The road tool between clicks. After a stroke it begins the next one where that ended, until `rest`.
+pub struct Pen {
+    mode: Mode = .Straight
+    kind: millionfold.world.Road = .Street
+    one_way: bool = false
+    clear: bool = false
+    foot: bool = false
+    right: u16 = 0
+    left: u16 = 0
+    /// Metres above the ground for the next click.
+    lift: f32 = 0.0
+    /// A second road this many tiles to the right, or zero for none; it runs the other way when one-way.
+    twin: f32 = 0.0
+    /// Tiles between the streets of a grid.
+    long: f32 = 9.0
+    deep: f32 = 6.9
+    points: Vec<Point> = []
+    lifts: Vec<f32> = []
+    /// The direction in which the last stroke arrived.
+    heading: Option<Point> = .None
+}
+
+pub fn Pen.rest(mut n: Pen) {
+    n.points.clear()
+    n.lifts.clear()
+    n.heading = .None
+}
+
+/// Where the present stroke began, for `Roads.snap`.
+pub fn Pen.start(n: Pen) -> Option<Start> {
+    if n.points.len() == 0 { return .None }
+    .Some(Start { at: n.points[n.points.len() - 1], heading: if n.points.len() == 1 { n.heading } else { .None } })
+}
+
+/// The order that a click at `p` would give, or as much of it as can be drawn yet.
+pub fn Pen.order(n: Pen, r: Roads, p: Point) -> Option<Order> {
+    if n.points.len() == 0 { return .None }
+    let a = n.points[0]
+    let paths: Vec<Path> = match n.mode {
+        .Straight => [ruler(a, p)]
+        .Bend => if n.points.len() < 2 { [ruler(a, p)] } else { [elbow(a, n.points[1], p)] }
+        .Sweep => {
+            let h = match n.heading {
+                .Some(h) => h
+                // From the end of a road carry straight on; from anywhere else go straight.
+                .None => match r.nearest_joint(a, 0.1) {
+                    .Some(j) => if r.index.links[j].len() == 1 { r.segments[r.index.links[j][0]].leaving(j).times(-1.0) } else { p.minus(a).unit() }
+                    .None => p.minus(a).unit()
+                }
+            }
+            [sweep(a, h, p)]
+        }
+        .Grid => if n.points.len() < 2 { [ruler(a, p)] } else { lattice_paths(a, n.points[1], p, n.long, n.deep) }
+    }
+    let last = paths.len() - 1
+    paths[0].lift_a = n.lifts[0]
+    paths[last].lift_b = n.lift
+    if n.twin != 0.0 && n.mode != .Grid {
+        let more = beside(paths, n.twin)
+        if n.one_way {
+            more.reverse()
+            for q in mut more { q = Path { curve: q.curve.flipped(), lift_a: q.lift_b, lift_b: q.lift_a } }
+        }
+        paths.append_copy(more)
+    }
+    .Some(Order { paths: move paths, kind: n.kind, one_way: n.one_way, clear: n.clear, foot: n.foot, right: n.right, left: n.left })
+}
+
+/// Whether the next click finishes a stroke.
+pub fn Pen.is_last(n: Pen) -> bool { n.points.len() + 1 >= (match n.mode { .Straight | .Sweep => 2, .Bend | .Grid => 3 }) }
+
+/// A click that only sets a point: the start, or a corner.
+pub fn Pen.press(mut n: Pen, p: Point) {
+    n.points.push(p)
+    n.lifts.push(n.lift)
+}
+
+/// After the order of the last click was carried out: the next stroke begins at its end.
+pub fn Pen.carry_on(mut n: Pen, p: Point, done: Path) {
+    n.rest()
+    if n.mode == .Grid { return }
+    n.press(p)
+    n.heading = .Some(done.curve.heading(1.0))
+}
