@@ -6,8 +6,8 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 25 | 41 | 13 | 79 |
-| ☐ Partly built: something is missing | 0 | 6 | 1 | 7 |
+| ☑ Built and proven | 25 | 42 | 13 | 80 |
+| ☐ Partly built: something is missing | 0 | 5 | 1 | 6 |
 | ☐ Partly built: there, but the Test is not fully shown | 19 | 21 | 2 | 42 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
 | ☐ Missing | 0 | 0 | 3 | 3 |
@@ -23,13 +23,12 @@ The order is my judgement of how much a player would miss each one, core first. 
 |---|---|---|---|---|---|
 | 1 | F65 | important | Disasters cannot be switched off. | App and interface: a switch in a new city and in the settings for the existing `City.disasters`. | small |
 | 2 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
-| 3 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 4 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
-| 5 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
-| 6 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
-| 7 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
-| 8 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 9 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 3 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
+| 4 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
+| 5 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
+| 6 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
+| 7 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 8 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Comes with the switch to curved roads
 
@@ -253,7 +252,7 @@ Written before the work began. For what is open now, see [What is still missing]
 |---|---|---|---|---|---|---|---|
 | ☐ F46 | set taxes by sector and by group, and watch people and firms react | Taxes are free money. | Raising one tax lowers demand of that group only, within a season. | **Partly, proof short.** `ledger` "tax by schooling falls on that group alone, in money and in mood"; `decree` "budgets, fees, taxes by schooling and loans are ordered in the budget". The tax is a term of demand, but no test raises one and watches demand. | core | economy, districts, progression | [S10](#s10) |
 | ☑ F47 | see every income and cost in a budget that adds up, with history | Money comes and goes without explanation. | For 1,000 days, the sum of ledger lines equals the change in the balance, to the last unit. | **Proven.** `stress year 8000 1000` lived through 1,000 days in a row and compared every page with the change in the balance ([scale.md](scale.md)); `stress_year` does the same for five towns of 200 days each, three of them while somebody builds and changes taxes; `ledger` "every page's lines add up to the change in the balance, and pages follow on". | core | economy, districts, progression; app and interface | [S10](#s10) |
-| ☐ F48 | set the budget of each service and see quality follow | Saving has no price. | At half budget, capacity and response fall by the amount shown beforehand. | **Partly, gap.** `ledger` "a smaller budget costs less and serves worse". The budget sheet shows percent and cost, not what the cut will do. | important | economy, districts, progression | [S6](#s6), [S10](#s10) |
+| ☑ F48 | set the budget of each service and see quality follow | Saving has no price. | At half budget, capacity and response fall by the amount shown beforehand. | **Proven.** `ledger` "what the sheet foretells of a cut or a raise is what comes of it: reach, capacity, engines and cost", "a whole day after a cut the reach is still what was foretold"; `decree` "while a budget is pulled the sheet names the work, the reach and the cost it would have". | important | economy, districts, progression | [S6](#s6), [S10](#s10) |
 | ☑ F49 | set fees for power, water, transit and parking | Use cannot be steered. | A higher water fee lowers use and mood, and raises income up to a point. | **Proven.** `ledger` "dear power is used less, and each fee brings its own line in"; `ledger` "a dearer water fee brings in more, but only up to a point, and people mind"; `decree` "budgets, fees, taxes by schooling and loans are ordered in the budget". | important | economy, districts, progression | [S6](#s6) |
 | ☑ F50 | borrow, repay early, and face real trouble when broke | Debt has no meaning. | Interest follows the shown rate, and a city that stays in debt reaches the warning and then the rescue. | **Proven.** `ledger` "a loan is paid back in full with interest, and no further"; `ledger` "an overdrawn city is warned, rescued twice, and then bankrupt"; `decree` "loans are only taken back with money, and given again within the credit". | core | economy, districts, progression | [S10](#s10), [S17](#s17) |
 | ☑ F51 | build production chains from raw material to shop, with imports for what is missing | Industry is one grey box. | Closing the only farm empties local food stocks and raises imports. Goods balance every day. | **Proven.** `economy` "goods are neither made from nothing nor lost, for every good on every day"; `economy` "closing the farms brings more harvest in from outside"; `economy` "closing a supplier shows at its buyers within days, by name, and they recover". | important | economy, districts, progression | [S10](#s10) |
