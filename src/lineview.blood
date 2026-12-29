@@ -1,0 +1,347 @@
+/// The city's own lines in the picture: track, trains, metros and ferries, and the signs of all stops, in the colours
+/// that `style.line_colour` gives. Buses and trams drive among the cars, see `streetlife_town.blood`.
+///
+/// Everything goes to `millionfold.regionlink`, which draws all things of one shape at once, so that a line more costs
+/// a few copies but no draw call.
+namespace millionfold.lineview
+
+const NONE: u32 = 4294967295
+const M: f32 = 0.0625
+/// Metres of a viaduct over the ground: it passes over small houses. Metres of a tunnel below it.
+const HIGH: f32 = 10.5
+const DEEP: f32 = 14.0
+/// From the middle between two tracks to each of them, in tiles, and how far before its last stop a line has two.
+const BESIDE: f32 = 0.176
+const POINTS: f32 = 7.0
+/// The track goes on beyond the last stop, by half a train.
+const BEYOND: f32 = 3.4
+/// A viaduct rises so many metres in one, at most.
+const SLOPE: f32 = 0.045
+/// Half a platform, in tiles.
+const PLATFORM: f32 = 2.9
+const WHITE: u32 = 0xF0F0EA
+
+/// The way of one line that leaves the roads.
+struct Track {
+    line: u32
+    ride: millionfold.transit.Ride
+    /// Its middle, from the first stop to the last, or round a ring, with some more at both ends.
+    way: millionfold.regionview.Way
+    ring: bool
+    /// How far along the way each stop lies; a ring has its first stop once more at the end.
+    stops: Vec<f32>
+}
+
+pub struct Lines {
+    tracks: Vec<Track>
+    /// What the scenery was made for.
+    seen: u64 = 0
+    /// Seconds that have passed on the lines.
+    clock: f64 = 0.0
+    /// Nanoseconds the last call took.
+    cost: u64 = 0
+}
+
+pub fn Lines.new() -> Lines { Lines { tracks: [] } }
+
+// ---- Ways ----------------------------------------------------------------------------------
+
+/// The ground at a place in metres; the sea counts as ground at its own height.
+priv fn ground(w: millionfold.world.World, x: f32, z: f32) -> f32 {
+    let top = (millionfold.world.N - 1).to_f32()
+    std.f32.max(w.height[millionfold.world.at(std.f32.clamp(x, 0.0, top).to_u64(), std.f32.clamp(z, 0.0, top).to_u64())], 0.0)
+}
+
+/// Lays the middle of a line through its stops, or answers `None` when it does not run off the roads.
+priv fn track(w: millionfold.world.World, l: millionfold.transit.Line, id: u32) -> Option<Track> {
+    if l.ride.on_road() || !l.runs() || l.stops.len() < 2 { return .None }
+    let legs = if l.ring { l.legs.len() } else { l.stops.len() - 1 }
+    if legs > l.legs.len() { return .None }
+    // The points it passes, and which of them are stops.
+    let line: Vec<(f32, f32, f32)> = []
+    let at: Vec<u64> = []
+    for j in 0..legs {
+        let c: view Vec<millionfold.roads.Point> = l.legs[j].course
+        if c.len() < 2 { return .None }
+        at.push(line.len())
+        line.push((c[0].x, c[0].z, 0.0))
+        if c.len() == 2 {
+            // Bends stay near the stations; between them the track is straight, as the planner has looked at it.
+            let d = std.f32.max(millionfold.traffic.apart(c[0], c[1]), 0.001)
+            let k = std.f32.min(7.0 / d, 0.33)
+            for t in [k, 1.0 - k] { line.push((c[0].x + (c[1].x - c[0].x) * t, c[0].z + (c[1].z - c[0].z) * t, 0.0)) }
+        } else { for i in 1..c.len() - 1 { line.push((c[i].x, c[i].z, 0.0)) } }
+    }
+    let end = l.stops[l.legs[legs - 1].to].at
+    at.push(line.len())
+    line.push((end.x, end.z, 0.0))
+    let n = line.len()
+    let skip: u64 = 0
+    if l.ring {
+        // A little of the round is laid twice, so that its seam lies in the middle of a smooth way.
+        let more = std.num.min(n - 1, 3)
+        let round: Vec<(f32, f32, f32)> = []
+        for i in 0..more { round.push(line[n - 1 - more + i]) }
+        round.append_copy(line)
+        for i in 1..=more { round.push(line[i]) }
+        line = move round
+        skip = more
+    } else {
+        let far = beyond(line[1], line[0])
+        let last = beyond(line[n - 2], line[n - 1])
+        let long: Vec<(f32, f32, f32)> = [far]
+        long.append_copy(line)
+        long.push(last)
+        line = move long
+        skip = 1
+    }
+    let flat = millionfold.regionview.Way.through(line)
+    let stops = [flat.mark(k + skip) for k in at]
+    // Heights: high enough over the highest ground near, and never steep.
+    let whole = flat.length()
+    let steps = std.num.max(std.f32.ceil(whole / 3.0).to_u64(), 1)
+    let rows: Vec<(f32, f32, f32)> = []
+    for i in 0..=steps {
+        let p = flat.at(whole * i.to_f32() / steps.to_f32())
+        let up: f32 = match l.ride {
+            .Train => {
+                let top = ground(w, p.x, p.z)
+                for k in 0u64..4 { top = std.f32.max(top, ground(w, p.x + (if k < 2 { 1.0 } else { -1.0 }), p.z + (if k % 2 == 0 { 1.0 } else { -1.0 }))) }
+                top + HIGH
+            }
+            .Ferry => 0.0
+            _ => ground(w, p.x, p.z) - DEEP
+        }
+        rows.push((p.x, p.z, up))
+    }
+    if l.ride == .Train {
+        let most = whole / steps.to_f32() * 16.0 * SLOPE
+        for i in 1..rows.len() { rows[i].2 = std.f32.max(rows[i].2, rows[i - 1].2 - most) }
+        for k in 1..rows.len() {
+            let i = rows.len() - 1 - k
+            rows[i].2 = std.f32.max(rows[i].2, rows[i + 1].2 - most)
+        }
+    }
+    let way = millionfold.regionview.Way.through(rows)
+    let k = way.length() / std.f32.max(whole, 0.001)
+    .Some(Track { line: id, ride: l.ride, ring: l.ring, stops: [s * k for s in stops], way: move way })
+}
+
+/// The point `BEYOND` tiles further on.
+priv fn beyond(a: (f32, f32, f32), b: (f32, f32, f32)) -> (f32, f32, f32) {
+    let l = std.f32.max(std.f32.hypot(b.0 - a.0, b.1 - a.1), 0.001)
+    (b.0 + (b.0 - a.0) / l * BEYOND, b.1 + (b.1 - a.1) / l * BEYOND, b.2)
+}
+
+/// How far right of the middle the track there lies: lines that turn at their ends have two, which meet at the last stop.
+priv fn Track.off(t: Track, s: f32) -> f32 {
+    if t.ring { return 0.0 }
+    let near = std.f32.min(s - t.stops[0], t.stops[t.stops.len() - 1] - s)
+    (if t.ride == .Ferry { 1.1 } else { BESIDE }) * std.f32.smoothstep(0.5, POINTS, near)
+}
+
+/// A place on the track there, or on the one back. The direction is that of the way, not of the train.
+priv fn Track.at(t: Track, s: f32, back: bool) -> millionfold.regionview.Place {
+    let u = s
+    if t.ring {
+        let from = t.stops[0]
+        let round = std.f32.max(t.stops[t.stops.len() - 1] - from, 0.001)
+        if u < from { u += round } else if u >= from + round { u -= round }
+    }
+    let p = t.way.at(u)
+    let off = if back { 0.0 - t.off(u) } else { t.off(u) }
+    millionfold.regionview.Place { x: p.x - p.hz * off, z: p.z + p.hx * off, ..p }
+}
+
+/// The track there or back, as a way of its own.
+priv fn Track.side(t: Track, back: bool) -> millionfold.regionview.Way {
+    let from = if t.ring { t.stops[0] } else { 0.0 }
+    let to = if t.ring { t.stops[t.stops.len() - 1] } else { t.way.length() }
+    let n = std.num.max(std.f32.ceil((to - from) / 2.0).to_u64(), 2)
+    let rows: Vec<(f32, f32, f32)> = []
+    for i in 0..=n {
+        let p = t.at(from + (to - from) * i.to_f32() / n.to_f32(), back)
+        rows.push((p.x, p.z, p.y / M))
+    }
+    millionfold.regionview.Way.through(rows)
+}
+
+// ---- What stands still ---------------------------------------------------------------------
+
+/// Track, platforms, tunnels and signs of all lines. `stops` and `roads` are those of the streets around.
+priv fn scenery(
+    c: millionfold.city.City, tracks: Vec<Track>, stops: Vec<millionfold.streetlife.cars.Stop>, trips: Vec<millionfold.streetlife.cars.Trip>
+    roads: millionfold.roads.Roads, land: millionfold.regionview.Land
+) -> millionfold.regiondraw.Scenery {
+    let out: Vec<millionfold.regionview.Item> = []
+    let ducts: Vec<millionfold.underground.Duct> = []
+    let nodes: Vec<millionfold.underground.Node> = []
+    // Lines that share a stop share its post.
+    let posts: Map<u64, u32> = Map.new()
+    for t in tracks {
+        let own = colour(c, t.line)
+        match t.ride {
+            .Train => {
+                for back in [false, true] {
+                    if back && t.ring { continue }
+                    let w = t.side(back)
+                    millionfold.regionview.lay_track(mut out, w, land, millionfold.regionview.Track { form: .Bridge, masts_left: back })
+                    // Two tracks have a platform each on their outer side.
+                    let whole = w.length()
+                    let k = whole / (if t.ring { t.stops[t.stops.len() - 1] - t.stops[0] } else { t.way.length() })
+                    for s in t.stops {
+                        let mid = (if t.ring { s - t.stops[0] } else { s }) * k
+                        let (a, b) = (std.f32.max(mid - PLATFORM, 0.0), std.f32.min(mid + PLATFORM, whole))
+                        if b - a > 1.0 { millionfold.regionview.lay_platform(mut out, w, a, b, if back { .Left } else { .Right }, true) }
+                    }
+                }
+            }
+            .Metro => {
+                let line: Vec<millionfold.underground.Corner> = []
+                let from = if t.ring { t.stops[0] } else { 0.0 }
+                let to = if t.ring { t.stops[t.stops.len() - 1] } else { t.way.length() }
+                let n = std.num.max((to - from).to_u64() / 2, 1)
+                for i in 0..=n {
+                    let p = t.way.at(from + (to - from) * i.to_f32() / n.to_f32())
+                    line.push(millionfold.underground.Corner { x: p.x, y: p.y, z: p.z })
+                }
+                ducts.push(millionfold.underground.Duct { layer: .Metro, owner: t.line, line: move line, colour: own })
+                for s in t.stops {
+                    let p = t.way.at(s)
+                    nodes.push(millionfold.underground.Node { layer: .Metro, owner: t.line, at: millionfold.underground.Corner { x: p.x, y: p.y, z: p.z }, colour: own, large: true })
+                }
+            }
+            _ => {}
+        }
+        // The sign of a station stands at its corner, twice as large as that of a stop.
+        for s in c.travel.plan.lines[t.line].stops {
+            let (x, z) = (s.at.x + 0.55, s.at.z + 0.55)
+            sign(mut out, mut posts, (x * 4.0).to_u64() * 65536 + (z * 4.0).to_u64(), x, ground(c.w, x, z) * M, z, 0.8, 2.0, own)
+        }
+    }
+    for s in stops {
+        let line = trips[s.trip].line
+        if line == NONE || s.code.to_u64() / 2 >= roads.segments.len() { continue }
+        let q = roads.segments[s.code / 2]
+        let long = std.f32.max(q.curve.length() * 16.0, 1.0)
+        let t = std.f32.clamp(s.along / long, 0.0, 1.0)
+        let back = s.code % 2 == 1
+        if back { t = 1.0 - t }
+        let p = q.curve.at(t)
+        let h = q.curve.heading(t)
+        if back { h = millionfold.roads.Point { x: 0.0 - h.x, z: 0.0 - h.z } }
+        // On the pavement, right of those who drive there.
+        let off = q.width / 2.0 - KERB
+        let (x, z) = (p.x - h.z * off, p.z + h.x * off)
+        let y = if millionfold.roadcity.is_curved(c.w) { roads.height_at(s.code / 2, t) } else { std.f32.max(land.at(x, z), 0.0) + 0.1 }
+        let yaw = std.f32.atan2(h.x, h.z)
+        let key = 1 << 60 | s.code.to_u64() << 20 | (s.along / 12.0).to_u64()
+        if !posts.contains(key) { out.push(millionfold.regionview.Item { shape: .StopShelter, x, y: y * M, z, yaw, main: colour(c, line) }) }
+        let (sx, sz) = (x + h.x * 2.9 * M + h.z * 0.3 * M, z + h.z * 2.9 * M - h.x * 0.3 * M)
+        sign(mut out, mut posts, key, sx, y * M, sz, yaw, 1.0, colour(c, line))
+    }
+    millionfold.regiondraw.Scenery { items: move out, ducts: move ducts, nodes: move nodes }
+}
+
+/// Tiles from the edge of a road to its signs and shelters.
+const KERB: f32 = 0.06
+
+/// A sign for the first line at a place, and a plate below it for each further one.
+priv fn sign(mut out: Vec<millionfold.regionview.Item>, mut posts: Map<u64, u32>, key: u64, x: f32, y: f32, z: f32, yaw: f32, size: f32, main: u32) {
+    let k = posts.lookup(key) ?? 0
+    posts.insert(key, k + 1)
+    if k > 4 { return }
+    if k == 0 { out.push(millionfold.regionview.Item { shape: .StopPost, x, y, z, yaw, c: size, main }) }
+    else { out.push(millionfold.regionview.Item { shape: .StopPlate, x, y: y + (2.32 - 0.34 * k.to_f32()) * size * M, z, yaw, c: size, main }) }
+}
+
+/// What a line and its vehicles are painted in now.
+pub fn colour(c: millionfold.city.City, line: u32) -> u32 { millionfold.style.line_colour(c.w, line, c.travel.plan.lines[line].colour) }
+
+// ---- What moves ----------------------------------------------------------------------------
+
+/// How much of a leg lies behind after the share `u` of its time, speeding up and slowing down for the share `r` each.
+priv fn glide(u: f32, r: f32) -> f32 {
+    let top = 1.0 / (1.0 - r)
+    if u < r { u * u / (2.0 * r) * top } else if u > 1.0 - r { 1.0 - (1.0 - u) * (1.0 - u) / (2.0 * r) * top } else { (u - r / 2.0) * top }
+}
+
+/// All vehicles of one line, `seconds` after any fixed moment.
+priv fn Track.run(t: Track, l: millionfold.transit.Line, main: u32, seconds: f64, lit: f32, mut out: Vec<millionfold.regionview.Item>, mut below: Vec<millionfold.underground.Node>) {
+    let round: f64 = 0.0
+    for g in l.legs { round += g.seconds.to_f64() }
+    if round <= 0.0 || l.headway <= 0.0 || !l.runs() { return }
+    let many = std.f64.max(std.f64.round(round / l.headway.to_f64()), 1.0)
+    let n = t.stops.len() - 1
+    if l.legs.len() != (if t.ring { n } else { 2 * n }) { return }
+    let kind: millionfold.regionview.Kind = match t.ride { .Train => .LocalTrain, .Ferry => .Ferry, _ => .Metro }
+    let cars = kind.usual_cars()
+    let half = kind.length(cars, 0) / 2.0
+    for v in 0..many.to_u64() {
+        let q = seconds + v.to_f64() * round / many
+        q -= std.f64.floor(q / round) * round
+        let j: u64 = 0
+        while j + 1 < l.legs.len() && q >= l.legs[j].seconds.to_f64() {
+            q -= l.legs[j].seconds.to_f64()
+            j += 1
+        }
+        let back = !t.ring && j >= n
+        let (from, to) = if back { (t.stops[2 * n - j], t.stops[2 * n - j - 1]) } else { (t.stops[j], t.stops[j + 1]) }
+        let run = std.f32.max(l.legs[j].seconds - t.ride.dwell(), 1.0)
+        let u = std.f32.clamp((q.to_f32() - t.ride.dwell()) / run, 0.0, 1.0)
+        let s = from + (to - from) * glide(u, std.f32.min(18.0 / run, 0.4))
+        let sign: f32 = if back { -1.0 } else { 1.0 }
+        if t.ride == .Metro {
+            let p = t.at(s, back)
+            below.push(millionfold.underground.Node { layer: .Metro, owner: t.line, at: millionfold.underground.Corner { x: p.x, y: p.y, z: p.z }, colour: main })
+            continue
+        }
+        if t.ride == .Ferry {
+            let p = t.at(s, back)
+            let yaw = std.f32.atan2(p.hx, p.hz) + (if back { std.f32.PI } else { 0.0 })
+            let heave = std.f32.sin((seconds % 1000.0).to_f32() * 0.7 + v.to_f32() * 1.7) * 0.012
+            out.push(millionfold.regionview.Item { shape: .Ferry, x: p.x, y: 0.0, z: p.z, yaw, b: heave, c: 0.5, main, trim: WHITE, lit })
+            continue
+        }
+        let m = millionfold.regionview.Mover { kind, x: 0.0, y: 0.0, z: 0.0, heading: 0.0, tint: main, trim: WHITE, lit }
+        let ahead = half
+        for i in 0..cars {
+            let c = kind.car(i, cars, 0)
+            let mid = ahead - c.long * M / 2.0
+            out.push(millionfold.regionview.seat(c, t.at(s + sign * (mid + c.pivot * M), back), t.at(s + sign * (mid - c.pivot * M), back), m, i + 1 == cars))
+            ahead -= c.long * M
+        }
+    }
+}
+
+// ---- Every frame ---------------------------------------------------------------------------
+
+/// What the ways and signs depend on, in a number.
+@overflow(wrap)
+priv fn state(c: millionfold.city.City, streets: u64) -> u64 {
+    let q = streets * 31 + c.travel.plan.rev * 7 + c.w.style.tints.rev
+    for l in c.travel.plan.lines { for v in [if l.runs() { 1u64 } else { 0 }, l.legs.len(), l.stops.len(), l.colour.to_u64()] { q = (q ^ v) * 1099511628211 } }
+    q
+}
+
+/// Lets `dt` seconds pass on the lines and hands everything over for the next picture. `streets` is what
+/// `streetlife.town` has made of the roads. The scene shows nothing of it before it knows the land.
+pub fn Lines.play(mut a: Lines, mut link: millionfold.regionlink.Link, c: millionfold.city.City, streets: millionfold.streetlife.town.Town, day: f32, dt: f32) {
+    let t0 = std.perf.now_ns()
+    a.clock += dt.to_f64()
+    if link.land.n == 0 { return }
+    let now = state(c, streets.plan)
+    if now != a.seen {
+        a.seen = now
+        a.tracks.clear()
+        for id in 0..c.travel.plan.lines.len() { if track(c.w, c.travel.plan.lines[id], id.to_u32()) is .Some(t) { a.tracks.push(move t) } }
+        link.furnish(scenery(c, a.tracks, streets.demand.stops, streets.demand.trips, streets.roads, link.land))
+    }
+    if a.tracks.len() > 0 {
+        let items: Vec<millionfold.regionview.Item> = []
+        let below: Vec<millionfold.underground.Node> = []
+        for t in a.tracks { t.run(c.travel.plan.lines[t.line], colour(c, t.line), a.clock, 1.0 - day, mut items, mut below) }
+        link.carry(items, below)
+    }
+    a.cost = std.perf.now_ns() - t0
+}
