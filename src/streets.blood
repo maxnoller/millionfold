@@ -4,11 +4,19 @@ namespace millionfold.streets
 /// A car on an edge of the road graph. `run` counts tiles since the junction it left; past the end of
 /// the edge it rounds the corner into `next`.
 @derive(Copy)
-pub struct Car { edge: u32, next: u32, run: f32, seed: u32 }
+pub struct Car {
+    edge: u32, next: u32, run: f32, seed: u32
+    /// Far cars, though not lorries, move in every fourth frame only: the time they still have to make up for, whether they are far, and
+    /// where they were laid out last, with a height below the ground while out of sight.
+    owed: f32 = 0.0, far: bool = false, x: f32 = 0.0, y: f32 = -1000.0, z: f32 = 0.0, turn: f32 = 0.0
+}
 
 pub struct Streets {
     cars: Vec<Car>
     net_rev: u64 = 0
+    frame: u64 = 0
+    /// Sums of traffic over the edges, for drawing one by how busy it is, and when they were taken.
+    sums: Vec<f32> = [], summed: u64 = 0
     /// Instances for the shapes near and far, and people.
     near: Vec<f32>, heavy: Vec<f32>, far: Vec<f32>, people: Vec<f32>
     rng: std.rand.Rng
@@ -38,6 +46,17 @@ priv fn onward(net: millionfold.traffic.Net, edge: u32, mut rng: std.rand.Rng) -
     }
     let back = net.twin[edge]
     if back == millionfold.traffic.NONE { edge } else { back }
+}
+
+/// The first place in rising `sums` that is above `x`.
+pub fn below(sums: Vec<f32>, x: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = sums.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sums[mid] > x { hi = mid } else { lo = mid + 1 }
+    }
+    lo
 }
 
 /// Unit direction of an edge and the tile it starts from.
@@ -70,39 +89,57 @@ pub fn Streets.drive(mut s: Streets, c: millionfold.city.City, land: millionfold
     if s.net_rev != c.net_rev {
         s.net_rev = c.net_rev
         s.cars.clear()
+        s.sums.clear()
     }
     if edges == 0 {
         s.cars.clear()
         return
     }
     let want = (std.num.min(c.stats.employed / 6, most).to_f32() * (0.25 + 0.75 * day)).to_u64()
-    let tries: u64 = 0
-    while s.cars.len() < want && tries < 6000 {
-        tries += 1
-        let e = s.rng.below(edges).to_u32()
-        if s.rng.unit_f32() * 1500.0 < c.net.edges[e].flow * std.f32.min(c.net.edges[e].tiles / 6.0, 1.0) {
+    if s.cars.len() < want {
+        if s.sums.len() != edges || s.frame > s.summed + 300 {
+            s.summed = s.frame
+            s.sums.clear()
+            let sum: f32 = 0.0
+            for e in c.net.edges {
+                sum += std.f32.min(e.flow, 1500.0) * std.f32.min(e.tiles / 6.0, 1.0)
+                s.sums.push(sum)
+            }
+        }
+        let all = s.sums[edges - 1]
+        for k in 0..if all > 0.0 { std.num.min(want - s.cars.len(), 2000) } else { 0 } {
+            let e = below(s.sums, s.rng.unit_f32() * all).to_u32()
             let next = onward(c.net, e, mut s.rng)
             s.cars.push(Car { edge: e, next, run: s.rng.unit_f32() * c.net.edges[e].tiles, seed: s.rng.next().to_u32() })
         }
     }
     if s.cars.len() > want { s.cars.truncate(want) }
+    s.frame += 1
     for k in 0..s.cars.len() {
         let car = s.cars[k]
+        if car.far && (k + s.frame) % 4 != 0 {
+            s.cars[k].owed += dt
+            if car.y > -900.0 { put(mut s.far, car.x, car.y, car.z, (car.seed >> 8 & 255).to_f32() / 255.0, 0.11, 0.075, 0.26, 12.0, car.turn, 0.0) }
+            continue
+        }
         let e = c.net.edges[car.edge]
         let corner = car.run > e.tiles - 0.5
-        car.run += std.f32.min(dt * 1.6 * e.tiles / std.f32.max(e.cost, 0.1) * (if corner { 0.6 } else { 1.0 }), 0.9)
+        car.run += std.f32.min((dt + car.owed) * 1.6 * e.tiles / std.f32.max(e.cost, 0.1) * (if corner { 0.6 } else { 1.0 }), 0.9)
         if car.run >= e.tiles + 0.5 {
             car.run = 0.5
             car.edge = car.next
             car.next = onward(c.net, car.edge, mut s.rng)
             e = c.net.edges[car.edge]
         }
-        s.cars[k] = car
+        car.owed = 0.0
         let (ox, oz, dx, dz) = course(c.net, car.edge)
         let mx = ox + dx * car.run
         let mz = oz + dz * car.run
         // Most cars are out of sight; leave before the costly part.
         let far = std.f32.abs(mx - eye[0]) + std.f32.abs(mz - eye[2])
+        car.far = far > 110.0 && car.seed % 23 >= 2
+        car.y = -1000.0
+        s.cars[k] = car
         if far > 520.0 { continue }
         let seen = true
         for p in planes { if p[0] * mx + p[2] * mz + p[3] < -1.5 - std.f32.max(p[1], 0.0) * 1.5 { seen = false } }
@@ -140,7 +177,15 @@ pub fn Streets.drive(mut s: Streets, c: millionfold.city.City, land: millionfold
         let heavy = car.seed % 23
         if heavy < 2 && side < 0.2 { put(mut s.heavy, x, y, z, hue, 0.15, 0.2, if heavy == 0 { 0.62 } else { 0.42 }, if heavy == 0 { 12.7 } else { 12.4 }, turn, 0.0) }
         else if away < 60.0 { put(mut s.near, x, y, z, hue, 0.112, 0.092, 0.265, 12.0, turn, 0.0) }
-        else { put(mut s.far, x, y + 0.012, z, hue, 0.11, 0.075, 0.26, 12.0, turn, 0.0) }
+        else {
+            if car.far {
+                s.cars[k].x = x
+                s.cars[k].y = y + 0.012
+                s.cars[k].z = z
+                s.cars[k].turn = turn
+            }
+            put(mut s.far, x, y + 0.012, z, hue, 0.11, 0.075, 0.26, 12.0, turn, 0.0)
+        }
     }
 }
 

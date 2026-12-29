@@ -120,6 +120,8 @@ struct Layer {
     /// Pieces of each chunk, sorted by model, and the runs of equal models: model, first, how many.
     stands: Vec<Span>
     runs: Vec<Vec<(u32, u32, u32)>>
+    /// The coarsest levels of all pieces of a chunk as one list of corners, and the distance from which on it serves.
+    baked: Vec<Span> = [], beyond: Vec<f32> = []
     lamps: Vec<Span>
     /// A sum over the lamps of each chunk: the same ones again do not light the whole map anew.
     lit: Vec<u64>
@@ -127,11 +129,18 @@ struct Layer {
 
 pub struct Stock {
     vertices: Pool, pieces: Pool, lamps: Pool
+    /// Pairs of a corner in `vertices` and a piece in `pieces`, for chunks far away: thousands of small buildings with
+    /// a draw each cost the graphics card more than their triangles do. `bakes` is off where vertex programs cannot read buffers.
+    lists: Pool = Pool { buffer: 0, bytes: 8, room: 0, gaps: [] }, bakes: bool = false
+    /// Orders for such lists, from the last plan.
+    distant: Vec<u32> = []
     vao: u32 = 0, live_vao: u32 = 0, lamp_vao: u32 = 0
     live_buffer: u32, live_room: i64 = 0
     models: Vec<Vec<Level>>
     /// How high each model rises above its origin, and how far any corner is from it.
     tops: Vec<f32>, reach: Vec<f32>
+    /// Models whose coarsest level may still change.
+    loose: Vec<bool> = []
     layers: Vec<Layer>
     low: Vec<f32>, high: Vec<f32>
     /// How far the meshes of a chunk reach past its sides, and the furthest of all: a long bridge belongs to one chunk.
@@ -146,7 +155,10 @@ pub struct Stock {
 }
 
 pub fn Stock.new() -> Stock needs { millionfold.gl.G } {
+    let blocks: i32 = 0
+    millionfold.gl.G.number_of(0x90D6, mut blocks)
     let s = Stock {
+        lists: Pool.new(if blocks >= 3 { 500_000 } else { 1 }, 8), bakes: blocks >= 3
         vertices: Pool.new(100_000, BYTES), pieces: Pool.new(20_000, BYTES), lamps: Pool.new(20_000, BYTES)
         live_buffer: millionfold.gl.buffer(0), models: [], tops: [], reach: [], layers: []
         low: Vec.filled<f32>(CHUNKS, 0.0), high: Vec.filled<f32>(CHUNKS, 0.0), over: Vec.filled<f32>(CHUNKS, 0.0), live: [], shining: [], live_data: [], melting: []
@@ -171,7 +183,7 @@ pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
     s.layers.push(Layer {
         far: far.clone(), casts
         meshes: Vec.filled<Span>(CHUNKS * far.len(), Span {}), stands: Vec.filled<Span>(CHUNKS, Span {})
-        runs: move runs, lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
+        runs: move runs, baked: Vec.filled<Span>(CHUNKS, Span {}), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
     })
     s.layers.len() - 1
 }
@@ -217,13 +229,15 @@ pub fn Stock.model(mut s: Stock, levels: Vec<(millionfold.mesh.Mesh, f32)>) -> u
         s.vertices.write(at, l.0.data)
         list.push(Level { at, count, far: l.1 })
     }
+    s.loose.push(list.len() == 0 || list[list.len() - 1].count == 0)
     s.models.push(move list)
     s.tops.push(top)
     s.reach.push(std.f32.sqrt(reach))
     (s.models.len() - 1).to_u32()
 }
 
-/// Replaces one level of a library model. While a level is empty, the next one shows in its place.
+/// Replaces one level of a library model. While a level is empty, the next one shows in its place. The coarsest level
+/// should only change for models that began without one: chunks far away keep their own list of it.
 pub fn Stock.refine(mut s: Stock, model: u32, level: u64, m: millionfold.mesh.Mesh) needs { millionfold.gl.G } {
     let old = s.models[model][level]
     s.vertices.release(old.at, old.count)
@@ -256,7 +270,41 @@ pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) nee
         }
     }
     s.pieces.write(old.at, data)
+    // The same models in the same places need no new list.
+    let same = s.layers[layer].runs[chunk] == runs
     s.layers[layer].runs[chunk] = move runs
+    if s.bakes && !same { s.bake(layer, chunk, sorted, old.at) }
+}
+
+/// Lists the corners of the coarsest levels of a chunk's pieces, the first of which is number `first`.
+priv fn Stock.bake(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>, first: u64) needs { millionfold.gl.G } {
+    let list: Vec<u32> = []
+    let beyond: f32 = 0.0
+    for k in 0..pieces.len() {
+        let m = pieces[k].model
+        if s.loose[m] {
+            list.clear()
+            break
+        }
+        let levels = s.models[m].len()
+        let q = s.models[m][levels - 1]
+        if levels > 1 { beyond = std.f32.max(beyond, s.models[m][levels - 2].far) }
+        for i in q.at..q.at + q.count {
+            list.push(i.to_u32())
+            list.push((first + k).to_u32())
+        }
+    }
+    let old = s.layers[layer].baked[chunk]
+    let count = list.len() / 2
+    if count != old.count {
+        s.lists.release(old.at, old.count)
+        old = if count == 0 { Span {} } else { Span { at: s.lists.claim(count), count } }
+        s.layers[layer].baked[chunk] = old
+    }
+    s.layers[layer].beyond[chunk] = beyond
+    if count == 0 { return }
+    millionfold.gl.G.bind_buffer(0x8892, s.lists.buffer)
+    millionfold.gl.G.sub_words(0x8892, (old.at * 8).to_i64(), (count * 8).to_i64(), list)
 }
 
 /// Replaces the lamps of a chunk.
@@ -377,6 +425,7 @@ priv fn Stock.melt(mut s: Stock, near: f32, far: f32, mesh: bool, count: u64, ma
 pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: f32, casting: bool, mut orders: Vec<u32>) {
     s.parts = 0
     s.triangles = 0
+    s.distant.clear()
     if !casting { for i in 0..s.melting.len() { s.melting[i].orders.clear() } }
     let layers = std.mem.take(mut s.layers)
     let models = std.mem.take(mut s.models)
@@ -395,6 +444,13 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
                 s.give(near, l.far[k], d, deep, true, m.count, 1, m.at, 0, mut orders)
                 if casting { break }
                 near = l.far[k]
+            }
+            let list = l.baked[id]
+            if list.count > 0 && d >= l.beyond[id] * (if casting { 1.0 } else { 1.0 + MELT }) {
+                order(mut s.distant, list.count, 1, list.at, 0)
+                s.parts += 1
+                s.triangles += list.count / 3
+                continue
             }
             for r in l.runs[id] {
                 near = 0.0
