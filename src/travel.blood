@@ -257,6 +257,10 @@ pub struct Travel {
     stats: Stats
     /// Cars per space around each junction, settling over days.
     pressure: Vec<f32>
+    /// The network the rounds of the lines were planned for.
+    planned: u64 = 0
+    /// A day finished early, so that the city could be saved: the next `step` has nothing to do.
+    ahead: bool = false
     /// Whether any road leads off the map.
     open: bool = false
     ladder: millionfold.paths.Ladder
@@ -371,8 +375,13 @@ pub fn run(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
 /// Does up to `budget` nanoseconds of the day's travel and answers whether the day is done. The
 /// next call after that begins a new day. If roads change halfway, the day starts over.
 pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks.Tasks } {
+    if c.travel.ahead {
+        c.travel.ahead = false
+        return true
+    }
     let begun = std.perf.now_ns()
-    let deadline = begun + budget
+    // A budget without end must not wrap around.
+    let deadline = begun + std.num.min(budget, 9223372036854775807 - begun)
     if c.travel.job.stage == .Idle || c.travel.job.rev != c.w.road_rev + c.travel.plan.rev { begin(mut c) }
     let some = false
     while true {
@@ -385,6 +394,56 @@ pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks
         if std.perf.now_ns() > deadline { return false }
     }
     true
+}
+
+/// Brings a day that is under way to its end, for a save. The next call of `step` or `run` then
+/// answers for that day instead of starting another.
+pub fn finish(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
+    refresh(mut c)
+    if c.travel.job.stage == .Idle { return }
+    run(mut c)
+    c.travel.ahead = true
+}
+
+/// Rebuilds the network of a city that was just loaded, and puts back the traffic in `past` where
+/// the roads are the same. Answers whether everything fitted.
+pub fn restore(mut c: millionfold.city.City, past: [millionfold.traffic.Edge], control: [millionfold.roads.Control], bends: [(f32, f32)]) -> bool {
+    c.travel.plan.rules.tidy(c.w.road)
+    let net = millionfold.tiles.build(c.w.road, c.travel.plan.rules)
+    net.restrict(c.travel.plan.turns, c.travel.plan.closed)
+    c.net_rev = c.w.road_rev + c.travel.plan.rev
+    // Whatever ladder there is belongs to another city, even if the numbers happen to agree.
+    c.travel.shape = NONE.to_u64() * NONE.to_u64()
+    c.travel.kept = Kept.none()
+    c.travel.trace = millionfold.trace.Trace.none()
+    c.travel.open = false
+    for s in net.spots { if s.outside { c.travel.open = true } }
+    let same = past.len() == net.edges.len() && control.len() == net.spots.len() && bends.len() == net.bends.len()
+    if same { for e in 0..past.len() { if past[e].key != net.edges[e].key { same = false } } }
+    if same {
+        for i in 0..past.len() {
+            net.edges[i].flow = past[i].flow
+            net.edges[i].cost = past[i].cost
+            net.edges[i].wait = past[i].wait
+            net.edges[i].full = past[i].full
+            net.edges[i].today = past[i].today
+            net.edges[i].walkers = past[i].walkers
+            net.edges[i].cyclists = past[i].cyclists
+        }
+        for i in 0..control.len() { net.control[i] = control[i] }
+        for i in 0..bends.len() {
+            net.bends[i].flow = bends[i].0
+            net.bends[i].wait = bends[i].1
+        }
+    } else {
+        c.travel.planned = 0
+        for l in mut c.travel.plan.lines { l.legs.clear() }
+        millionfold.transit.locate(mut c.travel.plan, net)
+    }
+    if c.travel.pressure.len() != net.spots.len() { c.travel.pressure = Vec.filled<f32>(net.spots.len(), 0.0) }
+    c.net = move net
+    mark_crashes(mut c)
+    same
 }
 
 priv fn begin(mut c: millionfold.city.City) {
@@ -429,7 +488,7 @@ priv fn advance(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.T
 /// Plans the rounds of all lines and lists every way there is, by road and on foot.
 priv fn lay_lines(mut c: millionfold.city.City, deadline: u64) {
     let fresh = c.travel.shape != c.net_rev
-    if fresh {
+    if c.travel.planned != c.net_rev {
         let s = millionfold.traffic.Seeker.new()
         while c.travel.job.at < c.travel.plan.lines.len() {
             let id = c.travel.job.at
@@ -441,6 +500,7 @@ priv fn lay_lines(mut c: millionfold.city.City, deadline: u64) {
     } else {
         for l in mut c.travel.plan.lines { if l.alive { millionfold.transit.time_line(mut l, c.net) } }
     }
+    c.travel.planned = c.net_rev
     c.travel.job.at = 0
     if !fresh {
         c.travel.job.stage = .Fares
