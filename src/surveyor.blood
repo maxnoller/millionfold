@@ -1,0 +1,97 @@
+/// Cuts the windows of the moving street on a thread of its own, so that no frame waits for one. Open one beside the
+/// scene, `trade` once a frame, and close it at the end. Without one, `Life` cuts its windows itself.
+namespace millionfold.surveyor
+
+/// A window that is wanted. `roads` is there only if they are others than last time.
+pub struct Wish {
+    /// Which street asks; one that was forgotten has no use for the answer.
+    street: u64
+    roads: Vec<millionfold.roads.Roads>
+    tiles: bool
+    flow: Vec<f32>
+    walk: Vec<f32>
+    flow_rev: u64
+    at: millionfold.roads.Point
+    limits: millionfold.streetlife.Limits
+}
+
+pub struct Window { street: u64, flow_rev: u64, ways: millionfold.streetlife.ways.Ways }
+
+pub linear struct Surveyor {
+    wishes: std.sync.Sink<Wish>
+    ready: std.sync.Channel<Window>
+    thread: Option<std.sys.Thread<u64>>
+}
+
+struct Bench { wishes: std.sync.Channel<Wish>, ready: std.sync.Sink<Window> }
+
+pub fn Surveyor.open() -> Surveyor needs { std.sys.Threads } {
+    let wishes = std.sync.Channel.new<Wish>(2)
+    let ready = std.sync.Channel.new<Window>(0)
+    let sink = wishes.sink()
+    let out = ready.sink()
+    let options = std.sys.Thread.Options { name: .Some("streets") }
+    match std.sys.Thread.spawn(Bench { wishes: move wishes, ready: move out }, options, { move b => work(move b) }) {
+        .Ok(t) => Surveyor { wishes: move sink, ready: move ready, thread: .Some(move t) }
+        .Err(f) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move f
+            let Bench { wishes: unused, ready: unsaid } = move arg
+            std.sync.Channel.release(move unused)
+            std.sync.Sink.release(move unsaid)
+            Surveyor { wishes: move sink, ready: move ready, thread: .None }
+        }
+    }
+}
+
+/// Hands over a finished window and takes the next wish. Never waits.
+pub fn Surveyor.trade(mut s: Surveyor, mut l: millionfold.streetlife.town.Life) {
+    if s.thread is .None { return }
+    l.served = true
+    if s.ready.try_recv() is .Ok(w) { l.windows.push(move w) }
+    if l.wishes.len() > 0 {
+        let w = l.wishes.remove(0) catch { _ => return }
+        // Only one is ever under way, so there is room.
+        let _ = s.wishes.try_send(move w)
+    }
+}
+
+/// Lets the thread finish what it is at and waits for it, a few tenths of a second at most.
+pub fn Surveyor.close(move s: Surveyor) -> u64 {
+    let Surveyor { wishes, ready, thread } = move s
+    std.sync.Sink.close(wishes)
+    std.sync.Sink.release(move wishes)
+    let made: u64 = if move thread is .Some(t) { std.sys.Thread.join(move t) } else { 0 }
+    std.sync.Channel.release(move ready)
+    made
+}
+
+/// The life of the thread. Answers how many windows it cut.
+priv fn work(move b: Bench) -> u64 {
+    let Bench { wishes, ready } = move b
+    let made: u64 = 0
+    let roads = millionfold.roads.Roads.new()
+    let atlas = millionfold.streetlife.ways.Atlas.build(roads)
+    // What is known about the junctions of the last window.
+    let last = millionfold.streetlife.ways.Ways.empty()
+    while true {
+        let w = wishes.recv() catch { _ => break }
+        if w.roads.len() > 0 {
+            roads = w.roads.remove(0) catch { _ => break }
+            atlas = millionfold.streetlife.ways.Atlas.build(roads)
+            last = millionfold.streetlife.ways.Ways.empty()
+        }
+        atlas.tiles = w.tiles
+        let d = millionfold.streetlife.Demand.none()
+        d.flow = std.mem.take(mut w.flow)
+        d.walk = std.mem.take(mut w.walk)
+        let radius = millionfold.streetlife.reach_of(roads, w.at, d, w.limits)
+        // One after the other: the other threads belong to the frames and to the day behind them.
+        let ways = provide { std.tasks.Tasks.Deterministic } { millionfold.streetlife.ways.Ways.build(roads, atlas, w.at, radius, d.flow, last) }
+        last = ways.memory()
+        if ready.send(Window { street: w.street, flow_rev: w.flow_rev, ways: move ways }) is .Err(_) { break }
+        made += 1
+    }
+    std.sync.Sink.release(move ready)
+    std.sync.Channel.release(move wishes)
+    made
+}
