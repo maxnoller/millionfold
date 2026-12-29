@@ -1,11 +1,13 @@
 /// What disasters did to the city, as the picture of it wants it. After each day:
 ///
-///     link.flood(depth(c))
+///     link.hazards.pour(sheet(c))                      // made on the thread that lived the day
 ///     link.hazards.set_smoke(plumes(c))
 ///     // and when `stamp(c)` is another than before
-///     link.hazards.set_wrecks(harms(c, link.land, buildings.library))
+///     wreckage.take(harms(c, link.land, buildings.library))
 ///     link.hazards.set_stains(marks(c, link.land))
 ///     link.scorch(snags(c, link.land))
+///     // every frame
+///     if wreckage.step(x, z, budget) is .Some(r) { link.hazards.set_ruins(r) }
 ///
 /// Houses that a fire has gutted are models of their own; `millionfold.land` asks `gutted` for them.
 namespace millionfold.aftermath
@@ -113,6 +115,12 @@ pub fn depth(c: millionfold.city.City) -> Vec<f32> {
     [if c.w.wet(i) { 0.0 } else { std.f32.max(c.flood - c.w.height[i], 0.0) } for i in 0..millionfold.world.TILES]
 }
 
+/// The surface of a flood, for `Hazardview.pour`. Takes some milliseconds, so it is made behind the frames.
+pub fn sheet(c: millionfold.city.City) -> Vec<f32> {
+    let deep = depth(c)
+    if deep.len() == 0 { [] } else { millionfold.hazardview.flood(millionfold.regionview.Land.from_tiles(millionfold.world.N, c.w.height), deep) }
+}
+
 /// Smoke over burning buildings and woods. A wide forest fire shows as at most two hundred plumes.
 pub fn plumes(c: millionfold.city.City) -> Vec<millionfold.hazardview.Plume> {
     let n = millionfold.world.N
@@ -218,4 +226,78 @@ pub fn patches(land: millionfold.regionview.Land, amount: Map<u32, f32>, kind: m
         out.append_copy(s)
     }
     out
+}
+
+// ---- What is damaged, a little at a time ----
+
+/// Damage shown at once, the nearest first, and how many of those in full detail. A severe quake in a large city
+/// strikes thousands of houses, and their meshes would fill the memory of the card.
+const MOST: u64 = 260
+const FINE: u64 = 90
+/// Damage is built in stretches of this many tiles, and chosen anew when the eye has moved as far as `STRAY`.
+const STRETCH: f32 = 5.0
+const STRAY: f32 = 20.0
+
+/// Builds the meshes of damaged houses over several frames.
+pub struct Wreckage {
+    all: Vec<millionfold.hazardview.Harm> = []
+    /// What is still to be built, by stretches, and whether in full detail.
+    todo: Vec<(u64, bool, millionfold.hazardview.Harm)> = []
+    done: Vec<millionfold.regionview.Chunk> = []
+    x: f32 = 0.0
+    z: f32 = 0.0
+    /// Something else is to be shown than is on the way.
+    fresh: bool = false
+    busy: bool = false
+}
+
+/// New damage, all there is on the map.
+pub fn Wreckage.take(mut w: Wreckage, move all: Vec<millionfold.hazardview.Harm>) {
+    w.all = move all
+    w.fresh = true
+    w.busy = false
+}
+
+/// Works for about `budget` nanoseconds. Answers the meshes to show from now on, once they are all there.
+pub fn Wreckage.step(mut w: Wreckage, x: f32, z: f32, budget: u64) -> Option<Vec<millionfold.regionview.Chunk>> {
+    if !w.busy {
+        let far = std.f32.max(std.f32.abs(x - w.x), std.f32.abs(z - w.z)) > STRAY
+        if !w.fresh && (!far || w.all.len() == 0) { return .None }
+        w.choose(x, z)
+    }
+    let begun = std.perf.now_ns()
+    while w.todo.len() > 0 {
+        let key = w.todo[w.todo.len() - 1].0
+        let fine = w.todo[w.todo.len() - 1].1
+        let near = millionfold.regionview.Kit.new(0)
+        let far = millionfold.regionview.Kit.new(1)
+        while w.todo.len() > 0 && w.todo[w.todo.len() - 1].0 == key {
+            let .Ok(t) = try w.todo.pop() else { break }
+            if fine { millionfold.hazardview.wreck(mut near, t.2) }
+            millionfold.hazardview.wreck(mut far, t.2)
+        }
+        let coarse = far.finish()
+        w.done.push(millionfold.regionview.Chunk { near: if fine { near.finish() } else { coarse.clone() }, far: coarse })
+        if std.perf.now_ns() - begun > budget && w.todo.len() > 0 { return .None }
+    }
+    w.busy = false
+    .Some(std.mem.take(mut w.done))
+}
+
+priv fn Wreckage.choose(mut w: Wreckage, x: f32, z: f32) {
+    w.x = x
+    w.z = z
+    w.fresh = false
+    w.busy = true
+    w.done.clear()
+    w.todo.clear()
+    let order: Vec<(f32, u64)> = [((w.all[i].x - x) * (w.all[i].x - x) + (w.all[i].z - z) * (w.all[i].z - z), i) for i in 0..w.all.len()]
+    order.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for k in 0..std.num.min(order.len(), MOST) {
+        let h = w.all[order[k].1]
+        let stretch = (std.f32.max(h.z, 0.0) / STRETCH).to_u64() * 65536 + (std.f32.max(h.x, 0.0) / STRETCH).to_u64()
+        // Fine and coarse ones of a stretch are built apart.
+        w.todo.push((stretch * 2 + (if k < FINE { 1 } else { 0 }), k < FINE, h))
+    }
+    w.todo.sort_by { (a: (u64, bool, millionfold.hazardview.Harm), b: (u64, bool, millionfold.hazardview.Harm)) -> Ordering => a.0.cmp(b.0) }
 }
