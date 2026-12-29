@@ -15,11 +15,17 @@ pub struct Sky { wind: f32 = 0.6, sun: f32 = 0.6, use: f32 = 1.0 }
 @derive(Copy, Eq, Show)
 pub enum Source { Power, Water, Sewer }
 
+/// What a power station can make today, in kW, and the cents it asks for a thousand of them.
+@derive(Copy)
+pub struct Offer { building: u32, make: u32, price: u32 }
+
 pub struct Grids {
     power: millionfold.power.Grid
     water: millionfold.pipes.Net
     sewer: millionfold.pipes.Net
     adopted: u64 = 0
+    /// Stations of `millionfold.energy`, by building. They buy their own fuel.
+    offers: Vec<Offer>
 }
 
 pub fn Grids.new() -> Grids {
@@ -27,7 +33,33 @@ pub fn Grids.new() -> Grids {
         power: millionfold.power.Grid.new()
         water: millionfold.pipes.Net.new(false)
         sewer: millionfold.pipes.Net.new(true)
+        offers: []
     }
+}
+
+/// Takes today's offers, in the order of the buildings. They count for more than what `source` says.
+pub fn Grids.offer(mut g: Grids, move offers: Vec<Offer>) {
+    let same = offers.len() == g.offers.len()
+    for i in 0..offers.len() { if same && offers[i].building != g.offers[i].building { same = false } }
+    // Another station has opened, so look through all buildings again.
+    if !same { g.adopted = std.u64.MAX }
+    g.offers = move offers
+}
+
+/// The offer of a building.
+priv fn offer_of(offers: [Offer], building: u32) -> Option<Offer> {
+    let lo: u64 = 0
+    let hi = offers.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if offers[mid].building < building { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < offers.len() && offers[lo].building == building { .Some(offers[lo]) } else { .None }
+}
+
+/// Which network a building feeds, how much it can do today, and its price.
+priv fn feeds(offers: [Offer], w: millionfold.world.World, building: u32) -> Option<(Source, u32, u32)> {
+    if offer_of(offers, building) is .Some(o) { .Some((Source.Power, o.make, o.price)) } else { source(w.buildings[building].kind) }
 }
 
 /// Which network a kind of building feeds, how much it can do in a day, and cents for a thousand kW.
@@ -62,19 +94,19 @@ pub fn Grids.adopt(mut g: Grids, w: millionfold.world.World) {
     let known = Vec.filled<bool>(w.buildings.len(), false)
     for b in mut g.power.buses {
         if !b.alive || b.owner == 0 { continue }
-        if stands(w, b.owner, b.at, .Power) { known[b.owner - 1] = true } else {
+        if stands(g.offers, w, b.owner, b.at, .Power) { known[b.owner - 1] = true } else {
             b.alive = false
             g.power.rev += 1
         }
     }
     let power = g.power.buses.view_of()
     for l in mut g.power.lines { if !power[l.a].alive || !power[l.b].alive { l.alive = false } }
-    keep(mut g.water, w, mut known, .Water)
-    keep(mut g.sewer, w, mut known, .Sewer)
+    keep(mut g.water, g.offers, w, mut known, .Water)
+    keep(mut g.sewer, g.offers, w, mut known, .Sewer)
     for i in 0..w.buildings.len() {
         let b = w.buildings[i]
         if !b.alive || known[i] { continue }
-        let .Some(s) = source(b.kind) else { continue }
+        let .Some(s) = feeds(g.offers, w, i.to_u32()) else { continue }
         let owner = i.to_u32() + 1
         match s.0 {
             .Power => { let _ = g.power.add_plant(middle(b), s.1, s.2, owner) }
@@ -84,18 +116,18 @@ pub fn Grids.adopt(mut g: Grids, w: millionfold.world.World) {
     }
 }
 
-priv fn stands(w: millionfold.world.World, owner: u32, at: millionfold.roads.Point, what: Source) -> bool {
+priv fn stands(offers: [Offer], w: millionfold.world.World, owner: u32, at: millionfold.roads.Point, what: Source) -> bool {
     if owner.to_u64() > w.buildings.len() { return false }
     let b = w.buildings[owner - 1]
     let here = middle(b)
     if !b.alive || here.x != at.x || here.z != at.z { return false }
-    if source(b.kind) is .Some(s) { s.0 == what } else { false }
+    if feeds(offers, w, owner - 1) is .Some(s) { s.0 == what } else { false }
 }
 
-priv fn keep(mut n: millionfold.pipes.Net, w: millionfold.world.World, mut known: Vec<bool>, what: Source) {
+priv fn keep(mut n: millionfold.pipes.Net, offers: [Offer], w: millionfold.world.World, mut known: Vec<bool>, what: Source) {
     for k in mut n.knots {
         if !k.alive || k.owner == 0 { continue }
-        if stands(w, k.owner, k.at, what) { known[k.owner - 1] = true } else {
+        if stands(offers, w, k.owner, k.at, what) { known[k.owner - 1] = true } else {
             k.alive = false
             n.rev += 1
         }
@@ -170,15 +202,34 @@ priv fn Grids.taint_at(g: Grids, p: millionfold.roads.Point) -> f32 {
     std.f32.min(sum, 1.0)
 }
 
-/// A day of all three networks. Pumps and works run only where the grid has power.
-pub fn Grids.step(mut g: Grids, w: millionfold.world.World, sky: Sky) needs { std.tasks.Tasks } {
+/// Links what was built and sets what every plant can make today and at what price.
+pub fn Grids.ready(mut g: Grids, w: millionfold.world.World, sky: Sky) {
     g.adopt(w)
+    let moved = false
     for b in mut g.power.buses {
         if !b.alive || b.owner == 0 { continue }
+        if offer_of(g.offers, b.owner - 1) is .Some(o) {
+            if b.price != o.price { moved = true }
+            b.make = o.make
+            b.price = o.price
+            b.paid = true
+            continue
+        }
         let kind = w.buildings[b.owner - 1].kind
         let share = match kind { .WindFarm => sky.wind, .SolarField => sky.sun, _ => 1.0 }
-        if source(kind) is .Some(s) { b.make = (s.1.to_f32() * share).to_u32() }
+        if source(kind) is .Some(s) {
+            if b.price != s.2 { moved = true }
+            b.make = (s.1.to_f32() * share).to_u32()
+            b.price = s.2
+            b.paid = false
+        }
     }
+    if moved { g.power.rank() }
+}
+
+/// A day of all three networks. Pumps and works run only where the grid has power.
+pub fn Grids.step(mut g: Grids, w: millionfold.world.World, sky: Sky) needs { std.tasks.Tasks } {
+    g.ready(w, sky)
     g.gather(w.buildings, sky.use)
     g.power.step()
     for i in 0..g.water.knots.len() {
