@@ -1,0 +1,204 @@
+# Making mods
+
+A mod is a folder in `mods/` with a `mod.toml` in it. It can add or change service buildings, looks for grown
+buildings, policies, maps, scenarios and balance values, and it can bring scripts. Everything is text: models are lists
+of simple solids, so no other program is needed. `mods/tidewater`, `mods/quiet_streets` and `mods/town_steward` are
+complete examples.
+
+```sh
+millionfold check-mods mods                      # every mistake, with file and line
+millionfold run-script test.lua --days 100       # play without a window
+```
+
+If anything in a mod is wrong, the whole mod stays off and the message says why. The game and the other mods go on.
+
+## The manifest
+
+```toml
+[mod]
+id = "tidewater"          # a-z, 0-9 and _, starting with a letter
+name = "Tidewater"
+version = "1.0.0"
+game = 1                  # the level of the game's mod format this mod was made for
+author = "..."            # from here on everything is optional
+text = "..."
+needs = ["harbours >= 1.2"]   # must be there and on; loads first
+after = ["big_parks"]         # loads first if it is there
+clashes = ["dry_land"]        # cannot be on together
+scripts = ["main.lua"]        # files in this folder, run in this order
+```
+
+The tables below may stand in `mod.toml` or in any other `.toml` file directly in the folder. A folder is read up to 64
+files, a file up to 1 MiB. Links to other folders are not followed.
+
+**Order.** Mods load in the order the player chose, then by id, but always after those in `needs` and `after`. When two
+mods set the same value, the later one wins and a warning names both places. There is no warning if the later mod lists the
+earlier one in `needs` or `after`.
+
+**Names.** What your mod adds is called `your_mod:thing`. Within your own mod, `thing` is enough. In scripts, always write
+the full name. The game's own buildings have no prefix: `wind_farm`, `gas_plant`, `solar_field`, `pump`, `treatment`,
+`clinic`, `hospital`, `fire_house`, `police`, `school`, `college`, `university`, `park`, `plaza`, `landfill`, `recycler`,
+`cemetery`, `bus_depot`, `metro_stop`, `town_hall`.
+
+## Adding and changing
+
+Every entry has either `id`, which adds something, or `change`, which alters something that is there:
+
+```toml
+[[building]]
+id = "tide_mill"
+name = "Tide mill"
+like = "wind_farm"        # it behaves like this building of the game
+price = 5200
+
+[[building]]
+change = "clinic"         # or "other_mod:thing"
+price = 9000              # all that is not mentioned stays as it was
+```
+
+### Buildings: `[[building]]`
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `text` | Up to 60 and 500 characters |
+| `like` | Which of the game's buildings it behaves as; needed for a new one, and fixed afterwards |
+| `price` | Needed for a new one |
+| `upkeep` | Cost a day; the usual is a ninetieth of the price |
+| `size` | Tiles along one side, 1 to 8; a tile is 16 m |
+| `jobs` | 0 to 5000 |
+| `reach`, `strength` | Radius of its service in tiles (1 to 400), and how good it is (0 to 1) |
+| `[[building.part]]` | Its model; without parts it looks like the building in `like` |
+
+### Models: `part`
+
+Lengths are in metres. x runs east, y up and z south, and the origin is the middle of the plot on the ground.
+
+| Field | Meaning |
+| --- | --- |
+| `shape` | `box`, `gable` (a roof with its ridge along x), `hip` (a roof sloping on all sides; a pyramid if square), `cylinder`, `dome` |
+| `size` | `[x, y, z]` |
+| `at` | The middle of the underside; `[0, 0, 0]` if left out |
+| `turn` | Degrees clockwise, seen from above |
+| `material` | `plaster`, `brick`, `concrete`, `timber`, `metal`, `glass`, `roof_tile`, `roof_flat`, `asphalt`, `paving`, `marking`, `grass`, `leaf`, `bark`, `soil`, `paint`, `lamp`, `water` |
+| `tint` | 0 to 1, picks one of the material's colours |
+| `glow` | 0 to 1, light at night |
+| `sides` | Corners of a cylinder or dome, 3 to 48 |
+| `top` | Width of a cylinder's top as a share of its foot; 0 makes a cone |
+| `count`, `step` | Copies along x, y and z, and the distance between them: `count = [4, 2, 1]`, `step = [2.8, 1.8, 0]` |
+
+A model may have 200 parts and 20,000 triangles, and must stay on its plot.
+
+### Looks for grown buildings: `[[style]]`
+
+`name`; `zones`, a list of `homes_low`, `homes_mid`, `homes_high`, `shops_low`, `shops_high`, `industry` and `offices`;
+`size`, 1 to 3 tiles; `levels = [1, 3]`, the building levels it suits; `weight`, its chance against the game's own look,
+which counts as 1; and `[[style.part]]`.
+
+### Policies: `[[policy]]`
+
+`name`, `text`, `cost` a day, `cost_per_1000` residents a day, and `effects`:
+
+```toml
+[policy.effects]
+demand_homes = -0.15      # added to demand, which runs from 0 to 1; also _shops, _works and _offices
+income = 0.02             # 2 percent more
+upkeep = -0.05            # 5 percent less
+```
+
+### Balance: `[balance]`
+
+The same names as `effects`, always in force, and `start_money`.
+
+### Maps: `[[map]]`
+
+`name`, `text`, `seed`, `base` (metres of level land above the sea), `hills` (their height), `rim` (how much the land
+rises towards the edge), `trees` (0 to 1), and features. Positions are shares of the map from north-west to south-east, so
+a map fits any map size:
+
+```toml
+[[map.feature]]
+shape = "river"           # river, lake, hill or ridge
+from = [0.24, 0.0]
+to = [0.30, 1.0]          # leave it out for a round lake or hill
+width = 260               # metres
+size = 7                  # metres deep, or high
+bend = 0.05               # how far it strays, as a share of the map
+```
+
+### Scenarios: `[[scenario]]`
+
+`name`, `text`, `map`, `seed`, `money`, `days` (0 for no end), and one or more goals. All goals must be met on the same
+day. Any `limit` that is met ends the scenario in defeat, and so does running out of days.
+
+```toml
+[[scenario.goal]]
+stat = "people"           # any of the numbers in the list below
+at_least = 600            # or at_most
+
+[[scenario.limit]]
+stat = "money"
+at_most = -20000
+```
+
+## Scripts
+
+Scripts are written in Lua 5.1. A script defines functions that the game calls:
+
+| Function | When |
+| --- | --- |
+| `on_start(day)` | A new city begins |
+| `on_load(day)` | A saved city was opened; `memory` is back |
+| `on_building(b)` | A building was raised, by whomever; at most 64 a day |
+| `on_notice(topic, text)` | Something began to go wrong: `no_power`, `no_water`, `jobless`, `stranded`, `fire`, `debt` |
+| `on_day(day)` | A day has passed |
+
+The table `city` does everything a player can. Positions are whole tiles. An order that cannot be carried out gives `nil`
+and the reason, and leaves the script running; a wrong name or type is an error.
+
+| Call | Answer |
+| --- | --- |
+| `city.stat(name)`, `city.stats()` | One number, or a table of all |
+| `city.size()`, `city.seed()` | Tiles along the map's side; the seed |
+| `city.tile(x, y)` | `height`, `water`, `trees`, `road`, `zone`, `building`, `value`, `smoke`, `noise` |
+| `city.building(id)` | `id`, `kind`, `x`, `y`, `size`, `level`, `used`, `cap`, `power`, `water`, `road`, `burning` |
+| `city.buildings(name)` | Up to 1000 ids of a building, or of `homes`, `shops`, `works`, `offices` |
+| `city.designs()`, `city.price(name)` | Names of all buildings; a price |
+| `city.can_place(name, x, y)` | `true` |
+| `city.find_site(name, x, y, reach)` | `x, y` of the nearest free plot by a road, within `reach` tiles (32, at most 256) |
+| `city.place(name, x, y)` | The new building's id |
+| `city.road(x0, y0, x1, y1, kind)` | `true`; `lane`, `street`, `avenue` or `highway`. Tiles laid before an obstacle stay |
+| `city.zone(x0, y0, x1, y1, zone)` | How many tiles were zoned; `none` clears |
+| `city.clear(x, y)` | `true` |
+| `city.tax(group, rate)` | `true`; `homes`, `shops`, `works` or `offices`, from 0 to 0.3 |
+| `city.policy(name, on)`, `city.has_policy(name)` | `true`; whether it is in force |
+| `city.say(text)`, `city.warn(text)` | Shows the player a message, up to 5 for each call |
+| `print(...)` | Writes to the log |
+
+The numbers are `day`, `money`, `people`, `workers`, `employed`, `beds`, `jobs`, `students`, `mood`, `health`, `commute`,
+`stranded`, `births`, `deaths`, `arrivals`, `departures`, `power_need`, `power_made`, `water_need`, `water_made`, `income`,
+`upkeep`, `fires`, `buildings`, `demand_homes`, `demand_shops`, `demand_works`, `demand_offices`, `tax_homes`, `tax_shops`,
+`tax_works` and `tax_offices`.
+
+**Memory.** The table `memory` is saved with the city: numbers, texts, `true` and `false`, and tables of them, about
+100 KiB in all. Other variables are gone after loading, so a script that keeps its state elsewhere plays on differently.
+
+**Chance.** `math.random` gives the same numbers for the same city, day and script, so a city can always be played again.
+
+**Limits.** A call may take 500,000 steps on `on_day`, 50,000 on `on_building` and `on_notice`, and 5,000,000 on
+`on_start` and `on_load`. It may use 16 MiB of memory and look at or change 200,000 tiles (4,000,000 at the start).
+A script has no files, network, clock or programs: `io`, `os`, `require`, `load` and coroutines do not exist.
+
+**Mistakes.** A script that fails or exceeds a limit is switched off with a message. What it did before stays done. A
+mistake in the text of a script is reported with its line. A mistake while running is reported with the line where the
+event's function begins, not the line that failed; use `print` to narrow it down.
+
+## Playing without a window
+
+```sh
+millionfold run-script docs/first_town.lua --days 60
+millionfold run-script test.lua --mods mods --scenario tidewater:own_feet --days 365 --every 30
+```
+
+The exit status is 0 if all went well, 1 if a script or a mod failed, and 2 for a wrong command line. `assert` in a script
+therefore makes a test. The last line ends with a fingerprint of the city, the same for every run that went the same way.
+`millionfold run-script` without a file lists the options.

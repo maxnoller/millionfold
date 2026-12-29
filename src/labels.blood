@@ -1,0 +1,145 @@
+/// Names on the map: what the player renamed, and names for everything else.
+///
+/// Only changed names are stored. Everything has a number: streets the `mark` of `streetnames`, buildings
+/// `tints.house`, residents `person_key`, places `place_key` (a place is nothing but a name on a spot of the map),
+/// districts and stops their index. The caller falls back to its own name when `Names.given` has none.
+namespace millionfold.labels
+
+@derive(Copy, Eq, Hash, Show, std.Variants)
+pub enum Named { Street, Building, District, Resident, Stop, Place }
+
+@derive(Copy, Eq, Hash)
+pub struct Key { kind: Named, id: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { TooLong, Unreadable, NothingChanged, NothingThere }
+
+/// Characters a name may have.
+pub const LONGEST: u64 = 48
+
+pub struct Names {
+    priv of: Map<Key, str>
+    /// Goes up with every change; labels compare.
+    rev: u64 = 1
+}
+
+/// The name before a change; empty when there was none.
+pub struct Undo { priv key: Key, priv was: str }
+
+pub fn Names.new() -> Names { Names { of: Map.new<Key, str>() } }
+
+pub fn Names.len(n: Names) -> u64 { n.of.len() }
+
+/// The name the player gave, if any.
+pub fn Names.given(n: Names, kind: Named, id: u64) -> Option<str> {
+    if n.of.len() == 0 { .None } else { n.of.lookup(Key { kind, id }) }
+}
+
+/// A resident is known by slot and birthday, so that whoever gets the slot later keeps their own name.
+pub fn person_key(id: u32, born: i64) -> u64 { id.to_u64() << 32 | born.to_u32().to_u64() }
+
+/// A place in tiles, to a sixteenth of a tile.
+pub fn place_key(p: millionfold.roads.Point) -> u64 {
+    (std.f32.max(p.x, 0.0) * 16.0 + 0.5).to_u64() << 32 | (std.f32.max(p.z, 0.0) * 16.0 + 0.5).to_u64()
+}
+
+pub fn place_at(id: u64) -> millionfold.roads.Point {
+    millionfold.roads.Point { x: (id >> 32).to_f32() / 16.0, z: (id & 4294967295).to_f32() / 16.0 }
+}
+
+/// Outer blanks go, inner ones become single.
+priv fn tidy(name: str) -> str fails { Refusal } {
+    let out: str = ""
+    let count: u64 = 0
+    let blank = false
+    for c in name.chars() {
+        if c == 32 || c == 9 || c == 160 {
+            blank = out.len() > 0
+            continue
+        }
+        // Control characters, private ones, and marks that turn the direction of the text around.
+        if c < 32 || (c >= 127 && c < 160) || c == 65533 || (c >= 57344 && c < 63744) || (c >= 8206 && c <= 8207) || (c >= 8232 && c <= 8238) {
+            fail Refusal.Unreadable
+        }
+        if blank {
+            out.push(" ")
+            count += 1
+        }
+        blank = false
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    if count > LONGEST { fail Refusal.TooLong }
+    out
+}
+
+/// Gives something a name. An empty one gives the old name back, and takes a place off the map.
+pub fn Names.rename(mut n: Names, kind: Named, id: u64, name: str) -> Undo fails { Refusal } {
+    let next = tidy(name)?
+    let was = n.given(kind, id) ?? ""
+    if was == next { fail Refusal.NothingChanged }
+    let key = Key { kind, id }
+    n.put(key, next)
+    Undo { key, was: move was }
+}
+
+priv fn Names.put(mut n: Names, key: Key, name: str) {
+    if name.len() == 0 { let _ = n.of.remove(key) } else { n.of.insert(key, name.clone()) }
+    n.rev += 1
+}
+
+pub fn Names.revert(mut n: Names, u: Undo) -> Undo {
+    let back = Undo { key: u.key, was: n.given(u.key.kind, u.key.id) ?? "" }
+    n.put(u.key, u.was)
+    back
+}
+
+/// Numbers of everything of one kind that has a name, in order; for places these are all there are.
+pub fn Names.all(n: Names, kind: Named) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in n.of.keys_view() { if k.kind == kind { out.push(k.id) } }
+    out.sort()
+    out
+}
+
+/// Everything named as columns, always in the same order.
+pub fn Names.rows(n: Names) -> (Vec<Key>, Vec<str>) {
+    let keys: Vec<Key> = []
+    let texts: Vec<str> = []
+    for kind in Named.values() {
+        for id in n.all(kind) {
+            keys.push(Key { kind, id })
+            texts.push(n.given(kind, id) ?? "")
+        }
+    }
+    (move keys, move texts)
+}
+
+pub fn Names.restore(keys: Vec<Key>, texts: Vec<str>) -> Names {
+    let n = Names.new()
+    for i in 0..std.num.min(keys.len(), texts.len()) {
+        if (try tidy(texts[i])).ok() is .Some(name) { n.put(keys[i], name) }
+    }
+    n
+}
+
+/// Forgets buildings that no longer stand and residents who are gone. Only for when nothing can bring them back.
+pub fn Names.sweep(mut n: Names, w: millionfold.world.World) {
+    if n.of.len() == 0 { return }
+    let there: std.Set<u64> = std.Set.new()
+    for b in w.buildings { if b.alive { let _ = there.insert(millionfold.tints.house(b)) } }
+    for id in n.all(.Building) { if !there.contains(id) { n.put(Key { kind: .Building, id }, "") } }
+    for id in n.all(.Resident) {
+        let slot = id >> 32
+        let stays = slot < w.residents.len() && w.residents[slot].alive
+            && person_key(slot.to_u32(), w.day.to_i64() - w.residents[slot].age_days.to_i64()) == id
+        if !stays { n.put(Key { kind: .Resident, id }, "") }
+    }
+}
+
+/// What the player reads for a resident, a building or a place: the given name, or the one from `names`.
+pub fn Names.person(n: Names, id: u32, born: i64) -> str { n.given(.Resident, person_key(id, born)) ?? millionfold.names.person(id, born) }
+
+pub fn Names.building(n: Names, b: millionfold.world.Building) -> str {
+    n.given(.Building, millionfold.tints.house(b)) ?? millionfold.names.building(b)
+}
