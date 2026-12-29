@@ -1,0 +1,145 @@
+/// Lines that run only by day or only by night, what all lines cost and earn, and what parking and taxis do to trips.
+namespace millionfold.travel
+
+test "a line that runs only by night carries nobody by day, and one by day nobody by night" {
+    provide { std.tasks.PoolTasks } {
+        let riders: Vec<u64> = []
+        let cost: Vec<i64> = []
+        for hours in [millionfold.transit.Hours.Always, .Day, .Night] {
+            let c = town(12000)
+            let id = bus_line(mut c, 8)?
+            c.commute()
+            assert c.travel.plan.lines[id].late == 0 && c.travel.ways == WAYS
+            millionfold.transit.set_hours(mut c, id, hours)?
+            for day in 0u64..4 { c.commute() }
+            assert balanced(c) && c.travel.stats.stranded() == 0
+            let l: view millionfold.transit.Line = c.travel.plan.lines[id]
+            assert l.runs() && l.riders > 0
+            // Everyone on the night line came by night, and nobody on the other.
+            if hours == .Night { assert l.late == l.riders }
+            if hours == .Day { assert l.late == 0 }
+            riders.push(l.riders)
+            cost.push(l.upkeep)
+            // On the road it is the same.
+            for hour in [2.0f32, 12.0, 23.0] {
+                let out: Vec<millionfold.transit.Vehicle> = []
+                millionfold.transit.vehicles(c.travel.plan, c.net, 5.0, hour, mut out)
+                assert (out.len() > 0) == hours.covers(hour != 12.0)
+            }
+        }
+        // Few are out by night, and most of the cost stays by day.
+        assert riders[1] < riders[0] && riders[1] > riders[0] / 2 && riders[2] > 0 && riders[2] < riders[0] / 3
+        assert cost[2] < cost[1] && cost[1] < cost[0] && cost[1] + cost[2] > cost[0]
+    }
+}
+
+/// A town with a line by day and one by night, after some days: at once, or in slices of nothing.
+priv fn shifts(sliced: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    let c = town(9000)
+    for h in [millionfold.transit.Hours.Day, .Night] {
+        let id = bus_line(mut c, 4) catch { _ => return [] }
+        let _ = try millionfold.transit.set_hours(mut c, id, h)
+    }
+    for day in 0u64..3 {
+        if sliced { while !step(mut c, 0) { } } else { c.commute() }
+        c.w.day += 1
+    }
+    assert balanced(c)
+    let lines: view Vec<millionfold.transit.Line> = c.travel.plan.lines
+    assert lines[0].late == 0 && lines[0].riders > 0 && lines[1].late == lines[1].riders && lines[1].riders > 0
+    digest(c)
+}
+
+test "a line by day and one by night count the same whatever the threads and slices" {
+    let many = provide { std.tasks.PoolTasks } { shifts(false) }
+    let sliced = provide { std.tasks.PoolTasks } { shifts(true) }
+    let alone = provide { std.tasks.Tasks.Deterministic } { shifts(false) }
+    assert many.len() > 0 && many == sliced && many == alone
+}
+
+test "somebody with the night shift is shown on the night line" {
+    provide { std.tasks.PoolTasks } {
+        let c = town(12000)
+        let id = bus_line(mut c, 8)?
+        millionfold.transit.set_fare(mut c, id, 0)?
+        millionfold.transit.set_hours(mut c, id, .Night)?
+        for day in 0u64..2 { c.commute() }
+        assert costed(c)
+        let s = scout(c)
+        let rode: u64 = 0
+        for who in 0u32..4000 {
+            let .Some(j) = journey(c, mut s, who) else { continue }
+            if j.rides.len() == 0 { continue }
+            assert by_night(who, j.purpose)
+            rode += 1
+        }
+        assert rode > 0
+    }
+}
+
+/// A line with up to six stops on the roads of any city, from the road with this number on.
+priv fn through_town(mut c: millionfold.city.City, ride: millionfold.transit.Ride, first: u64) -> u32 {
+    c.refresh_net()
+    let id = millionfold.transit.open_line(mut c, ride, 7)
+    for e in first..c.net.edges.len() {
+        if c.travel.plan.lines[id].stops.len() >= 6 { break }
+        let _ = try millionfold.transit.extend(mut c, id, c.net.curves[e].at(0.5))
+    }
+    let _ = try millionfold.transit.set_fleet(mut c, id, 3)
+    millionfold.transit.plan_now(mut c, id)
+    id
+}
+
+test "the figures of all lines, calls, taxis and depots add up to what the budget books for transit" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.synth.build(1, 12_000)?
+        c.w.unlimited = true
+        let (bus, tram) = (through_town(mut c, .Bus, 0), through_town(mut c, .Tram, 40))
+        assert c.travel.plan.lines[bus].runs() && c.travel.plan.lines[tram].runs()
+        millionfold.transit.set_hours(mut c, tram, .Day)?
+        if millionfold.transit.taxi_room(c) > 0 { millionfold.transit.set_taxis(mut c, 20)? }
+        for day in 0u64..3 { c.pass_day() }
+        let page = c.books.pages[c.books.pages.len() - 1]
+        let b = millionfold.linebook.read(c)
+        assert b.rows.len() == 2 && b.house > 0
+        for r in b.rows { assert r.cost > 0 }
+        let (income, cost) = (b.taxis + b.calls.income + b.gone.income, b.house + b.calls.cost + b.gone.cost)
+        for r in b.rows {
+            income += r.income
+            cost += r.cost
+        }
+        assert income == b.income && cost == b.cost && income > 0
+        // The ledger counts in whole coins and carries the rest to the next day.
+        assert (page.lines[millionfold.ledger.FARES] * 100 - b.income).abs() <= 100
+        assert (page.lines[millionfold.ledger.SERVICES + millionfold.city.TRANSIT] * 100 + b.cost).abs() <= 100
+        // What is changed or closed today does not change yesterday's bill.
+        millionfold.transit.set_fleet(mut c, bus, 1)?
+        millionfold.transit.remove_line(mut c, tram)?
+        let after = millionfold.linebook.read(c)
+        assert after.rows.len() + 1 == b.rows.len() && after.gone.cost > 0 && after.income == b.income && after.cost == b.cost
+    }
+}
+
+test "a higher parking price moves trips to transit" {
+    provide { std.tasks.PoolTasks } {
+        let cars: Vec<u64> = []
+        let rides: Vec<u64> = []
+        for percent in [0u64, 100, 300] {
+            let c = town(12000)
+            let id = bus_line(mut c, 8)?
+            millionfold.ledger.set_fee(mut c, millionfold.ledger.FEE_PARKING, percent)?
+            let sums: (u64, u64) = (0, 0)
+            for day in 0u64..8 {
+                c.commute()
+                c.w.day += 1
+                // The first days settle.
+                if day >= 2 { sums = (sums.0 + c.travel.stats.modes[Mode.Car.index()], sums.1 + c.travel.stats.modes[Mode.Transit.index()]) }
+            }
+            assert balanced(c) && c.travel.plan.lines[id].riders > 0
+            cars.push(sums.0)
+            rides.push(sums.1)
+        }
+        assert cars[0] > cars[1] && cars[1] > cars[2]
+        assert rides[0] < rides[1] && rides[1] < rides[2]
+    }
+}
