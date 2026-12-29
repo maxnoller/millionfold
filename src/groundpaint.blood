@@ -1,0 +1,323 @@
+/// Painting the ground by hand: grass, sand, rock, soil, gravel and paving, with a soft brush.
+///
+/// The ground is painted in cells of 4 m, sixteen to a tile. Each keeps two layers and how much the upper one covers
+/// the lower, in two bytes; either layer may be the natural ground. Only chunks of 16 tiles that carry paint take
+/// memory, 8 KB each. `ground_draw` blends the cells and roughens their edges.
+///
+/// To save: `slots` and `cells`; to load: `Paint.restore`.
+namespace millionfold.groundpaint
+
+/// Cells along a tile, and along a chunk.
+pub const FINE: u64 = 4
+pub const CHUNK: u64 = 16
+pub const SIDE: u64 = CHUNK * FINE
+pub const ACROSS: u64 = millionfold.world.N / CHUNK
+pub const CHUNKS: u64 = ACROSS * ACROSS
+pub const CELLS: u64 = SIDE * SIDE
+
+/// `Natural` takes paint away.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Ground { Natural, Grass, Sand, Rock, Soil, Gravel, Paving }
+
+pub fn Ground.id(g: Ground) -> u16 {
+    match g { .Natural => 0, .Grass => 1, .Sand => 2, .Rock => 3, .Soil => 4, .Gravel => 5, .Paving => 6 }
+}
+
+/// Lengths in metres.
+@derive(Copy)
+pub struct Brush {
+    ground: Ground
+    radius: f32
+    /// Share of the radius over which the paint thins out, 0..1.
+    soft: f32 = 0.5
+    /// How much paint the middle of a stroke leaves, 0..1.
+    strength: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { OffMap, BadBrush, BadShape, NothingChanged }
+
+pub struct Paint {
+    /// Place of each chunk's cells in `cells`, plus one; 0 for a chunk without paint.
+    slots: Vec<u32>
+    /// Upper layer in bits 0..3, lower layer in bits 4..7, cover of the upper one in bits 8..15.
+    cells: Vec<u16> = []
+    /// Goes up when a chunk changes; the renderer compares.
+    chunk_rev: Vec<u32>
+    rev: u64 = 1
+    priv spare: Vec<u32> = []
+}
+
+/// What a stroke overwrote: cells of the whole map in rising order, and what they were.
+pub struct Undo { priv at: Vec<u32> = [], priv was: Vec<u16> = [] }
+
+pub fn Undo.cells(u: Undo) -> u64 { u.at.len() }
+
+/// A stroke in progress. The ground shows it while the button is held; `Paint.finish` ends it.
+pub struct Stroke {
+    brush: Brush
+    /// Original cells and the greatest cover so far, chunk by chunk.
+    priv touched: Map<u32, u32>
+    priv was: Vec<u16> = []
+    priv cover: Vec<u8> = []
+}
+
+pub fn Paint.new() -> Paint { Paint { slots: Vec.filled<u32>(CHUNKS, 0), chunk_rev: Vec.filled<u32>(CHUNKS, 1) } }
+
+/// Chunk and place within it of a cell of the whole map.
+priv fn split(x: u64, z: u64) -> (u64, u64) { ((z / SIDE) * ACROSS + x / SIDE, (z % SIDE) * SIDE + x % SIDE) }
+
+pub fn Paint.at(p: Paint, x: u64, z: u64) -> u16 {
+    let (c, k) = split(x, z)
+    if p.slots[c] == 0 { 0 } else { p.cells[(p.slots[c].to_u64() - 1) * CELLS + k] }
+}
+
+/// The ground that shows most at a place in tiles, for tools that ask.
+pub fn Paint.seen(p: Paint, at: millionfold.roads.Point) -> Ground {
+    let n = millionfold.world.N.to_f32()
+    if !(at.x >= 0.0 && at.z >= 0.0 && at.x < n && at.z < n) { return .Natural }
+    let c = p.at((at.x * FINE.to_f32()).to_u64(), (at.z * FINE.to_f32()).to_u64())
+    let id = if (c >> 8) >= 128 { c & 15 } else { (c >> 4) & 15 }
+    for g in Ground.values() { if g.id() == id { return g } }
+    .Natural
+}
+
+priv fn room(mut p: Paint, chunk: u64) {
+    if p.slots[chunk] != 0 { return }
+    let slot = match (try p.spare.pop()).ok() {
+        .Some(s) => s
+        .None => {
+            for i in 0..CELLS { p.cells.push(0) }
+            (p.cells.len() / CELLS).to_u32()
+        }
+    }
+    p.slots[chunk] = slot
+}
+
+/// Gives the memory of a chunk back once nothing in it is painted.
+priv fn tidy(mut p: Paint, chunk: u64) {
+    if p.slots[chunk] == 0 { return }
+    let from = (p.slots[chunk].to_u64() - 1) * CELLS
+    for i in from..(from + CELLS) { if p.cells[i] != 0 { return } }
+    p.spare.push(p.slots[chunk])
+    p.slots[chunk] = 0
+}
+
+/// A cell after paint of the given cover, 0..255, went over it.
+pub fn blend(was: u16, ground: u16, cover: u16) -> u16 {
+    if cover == 0 { return was }
+    let upper = was & 15
+    let lower = (was >> 4) & 15
+    let k = (was >> 8).to_u32()
+    let t = cover.to_u32()
+    if upper == ground || lower == ground {
+        // Cover moves towards the layer that is being painted.
+        let next = if upper == ground { k + ((255 - k) * t + 127) / 255 } else { k - (k * t + 127) / 255 }
+        return neat(upper, lower, next.to_u16())
+    }
+    // A third kind takes the place of the layer that shows less.
+    neat(ground, if k >= 128 { upper } else { lower }, cover)
+}
+
+/// The same look always has the same bytes: a layer that does not show is forgotten.
+priv fn neat(upper: u16, lower: u16, cover: u16) -> u16 {
+    if upper == lower || cover == 0 { return (lower << 4) | if lower == 0 { 0 } else { lower } | if lower == 0 { 0 } else { 65280 } }
+    if cover >= 255 { return if upper == 0 { 0 } else { upper | (upper << 4) | 65280 } }
+    upper | (lower << 4) | (cover << 8)
+}
+
+pub fn Paint.begin(p: Paint, brush: Brush) -> Stroke fails { Refusal } {
+    if !(brush.radius >= 1.0 && brush.radius <= 800.0 && brush.soft >= 0.0 && brush.soft <= 1.0 && brush.strength > 0.0 && brush.strength <= 1.0) {
+        fail Refusal.BadBrush
+    }
+    Stroke { brush, touched: Map.new<u32, u32>() }
+}
+
+/// Cover of a brush at a distance from its path, both in metres.
+pub fn Brush.cover(b: Brush, gap: f32) -> f32 {
+    let hard = b.radius * (1.0 - b.soft)
+    if gap >= b.radius { 0.0 } else if gap <= hard { b.strength } else {
+        let k = (b.radius - gap) / (b.radius - hard)
+        b.strength * k * k * (3.0 - 2.0 * k)
+    }
+}
+
+/// Draws the brush from one place to the next, in tiles. Going over the same place again within a stroke adds nothing.
+pub fn Paint.drag(mut p: Paint, mut s: Stroke, a: millionfold.roads.Point, b: millionfold.roads.Point) {
+    let brush = s.brush
+    let reach = brush.radius / millionfold.decor.TILE
+    let (x0, x1) = span(std.f32.min(a.x, b.x) - reach, std.f32.max(a.x, b.x) + reach)
+    let (z0, z1) = span(std.f32.min(a.z, b.z) - reach, std.f32.max(a.z, b.z) + reach)
+    p.cover_cells(mut s, x0, z0, x1, z1) { at => brush.cover(millionfold.outline.beside(at, a, b).0 * millionfold.decor.TILE) }
+}
+
+/// First and last cell between two places, or an empty range off the map.
+priv fn span(a: f32, b: f32) -> (u64, u64) {
+    let most = (millionfold.world.N * FINE).to_f32()
+    if !(b > 0.0) || !(a * FINE.to_f32() < most) { return (1, 0) }
+    (std.f32.max(a * FINE.to_f32(), 0.0).to_u64(), std.f32.min(b * FINE.to_f32(), most - 1.0).to_u64())
+}
+
+/// Raises the stroke's cover to what `f` answers for the middle of each cell, and repaints what rose.
+priv fn Paint.cover_cells(mut p: Paint, mut s: Stroke, x0: u64, z0: u64, x1: u64, z1: u64, f: millionfold.roads.Point -> f32) {
+    if x1 < x0 || z1 < z0 { return }
+    let ground = s.brush.ground.id()
+    for cz in (z0 / SIDE)..=(z1 / SIDE) {
+        for cx in (x0 / SIDE)..=(x1 / SIDE) {
+            let chunk = cz * ACROSS + cx
+            let base: Option<u64> = match s.touched.lookup(chunk.to_u32()) { .Some(b) => .Some(b.to_u64() * CELLS), .None => .None }
+            let changed = false
+            for z in std.num.max(z0, cz * SIDE)..=std.num.min(z1, cz * SIDE + SIDE - 1) {
+                for x in std.num.max(x0, cx * SIDE)..=std.num.min(x1, cx * SIDE + SIDE - 1) {
+                    let at = millionfold.roads.Point { x: (x.to_f32() + 0.5) / FINE.to_f32(), z: (z.to_f32() + 0.5) / FINE.to_f32() }
+                    let cover = (f(at) * 255.0 + 0.5).to_u8()
+                    if cover == 0 { continue }
+                    let from = match base {
+                        .Some(b) => b
+                        .None => {
+                            // The first paint in this chunk: keep what was there.
+                            let b = s.was.len()
+                            room(mut p, chunk)
+                            let held = (p.slots[chunk].to_u64() - 1) * CELLS
+                            for i in 0..CELLS {
+                                s.was.push(p.cells[held + i])
+                                s.cover.push(0)
+                            }
+                            s.touched.insert(chunk.to_u32(), (b / CELLS).to_u32())
+                            base = .Some(b)
+                            b
+                        }
+                    }
+                    let k = (z % SIDE) * SIDE + x % SIDE
+                    if cover <= s.cover[from + k] { continue }
+                    s.cover[from + k] = cover
+                    p.cells[(p.slots[chunk].to_u64() - 1) * CELLS + k] = blend(s.was[from + k], ground, cover.to_u16())
+                    changed = true
+                }
+            }
+            if changed {
+                p.chunk_rev[chunk] += 1
+                p.rev += 1
+            }
+        }
+    }
+}
+
+/// Ends a stroke. Refuses when it changed nothing, so that no empty step gets into the history.
+pub fn Paint.finish(mut p: Paint, move s: Stroke) -> Undo fails { Refusal } {
+    let u = Undo {}
+    let chunks: Vec<u32> = []
+    for c in s.touched.keys_view() { chunks.push(c) }
+    chunks.sort()
+    for c in chunks {
+        let from = (s.touched.lookup(c) ?? 0).to_u64() * CELLS
+        let held = (p.slots[c].to_u64() - 1) * CELLS
+        for k in 0..CELLS {
+            if p.cells[held + k] == s.was[from + k] { continue }
+            u.at.push((c.to_u64() * CELLS + k).to_u32())
+            u.was.push(s.was[from + k])
+        }
+        tidy(mut p, c.to_u64())
+    }
+    if u.at.len() == 0 { fail Refusal.NothingChanged }
+    u
+}
+
+/// One whole stroke along a line of places.
+pub fn Paint.stroke(mut p: Paint, brush: Brush, line: [millionfold.roads.Point]) -> Undo fails { Refusal } {
+    if line.len() == 0 { fail Refusal.BadShape }
+    let s = p.begin(brush)?
+    if line.len() == 1 { p.drag(mut s, line[0], line[0]) }
+    for i in 1..line.len() { p.drag(mut s, line[i - 1], line[i]) }
+    p.finish(move s)?
+}
+
+/// Fills an outline. The paint thins out over `soft` metres inside its edge.
+pub fn Paint.fill(mut p: Paint, outline: [millionfold.roads.Point], ground: Ground, soft: f32) -> Undo fails { Refusal } {
+    if !millionfold.outline.simple(outline) { fail Refusal.BadShape }
+    let s = p.begin(Brush { ground, radius: 1.0 })?
+    let lo = outline[0]
+    let hi = outline[0]
+    for q in outline {
+        lo = millionfold.roads.Point { x: std.f32.min(lo.x, q.x), z: std.f32.min(lo.z, q.z) }
+        hi = millionfold.roads.Point { x: std.f32.max(hi.x, q.x), z: std.f32.max(hi.z, q.z) }
+    }
+    let (x0, x1) = span(lo.x, hi.x)
+    let (z0, z1) = span(lo.z, hi.z)
+    p.cover_cells(mut s, x0, z0, x1, z1) { at =>
+        if !millionfold.outline.inside(outline, at) { 0.0 } else if soft <= 0.0 { 1.0 }
+        else { std.f32.smoothstep(0.0, 1.0, millionfold.outline.edge_gap(outline, at) * millionfold.decor.TILE / soft) }
+    }
+    p.finish(move s)?
+}
+
+/// Takes a stroke back, or brings it back; the answer does the opposite.
+pub fn Paint.revert(mut p: Paint, u: Undo) -> Undo {
+    let back = Undo {}
+    let last = CHUNKS
+    for i in 0..u.at.len() {
+        let c = u.at[i].to_u64() / CELLS
+        let k = u.at[i].to_u64() % CELLS
+        if c != last {
+            if last != CHUNKS { tidy(mut p, last) }
+            room(mut p, c)
+            p.chunk_rev[c] += 1
+            last = c
+        }
+        let held = (p.slots[c].to_u64() - 1) * CELLS + k
+        back.at.push(u.at[i])
+        back.was.push(p.cells[held])
+        p.cells[held] = u.was[i]
+    }
+    if last != CHUNKS { tidy(mut p, last) }
+    p.rev += 1
+    back
+}
+
+/// Builds the store from what was saved; what does not fit together is dropped.
+pub fn Paint.restore(slots: Vec<u32>, cells: Vec<u16>) -> Paint {
+    let p = Paint.new()
+    let held = cells.len() / CELLS
+    let used = Vec.filled<bool>(held, false)
+    for c in 0..std.num.min(slots.len(), CHUNKS) {
+        let s = slots[c].to_u64()
+        if s == 0 || s > held || used[s - 1] { continue }
+        used[s - 1] = true
+        p.slots[c] = (p.cells.len() / CELLS + 1).to_u32()
+        for i in 0..CELLS {
+            let v = cells[(s - 1) * CELLS + i]
+            p.cells.push(if (v & 15) > 6 || ((v >> 4) & 15) > 6 { 0 } else { v })
+        }
+    }
+    p
+}
+
+// ---- Layers to build by --------------------------------------------------------------------
+
+/// What the ground shows besides itself, in every tool. Save `bits` with the settings.
+@derive(Copy, Eq)
+pub struct Layers {
+    contours: bool = false
+    grid: bool = false
+    borders: bool = false
+    /// Metres between two contour lines; every fifth is bold.
+    step: f32 = 2.0
+    /// Metres between two lines of the grid; every tenth is bold.
+    mesh: f32 = 16.0
+}
+
+pub fn Layers.any(l: Layers) -> bool { l.contours || l.grid || l.borders }
+
+pub fn Layers.bits(l: Layers) -> u32 {
+    (if l.contours { 1u32 } else { 0 }) + (if l.grid { 2u32 } else { 0 }) + (if l.borders { 4u32 } else { 0 })
+        + std.f32.clamp(l.step, 1.0, 100.0).to_u32() * 256 + std.f32.clamp(l.mesh, 1.0, 1000.0).to_u32() * 65536
+}
+
+pub fn Layers.from_bits(b: u32) -> Layers {
+    let step = ((b >> 8) & 255).to_f32()
+    let mesh = (b >> 16).to_f32()
+    Layers {
+        contours: (b & 1) != 0, grid: (b & 2) != 0, borders: (b & 4) != 0
+        step: if step >= 1.0 { std.f32.min(step, 100.0) } else { 2.0 }, mesh: if mesh >= 1.0 { std.f32.min(mesh, 1000.0) } else { 16.0 }
+    }
+}
