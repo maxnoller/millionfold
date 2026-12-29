@@ -58,6 +58,7 @@ pub struct City {
     net: millionfold.traffic.Net
     net_rev: u64 = 0
     cover_rev: u64 = 0
+    travel: millionfold.travel.Travel
     taxes: Taxes = Taxes {}
     demand: Demand = Demand {}
     stats: Stats = Stats {}
@@ -92,6 +93,7 @@ pub fn City.new(seed: u64) -> City {
             noise: Vec.filled<f32>(t, 0.0), value: Vec.filled<f32>(t, 0.3), spare: Vec.filled<f32>(t, 0.0)
         }
         net: millionfold.traffic.Net.empty()
+        travel: millionfold.travel.Travel.new()
         vacant: []
         rng: std.rand.seeded(seed)
         bureau: millionfold.bureau.Bureau.new()
@@ -105,34 +107,11 @@ priv fn centre(b: millionfold.world.Building) -> u64 {
 
 /// The junction a building's people set out from, or `NONE` when no road is in reach.
 pub fn City.door(c: City, b: millionfold.world.Building) -> u32 {
-    let n = millionfold.world.N
-    let x0 = b.x.to_u64()
-    let y0 = b.y.to_u64()
-    let s = b.size.to_u64()
-    for d in 1u64..4 {
-        for k in 0..s {
-            if y0 >= d {
-                let v = c.net.node_of[millionfold.world.at(x0 + k, y0 - d)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-            if y0 + s - 1 + d < n {
-                let v = c.net.node_of[millionfold.world.at(x0 + k, y0 + s - 1 + d)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-            if x0 >= d {
-                let v = c.net.node_of[millionfold.world.at(x0 - d, y0 + k)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-            if x0 + s - 1 + d < n {
-                let v = c.net.node_of[millionfold.world.at(x0 + s - 1 + d, y0 + k)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-        }
-    }
-    millionfold.traffic.NONE
+    millionfold.tiles.door(c.net, b.x.to_u64(), b.y.to_u64(), b.size.to_u64())
 }
 
-priv fn stamp(mut layer: [f32], at: u64, radius: i64, strength: f32, serves: u64 -> bool) {
+/// Raises `layer` around a tile, fading towards `radius`.
+pub fn stamp(mut layer: [f32], at: u64, radius: i64, strength: f32, serves: u64 -> bool) {
     let n = millionfold.world.N.to_i64()
     let cx = at.to_i64() % n
     let cy = at.to_i64() / n
@@ -162,8 +141,6 @@ pub fn reach(k: millionfold.world.Kind) -> (u64, i64, f32) {
         .Park => (LEISURE, 12, 0.4)
         .Plaza => (LEISURE, 16, 0.5)
         .TownHall => (LEISURE, 40, 0.5)
-        .BusDepot => (TRANSIT, 50, 0.5)
-        .MetroStop => (TRANSIT, 24, 0.8)
         .Landfill => (WASTE, 90, 0.7)
         .Recycler => (WASTE, 110, 1.0)
         .Cemetery => (HEALTH, 30, 0.2)
@@ -179,8 +156,9 @@ pub fn running_cost(k: millionfold.world.Kind) -> i64 {
 }
 
 priv fn City.refresh_cover(mut c: City) {
-    if c.cover_rev == millionfold.bureau_day.rev(c) { return }
-    c.cover_rev = millionfold.bureau_day.rev(c)
+    let rev = millionfold.bureau_day.rev(c) + c.travel.plan.rev
+    if c.cover_rev == rev { return }
+    c.cover_rev = rev
     let cover = std.mem.take(mut c.f.cover)
     std.slice.fill(mut cover, 0.0)
     let t = millionfold.world.TILES
@@ -196,15 +174,12 @@ priv fn City.refresh_cover(mut c: City) {
             c.bureau.facilities.covers(i, c.dist.of[at])
         }
     }
+    millionfold.transit.cover(c.travel.plan, mut cover.items.slice_mut(TRANSIT * t, (TRANSIT + 1) * t))
     c.f.cover = move cover
 }
 
-/// Rebuilds the road graph if the roads changed since the last look.
-pub fn City.refresh_net(mut c: City) {
-    if c.net_rev == c.w.road_rev { return }
-    c.net_rev = c.w.road_rev
-    c.net = millionfold.traffic.Net.build(c.w.road)
-}
+/// Rebuilds the road graph if roads, signs or lines changed since the last look.
+pub fn City.refresh_net(mut c: City) { millionfold.travel.refresh(mut c) }
 
 pub fn makes_power(k: millionfold.world.Kind) -> f32 { millionfold.grids.makes_power(k) }
 pub fn makes_water(k: millionfold.world.Kind) -> f32 { millionfold.grids.makes_water(k) }
@@ -575,7 +550,7 @@ priv fn City.society(mut c: City) {
             std.f32.clamp((mood.to_f32() / s.people.to_f32() - 30.0) / 30.0, 0.0, 1.0)
         }
         let room = s.beds - std.num.min(s.people, s.beds)
-        let wave = (std.num.min(room, 200 + s.people / 12).to_f32() * appeal).to_u64()
+        let wave = (std.num.min(room, 200 + s.people / 12).to_f32() * appeal * millionfold.travel.welcome(c)).to_u64()
         for k in 0..wave {
             let j = rooms[c.rng.below(rooms.len())]
             if c.w.buildings[j].used >= c.w.buildings[j].cap { continue }
@@ -595,55 +570,8 @@ priv fn City.society(mut c: City) {
     c.stats = s
 }
 
-/// Routes every commute. Runs in parallel over workplaces.
-pub fn City.commute(mut c: City) needs { std.tasks.Tasks } {
-    if c.net.nodes.len() == 0 { return }
-    let doors = Vec.filled<u32>(c.w.buildings.len(), millionfold.traffic.NONE)
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if b.alive { doors[i] = c.door(b) }
-    }
-    // Counting sort by the junction people are going to.
-    let nodes = c.net.nodes.len()
-    let start = Vec.filled<u32>(nodes + 1, 0)
-    let total: u64 = 0
-    c.stats.stranded = 0
-    for i in 0..c.w.residents.len() {
-        let p = c.w.residents[i]
-        if !p.alive || p.home == 0 || p.work == 0 { continue }
-        let g = doors[p.work - 1]
-        if g == millionfold.traffic.NONE || doors[p.home - 1] == millionfold.traffic.NONE {
-            c.stats.stranded += 1
-            continue
-        }
-        start[g.to_u64() + 1] += 1
-        total += 1
-    }
-    for n in 0..nodes { start[n + 1] += start[n] }
-    let trips = Vec.filled<millionfold.traffic.Trip>(total, millionfold.traffic.Trip { goal: 0, start: 0, who: 0 })
-    for i in 0..c.w.residents.len() {
-        let p = c.w.residents[i]
-        if !p.alive || p.home == 0 || p.work == 0 { continue }
-        let g = doors[p.work - 1]
-        let s = doors[p.home - 1]
-        if g == millionfold.traffic.NONE || s == millionfold.traffic.NONE { continue }
-        let slot = start[g]
-        trips[slot] = millionfold.traffic.Trip { goal: g, start: s, who: i.to_u32() }
-        start[g] = slot + 1
-    }
-    // A quarter of commuters are on the road in the busiest hour, fewer with good transit.
-    let transit: f32 = 0.0
-    let t = millionfold.world.TILES
-    for k in 0u64..256 {
-        if total == 0 { break }
-        let p = c.w.residents[trips[k * total / 256].who]
-        transit += c.f.cover[TRANSIT * t + centre(c.w.buildings[p.home - 1])] / 256.0
-    }
-    let out = c.net.assign(trips, millionfold.ledger.peak(c, transit))
-    for k in 0..trips.len() { c.w.residents[trips[k].who].commute = out.minutes[k] }
-    c.stats.stranded += out.lost
-    c.stats.commute = out.mean_minutes
-}
+/// Everyone's trips of the day at once. Frames should use `phase_step` instead.
+pub fn City.commute(mut c: City) needs { std.tasks.Tasks } { millionfold.travel.run(mut c) }
 
 /// A whole day. The game spreads the phases over several frames; tests run them at once.
 pub const PHASES: u64 = 10
@@ -677,6 +605,14 @@ pub fn City.phase(mut c: City, k: u64) needs { std.tasks.Tasks } {
             c.w.day += 1
         }
     }
+}
+
+/// Like `phase`, but spends at most about `budget` nanoseconds on the long ones. Answers whether
+/// phase `k` is done; if not, call it again with the same `k` in the next frame.
+pub fn City.phase_step(mut c: City, k: u64, budget: u64) -> bool needs { std.tasks.Tasks } {
+    if k == 3 { return millionfold.travel.step(mut c, budget) }
+    c.phase(k)
+    true
 }
 
 pub fn City.pass_day(mut c: City) needs { std.tasks.Tasks } {

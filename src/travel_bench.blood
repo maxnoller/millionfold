@@ -1,0 +1,258 @@
+/// Times the routing by itself on a made-up grid, and a whole city's traffic at a million residents.
+namespace millionfold.travel_bench
+
+priv fn ms(from: u64) -> f32 { (std.perf.now_ns() - from).to_f32() / 1_000_000.0 }
+
+priv fn grid(side: u64) needs { std.sys.Stdio } {
+    let xs: Vec<u16> = []
+    let ys: Vec<u16> = []
+    let links: Vec<millionfold.paths.Link> = []
+    let costs: Vec<i32> = []
+    let r = std.rand.seeded(5)
+    let n = side * side
+    for i in 0..n {
+        xs.push((i % side * 7).to_u16())
+        ys.push((i / side * 7).to_u16())
+        for to in [i + 1, i + side] {
+            if to >= n || (to == i + 1 && to % side == 0) || r.below(20) == 0 { continue }
+            links.push(millionfold.paths.Link { from: i.to_u32(), to: to.to_u32() })
+            costs.push(500 + r.below(900).to_i32())
+            links.push(millionfold.paths.Link { from: to.to_u32(), to: i.to_u32() })
+            costs.push(500 + r.below(900).to_i32())
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let l = millionfold.paths.Ladder.build(xs, ys, links)
+    let build = ms(t0)
+    let fare = millionfold.paths.Tariff.empty()
+    let t1 = std.perf.now_ns()
+    fare.open(l, costs)
+    let _ = fare.price(l, 18446744073709551615)
+    let price = ms(t1)
+    let s = millionfold.paths.Sweep.new(n)
+    let out = millionfold.paths.Loads.new(l)
+    let search: f32 = 0.0
+    let send: f32 = 0.0
+    let g: u64 = 0
+    let lanes = millionfold.paths.LANES
+    while g + lanes <= n {
+        let goals: Vec<u32> = [(g + k).to_u32() for k in 0..lanes]
+        let a = std.perf.now_ns()
+        s.search(l, fare, goals)
+        search += ms(a)
+        for k in 0u64..200 { for lane in 0..lanes { s.board(r.below(n).to_u32(), lane, 1) } }
+        let b = std.perf.now_ns()
+        let _ = s.send(l, fare, mut out, 18446744073709551615)
+        send += ms(b)
+        g += lanes
+    }
+    let t2 = std.perf.now_ns()
+    let open = millionfold.paths.Unpacker.new(move out, links.len())
+    let _ = open.step(l, fare, 18446744073709551615)
+    std.sys.Stdio.eprintln("grid $n junctions, ${links.len()} links, ${l.head.len()} arcs: build $build price $price search $search send $send unpack ${ms(t2)} ms on one thread")
+}
+
+priv fn tile(x: u64, y: u64) -> millionfold.roads.Point { millionfold.tiles.middle(millionfold.world.at(x, y)) }
+
+/// Puts a station on the first tile near a place that will have it.
+priv fn station(mut c: millionfold.city.City, id: u32, x: u64, y: u64) -> Result<(), millionfold.traffic.Denied> {
+    for k in 0u64..64 {
+        let done = try millionfold.transit.extend(mut c, id, tile(x + k % 8, y + k / 8))
+        if done.is_ok() { return .Ok(()) }
+    }
+    .Err(.Blocked)
+}
+
+/// A city of `people` on a grid of streets every `gap` tiles (7 gives 5,000 junctions, 4 gives 15,000), with roads to the rim and lines.
+pub fn instant(people: u64, gap: u64, special: u64) -> millionfold.city.City {
+    let c = millionfold.city.City.new(7)
+    c.w.unlimited = true
+    let n = millionfold.world.N
+    for i in 0..millionfold.world.TILES { c.w.height[i] = 3.0 }
+    for y in 0..n {
+        for x in 0..n {
+            let far = (n - 8) / gap * gap
+            let inside = x >= gap && y >= gap && x <= far && y <= far
+            let main = x % (gap * 4) == 0 || y % (gap * 4) == 0
+            let (ox, oy) = (x % (gap * 12) == 0 && x >= gap && x <= far, y % (gap * 12) == 0 && y >= gap && y <= far)
+            let out = !inside && (ox || oy)
+            if (inside && main) || out { let _ = try c.w.lay_road(x, y, .Avenue) }
+            else if inside && (x % gap == 0 || y % gap == 0) { let _ = try c.w.lay_road(x, y, .Street) }
+        }
+    }
+    let r = std.rand.seeded(3)
+    let homes: Vec<u32> = []
+    let posts: Vec<u32> = []
+    for by in 1..(n - 8) / gap {
+        for bx in 1..(n - 8) / gap {
+            for q in 0..(if gap >= 7 { 4u64 } else { 1 }) {
+                let x = bx * gap + 1 + (q & 1) * 3
+                let y = by * gap + 1 + (q >> 1) * 3
+                let roll = r.below(100)
+                let (kind, zone): (millionfold.world.Kind, millionfold.world.Zone) =
+                    if roll < 45 { (.Homes, .HomesMid) } else if roll < 50 { (.Shops, .ShopsHigh) } else if roll < 58 { (.Works, .Industry) }
+                    else if roll < 63 { (.Offices, .Offices) } else if roll == 63 { (.School, .None) } else if roll == 64 { (.Park, .None) }
+                    else if roll == 65 && q == 0 { (.College, .None) } else { continue }
+                let cap = if kind == .Homes { 260 } else if kind == .Shops { 220 } else if kind == .Works { 180 } else if kind == .Offices { 360 } else { 40 }
+                let id = c.w.raise(millionfold.world.Building {
+                    x: x.to_u16(), y: y.to_u16(), kind, zone, size: 3, level: 2, cap, flags: 7, seed: r.next().to_u32()
+                })
+                if kind == .Homes { homes.push(id) } else { posts.push(id) }
+            }
+        }
+    }
+    for i in 0..people {
+        let h = homes[r.below(homes.len())]
+        c.w.buildings[h].used += 1
+        let age = 60 + r.below(760)
+        let work: u32 = 0
+        if age >= 216 && age < 780 {
+            let best: i64 = 100000
+            for look in 0u64..6 {
+                let j = posts[r.below(posts.len())]
+                let a = c.w.buildings[h]
+                let b = c.w.buildings[j]
+                let d = (a.x.to_i64() - b.x.to_i64()).abs() + (a.y.to_i64() - b.y.to_i64()).abs()
+                if d < best {
+                    best = d
+                    work = j + 1
+                }
+            }
+            c.w.buildings[work - 1].used += 1
+        }
+        c.w.residents.push(millionfold.world.Resident { home: h + 1, work, age_days: age.to_u16(), learned: r.below(3).to_u8() })
+    }
+    c.stats.arrivals = 4000
+    // Twenty-four lines: buses along the streets, trams on the avenues, and two metros across.
+    for k in 0u64..24 {
+        let ride: millionfold.transit.Ride = if k < 14 { .Bus } else if k < 22 { .Tram } else { .Metro }
+        let id = millionfold.transit.open_line(mut c, ride, 255)
+        let row = if ride == .Bus { gap * (5 + k * 4 + (k & 1)) } else { gap * 4 * (k * 2 - 25) }
+        for s in 0u64..12 {
+            let at = if ride == .Metro { 29 + s * 38 } else { gap * 5 * (s + 1) + 2 }
+            let _ = match ride {
+                .Bus => try millionfold.transit.extend(mut c, id, tile(at, row))
+                .Tram => try millionfold.transit.extend(mut c, id, tile(row % (gap * 68), at))
+                _ => station(mut c, id, if k == 22 { at } else { 240 }, if k == 22 { 240 } else { at })
+            }
+        }
+        for b in mut c.w.buildings { if b.kind == .Park { b.kind = .BusDepot; break } }
+        let _ = try millionfold.transit.set_fleet(mut c, id, 24)
+    }
+    let _ = try millionfold.transit.set_taxis(mut c, 60)
+    // Cycle lanes on some streets, and a banned turn at one junction in `special`.
+    for k in 1u64..8 { let _ = try millionfold.tiles.set_cycle(mut c, gap, gap * (k * 8 + 1), gap * 60, gap * (k * 8 + 1), true) }
+    c.refresh_net()
+    let some: Vec<(u32, u32)> = []
+    for e in 0..c.net.edges.len() {
+        let n = c.net.edges[e].to.to_u64()
+        let k = c.net.first[n]
+        if special > 0 && n % special == 0 && c.net.first[n + 1] - k == 4 && k != c.net.twin[e] { some.push((c.net.edges[e].key, c.net.edges[k].key)) }
+    }
+    for t in some {
+        c.travel.plan.turns.push(millionfold.traffic.Turn { into: t.0, out: t.1, lanes: 0 })
+        if t.0 % 3 == 0 { c.travel.plan.closed.push(t.1) }
+    }
+    c.travel.plan.rev += 1
+    c
+}
+
+/// Asks where the traffic of the busiest road comes from, in frames of four milliseconds.
+priv fn ask(mut c: millionfold.city.City) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let busy: u32 = 0
+    for e in 0..c.net.edges.len() { if c.net.edges[e].today > c.net.edges[busy].today { busy = e.to_u32() } }
+    let shop: u32 = 0
+    for i in 0..c.w.buildings.len() { if c.w.buildings[i].kind == .Shops { shop = i.to_u32() } }
+    for what in ["road", "building"] {
+        let t = std.perf.now_ns()
+        let _ = if what == "road" { millionfold.trace.road(mut c, busy) } else { millionfold.trace.building(mut c, shop) }
+        let worst: f32 = 0.0
+        let frames: u64 = 0
+        let done = false
+        while !done {
+            let f = std.perf.now_ns()
+            done = millionfold.trace.step(mut c, 4_000_000)
+            worst = std.f32.max(worst, ms(f))
+            frames += 1
+        }
+        let sum: f32 = c.travel.trace.buses
+        for e in c.travel.trace.starts { sum += e.n }
+        std.sys.Stdio.eprintln("trace $what: ${ms(t)} ms in $frames frames, longest $worst, ${c.travel.trace.total} shown, $sum traced, from ${c.travel.trace.starts.len()} junctions to ${c.travel.trace.goals.len()}")
+    }
+}
+
+/// Prints how long the frames of each stage took: how many, the middle one, and the longest.
+priv fn by_stage(frame: [(millionfold.travel.Stage, f32)]) needs { std.sys.Stdio } {
+    let i: u64 = 0
+    while i < frame.len() {
+        let some: Vec<f32> = []
+        let s = frame[i].0
+        while i < frame.len() && frame[i].0 == s {
+            some.push(frame[i].1)
+            i += 1
+        }
+        some.sort_by { (a: f32, b: f32) -> Ordering => if a < b { .Less } else { .Greater } }
+        std.sys.Stdio.eprintln("  $s: ${some.len()} frames, middle ${some[some.len() / 2]}, longest ${some[some.len() - 1]}")
+    }
+}
+
+/// Something that changes when any part of the outcome does.
+pub fn digest(c: millionfold.city.City) -> u64 {
+    let h: u64 = 0
+    for e in c.net.edges { h = std.rand.splitmix_mix(h ^ e.flow.to_bits().to_u64()) }
+    for p in c.w.residents { h = std.rand.splitmix_mix(h ^ p.commute.to_u64()) }
+    for l in c.travel.plan.lines { h = std.rand.splitmix_mix(h ^ l.riders) }
+    h
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        if (std.os.args().get(0) ?? "") == "grid" {
+            grid(66)
+            grid(72)
+            grid(122)
+            return 0
+        }
+        let t = std.perf.now_ns()
+        let people = std.num.parse_u64(std.os.args().get(0) ?? "1000000") ?? 1_000_000
+        let c = instant(people, std.num.parse_u64(std.os.args().get(1) ?? "7") ?? 7, std.num.parse_u64(std.os.args().get(2) ?? "50") ?? 50)
+        std.sys.Stdio.eprintln("made in ${ms(t)} ms, ${c.net.spots.len()} junctions, ${std.tasks.Tasks.width()} threads")
+        for day in 0u64..4 {
+            // Odd days all at once, even days in frames of four milliseconds.
+            let frames: u64 = 0
+            let worst: f32 = 0.0
+            let where: millionfold.travel.Stage = .Idle
+            let sum: f32 = 0.0
+            let done = false
+            let frame: Vec<(millionfold.travel.Stage, f32)> = []
+            while !done {
+                let s = c.travel.job.stage
+                let f = std.perf.now_ns()
+                done = millionfold.travel.step(mut c, if day % 2 == 0 { 4_000_000 } else { 1_000_000_000_000 })
+                let took = ms(f)
+                if day == 2 { frame.push((s, took)) }
+                sum += took
+                frames += 1
+                if took > worst {
+                    worst = took
+                    where = s
+                }
+            }
+            c.w.day += 1
+            let s = c.travel.stats
+            std.sys.Stdio.eprintln("day $day: $sum ms in $frames frames, longest $worst from $where | made ${s.trips()} arrived ${s.arrived} stranded ${s.stranded()} adrift ${c.travel.adrift}")
+            std.sys.Stdio.eprintln("  car ${s.modes[0]} cycle ${s.modes[1]} walk ${s.modes[2]} transit ${s.modes[3]} truck ${s.modes[4]} taxi ${s.modes[6]} passing ${s.passed} round ${s.skirted} commute ${s.mean_commute} fluency ${s.fluency} parking ${s.parking} crashes ${s.crashes} riders ${s.riders} fares ${s.fares} upkeep ${s.upkeep} goods in ${s.imported} out ${s.exported} short ${s.short} digest ${digest(c)}")
+            if day == 2 { by_stage(frame) }
+        }
+        std.sys.Stdio.eprintln("arms ${c.net.arms.len()} bends ${c.net.bends.len()} nodes ${c.travel.ladder.n}")
+        ask(mut c)
+        let levels: [u64; 6] = [0, 0, 0, 0, 0, 0]
+        for e in c.net.edges {
+            let i: u64 = match e.level() { .A => 0, .B => 1, .C => 2, .D => 3, .E => 4, .F => 5 }
+            levels[i] += 1
+        }
+        std.sys.Stdio.eprintln("arcs ${c.travel.ladder.head.len()} service A ${levels[0]} B ${levels[1]} C ${levels[2]} D ${levels[3]} E ${levels[4]} F ${levels[5]}")
+        for l in c.travel.plan.lines { std.sys.Stdio.eprintln("  ${l.ride} stops ${l.stops.len()} vehicles ${l.vehicles} fault ${l.fault} headway ${l.headway} crowd ${l.crowd} riders ${l.riders} income ${l.income} upkeep ${l.upkeep}") }
+    }
+    0
+}

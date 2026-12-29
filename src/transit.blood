@@ -1,0 +1,692 @@
+/// Bus, tram, metro, local train and ferry lines: what the player draws, how long a round takes and where
+/// the vehicles are.
+namespace millionfold.transit
+
+pub const NONE: u32 = 4294967295
+
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Ride { Bus, Tram, Metro, Train, Ferry }
+
+/// People one vehicle holds.
+pub fn Ride.room(r: Ride) -> f32 { match r { .Bus => 75.0, .Tram => 180.0, .Metro => 640.0, .Train => 900.0, .Ferry => 150.0 } }
+
+/// Seconds a vehicle stands at each stop.
+pub fn Ride.dwell(r: Ride) -> f32 { match r { .Bus => 14.0, .Tram => 18.0, .Metro => 25.0, .Train => 50.0, .Ferry => 75.0 } }
+
+pub fn Ride.vehicle_price(r: Ride) -> i64 { match r { .Bus => 1_500, .Tram => 5_000, .Metro => 22_000, .Train => 30_000, .Ferry => 12_000 } }
+
+/// What one vehicle costs a day, crew included.
+pub fn Ride.vehicle_upkeep(r: Ride) -> i64 { match r { .Bus => 18, .Tram => 32, .Metro => 110, .Train => 160, .Ferry => 60 } }
+
+/// Track, wires or tunnel per tile. Buses use the road as it is.
+pub fn Ride.track_price(r: Ride) -> i64 { match r { .Bus => 0, .Tram => 90, .Metro => 700, .Train => 260, .Ferry => 0 } }
+
+pub fn Ride.stop_price(r: Ride) -> i64 { match r { .Bus => 80, .Tram => 250, .Metro | .Train | .Ferry => 0 } }
+
+/// Seconds to get from the street to the vehicle.
+pub fn Ride.entry(r: Ride) -> f32 { match r { .Bus | .Tram => 5.0, .Metro => 50.0, .Train => 65.0, .Ferry => 30.0 } }
+
+/// Fewest and most tiles from one stop to the next, as the crow flies.
+pub fn Ride.spacing(r: Ride) -> (f32, f32) {
+    match r { .Bus => (3.0, 160.0), .Tram => (3.0, 120.0), .Metro => (8.0, 140.0), .Train => (20.0, 400.0), .Ferry => (6.0, 300.0) }
+}
+
+/// Whether it runs on roads, among cars.
+pub fn Ride.on_road(r: Ride) -> bool { r == .Bus || r == .Tram }
+
+pub const MAX_STOPS: u64 = 64
+
+/// Buses and trams that fit on the street without any depot, and in each depot.
+pub const FREE_PARKING: u64 = 8
+pub const DEPOT_PARKING: u64 = 40
+
+/// Why a line is not running.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Fault { None, New, TooShort, StopLost, NoWay, NoVehicles }
+
+/// A stop: a point on a road for buses and trams, a station for the others.
+@derive(Copy)
+pub struct Stop {
+    at: millionfold.roads.Point
+    /// Where on the present road network it is, or how people get to it. `NOWHERE` when the road is gone.
+    place: millionfold.traffic.Place = millionfold.traffic.NOWHERE
+}
+
+/// The run from one stop to the next one on the round.
+pub struct Leg {
+    /// Positions in `Line.stops`.
+    from: u32
+    to: u32
+    /// Seconds from doors closing to doors closing at the next stop.
+    seconds: f32 = 0.0
+    tiles: f32 = 0.0
+    /// The roads used, for buses and trams. The others run straight.
+    steps: Vec<millionfold.traffic.Step>
+    /// The points a vehicle passes where it leaves the roads: rails, tunnels or water.
+    course: Vec<millionfold.roads.Point>
+    /// People on board per hour at the busiest time.
+    load: f32 = 0.0
+}
+
+pub struct Line {
+    ride: Ride
+    /// 0xRRGGBB.
+    colour: u32
+    stops: Vec<Stop>
+    /// The last stop leads back to the first, and vehicles run one way round. Otherwise they turn at both ends.
+    ring: bool = false
+    vehicles: u16 = 0
+    /// Hundredths of the city's currency per ride.
+    fare: u16 = 150
+    alive: bool = true
+    fault: Fault = .New
+    /// One whole round, in order.
+    legs: Vec<Leg>
+    /// Seconds between vehicles.
+    headway: f32 = 0.0
+    /// The fullest leg: people per hour over places per hour.
+    crowd: f32 = 0.0
+    /// People who boarded on the last day.
+    riders: u64 = 0
+    income: i64 = 0
+    upkeep: i64 = 0
+}
+
+/// Everything the player has decided about getting around. This is what a saved game needs to keep.
+pub struct Plan {
+    /// Goes up with every change that affects where anything runs.
+    rev: u64 = 1
+    /// Signs and tunnels, while roads are kept as tiles.
+    rules: millionfold.tiles.Rules
+    /// Removed lines stay in the list, not `alive`, so that a line's number never changes.
+    lines: Vec<Line>
+    /// Rules for single turns, and removed crossings by the key of the edge that starts there.
+    turns: Vec<millionfold.traffic.Turn>
+    closed: Vec<u32>
+    /// Taxis licensed.
+    taxis: u16 = 0
+}
+
+pub fn Plan.new() -> Plan { Plan { rules: millionfold.tiles.Rules.none(), lines: [], turns: [], closed: [] } }
+
+/// How many legs a round has.
+pub fn Line.rounds(l: Line) -> u64 {
+    let n = l.stops.len()
+    if n < 2 { 0 } else if l.ring { n } else { 2 * (n - 1) }
+}
+
+/// The stops at both ends of leg `j` of a round, as positions in `stops`.
+pub fn Line.ends(l: Line, j: u64) -> (u64, u64) {
+    let n = l.stops.len()
+    if l.ring { return (j, (j + 1) % n) }
+    if j + 1 < n { (j, j + 1) } else { (2 * (n - 1) - j, 2 * (n - 1) - j - 1) }
+}
+
+/// Places passing any point per hour, in one direction.
+pub fn Line.places(l: Line) -> f32 {
+    if l.headway > 0.0 { 3600.0 / l.headway * l.ride.room() } else { 0.0 }
+}
+
+/// Seconds someone waits for the next vehicle with room.
+pub fn Line.wait(l: Line) -> f32 {
+    let left_behind = std.f32.max(l.crowd - 1.0, 0.0)
+    std.f32.min(std.f32.max(l.headway / 2.0, 20.0) * (1.0 + 3.0 * left_behind), 3600.0)
+}
+
+priv fn line_of(c: millionfold.city.City, id: u32) fails { millionfold.traffic.Denied } {
+    if id.to_u64() >= c.travel.plan.lines.len() || !c.travel.plan.lines[id].alive { fail millionfold.traffic.Denied.NoSuchLine }
+}
+
+/// Starts a line without stops and answers its number.
+pub fn open_line(mut c: millionfold.city.City, ride: Ride, colour: u32) -> u32 {
+    let fare: u16 = match ride { .Bus => 120, .Tram => 150, .Metro => 200, .Train => 300, .Ferry => 180 }
+    c.travel.plan.lines.push(Line { ride, colour, stops: [], fare, legs: [] })
+    (c.travel.plan.lines.len() - 1).to_u32()
+}
+
+/// Whether track can run straight between two stations. Metros pass under everything; viaducts
+/// clear low buildings but not large ones.
+priv fn clear_run(w: millionfold.world.World, ride: Ride, a: millionfold.roads.Point, b: millionfold.roads.Point) -> bool {
+    if ride == .Metro { return true }
+    let n = (millionfold.traffic.apart(a, b) * 2.0).to_u64()
+    // The stations at both ends may stand close to anything.
+    for i in 2..std.num.max(n, 3) - 1 {
+        let t = i.to_f32() / n.to_f32()
+        let p = tile(millionfold.roads.Point { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t })
+        if p == NONE.to_u64() { return false }
+        let id = w.plot[p]
+        if id != 0 && w.buildings[id - 1].size > 2 && w.buildings[id - 1].alive { return false }
+    }
+    true
+}
+
+/// The tile a point is on, or `NONE` off the map.
+priv fn tile(p: millionfold.roads.Point) -> u64 {
+    let n = millionfold.world.N.to_f32()
+    if p.x < 0.0 || p.z < 0.0 || p.x >= n || p.z >= n { return NONE.to_u64() }
+    millionfold.world.at(p.x.to_u64(), p.z.to_u64())
+}
+
+/// Distance along the way from a pier to the water, in tiles.
+priv const PIER: u64 = 3
+
+/// The way over water between two piers, or `None`. Searches tile by tile from the goal, corners
+/// included, and keeps only the points where the course changes.
+priv fn sail(w: millionfold.world.World, a: millionfold.roads.Point, b: millionfold.roads.Point) -> Option<Vec<millionfold.roads.Point>> {
+    let size = millionfold.world.N
+    let .Some(from) = moor(w, a) else { return .None }
+    let .Some(goal) = moor(w, b) else { return .None }
+    let next = Vec.filled<u32>(millionfold.world.TILES, NONE)
+    let ring: Vec<u32> = [goal.to_u32()]
+    next[goal] = goal.to_u32()
+    let at: u64 = 0
+    while at < ring.len() && next[from] == NONE {
+        let i = ring[at].to_u64()
+        at += 1
+        let x = i % size
+        let y = i / size
+        for d in 0u64..8 {
+            // Straight steps first, so that they win ties.
+            let (dx, dy): (u64, u64) = match d { 0 => (1, 0), 1 => (1, 2), 2 => (0, 1), 3 => (2, 1), 4 => (0, 0), 5 => (0, 2), 6 => (2, 0), _ => (2, 2) }
+            if x + dx < 1 || y + dy < 1 || x + dx > size || y + dy > size { continue }
+            let j = millionfold.world.at(x + dx - 1, y + dy - 1)
+            if next[j] != NONE || w.height[j] >= millionfold.world.SEA { continue }
+            next[j] = i.to_u32()
+            ring.push(j.to_u32())
+        }
+    }
+    if next[from] == NONE { return .None }
+    let out: Vec<millionfold.roads.Point> = [a, millionfold.tiles.middle(from)]
+    let i = from
+    let was: i64 = 0
+    while i != goal {
+        let j = next[i].to_u64()
+        let turn = j.to_i64() - i.to_i64()
+        let p = millionfold.tiles.middle(j)
+        if turn == was { out[out.len() - 1] = p } else { out.push(p) }
+        was = turn
+        i = j
+    }
+    out.push(b)
+    .Some(move out)
+}
+
+/// The water tile nearest to a pier, or `None` when there is none close by.
+priv fn moor(w: millionfold.world.World, p: millionfold.roads.Point) -> Option<u64> {
+    let size = millionfold.world.N
+    let x = p.x.to_u64()
+    let y = p.z.to_u64()
+    let best: Option<u64> = .None
+    let near: f32 = PIER.to_f32() + 1.0
+    for dy in 0..=PIER * 2 {
+        for dx in 0..=PIER * 2 {
+            if x + dx < PIER || y + dy < PIER || x + dx - PIER >= size || y + dy - PIER >= size { continue }
+            let i = millionfold.world.at(x + dx - PIER, y + dy - PIER)
+            let d = millionfold.traffic.apart(p, millionfold.tiles.middle(i))
+            if w.height[i] < millionfold.world.SEA && d < near {
+                near = d
+                best = .Some(i)
+            }
+        }
+    }
+    best
+}
+
+/// The way of a line that leaves the roads, between two of its stops.
+priv fn course(w: millionfold.world.World, ride: Ride, a: millionfold.roads.Point, b: millionfold.roads.Point) -> Option<Vec<millionfold.roads.Point>> {
+    if ride == .Ferry { return sail(w, a, b) }
+    if clear_run(w, ride, a, b) { .Some([a, b]) } else { .None }
+}
+
+priv fn length(points: [millionfold.roads.Point]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..points.len() { sum += millionfold.traffic.apart(points[i - 1], points[i]) }
+    sum
+}
+
+/// Finds every stop on a new road network. Buses and trams have to be on the road, stations near one.
+pub fn locate(mut p: Plan, net: millionfold.traffic.Net) {
+    for l in mut p.lines {
+        if !l.alive { continue }
+        let reach = if l.ride.on_road() { 0.8 } else { STATION_REACH }
+        for s in mut l.stops { s.place = if l.ride.on_road() { net.nearest_road(s.at, reach) } else { net.nearest(s.at, reach) } }
+    }
+}
+
+/// How far a station may be from the road that leads to it.
+pub const STATION_REACH: f32 = 4.0
+
+/// Moves the legs of all lines to the edges of a new network. `now` says for each old edge which
+/// new one it is; a line with a road missing waits to be planned again.
+pub fn follow(mut p: Plan, now: [u32]) {
+    for l in mut p.lines {
+        let whole = true
+        for g in mut l.legs {
+            for s in mut g.steps {
+                if s.edge.to_u64() < now.len() && now[s.edge] != NONE { s.edge = now[s.edge] } else { whole = false }
+            }
+        }
+        if !whole { l.legs.clear() }
+    }
+}
+
+/// Plans leg `j` of a line, or answers `None` when there is no way.
+priv fn survey(w: millionfold.world.World, net: millionfold.traffic.Net, mut s: millionfold.traffic.Seeker, l: Line, j: u64) -> Option<Leg> {
+    let (from, to) = l.ends(j)
+    let a = l.stops[from]
+    let b = l.stops[to]
+    if !l.ride.on_road() {
+        let .Some(points) = course(w, l.ride, a.at, b.at) else { return .None }
+        return .Some(Leg { from: from.to_u32(), to: to.to_u32(), steps: [], tiles: length(points), course: move points })
+    }
+    let .Some(steps) = net.route(mut s, a.place, b.place, passage(l.ride)) else { return .None }
+    let tiles: f32 = 0.0
+    for g in steps { tiles += net.edges[g.edge].tiles * (g.to - g.from) }
+    .Some(Leg { from: from.to_u32(), to: to.to_u32(), steps: move steps, course: [], tiles })
+}
+
+priv fn passage(r: Ride) -> millionfold.traffic.Passage { if r == .Tram { .Tram } else { .Car } }
+
+/// Seconds for a leg at today's traffic, standing at the first stop included.
+priv fn run_time(ride: Ride, net: millionfold.traffic.Net, g: Leg) -> f32 {
+    let run: f32 = 0.0
+    match ride {
+        // Buses pull in and out and share every queue; trams have rails of their own but wait at junctions.
+        .Bus => for k in g.steps { run += net.edges[k.edge].cost * 1.1 * (k.to - k.from) }
+        .Tram => for k in g.steps {
+            let e = net.edges[k.edge]
+            run += e.tiles * (k.to - k.from) / 0.75
+            if k.to >= 1.0 { run += std.f32.min(e.wait * 0.5, 25.0) }
+        }
+        .Metro => run = g.tiles / 1.15 + 14.0
+        .Train => run = g.tiles / 2.1 + 40.0
+        .Ferry => run = g.tiles / 0.55 + 30.0
+    }
+    run + ride.dwell()
+}
+
+priv fn is_station(w: millionfold.world.World, at: millionfold.roads.Point) -> bool {
+    let i = tile(at)
+    if i == NONE.to_u64() || w.plot[i] == 0 { return false }
+    let b = w.buildings[w.plot[i] - 1]
+    b.alive && b.kind == .MetroStop
+}
+
+/// Plans the rounds of line `id` anew after roads, stops or buildings have changed.
+pub fn plan_line(mut p: Plan, w: millionfold.world.World, net: millionfold.traffic.Net, mut s: millionfold.traffic.Seeker, id: u64) {
+    let fault: Fault = if p.lines[id].stops.len() < 2 { .TooShort } else { .None }
+    for s in p.lines[id].stops {
+        if s.place.edge == NONE || (!p.lines[id].ride.on_road() && !is_station(w, s.at)) { fault = .StopLost }
+    }
+    let legs: Vec<Leg> = []
+    if fault == .None {
+        for j in 0..p.lines[id].rounds() {
+            let .Some(leg) = survey(w, net, mut s, p.lines[id], j) else {
+                fault = .NoWay
+                break
+            }
+            // The people on board stay on board, and the timetable holds where the way is the same.
+            if j < p.lines[id].legs.len() {
+                leg.load = p.lines[id].legs[j].load
+                if std.f32.abs(leg.tiles - p.lines[id].legs[j].tiles) < 0.5 { leg.seconds = p.lines[id].legs[j].seconds }
+            }
+            legs.push(move leg)
+        }
+    }
+    if fault != .None { legs.clear() }
+    p.lines[id].legs = move legs
+    p.lines[id].fault = fault
+    time_line(mut p.lines[id], net)
+}
+
+/// Works out the round time and headway at the traffic of the last few days.
+pub fn time_line(mut l: Line, net: millionfold.traffic.Net) {
+    let round: f32 = 0.0
+    let ride = l.ride
+    for g in mut l.legs {
+        // Timetables follow the traffic, but slowly.
+        let today = run_time(ride, net, g)
+        g.seconds = if g.seconds > 0.0 { g.seconds + (today - g.seconds) / 4.0 } else { today }
+        round += g.seconds
+    }
+    if l.fault == .None || l.fault == .NoVehicles {
+        l.fault = if l.vehicles == 0 { .NoVehicles } else { .None }
+    }
+    l.headway = if l.vehicles > 0 { round / l.vehicles.to_f32() } else { 0.0 }
+    let track: f32 = 0.0
+    for g in l.legs { track += g.tiles }
+    if !l.ring { track /= 2.0 }
+    let keep: f32 = match l.ride { .Bus => 0.0, .Tram => 0.8, .Metro => 5.0, .Train => 2.0, .Ferry => 0.0 }
+    l.upkeep = l.vehicles.to_i64() * l.ride.vehicle_upkeep() + (track * keep).to_i64() + l.stops.len().to_i64() * 2
+}
+
+/// Whether people can use the line today.
+pub fn Line.runs(l: Line) -> bool { l.alive && l.fault == .None && l.legs.len() > 0 }
+
+/// Where a stop pointed at would go: on the road for buses and trams, on the spot for stations.
+priv fn aim(c: millionfold.city.City, ride: Ride, at: millionfold.roads.Point) -> Stop fails { millionfold.traffic.Denied } {
+    if tile(at) == NONE.to_u64() { fail millionfold.traffic.Denied.OffMap }
+    if !ride.on_road() { return Stop { at, place: c.net.nearest(at, STATION_REACH) } }
+    let place = c.net.nearest_road(at, 1.5)
+    if place.edge == NONE { fail millionfold.traffic.Denied.NoRoad }
+    // Not on the junction itself.
+    let e = c.net.edges[place.edge]
+    let clear = std.f32.min(1.0 / std.f32.max(e.tiles, 0.1), 0.5)
+    place.along = std.f32.clamp(place.along, clear, 1.0 - clear)
+    Stop { at: c.net.point(place), place }
+}
+
+/// What it costs to put a stop there with track to its neighbours on the line. Builds nothing.
+priv fn weigh_stop(c: millionfold.city.City, id: u32, s: Stop, prior: Option<Stop>, next: Option<Stop>) -> i64 fails { millionfold.traffic.Denied } {
+    let w: view millionfold.world.World = c.w
+    let ride = c.travel.plan.lines[id].ride
+    let cost = ride.stop_price()
+    if s.place.edge == NONE { fail millionfold.traffic.Denied.NoRoad }
+    if ride.on_road() {
+        let e = c.net.edges[s.place.edge]
+        if e.road == .Highway || (ride == .Tram && e.road == .Lane) { fail millionfold.traffic.Denied.WrongRoad }
+    } else if ride == .Ferry && moor(w, s.at) is .None {
+        fail millionfold.traffic.Denied.NoWater
+    } else if !is_station(w, s.at) {
+        w.can_place(s.at.x.to_u64(), s.at.z.to_u64(), 1) catch {
+            millionfold.world.Refusal.Water => fail millionfold.traffic.Denied.Water
+            millionfold.world.Refusal.Steep => fail millionfold.traffic.Denied.Steep
+            millionfold.world.Refusal.OffMap => fail millionfold.traffic.Denied.OffMap
+            _ => fail millionfold.traffic.Denied.Blocked
+        }
+        cost += millionfold.world.Kind.MetroStop.price()
+    }
+    let (near, far) = ride.spacing()
+    let seeker = millionfold.traffic.Seeker.new()
+    for beside in [prior, next] {
+        let .Some(other) = beside else { continue }
+        let d = millionfold.traffic.apart(other.at, s.at)
+        if d < near { fail millionfold.traffic.Denied.TooClose }
+        if d > far { fail millionfold.traffic.Denied.TooFar }
+        if !ride.on_road() {
+            if course(w, ride, other.at, s.at) is .None {
+                if ride == .Ferry { fail millionfold.traffic.Denied.NoWater }
+                fail millionfold.traffic.Denied.Blocked
+            }
+            cost += (d * ride.track_price().to_f32()).to_i64()
+            continue
+        }
+        let .Some(way) = c.net.route(mut seeker, other.place, s.place, passage(ride)) else { fail millionfold.traffic.Denied.NoWay }
+        let tiles: f32 = 0.0
+        for g in way { tiles += c.net.edges[g.edge].tiles * (g.to - g.from) }
+        cost += (tiles * ride.track_price().to_f32()).to_i64()
+        if !c.travel.plan.lines[id].ring && c.net.route(mut seeker, s.place, other.place, passage(ride)) is .None {
+            fail millionfold.traffic.Denied.NoWay
+        }
+    }
+    cost
+}
+
+/// Whether two places are one and the same stop.
+priv fn same(a: Stop, b: Stop) -> bool { millionfold.traffic.apart(a.at, b.at) < 1.0 }
+
+/// What `extend` would charge, or why it would refuse. For the interface while the player points.
+/// Looks at the network as it is, so call `City.refresh_net` first when roads were just built.
+pub fn quote(c: millionfold.city.City, id: u32, at: millionfold.roads.Point) -> i64 fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    let l: view Line = c.travel.plan.lines[id]
+    let n = l.stops.len()
+    let s = aim(c, l.ride, at)?
+    let closes = n > 2 && same(l.stops[0], s)
+    if l.ring || (n >= MAX_STOPS && !closes) { fail millionfold.traffic.Denied.TooMany }
+    let prior: Option<Stop> = if n > 0 { .Some(l.stops[n - 1]) } else { .None }
+    // To close the ring only the way back is new.
+    if closes { weigh_stop(c, id, l.stops[0], prior, .None)? - l.ride.stop_price() } else { weigh_stop(c, id, s, prior, .None)? }
+}
+
+/// Adds a stop at the end of a line. Pointing at the first stop again closes the line to a ring.
+/// The first two stops bring the first vehicle, if the purse and the depots allow.
+pub fn extend(mut c: millionfold.city.City, id: u32, at: millionfold.roads.Point) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    c.refresh_net()
+    let cost = quote(c, id, at)?
+    let s = aim(c, c.travel.plan.lines[id].ride, at)?
+    let n = c.travel.plan.lines[id].stops.len()
+    if n > 2 && same(c.travel.plan.lines[id].stops[0], s) {
+        millionfold.traffic.charge(mut c.w, cost)?
+        c.travel.plan.lines[id].ring = true
+        c.travel.plan.rev += 1
+        return
+    }
+    put_stop(mut c, id, n, s, cost)?
+}
+
+/// Puts a stop between two others, before position `at`.
+pub fn insert_stop(mut c: millionfold.city.City, id: u32, at: u64, spot: millionfold.roads.Point) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    c.refresh_net()
+    let n = c.travel.plan.lines[id].stops.len()
+    if at > n { fail millionfold.traffic.Denied.NoSuchStop }
+    if n >= MAX_STOPS { fail millionfold.traffic.Denied.TooMany }
+    let s = aim(c, c.travel.plan.lines[id].ride, spot)?
+    let prior: Option<Stop> = if at > 0 { .Some(c.travel.plan.lines[id].stops[at - 1]) } else { .None }
+    let next: Option<Stop> = if at < n { .Some(c.travel.plan.lines[id].stops[at]) } else { .None }
+    let cost = weigh_stop(c, id, s, prior, next)?
+    put_stop(mut c, id, at, s, cost)?
+}
+
+priv fn put_stop(mut c: millionfold.city.City, id: u32, at: u64, stop: Stop, cost: i64) fails { millionfold.traffic.Denied } {
+    let ride = c.travel.plan.lines[id].ride
+    for s in c.travel.plan.lines[id].stops { if same(s, stop) { fail millionfold.traffic.Denied.TooClose } }
+    millionfold.traffic.charge(mut c.w, cost)?
+    if !ride.on_road() && !is_station(c.w, stop.at) {
+        // The price of the station is part of `cost`.
+        let _ = c.w.raise(millionfold.world.Building {
+            x: stop.at.x.to_u16(), y: stop.at.z.to_u16(), kind: .MetroStop, zone: .None
+            size: 1, level: 1, cap: 12, seed: millionfold.world.mix(tile(stop.at).to_u32())
+        })
+    }
+    let stops: Vec<Stop> = []
+    for i in 0..c.travel.plan.lines[id].stops.len() + 1 {
+        if i == at { stops.push(stop) }
+        if i < c.travel.plan.lines[id].stops.len() { stops.push(c.travel.plan.lines[id].stops[i]) }
+    }
+    let first = stops.len() == 2 && c.travel.plan.lines[id].vehicles == 0
+    c.travel.plan.lines[id].stops = move stops
+    c.travel.plan.rev += 1
+    if first { set_fleet(mut c, id, 1)? }
+}
+
+/// Takes a stop off a line; the line then runs straight past.
+pub fn drop_stop(mut c: millionfold.city.City, id: u32, at: u64) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    let n = c.travel.plan.lines[id].stops.len()
+    if at >= n { fail millionfold.traffic.Denied.NoSuchStop }
+    let stops: Vec<Stop> = [c.travel.plan.lines[id].stops[i] for i in 0..n if i != at]
+    if stops.len() < 3 { c.travel.plan.lines[id].ring = false }
+    c.travel.plan.lines[id].stops = move stops
+    c.travel.plan.rev += 1
+}
+
+/// Closes a line for good and sells its vehicles for half of what they cost.
+pub fn remove_line(mut c: millionfold.city.City, id: u32) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    let l: view Line = c.travel.plan.lines[id]
+    let back = l.vehicles.to_i64() * l.ride.vehicle_price() / 2
+    if !c.w.unlimited { c.w.money += back }
+    c.travel.plan.lines[id].alive = false
+    c.travel.plan.lines[id].vehicles = 0
+    c.travel.plan.lines[id].legs.clear()
+    c.travel.plan.rev += 1
+}
+
+pub fn recolour(mut c: millionfold.city.City, id: u32, colour: u32) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    c.travel.plan.lines[id].colour = colour & 16777215
+}
+
+/// Sets the price of a ride, in hundredths.
+pub fn set_fare(mut c: millionfold.city.City, id: u32, fare: u16) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    c.travel.plan.lines[id].fare = std.num.min(fare, 2000)
+}
+
+/// Buses and trams there is room for: (in use, room).
+pub fn depots(c: millionfold.city.City) -> (u64, u64) {
+    let room = FREE_PARKING
+    for b in c.w.buildings { if b.alive && b.kind == .BusDepot { room += DEPOT_PARKING } }
+    let used: u64 = 0
+    for l in c.travel.plan.lines { if l.alive && l.ride.on_road() { used += l.vehicles.to_u64() } }
+    (used, room)
+}
+
+/// Buys or sells vehicles until a line has `n`.
+pub fn set_fleet(mut c: millionfold.city.City, id: u32, n: u16) fails { millionfold.traffic.Denied } {
+    line_of(c, id)?
+    let ride = c.travel.plan.lines[id].ride
+    let have = c.travel.plan.lines[id].vehicles
+    if n > 200 { fail millionfold.traffic.Denied.TooMany }
+    if n > have {
+        if ride.on_road() {
+            let (used, room) = depots(c)
+            if used + (n - have).to_u64() > room { fail millionfold.traffic.Denied.NoDepot }
+        }
+        millionfold.traffic.charge(mut c.w, (n - have).to_i64() * ride.vehicle_price())?
+    } else if !c.w.unlimited {
+        c.w.money += (have - n).to_i64() * ride.vehicle_price() / 2
+    }
+    c.travel.plan.lines[id].vehicles = n
+    time_line(mut c.travel.plan.lines[id], c.net)
+}
+
+/// Taxis one depot can keep, and trips each makes a day.
+pub const DEPOT_TAXIS: u64 = 60
+pub const TAXI_TRIPS: u64 = 30
+
+/// Licenses `n` taxis. They need depots, and pay the city a coin for every trip.
+pub fn set_taxis(mut c: millionfold.city.City, n: u16) fails { millionfold.traffic.Denied } {
+    if n.to_u64() > taxi_room(c) { fail millionfold.traffic.Denied.NoDepot }
+    c.travel.plan.taxis = n
+}
+
+/// How many taxis the depots can keep.
+pub fn taxi_room(c: millionfold.city.City) -> u64 {
+    let room: u64 = 0
+    for b in c.w.buildings { if b.alive && b.kind == .BusDepot { room += DEPOT_TAXIS } }
+    room
+}
+
+/// Marks how well each tile is served, 0..1, for land value. Replaces `layer`.
+pub fn cover(p: Plan, mut layer: [f32]) {
+    std.slice.fill(mut layer, 0.0)
+    for l in p.lines {
+        if !l.alive || l.vehicles == 0 { continue }
+        let radius: i64 = match l.ride { .Bus => 16, .Tram => 20, .Metro => 30, .Train => 36, .Ferry => 20 }
+        // A vehicle every five minutes is as good as it gets.
+        let often = if l.headway > 0.0 { std.f32.clamp(300.0 / l.headway, 0.15, 1.0) } else { 0.5 }
+        let best: f32 = match l.ride { .Bus => 0.5, .Tram => 0.65, .Metro => 0.9, .Train => 0.8, .Ferry => 0.5 }
+        for s in l.stops {
+            let i = tile(s.at)
+            if i != NONE.to_u64() { millionfold.city.stamp(mut layer, i, radius, best * often) { _ => true } }
+        }
+    }
+}
+
+/// A vehicle on its way.
+@derive(Copy)
+pub struct Vehicle {
+    line: u32
+    /// Number within the line, so that one vehicle can be followed from frame to frame.
+    number: u32
+    ride: Ride
+    /// The middle of the road or track; buses and trams keep to the right of it.
+    at: millionfold.roads.Point
+    /// Unit vector of the direction of travel.
+    heading: millionfold.roads.Point
+    /// Where on the road network, for buses and trams, else `NOWHERE`.
+    place: millionfold.traffic.Place
+    /// How full it is, 0..1.
+    load: f32
+    /// The stop it stands at, as a position in `Line.stops`, or `NONE` when moving.
+    stop: u32
+    /// Metros run below ground.
+    under: bool
+}
+
+/// Where every vehicle is, `seconds` after any fixed moment. Appends to `out`.
+/// Call it with a steadily growing time; vehicles jump only when a line is changed.
+pub fn vehicles(p: Plan, net: millionfold.traffic.Net, seconds: f64, mut out: Vec<Vehicle>) {
+    for id in 0..p.lines.len() {
+        let l: view Line = p.lines[id]
+        if !l.runs() { continue }
+        let round: f64 = 0.0
+        for g in l.legs { round += g.seconds.to_f64() }
+        if round <= 0.0 { continue }
+        for v in 0..l.vehicles.to_u64() {
+            let t = seconds + v.to_f64() * round / l.vehicles.to_f64()
+            t -= std.f64.floor(t / round) * round
+            let j: u64 = 0
+            while j + 1 < l.legs.len() && t >= l.legs[j].seconds.to_f64() {
+                t -= l.legs[j].seconds.to_f64()
+                j += 1
+            }
+            let g: view Leg = l.legs[j]
+            let dwell = l.ride.dwell()
+            let share = std.f32.clamp((t.to_f32() - dwell) / std.f32.max(g.seconds - dwell, 1.0), 0.0, 1.0)
+            let (place, at, heading) = on_leg(l, g, net, share)
+            out.push(Vehicle {
+                line: id.to_u32(), number: v.to_u32(), ride: l.ride, at, heading, place
+                load: std.f32.min(g.load / std.f32.max(l.places(), 1.0), 1.0)
+                stop: if share <= 0.0 { g.from } else { NONE }, under: l.ride == .Metro
+            })
+        }
+    }
+}
+
+/// The place, point and direction after the share `share` of a leg.
+priv fn on_leg(l: Line, g: Leg, net: millionfold.traffic.Net, share: f32) -> (millionfold.traffic.Place, millionfold.roads.Point, millionfold.roads.Point) {
+    if g.steps.len() == 0 {
+        let left = share * g.tiles
+        let k: u64 = 0
+        while k + 2 < g.course.len() {
+            let d = millionfold.traffic.apart(g.course[k], g.course[k + 1])
+            if left < d { break }
+            left -= d
+            k += 1
+        }
+        let a = g.course[k]
+        let b = g.course[k + 1]
+        let d = std.f32.max(millionfold.traffic.apart(a, b), 0.001)
+        let t = std.f32.min(left / d, 1.0)
+        return (
+            millionfold.traffic.NOWHERE,
+            millionfold.roads.Point { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t },
+            millionfold.roads.Point { x: (b.x - a.x) / d, z: (b.z - a.z) / d }
+        )
+    }
+    let left = share * g.tiles
+    let k: u64 = 0
+    while k + 1 < g.steps.len() {
+        let d = net.edges[g.steps[k].edge].tiles * (g.steps[k].to - g.steps[k].from)
+        if left < d { break }
+        left -= d
+        k += 1
+    }
+    let s = g.steps[k]
+    let along = std.f32.min(s.from + left / std.f32.max(net.edges[s.edge].tiles, 0.01), s.to)
+    (millionfold.traffic.Place { edge: s.edge, along }, net.curves[s.edge].at(along), net.curves[s.edge].heading(along))
+}
+
+/// The line on the map, as points to join, there and back for lines that turn at the ends.
+/// Empty while a line has no way to run.
+pub fn track(p: Plan, net: millionfold.traffic.Net, id: u32) -> Vec<millionfold.roads.Point> {
+    let out: Vec<millionfold.roads.Point> = []
+    let l: view Line = p.lines[id]
+    for g in l.legs {
+        for i in 0..std.num.max(g.course.len(), 1) - 1 { out.push(g.course[i]) }
+        for s in g.steps {
+            // Straight roads need no points in between.
+            let c = net.curves[s.edge]
+            let bent = millionfold.traffic.apart(c.a, c.d) < net.edges[s.edge].tiles * 0.999
+            let n: u64 = if bent { 8 } else { 1 }
+            for i in 0..n { out.push(c.at(s.from + (s.to - s.from) * i.to_f32() / n.to_f32())) }
+        }
+    }
+    if l.legs.len() > 0 { out.push(l.stops[l.legs[l.legs.len() - 1].to].at) }
+    out
+}

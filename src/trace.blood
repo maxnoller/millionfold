@@ -1,0 +1,229 @@
+/// Where the traffic on a road comes from and goes to, and who visits a building. Asks the last
+/// full day (`Travel.kept`), follows the very ways its trips took, and so adds up to the flow shown.
+/// Call `road` or `building`, then `step` once a frame until it answers true, then read `c.travel.trace`.
+namespace millionfold.trace
+
+priv const NONE: u32 = 4294967295
+
+@derive(Copy, Eq, Show)
+pub enum Subject {
+    None
+    /// An edge, by its key.
+    Road { key: u32 }
+    /// A building, by its place in `World.buildings`.
+    Building { id: u32 }
+}
+
+/// One end of many trips: a junction and how many of them begin or end there.
+@derive(Copy)
+pub struct Ending { at: millionfold.roads.Point, n: f32 }
+
+pub struct Trace {
+    subject: Subject = .None
+    /// The day that was looked at.
+    day: u64 = 0
+    done: bool = false
+    /// For a road: vehicles an hour at the busiest time, which is `buses` and the sum of `starts`,
+    /// and also `buses` and the sum of `goals`. For a building: trips that day, from it and to it.
+    total: f32 = 0.0
+    buses: f32 = 0.0
+    /// Largest first.
+    starts: Vec<Ending>
+    goals: Vec<Ending>
+    /// The same total by `Purpose.index` and by `Mode.index`, without buses.
+    purposes: [f32; 8]
+    modes: [f32; 7]
+    priv at: u64 = 0
+    priv holds: Vec<(Vec<bool>, Vec<bool>)>
+    priv teams: Vec<Team>
+}
+
+/// What one thread counts, in sixteenths for a road.
+priv struct Team {
+    sweeps: Vec<millionfold.paths.Sweep>
+    passing: Vec<u32>
+    from: Vec<u32>
+    to: Vec<u32>
+    purposes: [u64; 8]
+    modes: [u64; 7]
+}
+
+pub fn Trace.none() -> Trace {
+    Trace { starts: [], goals: [], purposes: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], modes: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], holds: [], teams: [] }
+}
+
+/// Whether an answer is still being worked out. The day it is about is kept until then.
+pub fn Trace.busy(t: Trace) -> bool { t.subject != .None && !t.done }
+
+/// Forgets the question, answered or not.
+pub fn clear(mut c: millionfold.city.City) { c.travel.trace = Trace.none() }
+
+/// Asks about an edge of the present network. False if no day has passed since the road was built.
+pub fn road(mut c: millionfold.city.City, edge: u32) -> bool {
+    clear(mut c)
+    if !c.travel.kept.ready || edge.to_u64() >= c.net.edges.len() { return false }
+    let key = c.net.edges[edge].key
+    if !c.travel.kept.keys.contains(key) { return false }
+    c.travel.trace.subject = .Road { key }
+    c.travel.trace.day = c.travel.kept.day
+    true
+}
+
+/// Asks about a building. False before the first day is over.
+pub fn building(mut c: millionfold.city.City, id: u32) -> bool {
+    clear(mut c)
+    if !c.travel.kept.ready || id.to_u64() >= c.w.buildings.len() { return false }
+    c.travel.trace.subject = .Building { id }
+    c.travel.trace.day = c.travel.kept.day
+    true
+}
+
+/// Works for up to `budget` nanoseconds and answers whether the trace is done.
+pub fn step(mut c: millionfold.city.City, budget: u64) -> bool needs { std.tasks.Tasks } {
+    if !c.travel.trace.busy() { return true }
+    let deadline = std.perf.now_ns() + budget
+    let t = std.mem.replace(mut c.travel.trace, Trace.none())
+    let k: view millionfold.travel.Kept = c.travel.kept
+    let l: view millionfold.paths.Ladder = if k.ladder.len() > 0 { k.ladder[0] } else { c.travel.ladder }
+    let ties: view Vec<millionfold.travel.Tie> = if k.ties.len() > 0 { k.ties } else { c.travel.ties }
+    match t.subject {
+        .Road { key } => follow(mut t, k, l, ties, key, deadline)
+        .Building { id } => visit(mut t, k, l, id, deadline)
+        .None => {}
+    }
+    if t.done {
+        let xs: view Vec<u16> = if k.xs.len() > 0 { k.xs } else { c.travel.xs }
+        let ys: view Vec<u16> = if k.ys.len() > 0 { k.ys } else { c.travel.ys }
+        add_up(mut t, l, xs, ys)
+    }
+    let done = t.done
+    c.travel.trace = move t
+    done
+}
+
+priv fn enlist(mut t: Trace, l: millionfold.paths.Ladder) needs { std.tasks.Tasks } {
+    while t.teams.len() < std.num.max(std.tasks.Tasks.width(), 1) {
+        t.teams.push(Team {
+            sweeps: [], passing: [], from: Vec.filled<u32>(l.n, 0), to: Vec.filled<u32>(l.n, 0)
+            purposes: [0, 0, 0, 0, 0, 0, 0, 0], modes: [0, 0, 0, 0, 0, 0, 0]
+        })
+    }
+}
+
+/// Sends the day's cars off again, sixteen goals at a time, and counts those that pass the edge.
+priv fn follow(mut t: Trace, k: millionfold.travel.Kept, l: millionfold.paths.Ladder, ties: view Vec<millionfold.travel.Tie>, key: u32, deadline: u64) needs { std.tasks.Tasks } {
+    if t.holds.len() == 0 {
+        let edge = NONE
+        for e in 0..k.keys.len() { if k.keys[e] == key { edge = e.to_u32() } }
+        t.total = k.today[edge]
+        t.buses = k.buses[edge]
+        let marked = Vec.with_capacity<bool>(ties.len())
+        for tie in ties { marked.push(match tie { .Road { edge: e, .. } => e == edge, _ => false }) }
+        t.holds.push(k.fares.holds(l, marked))
+        enlist(mut t, l)
+        if std.perf.now_ns() > deadline { return }
+    }
+    let lanes = millionfold.paths.LANES
+    let all = (k.goals.len() + lanes - 1) / lanes
+    let teams = std.mem.take(mut t.teams)
+    let next = std.sync.Atomic.new(t.at)
+    std.tasks.par_for_chunks_mut(mut teams, 1) { _, mut team =>
+        if team[0].sweeps.len() == 0 { team[0].sweeps.push(millionfold.paths.Sweep.new(l.n)) }
+        let now = std.perf.now_ns()
+        let took: u64 = 0
+        while took == 0 || now + took < deadline {
+            let b = next.fetch_add(1, .Relaxed)
+            if b >= all { break }
+            let goals: Vec<u32> = [k.goals[g] for g in (b * lanes)..std.num.min((b + 1) * lanes, k.goals.len())]
+            recount(mut team[0], k, l, t.holds[0], goals)
+            let then = std.perf.now_ns()
+            took = std.num.max(then - now, 1)
+            now = then
+        }
+    }
+    t.at = std.num.min(std.sync.Atomic.into_inner(move next), all)
+    t.teams = move teams
+    t.done = t.at == all
+}
+
+priv fn recount(mut w: Team, k: millionfold.travel.Kept, l: millionfold.paths.Ladder, holds: (Vec<bool>, Vec<bool>), goals: [u32]) {
+    w.sweeps[0].search(l, k.fares, goals)
+    w.sweeps[0].passing(l, k.fares, holds, mut w.passing)
+    for c in k.chunks {
+        for lane in 0..goals.len() {
+            let g = goals[lane]
+            for i in c.first[g]..c.first[g.to_u64() + 1] {
+                let trip = c.trips[i]
+                let start = trip.start & millionfold.travel.RANK
+                if ((w.passing[start] >> lane.to_u32()) & 1) == 0 { continue }
+                let mode = millionfold.travel.mode_at((trip.start >> 24) & 15)
+                let n = millionfold.travel.weight(mode, millionfold.travel.purpose_at(trip.who >> 29)).to_u32()
+                if n == 0 { continue }
+                w.from[start] += n
+                w.to[g] += n
+                w.purposes[trip.who >> 29] += n.to_u64()
+                w.modes[mode.index()] += n.to_u64()
+            }
+        }
+    }
+}
+
+/// Counts every trip that began or ended at the building.
+priv fn visit(mut t: Trace, k: millionfold.travel.Kept, l: millionfold.paths.Ladder, id: u32, deadline: u64) needs { std.tasks.Tasks } {
+    enlist(mut t, l)
+    let teams = std.mem.take(mut t.teams)
+    let next = std.sync.Atomic.new(t.at)
+    std.tasks.par_for_chunks_mut(mut teams, 1) { _, mut team =>
+        let first = true
+        while first || std.perf.now_ns() < deadline {
+            first = false
+            let b = next.fetch_add(1, .Relaxed)
+            if b >= k.chunks.len() { break }
+            let c: view millionfold.travel.Chunk = k.chunks[b]
+            for g in 0..l.n {
+                for j in c.first[g]..c.first[g + 1] {
+                    if c.ends[j].0 != id && c.ends[j].1 != id { continue }
+                    let trip = c.trips[j]
+                    team[0].from[trip.start & millionfold.travel.RANK] += 1
+                    team[0].to[g] += 1
+                    team[0].purposes[trip.who >> 29] += 1
+                    team[0].modes[millionfold.travel.mode_at((trip.start >> 24) & 15).index()] += 1
+                }
+            }
+        }
+    }
+    t.at = std.num.min(std.sync.Atomic.into_inner(move next), k.chunks.len())
+    t.teams = move teams
+    t.done = t.at == k.chunks.len()
+}
+
+priv fn larger(a: Ending, b: Ending) -> Ordering { if a.n > b.n { .Less } else if a.n < b.n { .Greater } else { .Equal } }
+
+priv fn add_up(mut t: Trace, l: millionfold.paths.Ladder, xs: view Vec<u16>, ys: view Vec<u16>) {
+    let teams = std.mem.take(mut t.teams)
+    let unit: f32 = if t.subject is .Road { .. } { 16.0 } else { 1.0 }
+    for r in 0..l.n {
+        let from: u32 = 0
+        let to: u32 = 0
+        for w in teams {
+            from += w.from[r]
+            to += w.to[r]
+        }
+        let id = l.node[r]
+        let at = millionfold.roads.Point { x: xs[id].to_f32() / 4.0, z: ys[id].to_f32() / 4.0 }
+        if from > 0 { t.starts.push(Ending { at, n: from.to_f32() / unit }) }
+        if to > 0 { t.goals.push(Ending { at, n: to.to_f32() / unit }) }
+    }
+    t.starts.sort_by { (a: Ending, b: Ending) -> Ordering => larger(a, b) }
+    t.goals.sort_by { (a: Ending, b: Ending) -> Ordering => larger(a, b) }
+    let sum: u64 = 0
+    for w in teams {
+        for i in 0u64..8 {
+            t.purposes[i] += w.purposes[i].to_f32() / unit
+            sum += w.purposes[i]
+        }
+        for i in 0u64..7 { t.modes[i] += w.modes[i].to_f32() / unit }
+    }
+    if t.subject is .Building { .. } { t.total = sum.to_f32() }
+    t.holds.clear()
+}
