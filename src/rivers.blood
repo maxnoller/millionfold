@@ -1,75 +1,511 @@
-/// Which dams stand on the same river, so that they share its water.
+/// The water that runs in the rivers.
+///
+/// `World.water` says how high rivers and lakes stand when they are full; bridges, harbours and building land go by that.
+/// This is how much water there really is. Every river that comes in at the edge of the map brings so many units a day, more
+/// after rain and less in a drought. They run down from reach to reach in whole units: a lake behind a bank of earth keeps
+/// what it has room for, a power station keeps its share for its turbines, and the rest runs on until it leaves the map or
+/// meets the sea. Where less comes than usual, the river stands lower.
+///
+/// `run` is the day. The reaches follow from the land alone and are found again when it changes, see `recast`.
 namespace millionfold.rivers
 
-/// A river is water with land on both sides within this many tiles. A lake or the sea is wider and ends it.
-pub const WIDEST: u64 = 24
+/// What each river brings on a usual day, in units.
+pub const USUAL: u32 = 1000
+/// Tile-metres of lake that one unit fills.
+pub const UNIT: f32 = 4.0
+/// Ground with less water over it than this shows as a dry bed.
+pub const FILM: f32 = 0.02
+/// Tiles along the river that make one reach.
+const BAND: u32 = 16
+/// Water wider than this many tiles is a lake or the sea and keeps its level.
+pub const WIDEST: u64 = 40
+/// Metres between one reach and the next, at most, and the steps in which levels change.
+const EASE: f32 = 0.5
+const NOTCH: f32 = 0.25
+/// Some water always seeps through: a river keeps this much of its depth.
+const PUDDLES: f32 = 0.12
+const NONE: u32 = 4294967295
 
-/// Whether tile `i` is water between two banks, straight across or along a diagonal.
-pub fn between_banks(w: millionfold.world.World, i: u64) -> bool {
-    let n = millionfold.world.N.to_i64()
-    let x = i.to_i64() % n
-    let y = i.to_i64() / n
-    for (dx, dy) in [(1i64, 0i64), (0, 1), (1, 1), (1, -1)] {
-        let ahead = shore(w, x, y, dx, dy)
-        if ahead < WIDEST && ahead + shore(w, x, y, 0 - dx, 0 - dy) <= WIDEST + 1 { return true }
-    }
-    false
+/// A stream runs down a slope, a lake stands above the sea behind its lowest bank, open water is wide.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Course { River, Stream, Lake, Open }
+
+/// A stretch of a river, or a whole lake. A reach only ever flows into reaches before it in the list.
+@derive(Copy, Eq)
+pub struct Reach {
+    course: Course = .River
+    /// Its level when full, and its mean depth then.
+    full: f32 = 0.0
+    deep: f32 = 0.0
+    /// Its tiles in `Rivers.tiles`, and where it flows in `Rivers.links`.
+    from: u32 = 0
+    to: u32 = 0
+    first: u32 = 0
+    last: u32 = 0
+    /// Rivers that enter the map here.
+    springs: u32 = 0
+    /// Units a day on a usual day without dams, those that arrived today, and those that ran on.
+    usual: u32 = 0
+    came: u32 = 0
+    flow: u32 = 0
+    /// Units in a lake, and how many it can hold.
+    held: u32 = 0
+    room: u32 = 0
+    /// Metres it stands below its full level.
+    drop: f32 = 0.0
 }
 
-/// Steps to land in one direction. The edge of the map is no bank.
-priv fn shore(w: millionfold.world.World, x: i64, y: i64, dx: i64, dy: i64) -> u64 {
-    let n = millionfold.world.N.to_i64()
-    for k in 1..=WIDEST {
-        let tx = x + dx * k.to_i64()
-        let ty = y + dy * k.to_i64()
-        if tx < 0 || ty < 0 || tx >= n || ty >= n { break }
-        if !w.wet((ty * n + tx).to_u64()) { return k }
-    }
-    WIDEST * 2
+@derive(Copy)
+pub struct Link { to: u32, wide: u32 }
+
+/// A power station in the river.
+@derive(Copy)
+pub struct Gate {
+    x: u16
+    y: u16
+    size: u8
+    working: bool
+    /// Units in its own lake, how many fit, and those that ran through its turbines since yesterday.
+    stock: u32
+    tank: u32
+    spent: u32
+    /// What it keeps of today's water before any runs over.
+    got: u32 = 0
 }
 
-/// For each of these buildings the first one in the list that stands on the same river.
-pub fn shared(w: millionfold.world.World, dams: [u32]) -> Vec<u32> {
-    let river = [d for d in dams]
-    if dams.len() < 2 { return river }
-    let n = millionfold.world.N
-    let known = Vec.filled<bool>(dams.len(), false)
-    let seen: Vec<bool> = Vec.filled<bool>(millionfold.world.TILES, false)
-    let todo: Vec<u32> = []
-    for i in 0..dams.len() {
-        if known[i] { continue }
-        known[i] = true
-        let b = w.buildings[dams[i]]
-        for y in b.y.to_u64()..std.num.min(b.y.to_u64() + b.size.to_u64(), n) {
-            for x in b.x.to_u64()..std.num.min(b.x.to_u64() + b.size.to_u64(), n) {
-                let t = millionfold.world.at(x, y)
-                if w.wet(t) && !seen[t] {
-                    seen[t] = true
-                    todo.push(t.to_u32())
-                }
+pub struct Rivers {
+    /// False until the land has been looked at.
+    known: bool = false
+    /// Another number whenever a level has changed.
+    rev: u64 = 1
+    reaches: Vec<Reach> = []
+    links: Vec<Link> = []
+    /// The tiles of each reach but open water, in order.
+    tiles: Vec<u32> = []
+    /// Which reach each station stands in, by the first tile of its plot.
+    sites: Vec<(u32, u32)> = []
+    /// Units since the city was founded: those that came into the map and those that left it, those that power stations
+    /// took and gave back. What came and was given is always what left, was taken, or stands in lakes.
+    risen: u64 = 0
+    gone: u64 = 0
+    taken: u64 = 0
+    given: u64 = 0
+}
+
+/// Units in all lakes.
+pub fn Rivers.held(r: Rivers) -> u64 {
+    let sum: u64 = 0
+    for q in r.reaches { sum += q.held.to_u64() }
+    sum
+}
+
+priv fn full_level(w: millionfold.world.World, i: u64) -> f32 { if w.water.len() == 0 { millionfold.world.SEA } else { w.water[i] } }
+
+priv fn course_of(w: millionfold.world.World, i: u64) -> Course {
+    let level = full_level(w, i)
+    if level <= millionfold.world.SEA { .River }
+    else if std.f32.abs(level - w.height[i] - millionfold.terraform.STREAM) < 0.002 { .Stream }
+    else { .Lake }
+}
+
+/// Spreads `amount` over `links` by their width, to the last unit.
+priv fn split(links: [Link], amount: u32, mut into: Vec<u32>) {
+    let wide: u64 = 0
+    for l in links { wide += l.wide.to_u64() }
+    let left = amount.to_u64()
+    for l in links {
+        let part = left * l.wide.to_u64() / wide
+        into[l.to] += part.to_u32()
+        left -= part
+        wide -= l.wide.to_u64()
+    }
+}
+
+/// Finds the reaches: water is ordered by how far it is from where it leaves the map, and cut into pieces of equal length.
+/// Lakes begin full.
+pub fn survey(w: millionfold.world.World) -> Rivers {
+    let tiles = millionfold.world.TILES
+    let nowhere = millionfold.traffic.NONE.to_u64()
+    let out = Rivers { known: true }
+    let edge = millionfold.terraform.rim(w.height)
+    let far = Vec.filled<u32>(tiles, NONE)
+    let order: Vec<u32> = []
+    for t in edge.outlets {
+        if w.wet(t.to_u64()) && far[t] == NONE {
+            far[t] = 0
+            order.push(t)
+        }
+    }
+    let springs: Vec<u32> = []
+    let mouths = edge.mouths.len()
+    let next: u64 = 0
+    // Once from the outlets; then a river that reaches none of them leaves by the last of its own mouths.
+    for round in 0..=mouths {
+        if round > 0 {
+            let (a, b) = edge.mouths[mouths - round]
+            let t = edge.sources[(a + b) / 2]
+            if !w.wet(t.to_u64()) { continue }
+            if far[t] != NONE {
+                springs.push(t)
+                continue
+            }
+            for k in a..b {
+                far[edge.sources[k]] = 0
+                order.push(edge.sources[k])
             }
         }
-        while (try todo.pop()).ok() is .Some(t) {
-            let id = w.plot[t]
-            if id > 0 {
-                for k in i + 1..dams.len() {
-                    if dams[k] + 1 == id && !known[k] {
-                        known[k] = true
-                        river[k] = dams[i]
+        while next < order.len() {
+            let t = order[next].to_u64()
+            next += 1
+            for d in 0u64..4 {
+                let j = millionfold.traffic.beside(t, d)
+                if j == nowhere || far[j] != NONE || !w.wet(j) { continue }
+                far[j] = far[t] + 1
+                order.push(j.to_u32())
+            }
+        }
+    }
+    let of = Vec.filled<u32>(tiles, NONE)
+    for start in order {
+        if of[start] != NONE { continue }
+        let id = out.reaches.len().to_u32()
+        let course = course_of(w, start.to_u64())
+        let full = full_level(w, start.to_u64())
+        let band = far[start] / BAND
+        let own: Vec<u32> = [start]
+        of[start] = id
+        let k: u64 = 0
+        let depth: f32 = 0.0
+        let ways: Vec<Link> = []
+        while k < own.len() {
+            let t = own[k].to_u64()
+            k += 1
+            depth += full_level(w, t) - w.height[t]
+            for d in 0u64..4 {
+                let j = millionfold.traffic.beside(t, d)
+                if j == nowhere || far[j] == NONE { continue }
+                if of[j] == id { continue }
+                if of[j] != NONE {
+                    let seen = false
+                    for l in mut ways {
+                        if l.to == of[j] {
+                            l.wide += 1
+                            seen = true
+                        }
                     }
+                    if !seen { ways.push(Link { to: of[j], wide: 1 }) }
+                    continue
                 }
+                if course_of(w, j) != course || (if course == .Lake { full_level(w, j) != full } else { far[j] / BAND != band }) { continue }
+                of[j] = id
+                own.push(j.to_u32())
             }
-            let x = t.to_u64() % n
-            let y = t.to_u64() / n
-            for side in 0u64..4 {
-                // Stay on the map.
-                if (side == 0 && x + 1 == n) || (side == 1 && y + 1 == n) || (side == 2 && x == 0) || (side == 3 && y == 0) { continue }
-                let to = match side { 0 => t.to_u64() + 1, 1 => t.to_u64() + n, 2 => t.to_u64() - 1, _ => t.to_u64() - n }
-                if seen[to] || !w.wet(to) || !between_banks(w, to) { continue }
-                seen[to] = true
-                todo.push(to.to_u32())
+        }
+        let open = course == .River && own.len() > WIDEST * BAND.to_u64()
+        let first = out.links.len().to_u32()
+        let from = out.tiles.len().to_u32()
+        let deep = depth / own.len().to_f32()
+        for l in ways { out.links.push(l) }
+        if !open {
+            own.sort()
+            out.tiles.append_copy(own)
+        }
+        let room = if course == .Lake { (depth / UNIT).to_u32() } else { 0 }
+        out.reaches.push(Reach {
+            course: if open { .Open } else { course }, full, deep, from, to: out.tiles.len().to_u32()
+            first, last: out.links.len().to_u32(), held: room, room
+        })
+    }
+    for t in springs { out.reaches[of[t]].springs += 1 }
+    out.risen = out.held()
+    let sum = Vec.filled<u32>(out.reaches.len(), 0)
+    for back in 0..out.reaches.len() {
+        let n = out.reaches.len() - 1 - back
+        let q = out.reaches[n]
+        q.usual = sum[n] + q.springs * USUAL
+        q.came = q.usual
+        q.flow = q.usual
+        out.reaches[n] = q
+        split(out.links.view_of()[q.first..q.last], q.usual, mut sum)
+    }
+    out
+}
+
+/// The reach a reach mostly flows into.
+priv fn Rivers.after(r: Rivers, n: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let wide: u32 = 0
+    for l in r.links.view_of()[r.reaches[n].first..r.reaches[n].last] {
+        if l.wide > wide {
+            wide = l.wide
+            best = .Some(l.to.to_u64())
+        }
+    }
+    best
+}
+
+/// The reach of a tile; none for land, open water and pools without a river.
+pub fn Rivers.reach_of(r: Rivers, tile: u64) -> Option<u64> {
+    for n in 0..r.reaches.len() {
+        let lo = r.reaches[n].from.to_u64()
+        let hi = r.reaches[n].to.to_u64()
+        if lo == hi || r.tiles[lo].to_u64() > tile || r.tiles[hi - 1].to_u64() < tile { continue }
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if r.tiles[mid].to_u64() < tile { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < r.reaches[n].to.to_u64() && r.tiles[lo].to_u64() == tile { return .Some(n) }
+    }
+    .None
+}
+
+/// The reach a building stands in, if any.
+pub fn Rivers.under(r: Rivers, x: u64, y: u64, size: u64) -> Option<u64> {
+    let n = millionfold.world.N
+    for ty in y..std.num.min(y + size, n) {
+        for tx in x..std.num.min(x + size, n) { if r.reach_of(millionfold.world.at(tx, ty)) is .Some(q) { return .Some(q) } }
+    }
+    .None
+}
+
+/// How high the water over a tile stands today. Not above the ground where the bed has fallen dry.
+pub fn level(w: millionfold.world.World, tile: u64) -> f32 {
+    full_level(w, tile) - (if w.rivers.reach_of(tile) is .Some(n) { w.rivers.reaches[n].drop } else { 0.0 })
+}
+
+/// Lets ships ride on the water as high as it stands today.
+pub fn float(w: millionfold.world.World, mut crafts: Vec<millionfold.craft.Placed>) {
+    let top = millionfold.world.N.to_f32() - 1.0
+    for c in mut crafts {
+        if !(c.kind is .Freighter | .Ferry) { continue }
+        let t = millionfold.world.at(std.f32.clamp(c.at.x, 0.0, top).to_u64(), std.f32.clamp(c.at.z, 0.0, top).to_u64())
+        c.y += level(w, t) - full_level(w, t)
+    }
+}
+
+/// Units a building in the river has gone by on a usual day, and today. None before the land was looked at.
+pub fn passing(w: millionfold.world.World, x: u64, y: u64, size: u64) -> Option<(u32, u32)> {
+    if !w.rivers.known { return .None }
+    .Some(if w.rivers.under(x, y, size) is .Some(n) { (w.rivers.reaches[n].usual, w.rivers.reaches[n].came) } else { (0, 0) })
+}
+
+/// Metres each tile stands below its full level, over a list that was all zero before `was`.
+pub fn Rivers.ebb(r: Rivers, mut out: Vec<f32>) {
+    for q in r.reaches {
+        if q.drop > 0.0 { for t in r.tiles.view_of()[q.from..q.to] { out[t] = q.drop } }
+    }
+}
+
+/// Runs the water of a day down all rivers. `units` is what each brings into the map; every gate is told what it keeps.
+pub fn run(mut w: millionfold.world.World, units: u32, mut gates: Vec<Gate>) {
+    if !w.rivers.known {
+        let rev = w.rivers.rev
+        w.rivers = survey(w)
+        w.rivers.rev = rev + 1
+    }
+    let r = std.mem.replace(mut w.rivers, Rivers {})
+    r.pass(units, mut gates)
+    if r.stand(w, gates) { r.rev += 1 }
+    w.rivers = move r
+}
+
+/// Which reach each gate stands in, or `NONE`.
+priv fn Rivers.find(mut r: Rivers, gates: Vec<Gate>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let sites: Vec<(u32, u32)> = []
+    for g in gates {
+        let tile = millionfold.world.at(g.x.to_u64(), g.y.to_u64()).to_u32()
+        let at = NONE
+        let found = false
+        for s in r.sites {
+            if s.0 == tile {
+                at = s.1
+                found = true
+            }
+        }
+        if !found { at = if r.under(g.x.to_u64(), g.y.to_u64(), g.size.to_u64()) is .Some(n) { n.to_u32() } else { NONE } }
+        sites.push((tile, at))
+        out.push(at)
+    }
+    r.sites = move sites
+    out
+}
+
+priv fn Rivers.pass(mut r: Rivers, units: u32, mut gates: Vec<Gate>) {
+    let at = r.find(gates)
+    let count = r.reaches.len()
+    // Working stations from here on down. The fall of a river is shared: each unit of water drives one of them.
+    let ahead = Vec.filled<u32>(count, 0)
+    for g in 0..gates.len() { if at[g] != NONE && gates[g].working { ahead[at[g]] += 1 } }
+    for n in 0..count { if r.after(n) is .Some(m) { ahead[n] += ahead[m] } }
+    let came = Vec.filled<u32>(count, 0)
+    // Of that, what has not driven a turbine yet.
+    let fresh = Vec.filled<u32>(count, 0)
+    for back in 0..count {
+        let n = count - 1 - back
+        let q = r.reaches[n]
+        let new = q.springs * units
+        r.risen += new.to_u64()
+        q.came = came[n] + new
+        let water = q.came
+        let unused = fresh[n] + new
+        if q.course == .Lake {
+            let kept = std.num.min(q.room - std.num.min(q.held, q.room), water)
+            q.held += kept
+            water -= kept
+            unused = std.num.min(unused, water)
+        }
+        let left = ahead[n]
+        for g in 0..gates.len() {
+            if at[g].to_u64() != n { continue }
+            let e = gates[g]
+            if e.working {
+                e.got = std.num.min(unused / std.num.max(left, 1), water)
+                left -= 1
+                unused -= e.got
+                let over = e.stock + e.got - std.num.min(e.stock + e.got, e.tank)
+                water = water - e.got + over
+                r.taken += e.got.to_u64()
+                r.given += over.to_u64()
+            }
+            water += e.spent
+            r.given += e.spent.to_u64()
+            gates[g] = e
+        }
+        q.flow = water
+        r.reaches[n] = q
+        if q.first == q.last { r.gone += water.to_u64() } else {
+            split(r.links.view_of()[q.first..q.last], water, mut came)
+            split(r.links.view_of()[q.first..q.last], unused, mut fresh)
+        }
+    }
+}
+
+/// Finds how high the water stands with what came today. True if any level has changed.
+priv fn Rivers.stand(mut r: Rivers, w: millionfold.world.World, gates: Vec<Gate>) -> bool {
+    let count = r.reaches.len()
+    let dammed = Vec.filled<bool>(count, false)
+    for s in r.sites { if s.1 != NONE { dammed[s.1] = true } }
+    let drops = Vec.filled<f32>(count, 0.0)
+    for n in 0..count {
+        let q = r.reaches[n]
+        let after = r.after(n)
+        drops[n] = match q.course {
+            .Open => 0.0
+            .Stream => if q.came * 20 < q.usual || (q.came == 0 && q.usual > 0) { millionfold.terraform.STREAM } else { 0.0 }
+            .Lake => if q.held >= q.room { 0.0 } else { q.full - r.lake_level(w, q) }
+            .River => {
+                // What is no river's way stands as high as the water it opens into.
+                if q.usual == 0 { if after is .Some(m) { drops[m] } else { 0.0 } } else {
+                    let share = std.f32.min(q.came.to_f32() / q.usual.to_f32(), 1.0)
+                    let low = q.deep * (1.0 - std.f32.max(std.f32.pow(share, 0.6), PUDDLES))
+                    if after is .Some(m) {
+                        if !dammed[n] && (r.reaches[m].course is .River | .Open) { low = std.f32.clamp(low, drops[m] - EASE, drops[m] + EASE) }
+                    }
+                    std.f32.max(low, 0.0)
+                }
             }
         }
     }
-    river
+    // Below open water a river sets out from the level there.
+    let most = Vec.filled<f32>(count, 1.0e9)
+    let news = false
+    for back in 0..count {
+        let n = count - 1 - back
+        let q = r.reaches[n]
+        if q.course == .River { drops[n] = std.f32.min(drops[n], most[n]) }
+        if !dammed[n] && (q.course is .River | .Open) {
+            let on = (if q.course == .Open { 0.0 } else { most[n] }) + EASE
+            for l in r.links.view_of()[q.first..q.last] { most[l.to] = std.f32.min(most[l.to], on) }
+        }
+        let drop = std.f32.round(drops[n] / NOTCH) * NOTCH
+        if drop != q.drop {
+            q.drop = drop
+            r.reaches[n] = q
+            news = true
+        }
+    }
+    news
+}
+
+/// The level at which a lake holds what is in it.
+priv fn Rivers.lake_level(r: Rivers, w: millionfold.world.World, q: Reach) -> f32 {
+    let own = r.tiles.view_of()[q.from..q.to]
+    let lo = q.full
+    for t in own { lo = std.f32.min(lo, w.height[t]) }
+    let hi = q.full
+    let want = q.held.to_f32() * UNIT
+    while hi - lo > 0.05 {
+        let mid = (lo + hi) / 2.0
+        let sum: f32 = 0.0
+        for t in own { sum += std.f32.max(mid - w.height[t], 0.0) }
+        if sum > want { hi = mid } else { lo = mid }
+    }
+    lo
+}
+
+/// Finds the reaches again after the land has changed. Water stays where it was: a lake that has just been dammed holds
+/// only what already stood there. `before` are the full levels until now, and `was` tells which tiles were wet.
+pub fn recast(mut w: millionfold.world.World, before: Vec<f32>, was: Vec<bool>) {
+    if !w.rivers.known { return }
+    let old = std.mem.replace(mut w.rivers, Rivers {})
+    let ebb = Vec.filled<f32>(millionfold.world.TILES, 0.0)
+    old.ebb(mut ebb)
+    let new = survey(w)
+    for n in 0..new.reaches.len() {
+        let q = new.reaches[n]
+        if q.course == .Lake {
+            let sum: f32 = 0.0
+            for t in new.tiles.view_of()[q.from..q.to] {
+                if was[t] { sum += std.f32.max((if before.len() == 0 { millionfold.world.SEA } else { before[t] }) - ebb[t] - w.height[t], 0.0) }
+            }
+            q.held = std.num.min((sum / UNIT).to_u32(), q.room)
+            // Still brimful, but for what rounding takes.
+            if q.held + 1 >= q.room { q.held = q.room }
+            if q.held < q.room { q.drop = std.f32.round((q.full - new.lake_level(w, q)) / NOTCH) * NOTCH }
+        } else if q.course == .River {
+            let sum: f32 = 0.0
+            let many: f32 = 0.0
+            for t in new.tiles.view_of()[q.from..q.to] {
+                if was[t] {
+                    sum += ebb[t]
+                    many += 1.0
+                }
+            }
+            q.drop = if many > 0.0 { std.f32.round(sum / many / NOTCH) * NOTCH } else if new.after(n) is .Some(m) { new.reaches[m].drop } else { 0.0 }
+        }
+        new.reaches[n] = q
+    }
+    // What was dug away with a lake is gone, and what filled one came from the river.
+    let (had, has) = (old.held(), new.held())
+    new.risen = old.risen + (if has > had { has - had } else { 0 })
+    new.gone = old.gone + (if had > has { had - has } else { 0 })
+    new.taken = old.taken
+    new.given = old.given
+    new.rev = old.rev + 1
+    w.rivers = move new
+}
+
+/// After loading: the reaches follow from the land, and the file knew how much water was in them.
+pub fn revive(mut w: millionfold.world.World) {
+    if !w.rivers.known { return }
+    let kept = std.mem.replace(mut w.rivers, Rivers {})
+    let r = survey(w)
+    if kept.reaches.len() == r.reaches.len() {
+        for n in 0..r.reaches.len() {
+            let (q, k) = (r.reaches[n], kept.reaches[n])
+            q.came = k.came
+            q.flow = k.flow
+            q.held = std.num.min(k.held, q.room)
+            if k.drop >= 0.0 && k.drop < 1000.0 { q.drop = k.drop }
+            r.reaches[n] = q
+        }
+    }
+    // Sums of a damaged file may be anything; room is left for what is to come.
+    let most: u64 = 1 << 60
+    r.risen = std.num.min(kept.risen, most)
+    r.gone = std.num.min(kept.gone, most)
+    r.taken = std.num.min(kept.taken, most)
+    r.given = std.num.min(kept.given, most)
+    w.rivers = move r
 }
