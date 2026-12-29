@@ -1,0 +1,255 @@
+namespace millionfold.undo
+
+priv fn flat() -> millionfold.city.City {
+    let c = millionfold.city.City.new(7)
+    for i in 0..millionfold.world.TILES {
+        c.w.height[i] = if i % millionfold.world.N < 20 && i % millionfold.world.N > 3 { -4.0 } else { 10.0 }
+        c.w.trees[i] = 90
+    }
+    c.w.water = millionfold.terraform.settle(c.w.height)
+    c
+}
+
+/// Everything a player can change, in one number.
+priv fn print(w: millionfold.world.World) -> u64 {
+    let h: u64 = 0
+    for i in 0..millionfold.world.TILES {
+        let b: u64 = if w.plot[i] == 0 { 0 } else { w.buildings[w.plot[i] - 1].seed.to_u64() + 1 }
+        let line: str = "$i ${w.height[i]} ${w.road[i]} ${w.zone[i]} ${w.trees[i]} $b"
+        h = h ^ std.hash.fnv1a(line)
+    }
+    h
+}
+
+test "every kind of action goes back and forth exactly, money included" {
+    let c = flat()
+    let h = History.new()
+    let marks: Vec<u64> = [print(c.w)]
+    let purse: Vec<i64> = [c.w.money]
+    for k in 0u64..8 {
+        h.begin(c.w)
+        match k {
+            0 => c.w.lay_line(100, 100, 130, 110, .Street)?
+            1 => { let _ = c.w.paint_zone(100, 101, 130, 103, .HomesLow) }
+            2 => { c.w.place(110, 97, .Clinic, 20)? }
+            3 => c.w.lay_line(100, 100, 120, 100, .Avenue)?
+            4 => c.w.bulldoze(111, 98)?
+            5 => { millionfold.terraform.apply(mut c.w, 200, 200, .{ tool: .Raise, strength: 1.0, radius: 9.0 })? }
+            6 => { millionfold.terraform.apply(mut c.w, 160, 200, .{ tool: .Clear, strength: 1.0 })? }
+            _ => c.w.bulldoze(105, 100)?
+        }
+        assert h.finish(c.w, "step $k", 0)
+        marks.push(print(c.w))
+        purse.push(c.w.money)
+    }
+    for round in 0u64..2 {
+        for k in 0u64..8 {
+            assert h.next_undo() == .Some("step ${7 - k}")
+            assert h.undo(mut c.w)?.kept == 0
+            assert print(c.w) == marks[7 - k]
+            assert c.w.money == purse[7 - k]
+        }
+        assert h.next_undo() is .None
+        assert (try h.undo(mut c.w)) is .Err(.NothingThere)
+        for k in 0u64..8 {
+            assert h.redo(mut c.w)?.kept == 0
+            assert print(c.w) == marks[k + 1]
+            assert c.w.money == purse[k + 1]
+        }
+    }
+}
+
+test "a stroke of many dabs is one step, and a new action forgets the undone ones" {
+    let c = flat()
+    let h = History.new()
+    let before = print(c.w)
+    let purse = c.w.money
+    for k in 0u64..15 {
+        h.begin(c.w)
+        millionfold.terraform.apply(mut c.w, 200 + k * 2, 200, .{ tool: .Lower, strength: 1.0 })?
+        h.finish(c.w, "Lower", 4)
+    }
+    h.undo(mut c.w)?
+    assert print(c.w) == before
+    assert c.w.money == purse
+    assert h.next_undo() is .None
+    h.begin(c.w)
+    c.w.lay_line(100, 100, 105, 100, .Lane)?
+    h.finish(c.w, "Lane", 0)
+    assert h.next_redo() is .None
+}
+
+test "a refused action leaves no step, a half-finished one leaves what it did" {
+    let c = flat()
+    let h = History.new()
+    h.begin(c.w)
+    assert (try c.w.place(5, 100, .Clinic, 20)).is_err()
+    assert !h.finish(c.w, "Clinic", 0)
+    let purse = c.w.money
+    c.w.place(110, 99, .Clinic, 20)?
+    c.w.money = purse
+    h.begin(c.w)
+    assert (try c.w.lay_line(100, 100, 130, 100, .Street)).is_err()
+    assert h.finish(c.w, "Street", 0)
+    assert c.w.money == purse - 400
+    h.undo(mut c.w)?
+    assert c.w.money == purse
+    assert c.w.road[millionfold.world.at(105, 100)] == .None
+}
+
+test "undo respects what the city did since" {
+    provide { std.tasks.PoolTasks } {
+        let c = flat()
+        let h = History.new()
+        h.begin(c.w)
+        c.w.lay_line(100, 100, 140, 100, .Street)?
+        h.finish(c.w, "Street", 0)
+        h.begin(c.w)
+        let zoned = c.w.paint_zone(100, 101, 140, 103, .HomesLow)
+        h.finish(c.w, "Homes", 0)
+        for d in 0u64..40 { c.pass_day() }
+        let houses: u64 = 0
+        for i in 0..millionfold.world.TILES { if c.w.plot[i] != 0 { houses += 1 } }
+        assert houses > 0
+        let o = h.undo(mut c.w)?
+        assert o.kept == houses
+        assert o.done == zoned - houses
+        let purse = c.w.money
+        assert h.undo(mut c.w)?.money == 41 * 40
+        assert c.w.money == purse + 41 * 40
+        for d in 0u64..5 { c.pass_day() }
+        h.redo(mut c.w)?
+        h.redo(mut c.w)?
+        for d in 0u64..5 { c.pass_day() }
+    }
+}
+
+test "a building comes back with its people on the same day, and never on top of another" {
+    let c = flat()
+    let h = History.new()
+    let id = c.w.place(110, 97, .School, 20)?
+    h.begin(c.w)
+    c.w.bulldoze(110, 97)?
+    h.finish(c.w, "Bulldoze", 0)
+    h.undo(mut c.w)?
+    assert c.w.buildings[id].alive && c.w.plot[millionfold.world.at(111, 98)] == id + 1
+    h.redo(mut c.w)?
+    assert !c.w.buildings[id].alive
+    c.w.place(111, 98, .Park, 2)?
+    let o = h.undo(mut c.w)?
+    assert o.done == 0 && o.kept == 1
+    assert h.next_redo() is .None
+}
+
+test "redo asks for the money again" {
+    let c = flat()
+    let h = History.new()
+    h.begin(c.w)
+    c.w.place(110, 97, .Clinic, 20)?
+    h.finish(c.w, "Clinic", 0)
+    h.undo(mut c.w)?
+    c.w.money = 100
+    assert (try h.redo(mut c.w)) is .Err(.NoMoney)
+    assert c.w.money == 100
+    assert h.next_redo() == .Some("Clinic")
+}
+
+test "taking back a dam's removal never drowns new houses" {
+    let c = flat()
+    c.w.unlimited = true
+    let h = History.new()
+    // A wall across the western river, then a hole in it, then a house in the meadow behind.
+    for x in 4u64..20 { c.w.height[millionfold.world.at(x, 250)] = 9.0 }
+    for y in 200u64..240 { for x in 20u64..40 { c.w.height[millionfold.world.at(x, y)] = 5.0 } }
+    c.w.water = millionfold.terraform.settle(c.w.height)
+    assert c.w.wet(millionfold.world.at(30, 220))
+    for k in 0u64..12 {
+        h.begin(c.w)
+        let _ = try millionfold.terraform.apply(mut c.w, 12, 250, .{ tool: .Lower, strength: 1.0, radius: 6.0 })
+        h.finish(c.w, "Lower", 9)
+    }
+    assert !c.w.wet(millionfold.world.at(30, 220))
+    c.w.place(30, 220, .Clinic, 20)?
+    let o = h.undo(mut c.w)?
+    assert !c.w.wet(millionfold.world.at(30, 220))
+    assert o.kept > 0
+}
+
+/// Lays a curved road with one lot on it, the way a road tool would.
+priv fn bend(mut w: millionfold.world.World, z: f32) {
+    let a = millionfold.roads.Point { x: 200.5, z }
+    let b = millionfold.roads.Point { x: 230.5, z: z + 5.0 }
+    let j = w.roads.joints.len().to_u32()
+    w.roads.joints.push(millionfold.roads.Joint { at: a, y: 10.0 })
+    w.roads.joints.push(millionfold.roads.Joint { at: b, y: 10.0 })
+    let s = w.roads.segments.len().to_u32()
+    w.roads.segments.push(millionfold.roads.Segment { from: j, to: j + 1, curve: millionfold.roads.straight(a, b), kind: .Street })
+    w.roads.lots.push(millionfold.roads.Lot { segment: s, side: 1, along: 4.0, at: a, turn: 0.2, width: 1.0, depth: 2.0 })
+    w.roads.rev += 1
+    w.money -= 700
+}
+
+test "curved roads, their lots and houses on them go back and forth" {
+    let c = flat()
+    let h = History.new()
+    let purse = c.w.money
+    h.begin(c.w)
+    bend(mut c.w, 200.0)
+    h.finish(c.w, "Curved street", 0)
+    h.begin(c.w)
+    c.w.roads.lots[0].zone = .HomesLow
+    h.finish(c.w, "Homes", 0)
+    let rev = c.w.roads.rev
+    h.undo(mut c.w)?
+    assert c.w.roads.lots[0].zone == .None && c.w.roads.rev > rev
+    h.redo(mut c.w)?
+    // The city builds a house on the lot; the player tears it down and wants it back.
+    let house = millionfold.world.Building { x: 200, y: 200, kind: .Homes, zone: .HomesLow, size: 1, level: 1, cap: 4, seed: 77 }
+    c.w.buildings.push(house)
+    c.w.roads.lots[0].building = 1
+    h.begin(c.w)
+    c.w.buildings[0].alive = false
+    c.w.roads.lots[0].building = 0
+    h.finish(c.w, "Bulldoze", 0)
+    assert h.undo(mut c.w)?.kept == 0
+    assert c.w.buildings[0].alive && c.w.roads.lots[0].building == 1
+    // The zone stays under the house.
+    assert h.undo(mut c.w)?.kept == 1
+    assert c.w.roads.lots[0].zone == .HomesLow
+    // A step that could not be taken back at all is gone, and the road before it can still go.
+    let o = h.undo(mut c.w)?
+    assert !c.w.roads.segments[0].alive && !c.w.roads.joints[1].alive
+    assert !c.w.roads.lots[0].alive && o.done == 4 && o.kept == 0
+    assert c.w.buildings[0].alive
+    assert c.w.money == purse
+}
+
+test "random commands and as many undos give back map and money" {
+    for seed in 1u64..4 {
+        let c = flat()
+        let rng = std.rand.seeded(seed)
+        let h = History.new()
+        let start = print(c.w)
+        let purse = c.w.money
+        let steps: u64 = 0
+        for k in 0u64..60 {
+            let x = 60 + rng.below(50)
+            let y = 60 + rng.below(50)
+            h.begin(c.w)
+            match rng.below(8) {
+                0 | 1 => { let _ = try c.w.lay_line(x, y, x + rng.below(12), y + rng.below(12), .Street) }
+                2 => { let _ = c.w.paint_zone(x, y, x + rng.below(9), y + rng.below(9), .HomesLow) }
+                3 => { let _ = try c.w.place(x, y, .Clinic, 20) }
+                4 => { let _ = try c.w.bulldoze(x, y) }
+                5 => { let _ = try millionfold.terraform.apply(mut c.w, x, y, .{ tool: .Raise, strength: 0.7, radius: 5.0 }) }
+                6 => { let _ = try millionfold.terraform.apply(mut c.w, x, y, .{ tool: .Lower, strength: 0.9, radius: 4.0 }) }
+                _ => { let _ = try millionfold.terraform.apply(mut c.w, x, y, .{ tool: .Clear, strength: 0.6 }) }
+            }
+            if h.finish(c.w, "step", 0) { steps += 1 }
+        }
+        assert steps > 20
+        for k in 0..steps { assert h.undo(mut c.w)?.kept == 0 }
+        assert h.next_undo() is .None
+        assert print(c.w) == start && c.w.money == purse
+    }
+}
