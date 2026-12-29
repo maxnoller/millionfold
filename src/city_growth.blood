@@ -1,0 +1,270 @@
+/// How the city builds itself: new plots, better buildings, fires, neglect and renewal.
+namespace millionfold.city
+
+/// Residents or jobs a building holds. Wide plots build taller, so they hold more on each tile.
+pub fn capacity(zone: millionfold.world.Zone, size: u8, level: u8) -> u16 {
+    let area = size.to_u32() * size.to_u32()
+    let per: u32 = match zone {
+        .None => 0, .HomesLow => 4, .HomesMid => 22, .HomesHigh => 70
+        .ShopsLow => 6, .ShopsHigh => 28, .Industry => 14, .Offices => 60
+        .Mixed => 34, .Terrace => 8, .LowCost => 48
+    }
+    (area * per * (level.to_u32() + 3) * (size.to_u32() * 3 + 17) / 80).to_u16()
+}
+
+/// Jobs in the shops on the ground floor of a mixed building.
+pub fn shop_floor(zone: millionfold.world.Zone, size: u8) -> u16 {
+    if zone == .Mixed { size.to_u16() * size.to_u16() * 9 } else { 0 }
+}
+
+/// The highest level a zone reaches.
+pub fn top_level(zone: millionfold.world.Zone) -> u8 {
+    if zone == .LowCost { 3 } else { 5 }
+}
+
+pub fn kind_of(zone: millionfold.world.Zone) -> millionfold.world.Kind {
+    match zone {
+        .HomesLow | .HomesMid | .HomesHigh | .Mixed | .Terrace | .LowCost => .Homes
+        .ShopsLow | .ShopsHigh => .Shops
+        .Industry => .Works
+        _ => .Offices
+    }
+}
+
+pub fn City.wanted(c: City, zone: millionfold.world.Zone) -> f32 {
+    // A mixed block answers both demands.
+    if zone == .Mixed { return std.f32.min(c.demand.homes * 0.7 + c.demand.shops * 0.6, 1.0) }
+    match kind_of(zone) {
+        .Homes => c.demand.homes
+        .Shops => c.demand.shops
+        .Works => c.demand.works
+        _ => c.demand.offices
+    }
+}
+
+/// The share of open land that builders look at in a day. A large city has many of them.
+pub fn City.builders(c: City) -> f32 { 0.02 + 0.18 * std.f32.min(c.stats.people.to_f32() / 60000.0, 1.0) }
+
+/// Raises buildings on zoned land, in proportion to demand and to the size of the city.
+pub fn City.grow(mut c: City, share: f32) {
+    let spots = millionfold.ground.vacancies(c.w)
+    if spots.len() == 0 { return }
+    // Builders can only take on so much in a day, which gives demand time to answer.
+    let most_beds = 240.0 + c.stats.people.to_f32() * 0.09
+    let beds = most_beds * c.demand.homes
+    let left: [f32; 3] = [most_beds * 0.5 * c.demand.shops, most_beds * 0.5 * c.demand.works, most_beds * 0.5 * c.demand.offices]
+    // At least two looks, so that a village with one free plot does not wait for ever.
+    for k in 0..(2 + (spots.len().to_f32() * share).to_u64()) {
+        let spot = spots[c.rng.below(spots.len())].to_u64()
+        let zone = millionfold.ground.vacancy(c.w, spot)
+        if zone == .None { continue }
+        let trade: u64 = match kind_of(zone) { .Shops => 0, .Works => 1, _ => 2 }
+        let homes = kind_of(zone) == .Homes
+        let full = if zone == .Mixed { beds <= 0.0 && left[0] <= 0.0 } else if homes { beds <= 0.0 } else { left[trade] <= 0.0 }
+        if full || c.rng.unit_f32() > c.wanted(zone) { continue }
+        // Now and then a smaller plot, so streets do not look stamped out.
+        let small = c.rng.below(4) == 0
+        let .Some(p) = millionfold.ground.vacant_plot(c.w, spot, small) else { continue }
+        let area = p.size.to_u16() * p.size.to_u16()
+        let kind = kind_of(zone)
+        if zone == .ShopsHigh && p.size > 1 && c.stats.tourists_want > c.stats.hotel_beds + 200 && c.rng.below(3) == 0 {
+            kind = .Hotel
+            c.stats.hotel_beds += area.to_u64() * 56
+        }
+        let cap = if kind == .Hotel { area * 5 } else { capacity(zone, p.size, 1) }
+        if zone == .Mixed { left[0] -= shop_floor(zone, p.size).to_f32() }
+        if homes { beds -= cap.to_f32() } else { left[trade] -= cap.to_f32() }
+        c.raise_on(p, kind, 1, cap)
+    }
+}
+
+priv fn City.raise_on(mut c: City, p: millionfold.ground.Plot, kind: millionfold.world.Kind, level: u8, cap: u16) {
+    let _ = c.w.raise(millionfold.world.Building {
+        x: p.x, y: p.y, kind, zone: p.zone, size: p.size, level, cap, shop_cap: shop_floor(p.zone, p.size), seed: c.rng.next().to_u32()
+    })
+}
+
+/// Fires, repairs, neglect and collapse: what a day takes away.
+pub fn City.wear_down(mut c: City) {
+    let cells = millionfold.services.CELLS
+    c.stats.fires = 0
+    c.stats.abandoned = 0
+    c.stats.damaged = 0
+    let lost: Vec<u32> = []
+    let lit: Vec<u32> = []
+    let burning: Vec<u32> = []
+    let tinder = 0.4 + 1.2 * c.weather.dry
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        let cell = millionfold.services.cell_of(millionfold.ground.centre(b))
+        let fire = c.grid.access[FIRE * cells + cell]
+        let ruin = (b.flags & millionfold.world.ABANDONED) != 0
+        // The economy closes and opens firms, and marks premises that wait for one just like a ruin.
+        let premises = millionfold.economy.is_premises(b)
+        if ruin && (!premises || b.wear > 60) { c.stats.abandoned += 1 }
+        if (b.flags & millionfold.world.BURNING) != 0 {
+            burning.push(i.to_u32())
+            continue
+        }
+        if (b.flags & millionfold.world.DAMAGED) != 0 {
+            c.stats.damaged += 1
+            // Fire crews help to clear up.
+            let done: u8 = if c.rng.unit_f32() < fire { 2 } else { 1 }
+            c.w.buildings[i].heat = if b.heat > done { b.heat - done } else { 0 }
+            if b.heat <= done { c.w.buildings[i].flags = b.flags & 127 }
+            continue
+        }
+        let risk = 0.00010 * tinder * (1.3 - fire) * (if ruin && !premises { 6.0 } else { 1.0 }) * (1.0 + c.grid.crime[cell])
+        if b.kind != .Park && b.kind != .Cemetery && c.rng.unit_f32() < risk {
+            lit.push(i.to_u32())
+            continue
+        }
+        if b.zone == .None { continue }
+        if ruin {
+            c.w.buildings[i].wear = b.wear + 1
+            if premises {
+                // Premises nobody has wanted for years come down.
+                if b.wear > 220 && c.rng.below(20) == 0 { lost.push(i.to_u32()) }
+                continue
+            }
+            let mended = (b.flags & 7) == 7 && c.wanted(b.zone) > 0.25 && c.grid.crime[cell] < 0.6
+            if mended && c.rng.below(12) == 0 {
+                c.w.buildings[i].flags = b.flags & 239
+                c.w.buildings[i].wear = 0
+                c.w.buildings[i].level = 1
+                c.w.buildings[i].cap = if b.kind == .Hotel { b.cap } else { capacity(b.zone, b.size, 1) }
+            } else if b.wear > 110 && c.rng.below(10) == 0 { lost.push(i.to_u32()) }
+            continue
+        }
+        if premises {
+            c.w.buildings[i].wear = if b.wear > 2 { b.wear - 2 } else { 0 }
+            continue
+        }
+        // Nobody keeps a place without mains or a road, or one that stands empty.
+        let bad: u16 = 0
+        if (b.flags & millionfold.world.ROAD) == 0 { bad += 2 }
+        if (b.flags & millionfold.world.POWER) == 0 { bad += 2 }
+        if (b.flags & millionfold.world.WATER) == 0 { bad += 2 }
+        if (b.flags & millionfold.world.REFUSE) != 0 { bad += 1 }
+        if b.used.to_u32() * 8 < b.cap.to_u32() { bad += 1 }
+        if c.grid.crime[cell] > 0.6 { bad += 1 }
+        c.w.buildings[i].wear = if bad >= 2 { b.wear + bad / 2 } else if bad == 1 { b.wear + (if b.used == 0 { 1 } else { 0 }) }
+            else if b.wear > 2 { b.wear - 2 } else { 0 }
+        // Some owners hold out longer than others.
+        if b.wear > 28 + (b.seed & 31).to_u16() {
+            c.w.buildings[i].flags = b.flags | millionfold.world.ABANDONED
+            c.w.buildings[i].wear = 0
+            c.w.buildings[i].used = 0
+            c.w.buildings[i].shop_used = 0
+            c.w.buildings[i].guests = 0
+        }
+    }
+    c.fight_fires(burning, mut lit, mut lost, tinder)
+    for i in lit {
+        let b = c.w.buildings[i]
+        if !b.alive || (b.flags & millionfold.world.BURNING) != 0 { continue }
+        c.w.buildings[i].flags = b.flags | millionfold.world.BURNING
+        c.w.buildings[i].heat = 0
+        c.stats.fires += 1
+    }
+    for i in lost {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        c.scar(i.to_u64(), .Collapse, 1.0)
+        let _ = try c.w.bulldoze(b.x.to_u64(), b.y.to_u64())
+    }
+}
+
+/// Sends engines to the fires and lets the rest spread.
+priv fn City.fight_fires(mut c: City, burning: Vec<u32>, mut lit: Vec<u32>, mut lost: Vec<u32>, tinder: f32) {
+    if burning.len() == 0 { return }
+    let houses: Vec<u32> = []
+    let engines: Vec<u32> = []
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if b.alive && b.kind == .FireHouse {
+            houses.push(i.to_u32())
+            engines.push((6.0 * c.vigour(i, FIRE) + 0.5).to_u32())
+        }
+    }
+    let pace = c.weather.road_pace()
+    for i in burning {
+        c.stats.fires += 1
+        let b = c.w.buildings[i]
+        let best = houses.len()
+        let near: f32 = 110.0 * pace
+        for h in 0..houses.len() {
+            if engines[h] == 0 || c.piece_of(houses[h].to_u64()) != c.piece_of(i.to_u64()) { continue }
+            let f = c.w.buildings[houses[h]]
+            let d = millionfold.ground.apart(f, b).to_f32()
+            if d < near {
+                near = d
+                best = h
+            }
+        }
+        let quench: f32 = 0.08 + c.weather.rain * 0.3
+        if best < houses.len() {
+            engines[best] -= 1
+            quench = 0.95 - 0.6 * near / 110.0
+            c.calls.push(Call { crew: .FireEngine, from: houses[best], to: i })
+        }
+        if c.rng.unit_f32() < quench {
+            c.w.buildings[i].flags = (b.flags & 247) | millionfold.world.DAMAGED
+            c.scar(i.to_u64(), .Fire, 0.25 + 0.15 * b.heat.to_f32())
+            c.w.buildings[i].heat = 2 + b.heat * 4
+            continue
+        }
+        c.w.buildings[i].heat = b.heat + 1
+        if b.heat >= 4 {
+            lost.push(i)
+            continue
+        }
+        // Sparks cross to whatever stands within two tiles.
+        for spark in 0u64..3 {
+            let p = millionfold.ground.neighbour(c.w, b, c.rng.next() >> 8)
+            if p != 0 && p - 1 != i && c.rng.unit_f32() < 0.10 * tinder * (1.0 + c.weather.wind * 0.05) * (1.0 - 0.7 * quench) { lit.push(p - 1) }
+        }
+    }
+}
+
+/// Well-kept buildings on good land rise a level, and small ones make way for larger ones.
+pub fn City.renew(mut c: City) {
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || b.zone == .None || (b.flags & DOWN) != 0 || c.rng.below(40) != 0 { continue }
+        let at = millionfold.ground.centre(b)
+        let value = c.f.value[at]
+        let cramped = b.kind != .Hotel && b.size.to_u64() < millionfold.ground.widest(b.zone) && c.wanted(b.zone) > 0.35 && value > 0.30 && (b.flags & 7) == 7
+        if cramped && c.rng.below(2) == 0 && c.redevelop(i) { continue }
+        let score = millionfold.causes.Sum {}
+        c.level_parts(i, mut score)
+        let most = std.num.min(top_level(b.zone), millionfold.districts.max_level(c, at))
+        let to = if b.level < most && score.total > b.level.to_f32() { b.level + 1 }
+            else if b.level > 1 && score.total < b.level.to_f32() - 1.6 { b.level - 1 } else { b.level }
+        // How many posts there are at a firm's premises is for the firm to say.
+        let cap = if b.kind == .Homes { capacity(b.zone, b.size, to) } else { b.cap }
+        // A building only shrinks once enough people have left it.
+        if to != b.level && (b.used <= cap || b.kind != .Homes) {
+            c.w.buildings[i].level = to
+            c.w.buildings[i].cap = cap
+        }
+    }
+}
+
+/// Clears a few small buildings of one zone, this one among them, for one that holds at least
+/// a sixth more. Their people look for new homes and jobs the next day.
+priv fn City.redevelop(mut c: City, i: u64) -> bool {
+    let b = c.w.buildings[i]
+    let .Some(found) = millionfold.ground.wider_plot(c.w, i.to_u32()) else { return false }
+    let old: u32 = 0
+    for g in found.1 { old += capacity(b.zone, c.w.buildings[g].size, c.w.buildings[g].level).to_u32() }
+    let new = capacity(b.zone, found.0.size, b.level)
+    if new.to_u32() * 100 < old * 115 { return false }
+    for g in found.1 {
+        let o = c.w.buildings[g]
+        let _ = try c.w.bulldoze(o.x.to_u64(), o.y.to_u64())
+    }
+    c.raise_on(found.0, b.kind, b.level, new)
+    true
+}
