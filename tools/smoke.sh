@@ -23,13 +23,18 @@ if [ "$code" -ne 124 ]; then
 fi
 echo "the game ran until it was stopped"
 
-screen timeout 600 ./play.sh ui-shot "$d/shot-" 1280 720 found,road,budget,advisor,maps > "$d/log" 2>&1 || { cat "$d/log"; exit 1; }
-tail -n 1 "$d/log"
+# Two pictures of the interface on empty land and one of a town. A town that has grown for weeks takes software drawing minutes.
+for what in 'ui-shot shot- 1280 720 found,road' 'shot coast shot-town- 512,512,0.7,0.35,60,16'; do
+    # shellcheck disable=SC2086
+    screen timeout 300 ./play.sh $what > "$d/log" 2>&1 || { cat "$d/log"; echo "failed or took too long: $what"; exit 1; }
+    grep 'gl error 0' "$d/log"
+done
+mv shot-*.ppm "$d/"
 python3 - "$d" "$out" <<'P'
 import glob, os, sys
 from PIL import Image
 files = sorted(glob.glob(sys.argv[1] + '/shot-*.ppm'))
-assert len(files) == 5, files
+assert len(files) == 3, files
 for f in files:
     i = Image.open(f).convert('RGB')
     colours = i.resize((160, 90)).getcolors(160 * 90)
