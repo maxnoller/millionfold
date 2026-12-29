@@ -6,9 +6,9 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 14 | 31 | 9 | 54 |
-| ☐ Partly built: something is missing | 1 | 11 | 3 | 15 |
-| ☐ Partly built: there, but the Test is not fully shown | 22 | 21 | 3 | 46 |
+| ☑ Built and proven | 16 | 31 | 10 | 57 |
+| ☐ Partly built: something is missing | 1 | 11 | 2 | 14 |
+| ☐ Partly built: there, but the Test is not fully shown | 20 | 21 | 3 | 44 |
 | ☐ Comes with the switch to curved roads | 7 | 5 | 0 | 12 |
 | ☐ Missing | 0 | 0 | 4 | 4 |
 | All | 44 | 68 | 19 | 131 |
@@ -37,9 +37,8 @@ The order is my judgement of how much a player would miss each one, core first. 
 | 14 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
 | 15 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
 | 16 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
-| 17 | F87 | extra | The slowest frames need a second command, and the game shows only its frame rate. | Scale: put frames and phases into one report. | small |
-| 18 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 19 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 17 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 18 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Comes with the switch to curved roads
 
@@ -49,7 +48,7 @@ The branch does not finish all of them by itself. Its tests do not show that a b
 
 ### Built, but the Test is not fully shown
 
-46 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: G1, F3, F9, F10, F11, F14, F15, F21, F25, F33, F34, F35, F37, F41, F46, F47, F56, F59, F63, F66, F78, F86. Important: G11, G26, G27, F12, F24, F26, F27, F31, F32, F36, F38, F40, F42, F44, F45, F52, F53, F57, F64, F67, F68. Extra: G34, G39, F58.
+44 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: G1, F3, F9, F10, F11, F14, F15, F21, F25, F33, F34, F35, F37, F41, F46, F56, F59, F63, F66, F78. Important: G11, G26, G27, F12, F24, F26, F27, F31, F32, F36, F38, F40, F42, F44, F45, F52, F53, F57, F64, F67, F68. Extra: G34, G39, F58.
 
 ### What nobody has measured
 
