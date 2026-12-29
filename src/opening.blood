@@ -3,7 +3,8 @@
 /// The driver of the graphics card has to translate the programs that draw the city, which takes about eight seconds, and
 /// threads do not help, because a driver works for one of them at a time. So the game keeps what the driver made of them
 /// in a folder. When a version starts for the first time, or the driver has changed, it starts a few copies of itself. Each
-/// translates a share, without a window, and puts it into that folder. Meanwhile the window says what is going on.
+/// translates a share, without a window, and puts it into that folder. Meanwhile the window says what is going on, and the
+/// game draws once with each program that arrives, because the driver finishes them only then.
 ///
 /// Nothing depends on the copies or the folder. Without them the game translates everything itself and only takes longer.
 namespace millionfold.opening
@@ -73,11 +74,21 @@ priv fn fetch(p: u32, dir: str) -> bool needs { millionfold.gl.G, std.sys.Fs } {
 }
 
 /// Has a program translated and keeps it. A disk that refuses does not matter.
-priv fn work_out(p: u32, dir: str, rehearsed: bool) needs { millionfold.gl.G, std.sys.Fs } fails { millionfold.gl.Failure } {
+priv fn work_out(p: u32, dir: str) needs { millionfold.gl.G, std.sys.Fs } fails { millionfold.gl.Failure } {
     millionfold.gl.make(p)?
-    if rehearsed { millionfold.scene.rehearse(p) }
     if dir == "" { return }
     if millionfold.gl.pack(p) is .Some(x) { let _ = try std.sys.Fs.write_atomic(std.path.join(dir, name_of(p)), wrap(x.0, x.1)) }
+}
+
+/// How much text, in bytes, has no translation in the folder.
+priv fn untranslated(dir: str) -> u64 needs { millionfold.gl.G, std.sys.Fs } {
+    let there: Vec<str> = [f.name.clone() for f in (try std.sys.Fs.list(dir)).ok() ?? []]
+    let n: u64 = 0
+    for p in millionfold.scene.programs() {
+        if !there.contains(name_of(p)) { n += millionfold.gl.text_of(p).len() }
+        millionfold.gl.G.free_program(p)
+    }
+    n
 }
 
 /// Clears away what an older version or driver left, once everything is there.
@@ -99,7 +110,7 @@ pub fn translate(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Fs, millionfo
         let _ = millionfold.gl.Window.hidden(16, 16)?
         let list = millionfold.scene.programs()
         let whose = deal([millionfold.gl.text_of(p).len() for p in list], n)
-        for i in 0..list.len() { if whose[i] == k && !fetch(list[i], args[3]) { work_out(list[i], args[3], true)? } }
+        for i in 0..list.len() { if whose[i] == k && !fetch(list[i], args[3]) { work_out(list[i], args[3])? } }
         0
     } catch { millionfold.gl.Failure { .. } => 1 }
 }
@@ -125,49 +136,68 @@ priv fn show(mut u: millionfold.ui.Ui, mut s: millionfold.scene.Scene, mut w: mi
     w.swap()
 }
 
+/// One copy of the game, at work on share `k`.
+priv fn copy_of(own: str, k: u64, dir: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(own)
+    for a in ["translate", "$k", "$COPIES", dir.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, PATIENCE)
+    (try std.sys.Process.run_status(cmd)).is_ok()
+}
+
 /// A scene with a region in it, ready to draw. `news` gets what the player did meanwhile. Translated programs are kept in
 /// `dir`; without a folder there are no copies either.
 pub fn scene(mut w: millionfold.gl.Window, font: Vec<u8>, german: bool, dir: str, mut news: Vec<millionfold.gl.Input>) -> millionfold.scene.Scene
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, millionfold.gl.X, millionfold.gl.G } fails { millionfold.gl.Failure } {
+    let own = ""
+    if dir != "" {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if untranslated(dir) > LITTLE { own = (try std.sys.Process.self_path()).ok() ?? "" }
+    }
+    let n = if own == "" { 0u64 } else { COPIES }
+    let done: Option<Result<millionfold.scene.Scene, millionfold.gl.Failure>> = .None
+    scope {
+        // They start at once, while this one sets up its scene.
+        let copies = [fork { copy_of(own, k, dir) } for k in 0..n]
+        done = .Some(try assemble(mut w, font.clone(), german, dir, mut news, { () => copies.any({ c => !c.is_finished() }) }))
+        for c in move copies { let _ = std.tasks.Task.join_ok(move c) }
+    }
+    match move done {
+        .Some(r) => r?
+        .None => { fail millionfold.gl.Failure { what: "no scene" } }
+    }
+}
+
+/// The scene itself. As long as `busy` says so, others are putting programs into `dir`.
+priv fn assemble(mut w: millionfold.gl.Window, font: Vec<u8>, german: bool, dir: str, mut news: Vec<millionfold.gl.Input>, busy: () -> bool) -> millionfold.scene.Scene
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, millionfold.gl.X, millionfold.gl.G } fails { millionfold.gl.Failure } {
     let s = millionfold.scene.Scene.begin(font)?
     s.guests.push(millionfold.regionlink.Link.begin())
     millionfold.gl.make(s.screen)?
-    if dir != "" { let _ = try std.sys.Fs.make_dir_all(dir) }
     let all = s.programs()
     all.retain { p => p != s.screen }
-    let missing: Vec<u32> = [p for p in all if dir == "" || !fetch(p, dir)]
+    // Those that were there when the game started are fitted already; the driver remembers that.
+    let missing: Vec<u32> = if busy() { all.clone() } else { [p for p in all if dir == "" || !fetch(p, dir)] }
     if missing.len() == 0 { return s }
-    let text: u64 = 0
-    for p in missing { text += millionfold.gl.text_of(p).len() }
     let u = millionfold.ui.Ui.new(s.glyphs)
     u.speak(german)
     let beat: u64 = 0
     show(mut u, mut s, mut w, mut news, beat)
-    if dir != "" && text > LITTLE && (try std.sys.Process.self_path()).ok() is .Some(own) {
-        scope {
-            let copies = [fork {
-                let cmd = std.sys.command(own)
-                for a in ["translate", "$k", "$COPIES", dir.clone()] { std.sys.arg(mut cmd, a) }
-                std.sys.timeout(mut cmd, PATIENCE)
-                (try std.sys.Process.run_status(cmd)).is_ok()
-            } for k in 0..COPIES]
-            while copies.any({ c => !c.is_finished() }) {
-                beat += 1
-                show(mut u, mut s, mut w, mut news, beat)
-                std.sys.Clock.sleep(std.time.millis(16))
-            }
-            for c in move copies { let _ = std.tasks.Task.join_ok(move c) }
+    let shown = std.perf.now_ns()
+    while missing.len() > 0 {
+        // Asked before looking: what a copy wrote last is found, too.
+        let waiting = busy()
+        let i: u64 = 0
+        while i < missing.len() {
+            let p = missing[i]
+            if dir != "" && fetch(p, dir) {} else if waiting { i += 1; continue } else { work_out(p, dir)? }
+            millionfold.scene.rehearse(p)
+            let _ = try missing.remove(i)
+            if std.perf.now_ns() - shown > 50_000_000 { break }
         }
-    }
-    let last = std.perf.now_ns()
-    for p in missing {
-        if dir == "" || !fetch(p, dir) { work_out(p, dir, false)? }
-        // Only if the copies were of no use.
-        if std.perf.now_ns() - last > 200_000_000 {
-            beat += 14
-            show(mut u, mut s, mut w, mut news, beat)
-            last = std.perf.now_ns()
-        }
+        if waiting { std.sys.Clock.sleep(std.time.millis(8)) }
+        beat += 1 + (std.perf.now_ns() - shown) / 16_000_000
+        show(mut u, mut s, mut w, mut news, beat)
+        shown = std.perf.now_ns()
     }
     if dir != "" { sweep(all, dir) }
     s
