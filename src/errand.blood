@@ -111,7 +111,17 @@ pub enum Answer {
     Moved { text: str, title: str }
     /// Another city: what was saved beside it, and remarks about its mods.
     Opened { session: millionfold.save.Session, remarks: Vec<str>, new: bool }
-    Drawn { key: str, chart: Vec<Run>, dry: f32, gates: u64 }
+    Drawn {
+        key: str
+        chart: Vec<Run>
+        dry: f32
+        gates: u64
+        riches: millionfold.riches.Riches
+        climate: millionfold.weather.Climate
+        stop: Option<millionfold.mapedit.Problem>
+    }
+    /// The map cannot be played.
+    Unfit { why: millionfold.mapedit.Problem }
     Seen { shelf: Shelf }
     Developed { path: str, part: Role }
     Modded { mods: Vec<millionfold.mods.Mod>, problems: Vec<millionfold.mods.form.Problem>, gone: Vec<str> }
@@ -201,6 +211,8 @@ priv fn grow(ground: str, seed: u64, rules: millionfold.rules.Rules) -> millionf
         else { millionfold.maps.found(millionfold.maps.by_id(ground), seed) }
     // Land from elsewhere may come without its lakes and rivers filled in.
     if c.w.water.len() == 0 { c.w.water = millionfold.terraform.settle(c.w.height) }
+    // And with roads sketched on tiles.
+    let _ = millionfold.roadcity.adopt(mut c)
     c
 }
 
@@ -312,6 +324,7 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             .Moved { text: "The land is kept as {}", title }
         }
         .Try => {
+            for r in e.realm { if unfit(r.city, "file:") is .Some(why) { return .Unfit { why } } }
             let .Some(old) = (try e.realm.pop()).ok() else { return .Nothing }
             let (c, _) = millionfold.save.bare(old.city, "")
             // The usual money, but any corner of the map and anything on it can be tried.
@@ -347,6 +360,7 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
             let seed = std.num.parse_u64(draft.seed) ?? 7
             let rules = millionfold.rules.Rules.new(std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base())
             let c = grow(draft.ground, seed, rules)?
+            if !draft.making { if unfit(c, draft.ground) is .Some(why) { return .Unfit { why } } }
             let s = millionfold.save.Session { map: draft.ground.clone(), hour: 9.0 }
             let given = draft.name.trim()
             s.title = if given.len() > 0 { given } else { millionfold.names.city(seed) }
@@ -360,6 +374,8 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
                     free_money: draft.free, open_land: draft.wide, open_tree: draft.open, ladder: true, ..millionfold.difficulty.Rules.of(draft.level)
                 })
                 c.disasters = draft.disasters
+                // The highway that comes with the land costs more a day than a village earns.
+                c.books.given = millionfold.roadcity.highway_upkeep(c.w)
             }
             let millionfold.rules.Rules { cat, .. } = move rules
             let (r, _) = join(move c, move cat, e.mods, s, true)
@@ -370,7 +386,15 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
         .Land { ground, seed } => {
             let rules = millionfold.rules.Rules.new(std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base())
             let c = grow(ground, seed, rules)?
-            .Drawn { key: "$ground/$seed", chart: chart_of(c.w), dry: millionfold.maps.buildable(c.w), gates: millionfold.maps.connections(c.w).len() }
+            .Drawn {
+                key: "$ground/$seed"
+                chart: chart_of(c.w)
+                dry: millionfold.maps.buildable(c.w)
+                gates: millionfold.maps.connections(c.w).len()
+                riches: millionfold.riches.of(c)
+                climate: c.climate
+                stop: unfit(c, ground)
+            }
         }
         .Look => {
             let now = std.sys.Clock.wall()
@@ -442,7 +466,7 @@ pub fn App.session(a: App) -> millionfold.save.Session {
         title: if a.title.len() > 0 { a.title.clone() } else { a.name.clone() }
         name: a.name.clone(), map: a.ground.clone(), hour: a.hour, x: a.aim.x, z: a.aim.z, turn: a.aim.turn, tilt: a.aim.tilt, dist: a.aim.dist
         mods: ids, record: millionfold.mods.record_text(used(a.mods)), rules: a.stray_rules.clone(), scripts: a.stray_scripts.clone()
-        scenario: a.scenario.clone(), progress: a.progress(), history: a.history.clone(), tide: if a.tide.known { a.tide.level } else { -1.0 }
+        scenario: a.scenario.clone(), progress: a.progress(), history: a.history.clone(), tour: a.studio.tour.clone(), tide: if a.tide.known { a.tide.level } else { -1.0 }
     }
 }
 
@@ -592,11 +616,15 @@ pub fn App.welcome(mut a: App, move e: Errand) {
             a.maker_opened(job)
         }
         .Developed { path, part } => a.developed(path, part)
-        .Drawn { key, chart, dry, gates } => {
+        .Unfit { why } => a.refuse_map(job, why)
+        .Drawn { key, chart, dry, gates, riches, climate, stop } => {
+            a.draft.climate = climate
+            a.draft.stop = stop
             a.draft.drawn = move key
             a.draft.chart = move chart
             a.draft.dry = dry
             a.draft.gates = gates
+            a.draft.riches = riches
         }
         .Seen { shelf } => a.shelf = move shelf
         .Modded { mods, problems, gone } => {
@@ -641,6 +669,8 @@ pub fn App.open_up(mut a: App, move s: millionfold.save.Session, remarks: Vec<st
     a.stray_rules = s.rules.clone()
     a.stray_scripts = s.scripts.clone()
     a.hour = s.hour
+    a.studio.tour = s.tour.clone()
+    a.studio.stop = 0
     a.tide = millionfold.tide.Tide.at(if new { -1.0 } else { s.tide })
     a.rain = millionfold.tide.Tide {}
     a.modal = .None
