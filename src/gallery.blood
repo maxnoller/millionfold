@@ -1,0 +1,288 @@
+/// Example pictures of photo mode, time lapse and the map editor: `studio DAYS DIR [pictures|large|seams|film|map|cost] [--hidden]`.
+/// Instead of `pictures`, some of their names.
+namespace millionfold.gallery
+
+const WIDE: u64 = 1280
+const HIGH: u64 = 720
+
+/// Looks for a busy street with tall houses and stands on its pavement, looking along it.
+priv fn street_view(c: millionfold.city.City, o: millionfold.camera.Obstacles) -> millionfold.camera.Pose {
+    let n = millionfold.world.N
+    let best: f32 = -1.0
+    let at = (n / 2, n / 2)
+    for z in 100..n - 100 {
+        for x in 100..n - 100 {
+            let i = millionfold.world.at(x, z)
+            // A stretch running north, away from its crossings.
+            if c.w.road[i] == .None || x % 8 != 0 || z % 8 != 4 { continue }
+            let sum: f32 = 0.0
+            for k in 0u64..16 {
+                let y = z - k
+                if c.w.road[millionfold.world.at(x, y)] == .None { sum -= 50.0 }
+                for d in [x - 1, x + 1] {
+                    let p = c.w.plot[millionfold.world.at(d, y)]
+                    if p != 0 { sum += c.w.buildings[p - 1].level.to_f32() + if c.w.buildings[p - 1].zone == .ShopsHigh { 3.0 } else { 0.0 } }
+                }
+            }
+            sum -= std.f32.abs(c.w.height[i] - c.w.height[i - n * 16]) * 0.5
+            if sum > best {
+                best = sum
+                at = (x, z)
+            }
+        }
+    }
+    let w = millionfold.camera.Walker.new(o, at.0.to_f32() + 0.80, at.1.to_f32(), -0.03)
+    let p = w.pose(o)
+    millionfold.camera.Pose { tilt: -0.12, fov: 0.95, ..p }
+}
+
+/// The middle of the 20 by 20 tiles with the most jobs and homes.
+priv fn downtown(c: millionfold.city.City) -> (f32, f32) {
+    let n = millionfold.world.N
+    let cells = n / 20 + 1
+    let sum = Vec.filled<u32>(cells * cells, 0)
+    for b in c.w.buildings { if b.alive { sum[b.y.to_u64() / 20 * cells + b.x.to_u64() / 20] += b.cap.to_u32() } }
+    let best: u64 = 0
+    for i in 0..sum.len() { if sum[i] > sum[best] { best = i } }
+    ((best % cells * 20 + 10).to_f32(), (best / cells * 20 + 10).to_f32())
+}
+
+priv fn grow(days: u64) -> millionfold.city.City needs { std.tasks.Tasks } {
+    let c = millionfold.city.City.new(7)
+    millionfold.bench.metropolis(mut c)
+    for d in 0..days { c.pass_day() }
+    c
+}
+
+/// Lets the cars spread out before the first picture.
+priv fn warm(mut s: millionfold.scene.Scene, c: millionfold.city.City) needs { millionfold.gl.G } {
+    for i in 0u64..12 {
+        s.draw(c, millionfold.scene.View {
+            camera: millionfold.scene.Camera { x: 256.0, z: 256.0 }, hour: 12.0, overlay: .None, zones: false, cursor: .None
+            width: 64, height: 64, fresh: i == 0
+        }, 0.3)
+    }
+}
+
+pub fn run(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G, millionfold.post.P } {
+    let args = all.clone()
+    let hidden = millionfold.gl.wants_hidden(mut args)
+    try {
+        let days = std.num.parse_u64(args.get(1)?)?
+        let dir = args.get(2)?
+        let what = args.get(3) ?? "pictures"
+        let win = millionfold.gl.Window.make(hidden, 64, 64)?
+        let scene = millionfold.scene.Scene.new(std.sys.Fs.read(millionfold.glyphs.FILE)?)?
+        let kit = millionfold.post.Kit.new()?
+        match what {
+            "film" => film(mut scene, kit, days, dir)?
+            "map" => map(mut scene, kit, dir)?
+            "cost" => cost(mut scene, kit, days)?
+            _ => pictures(mut scene, kit, days, dir, what)?
+        }
+        std.sys.Stdio.eprintln("gl error ${millionfold.gl.G.error()} window ${win.handle > 0}")
+        0
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        millionfold.world.Refusal.Water => { std.sys.Stdio.eprintln("the map refused: water would reach what is built"); 1 }
+        millionfold.world.Refusal.Occupied => { std.sys.Stdio.eprintln("the map refused: something stands there"); 1 }
+        millionfold.world.Refusal.NothingThere => { std.sys.Stdio.eprintln("the map refused: nothing to change"); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: millionfold studio DAYS DIR [pictures|large|seams|film|map|cost] [--hidden]"); 1 }
+    }
+}
+
+/// `what` is `pictures`, `large`, `seams`, or the names of some pictures.
+priv fn pictures(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, days: u64, dir: str, what: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure, std.sys.IoError } {
+    let c = grow(days)
+    warm(mut s, c)
+    let from = std.perf.now_ns()
+    let o = millionfold.camera.Obstacles.of_world(c.w, s.buildings.library)
+    std.sys.Stdio.eprintln("${o.blocks.len()} boxes sorted for collisions in ${(std.perf.now_ns() - from) / 1_000_000} ms")
+    let street = street_view(c, o)
+    let plain = millionfold.post.Look {}
+    let (dx, dz) = downtown(c)
+    let shots: Vec<(str, millionfold.studio.Photo)> = []
+    let high = millionfold.camera.Orbit { x: 250.0, z: 245.0, radius: 85.0, tilt: 0.24, start: 4.45 }
+    let evening = millionfold.studio.Photo {
+        pose: millionfold.camera.Pose { fov: 0.62, ..high.at(0.0) }, hour: 17.1
+        look: millionfold.post.Look { vignette: 0.3, haze: 0.002, ..plain.with(.Harvest) }
+    }
+    shots.push(("evening", evening))
+    let walk = millionfold.studio.Photo { pose: street, hour: 12.4, look: millionfold.post.Look { vignette: 0.25, ..plain.with(.Holiday) } }
+    shots.push(("street", walk))
+    let small = millionfold.studio.Photo {
+        pose: millionfold.camera.Pose { fov: 0.38, ..(millionfold.camera.Orbit { x: dx, z: dz, y: 1.0, radius: 42.0, tilt: 0.55, start: 0.6 }).at(0.0) }
+        hour: 10.5, look: millionfold.post.Look { aperture: 0.03, vignette: 0.2, ..plain.with(.Holiday) }
+    }
+    small.focus_on(o, 0.5, 0.55)
+    shots.push(("model", small))
+    let night = millionfold.studio.Photo {
+        pose: millionfold.camera.Pose { fov: 0.75, ..(millionfold.camera.Orbit { x: dx, z: dz, y: 2.0, radius: 34.0, tilt: 0.26, start: 2.3 }).at(0.0) }
+        hour: 22.0, look: millionfold.post.Look { vignette: 0.3, ..plain.with(.Arcade) }
+    }
+    shots.push(("night", night))
+    let rain = (millionfold.studio.Photo {
+        pose: millionfold.camera.Pose { fov: 0.8, ..(millionfold.camera.Orbit { x: 240.0, z: 262.0, radius: 38.0, tilt: 0.2, start: 5.2 }).at(0.0) }
+        hour: 15.0, look: millionfold.post.Look { moment: 3.0, vignette: 0.3, ..plain.with(.Harbour) }
+    }).under(.Rain)
+    shots.push(("rain", rain))
+    let fog = (millionfold.studio.Photo {
+        pose: millionfold.camera.Pose { fov: 0.6, ..(millionfold.camera.Orbit { x: 262.0, z: 240.0, radius: 70.0, tilt: 0.24, start: 1.3 }).at(0.0) }
+        hour: 7.4, look: millionfold.post.Look { vignette: 0.3, ..plain.with(.Frost) }
+    }).under(.Fog)
+    shots.push(("fog", fog))
+    shots.push(("winter", (millionfold.studio.Photo { look: plain.with(.Frost), hour: 14.0, ..night }).under(.Snow)))
+    shots.push(("newsprint", millionfold.studio.Photo { look: plain.with(.Newsprint), ..walk }))
+    shots.push(("album", millionfold.studio.Photo { look: plain.with(.Album), ..evening }))
+    if what == "seams" {
+        for q in [evening, small, walk] { seams(mut s, k, c, millionfold.studio.Photo { width: WIDE, height: HIGH, ..q })? }
+        return
+    }
+    if what == "large" {
+        shots.clear()
+        shots.push(("large", millionfold.studio.Photo { width: 7680, height: 4320, ..evening }))
+        shots.push(("large_street", millionfold.studio.Photo { width: 7680, height: 4320, ..walk }))
+    }
+    for i in 0..shots.len() {
+        if what != "pictures" && what != "large" && !what.contains(shots[i].0) { continue }
+        let t = std.perf.now_ns()
+        let shot = if what == "large" { shots[i].1 } else { millionfold.studio.Photo { width: WIDE, height: HIGH, ..shots[i].1 } }
+        millionfold.studio.shoot_to(mut s, k, c, shot, "$dir/${shots[i].0}.png")?
+        std.sys.Stdio.eprintln("${shots[i].0} ${(std.perf.now_ns() - t) / 1_000_000} ms")
+    }
+}
+
+/// Takes a picture in one piece and in many, and tells how far they differ.
+priv fn seams(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, c: millionfold.city.City, p: millionfold.studio.Photo) needs { std.sys.Stdio, millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure } {
+    let a = millionfold.studio.shoot_in(mut s, k, c, p, 4096)?
+    let b = millionfold.studio.shoot_in(mut s, k, c, p, 512)?
+    let sum: u64 = 0
+    let far: u64 = 0
+    for i in 0..a.data.len() {
+        let d = std.num.max(a.data[i], b.data[i]) - std.num.min(a.data[i], b.data[i])
+        sum += d.to_u64()
+        if d > 8 { far += 1 }
+    }
+    let n = a.data.len().to_f32()
+    std.sys.Stdio.eprintln("one piece against ${millionfold.studio.Cut.new(p.width, p.height, 512)}: mean difference ${sum.to_f32() / n} of 255, ${far.to_f32() / n * 100.0} % of samples more than 8 apart")
+}
+
+/// Records a city's growth, keeps the tape, and films it from a circling, sinking camera.
+priv fn film(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, days: u64, dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure, std.sys.IoError, millionfold.timelapse.Refusal } {
+    let c = millionfold.city.City.new(7)
+    millionfold.bench.metropolis(mut c)
+    let t = millionfold.timelapse.Tape.new(c.w)
+    let spent: u64 = 0
+    for d in 0..days {
+        c.pass_day()
+        let from = std.perf.now_ns()
+        t.record(c)
+        spent += std.perf.now_ns() - from
+    }
+    let file = t.to_bytes()
+    std.sys.Fs.write("$dir/city.tape", file)?
+    std.sys.Stdio.eprintln("$days days, ${c.stats.people} people: ${t.size() / 1024} KiB of events, ${file.len() / 1024} KiB on disk, ${spent / 1000 / std.num.max(days, 1)} us a day")
+    std.sys.Stdio.eprintln("people over time ${t.series(.People, 0, days, 10)}")
+    let r = t.reel()?
+    let from = std.perf.now_ns()
+    r.seek(t, days)?
+    std.sys.Stdio.eprintln("replayed in ${(std.perf.now_ns() - from) / 1000} us")
+    warm(mut s, r.city)
+    let a = (millionfold.camera.Orbit { x: 256.0, z: 250.0, radius: 170.0, tilt: 0.75, start: 0.3 }).at(0.0)
+    let b = (millionfold.camera.Orbit { x: 258.0, z: 250.0, radius: 120.0, tilt: 0.5, start: 0.7 }).at(0.0)
+    let e = (millionfold.camera.Orbit { x: 260.0, z: 248.0, radius: 80.0, tilt: 0.32, start: 1.2 }).at(0.0)
+    let look = (millionfold.post.Look { vignette: 0.25 }).with(.Holiday)
+    let reel = millionfold.studio.Film { path: millionfold.camera.Path.paced([a, b, e], 10.0), from_hour: 9.0, to_hour: 17.0, look, width: 960, height: 540 }
+    let frames: u64 = 6
+    for i in 0..frames {
+        let p = reel.frame(mut s, k, mut r, t, i, frames)?
+        std.sys.Fs.write("$dir/film_$i.png", millionfold.png.encode(p, 6))?
+    }
+}
+
+/// Reworks a generated map with the editor: hills, a stepped mesa, a lake with rivers, woods, resources, ways in.
+priv fn map(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure, std.sys.IoError, millionfold.world.Refusal } {
+    let c = millionfold.city.City.new(4)
+    c.w = millionfold.maps.make(.Plains, 4)
+    c.w.unlimited = true
+    let n = millionfold.world.N
+    let f = n.to_f32()
+    let d = millionfold.mapedit.Desk.new()
+    d.meta = millionfold.mapedit.Meta { name: "Heronsmere", author: "Millionfold", about: "A lake under old hills." }
+    let time = std.perf.now_ns()
+    d.begin(c.w)
+    // Hills and a mesa: raised with the game's own brush, then roughened, or cut into steps.
+    let brush = millionfold.terraform.Brush { tool: .Raise, radius: 40.0, strength: 1.0 }
+    let hills: [(u64, u64, u64); 5] = [(20, 14, 45), (26, 20, 35), (14, 22, 30), (86, 84, 40), (80, 24, 50)]
+    for h in hills { for i in 0..h.2 { let _ = millionfold.terraform.apply(mut c.w, n * h.0 / 100, n * h.1 / 100, brush)? } }
+    for top in 0u64..4 { let h = hills[top]; let _ = millionfold.mapedit.work(mut c.w, .Rough { by: 22.0, seed: 9 }, f * h.0.to_f32() / 100.0, f * h.1.to_f32() / 100.0, 38.0, 1.0)? }
+    let _ = millionfold.mapedit.work(mut c.w, .Terrace { step: 22.0 }, f * 0.80, f * 0.24, 48.0, 1.0)?
+    let _ = millionfold.mapedit.work(mut c.w, .Slide { drop: 5.0 }, f * 0.2, f * 0.18, 70.0, 1.0)?
+    d.finish(c.w, "Hills", 0)
+    d.begin(c.w)
+    let _ = millionfold.mapedit.dig_lake(mut c.w, f * 0.58, f * 0.60, f * 0.09, 12.0, 21)?
+    let _ = millionfold.mapedit.dig(mut c.w, millionfold.mapedit.River {
+        depth: 9.0, banks: 12.0
+        bends: [
+            millionfold.mapedit.Bend { x: f * 0.58, z: f * 0.60, width: 9.0 }, millionfold.mapedit.Bend { x: f * 0.66, z: f * 0.74, width: 12.0 }
+            millionfold.mapedit.Bend { x: f * 0.62, z: f * 0.88, width: 16.0 }, millionfold.mapedit.Bend { x: f * 0.70, z: f, width: 24.0 }
+        ]
+    })?
+    let r = millionfold.mapedit.trace(c.w, n * 30 / 100, n * 28 / 100, 3.0)
+    let _ = millionfold.mapedit.dig(mut c.w, millionfold.mapedit.River { bends: r.bends.clone(), depth: 4.0, banks: 9.0 })?
+    d.finish(c.w, "Water", 0)
+    d.begin(c.w)
+    millionfold.mapedit.lead_road(mut c.w, .East, n * 52 / 100, 30)?
+    millionfold.mapedit.grow_trees(mut c.w, millionfold.mapedit.Growth { cover: 0.42, seed: 8, clump: 30.0 })
+    for q in millionfold.mapedit.STOCKS { d.scatter(c.w, q, 0.6, 5) }
+    d.finish(c.w, "Woods and resources", 0)
+    let made = std.perf.now_ns()
+    let v = d.check(c.w)
+    std.sys.Stdio.eprintln("map made in ${(made - time) / 1_000_000} ms, checked in ${(std.perf.now_ns() - made) / 1_000_000} ms, playable ${v.playable()}, water ${v.water}, buildable ${v.buildable}, reachable ${v.reachable}, wooded ${v.wooded}")
+    for p in v.problems { std.sys.Stdio.eprintln(p.text()) }
+    std.sys.Fs.write("$dir/heights.png", millionfold.png.encode(d.export(c.w), 6))?
+    let _ = d.store(c.w, dir)?
+    warm(mut s, c)
+    let look = millionfold.post.Look { vignette: 0.2, ..(millionfold.post.Look {}).with(.Holiday) }
+    let over = (millionfold.camera.Orbit { x: f * 0.46, z: f * 0.42, radius: f * 0.52, tilt: 0.42, start: -0.45 }).at(0.0)
+    millionfold.studio.shoot_to(mut s, k, c, millionfold.studio.Photo { pose: millionfold.camera.Pose { fov: 0.9, ..over }, hour: 9.5, look, width: WIDE, height: HIGH }, "$dir/map.png")?
+    let shore = (millionfold.camera.Orbit { x: f * 0.55, z: f * 0.56, y: 4.0, radius: 90.0, tilt: 0.16, start: -0.75 }).at(0.0)
+    millionfold.studio.shoot_to(mut s, k, c, millionfold.studio.Photo { pose: shore, hour: 17.2, look: look.with(.Harvest), width: WIDE, height: HIGH }, "$dir/lake.png")?
+}
+
+/// GPU time of each pass at 1920 by 1080, the best of twelve frames.
+priv fn cost(mut s: millionfold.scene.Scene, k: millionfold.post.Kit, days: u64) needs { std.tasks.Tasks, std.sys.Stdio, millionfold.gl.G, millionfold.post.P } fails { millionfold.gl.Failure } {
+    let c = grow(days)
+    warm(mut s, c)
+    let pose = (millionfold.camera.Orbit { x: 262.0, z: 250.0, radius: 46.0, tilt: 0.45, start: 0.4 }).at(0.0)
+    let look = millionfold.post.Look { aperture: 0.015, focus: 46.0, vignette: 0.3, grain: 0.3, haze: 0.004 }
+    let camera = pose.camera()
+    let out = millionfold.post.Stage.new(1920, 1080, .Off)?
+    for q in [millionfold.post.Quality.Off, .Low, .Medium, .High, .Photo] {
+        let stage = millionfold.post.Stage.new(1920, 1080, q)?
+        let best: [u64; 7] = [18446744073709551615; 7]
+        let m = millionfold.post.Meter.new()
+        for i in 0u64..12 {
+            m.ns = [0; 7]
+            m.start()
+            s.draw(c, millionfold.scene.View {
+                camera, hour: 14.0, overlay: .None, zones: false, cursor: .None, width: 1920, height: 1080, fresh: i == 0, whole: i == 0, raw: true
+            }, 0.0)
+            m.stop(6)
+            let (colour, depth) = s.raw()
+            let lens = millionfold.post.Lens { camera, mood: s.mood, near: camera.front, far: millionfold.scene.FAR, aspect: 16.0 / 9.0 }
+            stage.apply(k, colour, depth, look, lens, out.output(), 0, mut m)
+            for j in 0u64..7 { best[j] = std.num.min(best[j], m.ns[j]) }
+        }
+        let line = "$q: scene ${best[6] / 1000} us"
+        let sum: u64 = 0
+        for j in 0u64..6 {
+            sum += best[j]
+            line.push(", ${millionfold.post.PASSES[j]} ${best[j] / 1000}")
+        }
+        std.sys.Stdio.eprintln("$line, effects together ${sum / 1000} us")
+        stage.drop()
+    }
+    out.drop()
+}

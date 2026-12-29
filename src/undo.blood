@@ -11,6 +11,9 @@
 /// the two. For a tool that acts repeatedly while the button is held, give every dab of one stroke
 /// the same number, and the whole stroke is taken back at once.
 ///
+/// `begin_city`, `finish_city`, `undo_city` and `redo_city` do the same and take the city's service buildings
+/// along: add-ons, moves, switches, budgets, districts and parking prices.
+///
 /// The city may have moved on since: undo touches only what is still as the action left it, and
 /// refunds in proportion. A house that has grown on a zone keeps its ground.
 ///
@@ -37,6 +40,8 @@ struct Site {
     b: millionfold.world.Building
     /// Whether it covered map tiles, rather than only a lot beside a curved road.
     tiled: bool
+    /// What the player had made of it, if it is one of theirs.
+    desk: millionfold.facilities.Facility
 }
 
 struct Step {
@@ -50,6 +55,11 @@ struct Step {
     lots: Vec<Change<millionfold.roads.Lot>>
     built: Vec<Site>
     razed: Vec<Site>
+    /// Decoration, paint, names and colours, in the order they were done.
+    style: Vec<millionfold.style.Undo>
+    /// Service buildings carried elsewhere, and those run differently.
+    moved: Vec<Change<millionfold.world.Building>>
+    desks: Vec<Change<millionfold.facilities.Facility>>
 }
 
 pub struct History {
@@ -65,7 +75,9 @@ pub struct History {
     priv joints: Vec<millionfold.roads.Joint> = []
     priv segments: Vec<millionfold.roads.Segment> = []
     priv lots: Vec<millionfold.roads.Lot> = []
+    priv desks: Vec<millionfold.facilities.Facility> = []
     priv money: i64 = 0
+    priv logged: u64 = 0
     priv open: bool = false
 }
 
@@ -112,12 +124,27 @@ pub fn History.begin(mut h: History, w: millionfold.world.World) {
     copy(mut h.joints, w.roads.joints)
     copy(mut h.segments, w.roads.segments)
     copy(mut h.lots, w.roads.lots)
+    h.desks.clear()
     h.money = w.money
+    h.logged = w.style.logged
     h.open = true
+}
+
+pub fn History.begin_city(mut h: History, c: millionfold.city.City) {
+    h.begin(c.w)
+    copy(mut h.desks, c.bureau.facilities.items)
 }
 
 /// Records what has changed since `begin`; true if anything has. `stroke` is 0 for a single action.
 pub fn History.finish(mut h: History, w: millionfold.world.World, label: str, stroke: u64) -> bool {
+    h.record(w, [], label, stroke)
+}
+
+pub fn History.finish_city(mut h: History, c: millionfold.city.City, label: str, stroke: u64) -> bool {
+    h.record(c.w, c.bureau.facilities.items, label, stroke)
+}
+
+priv fn History.record(mut h: History, w: millionfold.world.World, desks: Vec<millionfold.facilities.Facility>, label: str, stroke: u64) -> bool {
     if !h.open { return false }
     h.open = false
     let tiles: Vec<Change<Ground>> = []
@@ -134,14 +161,23 @@ pub fn History.finish(mut h: History, w: millionfold.world.World, label: str, st
         joints: changes(h.joints, w.roads.joints) { (mut j: millionfold.roads.Joint) -> () => j.alive = false }
         segments: changes(h.segments, w.roads.segments) { (mut g: millionfold.roads.Segment) -> () => g.alive = false }
         lots: changes(h.lots, w.roads.lots) { (mut l: millionfold.roads.Lot) -> () => l.alive = false }
-        built: [], razed: []
+        built: [], razed: [], style: w.style.since(h.logged), moved: [], desks: []
     }
     for k in 0..std.num.max(h.buildings.len(), w.buildings.len()) {
         let stood = k < h.buildings.len() && h.buildings[k].alive
         let stands = k < w.buildings.len() && w.buildings[k].alive
         if !stood && !stands || (stood && stands && same(h.buildings[k], w.buildings[k])) { continue }
-        if stood { s.razed.push(site(h.plot, k, h.buildings[k])) }
-        if stands { s.built.push(site(w.plot, k, w.buildings[k])) }
+        if stood && stands && carried(h.buildings[k], w.buildings[k]) && h.plot[corner(h.buildings[k])] == k.to_u32() + 1 {
+            s.moved.push(Change<millionfold.world.Building> { slot: k.to_u32(), old: h.buildings[k], new: w.buildings[k] })
+            continue
+        }
+        if stood { s.razed.push(site(h.plot, k, h.buildings[k], h.desks)) }
+        if stands { s.built.push(site(w.plot, k, w.buildings[k], desks)) }
+    }
+    // A record that is only now opened, or that belongs to a building that is gone, goes with its site.
+    for k in 0..std.num.min(h.desks.len(), desks.len()) {
+        let (old, new) = (h.desks[k], desks[k])
+        if old != new && old.sort != .None && old.sort == new.sort && old.tag == new.tag { s.desks.push(Change<millionfold.facilities.Facility> { slot: k.to_u32(), old, new }) }
     }
     if s.size() == 0 { return false }
     h.future.clear()
@@ -161,7 +197,13 @@ priv fn History.trim(mut h: History) {
 }
 
 priv fn Step.size(s: Step) -> u64 {
-    s.tiles.len() + s.joints.len() + s.segments.len() + s.lots.len() + s.built.len() + s.razed.len()
+    s.tiles.len() + s.joints.len() + s.segments.len() + s.lots.len() + s.built.len() + s.razed.len() + s.moved.len() + s.desks.len() + s.styled()
+}
+
+priv fn Step.styled(s: Step) -> u64 {
+    let sum: u64 = 0
+    for u in s.style { sum += u.size() }
+    sum
 }
 
 /// What differs between two states of a list. Items that did not exist yet count as dead ones.
@@ -179,8 +221,16 @@ priv fn changes<T: std.Copy + std.Eq + std.Storable>(old: Vec<T>, new: Vec<T>, b
     out
 }
 
-priv fn site(plot: Vec<u32>, slot: u64, b: millionfold.world.Building) -> Site {
-    Site { slot: slot.to_u32(), b, tiled: plot[millionfold.world.at(b.x.to_u64(), b.y.to_u64())] == slot.to_u32() + 1 }
+priv fn corner(b: millionfold.world.Building) -> u64 { millionfold.world.at(b.x.to_u64(), b.y.to_u64()) }
+
+priv fn site(plot: Vec<u32>, slot: u64, b: millionfold.world.Building, desks: Vec<millionfold.facilities.Facility>) -> Site {
+    let known = slot < desks.len() && desks[slot].sort != .None && desks[slot].tag == b.seed
+    Site { slot: slot.to_u32(), b, tiled: plot[corner(b)] == slot.to_u32() + 1, desk: if known { desks[slot] } else { millionfold.facilities.Facility {} } }
+}
+
+/// The same building in another place: only the player's own ever move, and they keep their seed.
+priv fn carried(a: millionfold.world.Building, b: millionfold.world.Building) -> bool {
+    a.zone == .None && b.zone == .None && a.kind == b.kind && a.size == b.size && a.seed == b.seed && (a.x != b.x || a.y != b.y)
 }
 
 priv fn same(a: millionfold.world.Building, b: millionfold.world.Building) -> bool {
@@ -222,46 +272,56 @@ priv fn join(mut a: Step, b: Step) {
         if k < a.built.len() { let _ = try a.built.remove(k) } else { a.razed.push(r) }
     }
     for s in b.built { a.built.push(s) }
+    for u in b.style { a.style.push(u.clone()) }
+    a.moved = merged(a.moved, b.moved)
+    a.desks = merged(a.desks, b.desks)
 }
 
 /// Takes back the last step. Fails with `NothingThere` when there is none, and with `NoMoney` when
 /// the step earned money that has been spent since.
 pub fn History.undo(mut h: History, mut w: millionfold.world.World) -> Outcome fails { millionfold.world.Refusal } {
-    let s = h.past.pop() ?? fail millionfold.world.Refusal.NothingThere
-    match try turn(mut w, s, true) {
-        .Ok(o) => {
-            if o.done > 0 { h.future.push(move s) }
-            o
-        }
-        .Err(why) => {
-            h.past.push(move s)
-            fail why
-        }
-    }
+    h.step(mut w, mut millionfold.facilities.Facilities.new(), true)?
 }
 
 /// Does the last undone step again, at the price it had.
 pub fn History.redo(mut h: History, mut w: millionfold.world.World) -> Outcome fails { millionfold.world.Refusal } {
-    let s = h.future.pop() ?? fail millionfold.world.Refusal.NothingThere
-    match try turn(mut w, s, false) {
-        .Ok(o) => {
-            if o.done > 0 { h.past.push(move s) }
-            o
-        }
-        .Err(why) => {
-            h.future.push(move s)
-            fail why
-        }
-    }
+    h.step(mut w, mut millionfold.facilities.Facilities.new(), false)?
+}
+
+pub fn History.undo_city(mut h: History, mut c: millionfold.city.City) -> Outcome fails { millionfold.world.Refusal } {
+    h.step(mut c.w, mut c.bureau.facilities, true)?
+}
+
+pub fn History.redo_city(mut h: History, mut c: millionfold.city.City) -> Outcome fails { millionfold.world.Refusal } {
+    h.step(mut c.w, mut c.bureau.facilities, false)?
+}
+
+priv fn History.step(mut h: History, mut w: millionfold.world.World, mut fs: millionfold.facilities.Facilities, back: bool) -> Outcome fails { millionfold.world.Refusal } {
+    let s = if back { h.past.pop() ?? fail millionfold.world.Refusal.NothingThere } else { h.future.pop() ?? fail millionfold.world.Refusal.NothingThere }
+    let went = try turn(mut w, mut fs, mut s, back)
+    // What was not done stays where it is; what was done waits on the other side.
+    let over = went is .Ok(o) && o.done > 0
+    if went.is_err() || over { if back == over { h.future.push(move s) } else { h.past.push(move s) } }
+    went?
 }
 
 /// Moves the world from one side of a step to the other, as far as it still matches.
-priv fn turn(mut w: millionfold.world.World, s: Step, back: bool) -> Outcome fails { millionfold.world.Refusal } {
+priv fn turn(mut w: millionfold.world.World, mut fs: millionfold.facilities.Facilities, mut s: Step, back: bool) -> Outcome fails { millionfold.world.Refusal } {
     let whole = if back { s.cost } else { -s.cost }
     if !w.unlimited && whole < 0 && w.money + whole < 0 { fail millionfold.world.Refusal.NoMoney }
-    let o = Outcome { label: s.label.clone(), money: 0, done: 0, kept: 0 }
+    let o = Outcome { label: s.label.clone(), money: 0, done: s.styled(), kept: 0 }
+    // The last order goes first, whichever way we turn, and leaves its opposite in reverse order.
+    let style = std.mem.take(mut s.style)
+    while (try style.pop()).ok() is .Some(u) { s.style.push(w.style.revert(move u)) }
     for r in (if back { s.built } else { s.razed }) {
         if raze(mut w, r) { o.done += 1 } else { o.kept += 1 }
+    }
+    let stuck: Vec<u32> = []
+    for c in s.moved {
+        if carry(mut w, fs, c, back) { o.done += 1 } else {
+            o.kept += 1
+            stuck.push(c.slot)
+        }
     }
     // What each tile still has in common with the side we come from decides what may change.
     let heights: Vec<(u32, f32)> = []
@@ -271,7 +331,7 @@ priv fn turn(mut w: millionfold.world.World, s: Step, back: bool) -> Outcome fai
         let i = c.slot.to_u64()
         let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
         if w.plot[i] != 0 { continue }
-        if from.road != to.road && w.road[i] == from.road {
+        if from.road != to.road && w.road[i] == from.road && (to.road == .None || !w.is_claimed(i)) {
             w.road[i] = to.road
             w.road_rev += 1
             moved[k] = true
@@ -293,18 +353,29 @@ priv fn turn(mut w: millionfold.world.World, s: Step, back: bool) -> Outcome fai
         }
     }
     for r in (if back { s.razed } else { s.built }) {
-        if restore(mut w, r, s, back) { o.done += 1 } else { o.kept += 1 }
+        match restore(mut w, r, s, back) {
+            .Some(id) => {
+                o.done += 1
+                if r.desk.sort != .None {
+                    fs.enrol(w, id, r.desk.sort)
+                    fs.items[id] = r.desk
+                    w.buildings[id].cap = r.desk.open_posts()
+                }
+            }
+            .None => o.kept += 1
+        }
     }
+    for c in s.desks { if !stuck.contains(c.slot) && rearrange(mut w, mut fs, c, back) { o.done += 1 } else { o.kept += 1 } }
     for k in 0..s.tiles.len() {
         let c = s.tiles[k]
         let i = c.slot.to_u64()
         let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
         if w.plot[i] == 0 {
-            if from.zone != to.zone && w.zone[i] == from.zone && (to.zone == .None || (w.road[i] == .None && !w.wet(i))) {
+            if from.zone != to.zone && w.zone[i] == from.zone && (to.zone == .None || (w.road[i] == .None && !w.is_claimed(i) && !w.wet(i))) {
                 w.zone[i] = to.zone
                 moved[k] = true
             }
-            if from.trees != to.trees && w.trees[i] == from.trees && (to.trees < from.trees || (w.road[i] == .None && !w.wet(i))) {
+            if from.trees != to.trees && w.trees[i] == from.trees && (to.trees < from.trees || (w.road[i] == .None && !w.is_claimed(i) && !w.wet(i))) {
                 w.trees[i] = to.trees
                 moved[k] = true
             }
@@ -320,6 +391,51 @@ priv fn turn(mut w: millionfold.world.World, s: Step, back: bool) -> Outcome fai
     }
     w.build_rev += 1
     o
+}
+
+/// Carries a building back, if its old ground is still free and it stands where the step left it.
+priv fn carry(mut w: millionfold.world.World, fs: millionfold.facilities.Facilities, c: Change<millionfold.world.Building>, back: bool) -> bool {
+    let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
+    let k = c.slot.to_u64()
+    if k >= w.buildings.len() || !w.buildings[k].alive || !same(w.buildings[k], from) { return false }
+    if fs.items.len() > 0 && (try fs.fits(mut w, c.slot, to.x.to_u64(), to.y.to_u64())).is_err() { return false }
+    for i in millionfold.facilities.plot_of(to) {
+        if (w.plot[i] != 0 && w.plot[i] != c.slot + 1) || w.road[i] != .None { return false }
+    }
+    millionfold.facilities.put(mut w, c.slot, to.x.to_u64(), to.y.to_u64())
+    true
+}
+
+/// Runs a service building as it was run before, in everything the step changed and nobody has since. Add-ons
+/// have worn a little in the meantime: one that goes back goes whole, and one that returns is as it was.
+priv fn rearrange(mut w: millionfold.world.World, mut fs: millionfold.facilities.Facilities, c: Change<millionfold.facilities.Facility>, back: bool) -> bool {
+    let (from, to) = if back { (c.new, c.old) } else { (c.old, c.new) }
+    let k = c.slot.to_u64()
+    if k >= fs.items.len() || k >= w.buildings.len() || !w.buildings[k].alive || fs.items[k].tag != from.tag || fs.items[k].sort != from.sort { return false }
+    let f = fs.items[k]
+    if f.on != from.on && from.on != to.on || (f.budget != from.budget && from.budget != to.budget) || (f.fee != from.fee && from.fee != to.fee) { return false }
+    let limits = from.limits != to.limits || from.districts != to.districts
+    if limits && (f.limits != from.limits || f.districts != from.districts) { return false }
+    for j in 0..millionfold.facilities.SLOTS {
+        if (from.addons[j] != to.addons[j] || from.worn[j] != to.worn[j]) && f.addons[j] != from.addons[j] { return false }
+    }
+    if from.on != to.on { f.on = to.on }
+    if from.warm != to.warm { f.warm = to.warm }
+    if from.budget != to.budget { f.budget = to.budget }
+    if from.fee != to.fee { f.fee = to.fee }
+    if limits {
+        f.limits = to.limits
+        f.districts = to.districts
+    }
+    for j in 0..millionfold.facilities.SLOTS {
+        if from.addons[j] == to.addons[j] && from.worn[j] == to.worn[j] { continue }
+        f.addons[j] = to.addons[j]
+        f.worn[j] = to.worn[j]
+    }
+    fs.items[k] = f
+    fs.rev += 1
+    w.buildings[k].cap = f.open_posts()
+    true
 }
 
 /// Changes the curved roads that are still as the step left them.
@@ -389,8 +505,8 @@ priv fn raze(mut w: millionfold.world.World, s: Site) -> bool {
     true
 }
 
-/// Puts a building back if its ground is free, with the same people if they have not left yet.
-priv fn restore(mut w: millionfold.world.World, r: Site, s: Step, back: bool) -> bool {
+/// Puts a building back if its ground is free, with the same people if they have not left yet. Answers its slot.
+priv fn restore(mut w: millionfold.world.World, r: Site, s: Step, back: bool) -> Option<u32> {
     let size = r.b.size.to_u64()
     let x = r.b.x.to_u64()
     let y = r.b.y.to_u64()
@@ -398,7 +514,7 @@ priv fn restore(mut w: millionfold.world.World, r: Site, s: Step, back: bool) ->
         for ty in y..(y + size) {
             for tx in x..(x + size) {
                 let i = millionfold.world.at(tx, ty)
-                if w.plot[i] != 0 || w.road[i] != .None || w.wet(i) { return false }
+                if w.plot[i] != 0 || w.road[i] != .None || w.is_claimed(i) || w.wet(i) { return .None }
             }
         }
     }
@@ -408,7 +524,7 @@ priv fn restore(mut w: millionfold.world.World, r: Site, s: Step, back: bool) ->
         let then = if back { c.old } else { c.new }
         let k = c.slot.to_u64()
         if then.building != r.slot + 1 || k >= w.roads.lots.len() { continue }
-        if !w.roads.lots[k].alive || w.roads.lots[k].building != 0 { return false }
+        if !w.roads.lots[k].alive || w.roads.lots[k].building != 0 { return .None }
         mine.push(k)
     }
     let slot = r.slot.to_u64()
@@ -430,5 +546,5 @@ priv fn restore(mut w: millionfold.world.World, r: Site, s: Step, back: bool) ->
     }
     for k in mine { w.roads.lots[k].building = id + 1 }
     w.build_rev += 1
-    true
+    .Some(id)
 }

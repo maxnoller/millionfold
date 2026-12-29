@@ -51,7 +51,7 @@ const SEA_RUN: u64 = millionfold.world.N / 8
 /// Which tiles of a rectangle carry something built.
 pub struct Mask { x0: u64, y0: u64, x1: u64, y1: u64, set: Vec<bool> }
 
-/// Looks at the tiles from (x0, y0) up to but not including (x1, y1): plots, road tiles, curved roads
+/// Looks at the tiles from (x0, y0) up to but not including (x1, y1): plots, road tiles, claims, curved roads
 /// on the ground, the joints of bridges, and lots with a building. Bridge decks and tunnels leave the
 /// ground free.
 pub fn built(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) -> Mask {
@@ -59,7 +59,7 @@ pub fn built(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) -> 
     for y in y0..y1 {
         for x in x0..x1 {
             let i = millionfold.world.at(x, y)
-            m.set.push(w.plot[i] != 0 || w.road[i] != .None)
+            m.set.push(w.plot[i] != 0 || w.road[i] != .None || w.is_claimed(i))
         }
     }
     for s in w.roads.segments {
@@ -137,6 +137,11 @@ priv fn on_rim(i: u64) -> bool {
     x < RIM || y < RIM || x + RIM >= n || y + RIM >= n
 }
 
+/// The edge of the map, and land the city does not own.
+priv fn off_limits(w: millionfold.world.World, i: u64) -> bool {
+    on_rim(i) || !w.is_ours(i % millionfold.world.N, i / millionfold.world.N)
+}
+
 /// Full in the middle of the brush, fading to nothing at its edge.
 priv fn falloff(d: f32) -> f32 {
     if d >= 1.0 { 0.0 } else { std.f32.smoothstep(0.0, 1.0, (1.0 - d) * 1.6) }
@@ -158,19 +163,44 @@ priv fn under(x: u64, y: u64, radius: f32, f: (u64, f32) -> () from { f }) {
 
 /// One dab of the brush centred on a tile. Either all of it happens or, on a refusal, nothing.
 pub fn apply(mut w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> Report fails { millionfold.world.Refusal } {
+    if brush.tool == .Plant || brush.tool == .Clear { return garden(mut w, x, y, brush)? }
+    let (m, plan, r) = dab(w, x, y, brush)?
+    reshape(mut w, m, mut plan, mut r)?
+    r
+}
+
+/// What a dab would move and cost, and why it might be refused; nothing changes. Whether water would
+/// reach something built shows only when it is done.
+pub fn trial(w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> Report fails { millionfold.world.Refusal } {
+    if brush.tool == .Plant || brush.tool == .Clear { return beds(w, x, y, brush)?.1 }
+    let (m, plan, r) = dab(w, x, y, brush)?
+    price(w, m, mut plan, mut r)?
+    r
+}
+
+/// The same for a ramp.
+pub fn trial_slope(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, radius: f32) -> Report fails { millionfold.world.Refusal } {
+    let (m, plan, r) = ramp(w, x0, y0, x1, y1, radius)?
+    price(w, m, mut plan, mut r)?
+    r
+}
+
+priv fn grip(brush: Brush) -> (f32, f32) {
+    let hand = std.f32.clamp(brush.strength, 0.0, 1.0)
+    (std.f32.clamp(brush.radius, 1.0, 40.0), 0.005 + 0.995 * hand * hand)
+}
+
+/// The heights a dab asks for.
+priv fn dab(w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> (Mask, Vec<(u32, f32)>, Report) fails { millionfold.world.Refusal } {
     let n = millionfold.world.N
     if x >= n || y >= n { fail millionfold.world.Refusal.OffMap }
-    let radius = std.f32.clamp(brush.radius, 1.0, 40.0)
-    let hand = std.f32.clamp(brush.strength, 0.0, 1.0)
-    let strength = 0.005 + 0.995 * hand * hand
-    if brush.tool == .Plant || brush.tool == .Clear {
-        return garden(mut w, x, y, radius, strength, brush.tool == .Plant)?
-    }
+    if !w.is_ours(x, y) { fail millionfold.world.Refusal.NotOurs }
+    let (radius, strength) = grip(brush)
     let m = near(w, x, y, x, y, radius.to_u64() + 2)
     let plan: Vec<(u32, f32)> = []
     let r = Report {}
     under(x, y, radius) { (i: u64, k: f32) -> () =>
-        if on_rim(i) || m.tile(i) { r.kept += 1 } else {
+        if off_limits(w, i) || m.tile(i) { r.kept += 1 } else {
             let h = w.height[i]
             let to = match brush.tool {
                 .Raise => h + 2.0 * k * strength
@@ -182,8 +212,7 @@ pub fn apply(mut w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> Re
         }
     }
     if plan.len() == 0 { fail millionfold.world.Refusal.Occupied }
-    reshape(mut w, m, mut plan, mut r)?
-    r
+    (move m, move plan, r)
 }
 
 /// Mean height of a tile and the eight around it. Only called away from the edge.
@@ -199,8 +228,15 @@ priv fn around(w: millionfold.world.World, i: u64) -> f32 {
 
 /// An even ramp between two tiles, `radius` tiles to each side, joining the heights at its ends.
 pub fn slope(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, radius: f32) -> Report fails { millionfold.world.Refusal } {
+    let (m, plan, r) = ramp(w, x0, y0, x1, y1, radius)?
+    reshape(mut w, m, mut plan, mut r)?
+    r
+}
+
+priv fn ramp(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, radius: f32) -> (Mask, Vec<(u32, f32)>, Report) fails { millionfold.world.Refusal } {
     let n = millionfold.world.N
     if x0 >= n || y0 >= n || x1 >= n || y1 >= n { fail millionfold.world.Refusal.OffMap }
+    if !w.is_ours(x0, y0) || !w.is_ours(x1, y1) { fail millionfold.world.Refusal.NotOurs }
     let wide = std.f32.clamp(radius, 1.0, 40.0)
     let ax = x0.to_f32()
     let ay = y0.to_f32()
@@ -226,7 +262,7 @@ pub fn slope(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64,
             let k = falloff(std.f32.sqrt(ox * ox + oy * oy) / wide)
             if k <= 0.0 { continue }
             let i = millionfold.world.at(tx, ty)
-            if on_rim(i) || m.tile(i) {
+            if off_limits(w, i) || m.tile(i) {
                 r.kept += 1
                 continue
             }
@@ -234,12 +270,18 @@ pub fn slope(mut w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64,
         }
     }
     if plan.len() == 0 { fail millionfold.world.Refusal.Occupied }
-    reshape(mut w, m, mut plan, mut r)?
-    r
+    (move m, move plan, r)
 }
 
 /// Prices, checks and carries out new heights, then lets the water find its place.
 priv fn reshape(mut w: millionfold.world.World, m: Mask, mut plan: Vec<(u32, f32)>, mut r: Report) fails { millionfold.world.Refusal } {
+    price(w, m, mut plan, mut r)?
+    pour(mut w, mut plan, mut r)?
+    if !w.unlimited { w.money -= r.cost }
+}
+
+/// Holds new heights to what the ground allows, and prices them.
+priv fn price(w: millionfold.world.World, m: Mask, mut plan: Vec<(u32, f32)>, mut r: Report) fails { millionfold.world.Refusal } {
     let moved: f32 = 0.0
     for k in 0..plan.len() {
         let i = plan[k].0.to_u64()
@@ -259,8 +301,6 @@ priv fn reshape(mut w: millionfold.world.World, m: Mask, mut plan: Vec<(u32, f32
     if r.tiles == 0 { fail millionfold.world.Refusal.NothingThere }
     r.cost = std.f32.ceil(moved * EARTH).to_i64()
     if !w.unlimited && w.money < r.cost { fail millionfold.world.Refusal.NoMoney }
-    pour(mut w, mut plan, mut r)?
-    if !w.unlimited { w.money -= r.cost }
 }
 
 /// Sets heights, free of charge and as given, and lets the water follow. Refuses, changing nothing,
@@ -310,7 +350,7 @@ priv fn resting(w: millionfold.world.World, i: u64) -> f32 {
     let level = std.f32.min(millionfold.world.SEA, w.height[i] - 1.0)
     for d in 0u64..4 {
         let j = millionfold.traffic.beside(i, d)
-        if w.wet(j) { level = std.f32.max(level, std.f32.min(w.height[i], w.water[j])) }
+        if j != millionfold.traffic.NONE.to_u64() && w.wet(j) { level = std.f32.max(level, std.f32.min(w.height[i], w.water[j])) }
     }
     level
 }
@@ -329,19 +369,37 @@ priv fn stirs(w: millionfold.world.World, i: u64, new: f32) -> bool {
     if w.wet(i) { return true }
     for d in 0u64..4 {
         let j = millionfold.traffic.beside(i, d)
+        if j == millionfold.traffic.NONE.to_u64() {
+            // Water comes in and goes out along the edge.
+            if new < millionfold.world.SEA { return true }
+            continue
+        }
         if w.wet(j) && w.water[j] > new { return true }
     }
     false
 }
 
-priv fn garden(mut w: millionfold.world.World, x: u64, y: u64, radius: f32, strength: f32, plant: bool) -> Report fails { millionfold.world.Refusal } {
+priv fn garden(mut w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> Report fails { millionfold.world.Refusal } {
+    let (plan, r) = beds(w, x, y, brush)?
+    if !w.unlimited { w.money -= r.cost }
+    for p in plan { w.trees[p.0] = p.1 }
+    w.build_rev += 1
+    r
+}
+
+/// How many trees each tile would have, with the price.
+priv fn beds(w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> (Vec<(u32, u8)>, Report) fails { millionfold.world.Refusal } {
+    if x >= millionfold.world.N || y >= millionfold.world.N { fail millionfold.world.Refusal.OffMap }
+    if !w.is_ours(x, y) { fail millionfold.world.Refusal.NotOurs }
+    let (radius, strength) = grip(brush)
+    let plant = brush.tool == .Plant
     let m = near(w, x, y, x, y, radius.to_u64() + 1)
     let plan: Vec<(u32, u8)> = []
     let r = Report {}
     let work: f32 = 0.0
     under(x, y, radius) { (i: u64, k: f32) -> () =>
         let old = w.trees[i].to_f32()
-        if on_rim(i) || m.tile(i) || w.wet(i) { r.kept += 1 } else {
+        if off_limits(w, i) || m.tile(i) || w.wet(i) { r.kept += 1 } else {
             // Patchy like a real wood rather than a lawn of trees.
             let patch = 0.55 + 0.45 * (millionfold.world.mix(i.to_u32()) & 255).to_f32() / 255.0
             let by = 200.0 * k * strength
@@ -358,10 +416,7 @@ priv fn garden(mut w: millionfold.world.World, x: u64, y: u64, radius: f32, stre
     r.tiles = plan.len()
     r.cost = std.f32.ceil(work * (if plant { PLANTING } else { FELLING })).to_i64()
     if !w.unlimited && w.money < r.cost { fail millionfold.world.Refusal.NoMoney }
-    if !w.unlimited { w.money -= r.cost }
-    for p in plan { w.trees[p.0] = p.1 }
-    w.build_rev += 1
-    r
+    (move plan, r)
 }
 
 /// Where water comes in and where it goes: tiles on the edge of the map that lie below the sea.

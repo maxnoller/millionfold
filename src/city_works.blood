@@ -5,8 +5,8 @@ const DOWN: u8 = 152
 
 /// Finds every building's junction again when roads or buildings have changed.
 pub fn City.refresh_doors(mut c: City) {
-    if c.doors_road == c.w.road_rev && c.doors_build == c.w.build_rev && c.doors.len() == c.w.buildings.len() { return }
-    c.doors_road = c.w.road_rev
+    if c.doors_road == c.net_rev && c.doors_build == c.w.build_rev && c.doors.len() == c.w.buildings.len() { return }
+    c.doors_road = c.net_rev
     c.doors_build = c.w.build_rev
     let doors = std.mem.take(mut c.doors)
     doors.clear()
@@ -21,247 +21,151 @@ pub fn City.piece_of(c: City, i: u64) -> u32 {
     if d == millionfold.traffic.NONE || d.to_u64() >= c.net.piece.len() { d } else { c.net.piece[d] }
 }
 
-/// The factor add-ons put on building `i`; 0 is switched off.
-pub fn City.boost(c: City, i: u64) -> f32 { if i < c.boosts.len() { c.boosts[i] } else { 1.0 } }
-
-/// How much of its rated work a public building gets done with today's staff, power and repair.
-pub fn strength(b: millionfold.world.Building) -> f32 {
+/// How much of its work a building gets done with today's staff and repair.
+priv fn hands(b: millionfold.world.Building) -> f32 {
     if (b.flags & DOWN) != 0 { return 0.1 }
-    let hands = if b.cap == 0 { 1.0 } else { 0.4 + 0.6 * b.used.to_f32() / b.cap.to_f32() }
-    let power: f32 = if (b.flags & millionfold.world.POWER) != 0 || millionfold.services.power_rating(b.kind) > 0.0 { 1.0 } else { 0.35 }
-    hands * power
+    if b.cap == 0 { 1.0 } else { 0.4 + 0.6 * std.f32.min(b.used.to_f32() / b.cap.to_f32(), 1.0) }
 }
 
-priv fn power_use(b: millionfold.world.Building) -> f32 {
-    let used = b.used.to_f32()
-    match b.kind {
-        .Homes => used + b.shop_used.to_f32() * 1.4
-        .Shops => used * 1.4
-        .Works => used * 2.2
-        .Offices => used * 1.2
-        .Hotel => used + b.guests.to_f32()
-        .Battery => 0.0
-        _ => if millionfold.services.power_rating(b.kind) > 0.0 { 0.0 } else { millionfold.services.staff(b.kind).to_f32() * 3.0 }
+/// The same for a building that needs power for what it does.
+pub fn strength(b: millionfold.world.Building) -> f32 {
+    hands(b) * (if (b.flags & millionfold.world.POWER) != 0 || (b.flags & DOWN) != 0 { 1.0 } else { 0.35 })
+}
+
+/// Tiles between a pump or an outfall and the water it uses, at most.
+const BANK: u64 = 5
+/// Of the sewage a treatment works takes in, the part that still reaches the river.
+const LEFT_IN: f32 = 0.04
+
+/// How much of its rating building `i`, which feeds one of the networks, reaches today, and how foul the
+/// water it lifts is. Budgets, add-ons, staff, repair and the groundwater count; the grids know the weather
+/// and whether there is power.
+pub fn City.effort(c: City, i: u64) -> (f32, f32) {
+    c.effort_of(c.w.buildings[i], c.bureau.facilities.does(i, c.w.buildings[i]))
+}
+
+/// The same for any building, also one that is only planned.
+pub fn City.effort_of(c: City, b: millionfold.world.Building, does: millionfold.facilities.Working) -> (f32, f32) {
+    let .Some(s) = millionfold.grids.source(b.kind) else { return (0.0, 0.0) }
+    match s.0 {
+        .Power => (millionfold.ledger.quality(c, millionfold.ledger.POWER) * does.share * does.output * hands(b), 0.0)
+        .Sewer => (millionfold.ledger.quality(c, millionfold.ledger.WATER) * does.share * hands(b), 0.0)
+        .Water => {
+            let lift = millionfold.ledger.quality(c, millionfold.ledger.WATER) * does.share * hands(b)
+            let at = millionfold.ground.centre(b)
+            let bank = c.w.shore(at, BANK)
+            if bank != millionfold.world.TILES { return (lift, std.f32.min(c.f.murk[bank], 1.0)) }
+            // Inland it is a well: a tenth of the lift, less once the groundwater runs low.
+            let cell = millionfold.services.cell_of(at)
+            (lift * 0.1 * std.f32.min(c.grid.ground[cell] / (millionfold.services.WELL * 0.3), 1.0), c.grid.foul[cell])
+        }
+        _ => (1.0, 0.0)
     }
 }
 
-priv fn water_use(b: millionfold.world.Building) -> f32 {
-    let used = b.used.to_f32()
-    match b.kind {
-        .Homes => used + b.shop_used.to_f32() * 0.8
-        .Shops => used * 0.8
-        .Works => used * 2.0
-        .Offices => used * 0.5
-        .Hotel => used + b.guests.to_f32() * 1.5
-        .Pump | .Outfall | .Treatment => 0.0
-        _ => millionfold.services.staff(b.kind).to_f32()
+/// A day of the region's grids for power, water and sewage, and what each building gets of them.
+pub fn City.utilities(mut c: City) needs { std.tasks.Tasks } {
+    millionfold.starter.lay(mut c.province.grids, c.w, c.net)
+    let houses = c.w.buildings.len()
+    // Prices, policies and perks change what is drawn; budgets, staff and add-ons what the works reach.
+    let draws = Vec.filled<[f32; 3]>(houses, [0.0; 3])
+    let foul = Vec.filled<f32>(houses, 0.0)
+    for i in 0..houses {
+        let b = c.w.buildings[i]
+        if !b.alive { continue }
+        let work: (f32, f32) = if b.zone == .None { c.effort(i) } else { (1.0, 0.0) }
+        draws[i] = [millionfold.ledger.power_draw(c, i), millionfold.ledger.water_draw(c, i), work.0]
+        foul[i] = work.1
     }
+    c.province.grids.draws = move draws
+    c.province.grids.foul = move foul
+    let _ = c.province.supply(c.w, c.sky())
+    c.empty_drains()
+    c.receive()
 }
 
-/// What a building takes from the networks and gives to them today.
-@derive(Copy)
-pub struct Load {
-    power: f32 = 0.0
-    water: f32 = 0.0
-    makes_power: f32 = 0.0
-    makes_water: f32 = 0.0
-    /// Pollution of the water it lifts, 0..1.
-    taint: f32 = 0.0
-    /// Waste water it can take, and how much of that it cleans.
-    drains: f32 = 0.0
-    cleans: f32 = 0.0
-    /// Charge it can hold.
-    stores: f32 = 0.0
-    /// Hospitals, pumps and other public buildings are served first.
-    first: bool = false
+/// What today's weather does to the power stations and to those who use them.
+pub fn City.sky(c: City) -> millionfold.grids.Sky {
+    millionfold.grids.Sky { wind: c.weather.wind_share(), sun: c.weather.sun_share(c.w.day), use: c.weather.power_use() }
 }
 
-/// Waste water the houses of a small place take care of without any sewage works, for each connected network.
-pub const CESSPITS: f32 = 2500.0
-
-/// What the networks bring to a building.
-@derive(Copy)
-pub struct Supply {
-    road: bool = false
-    power: bool = false
-    water: bool = false
-    sewer: bool = false
-    /// Share of a drain's room in use, and share of that which leaves uncleaned.
-    drained: f32 = 0.0
-    raw: f32 = 0.0
-}
-
-/// What building `b` takes and gives today, with the factor `boost` that add-ons put on it.
-pub fn City.load(c: City, b: millionfold.world.Building, boost: f32) -> Load {
-    if !b.alive { return Load {} }
-    let does = strength(b) * boost
-    let l = Load { power: power_use(b) * c.weather.power_use(), water: water_use(b), first: b.zone == .None }
-    match b.kind {
-        .WindFarm => l.makes_power = millionfold.services.power_rating(b.kind) * c.weather.wind_share() * does
-        .SolarField => l.makes_power = millionfold.services.power_rating(b.kind) * c.weather.sun_share(c.w.day) * does
-        .GasPlant | .Reactor => l.makes_power = millionfold.services.power_rating(b.kind) * does
-        .Battery => l.stores = millionfold.services.BATTERY
-        .Pump => {
-            let bank = c.w.shore(millionfold.ground.centre(b), 5)
-            if bank != millionfold.world.TILES {
-                l.makes_water = millionfold.services.PUMP * does
-                l.taint = std.f32.min(c.f.murk[bank], 1.0)
-            } else {
-                // Inland it is a well: a tenth of the lift, less once the groundwater runs low.
-                let cell = millionfold.services.cell_of(millionfold.ground.centre(b))
-                let left = std.f32.min(c.grid.ground[cell] / (millionfold.services.WELL * 0.3), 1.0)
-                l.makes_water = millionfold.services.PUMP * 0.1 * does * left
-                l.taint = c.grid.foul[cell]
-            }
-        }
-        .Treatment => {
-            l.drains = millionfold.services.TREATMENT * does
-            l.cleans = l.drains
-        }
-        .Outfall => {
-            let inland = c.w.shore(millionfold.ground.centre(b), 5) == millionfold.world.TILES
-            l.drains = millionfold.services.OUTFALL * (if inland { 0.1 } else { 1.0 })
-        }
-        _ => {}
+/// Lets the sewers run into the river and takes from the groundwater what wells have lifted.
+priv fn City.empty_drains(mut c: City) {
+    let room: f32 = 0.0
+    for k in c.province.grids.sewer.knots {
+        if !k.alive || (k.job != .Works && k.job != .Outfall) { continue }
+        room += k.room.to_f32()
+        let took = 0.0 - k.made.to_f32()
+        if took <= 0.0 { continue }
+        let bank = c.w.shore(millionfold.world.at(k.at.x.to_u64(), k.at.z.to_u64()), BANK)
+        if bank == millionfold.world.TILES { continue }
+        // Raw through an outfall, nearly clean after treatment.
+        let dirt = took / millionfold.pipes.OUTFALL_ROOM.to_f32() * (if k.job == .Outfall { 1.0 } else { LEFT_IN })
+        c.f.murk[bank] = std.f32.min(c.f.murk[bank] + dirt, 1.5)
+        c.fouled = true
     }
-    l
+    let well_sum: f32 = 0.0
+    let wells: f32 = 0.0
+    for k in c.province.grids.water.knots {
+        if !k.alive || k.job != .Works || k.owner == 0 { continue }
+        let at = millionfold.ground.centre(c.w.buildings[k.owner - 1])
+        if c.w.shore(at, BANK) != millionfold.world.TILES { continue }
+        let cell = millionfold.services.cell_of(at)
+        c.grid.ground[cell] = std.f32.max(c.grid.ground[cell] - k.made.to_f32(), 0.0)
+        well_sum += c.grid.ground[cell] / millionfold.services.WELL
+        wells += 1.0
+    }
+    c.stats.well_water = if wells > 0.0 { well_sum / wells } else { 1.0 }
+    c.stats.sewer_room = room
 }
 
-/// The day's demand and output of every building, in the order of `World.buildings`.
-pub fn City.loads(c: City) -> Vec<Load> {
-    let loads: Vec<Load> = []
-    for i in 0..c.w.buildings.len() { loads.push(c.load(c.w.buildings[i], c.boost(i))) }
-    loads
-}
-
-/// Shares power, water and drains out. This version runs all mains under the roads, one network for each
-/// connected piece. The regional networks replace it: same loads in, same supplies out, in the same order.
-pub fn City.deliver(mut c: City, loads: Vec<Load>) -> Vec<Supply> {
-    let none = c.net.pieces
-    let mains = Vec.filled<millionfold.services.Mains>(none + 1, millionfold.services.Mains {})
-    let taint: f32 = 0.0
-    for i in 0..loads.len() {
-        let l = loads[i]
-        let p = c.piece_of(i)
-        if p == millionfold.traffic.NONE { continue }
-        let m = mains[p]
-        m.power_need += l.power
-        if l.first { m.power_first += l.power }
-        m.power_made += l.makes_power
-        m.water_need += l.water
-        m.water_made += l.makes_water
-        m.sewer_room += l.drains
-        m.treated += l.cleans
-        taint += l.makes_water * l.taint
-        if l.stores > 0.0 {
-            m.charge += c.w.buildings[i].stock.to_f32()
-            m.charge_room += l.stores
-        }
-        mains[p] = m
-    }
-    let s = c.stats
-    s.power_need = 0.0
-    s.power_made = 0.0
-    s.water_need = 0.0
-    s.water_made = 0.0
-    s.sewer_room = 0.0
-    s.charge = 0.0
-    s.charge_room = 0.0
-    for m in mut mains {
-        s.power_need += m.power_need
-        s.power_made += m.power_made
-        s.water_need += m.water_need
-        s.water_made += m.water_made
-        s.sewer_room += m.sewer_room
-        // Batteries fill from a surplus and cover a shortfall.
-        let spare = m.power_made - m.power_need
-        if spare > 0.0 { m.charge = std.f32.min(m.charge + spare, m.charge_room) } else {
-            let drawn = std.f32.min(0.0 - spare, m.charge)
-            m.charge -= drawn
-            m.power_made += drawn
-        }
-        s.charge += m.charge
-        s.charge_room += m.charge_room
-    }
-    s.taint = if s.water_made > 0.0 { std.f32.min(taint / s.water_made, 1.0) } else { 0.0 }
-    c.stats = s
-    let out: Vec<Supply> = []
-    for i in 0..loads.len() {
-        let l = loads[i]
-        let p = c.piece_of(i)
-        if p == millionfold.traffic.NONE {
-            out.push(Supply {})
-            continue
-        }
-        let m = mains[p]
-        // The same buildings go short each day, so people can see where and why.
-        let luck = (c.w.buildings[i].seed & 1023).to_f32() / 1024.0
-        let rest = std.f32.max(m.power_need - m.power_first, 0.0)
-        let flow = std.f32.min(m.water_need, m.water_made)
-        let power = m.power_made > 0.0 && (if l.first { luck * m.power_first <= m.power_made } else { luck * rest < m.power_made - m.power_first })
-        let water = m.water_made > 0.0 && luck * m.water_need <= m.water_made
-        let used = std.f32.min(flow / std.f32.max(m.sewer_room, 1.0), 1.0)
-        out.push(Supply {
-            road: true, power, water, sewer: water && luck * flow < m.sewer_room + CESSPITS, drained: used
-            raw: 1.0 - std.f32.min(m.treated / std.f32.max(flow, 1.0), 1.0)
-        })
-        if l.stores > 0.0 { c.w.buildings[i].stock = (m.charge / std.f32.max(m.charge_room, 1.0) * l.stores).to_u32() }
-    }
-    out
-}
-
-/// Turns the networks' supply into what each building feels, and lets drains empty into the river.
-pub fn City.receive(mut c: City, loads: Vec<Load>, supply: Vec<Supply>) {
+/// Turns what the networks bring into what each building feels.
+priv fn City.receive(mut c: City) {
     let lit: f32 = 0.0
     let wet: f32 = 0.0
     let drained: f32 = 0.0
     let people: f32 = 0.0
-    let well_sum: f32 = 0.0
-    let wells: f32 = 0.0
-    for i in 0..supply.len() {
+    for i in 0..c.w.buildings.len() {
         let b = c.w.buildings[i]
         if !b.alive { continue }
-        let s = supply[i]
-        let flags = b.flags & (DOWN | millionfold.world.REFUSE)
-        if s.road { flags |= millionfold.world.ROAD }
-        if s.power { flags |= millionfold.world.POWER }
-        if s.water { flags |= millionfold.world.WATER }
-        c.w.buildings[i].flags = flags
-        c.w.buildings[i].drained = s.sewer
-        if b.kind == .Pump && s.road && c.w.shore(millionfold.ground.centre(b), 5) == millionfold.world.TILES {
-            let cell = millionfold.services.cell_of(millionfold.ground.centre(b))
-            c.grid.ground[cell] = std.f32.max(c.grid.ground[cell] - loads[i].makes_water, 0.0)
-            well_sum += c.grid.ground[cell] / millionfold.services.WELL
-            wells += 1.0
-        }
-        if loads[i].drains > 0.0 && s.drained > 0.0 {
-            // Raw through an outfall, nearly clean after treatment.
-            let dirt = s.drained * (if b.kind == .Outfall { s.raw } else { 0.04 })
-            let bank = c.w.shore(millionfold.ground.centre(b), 5)
-            if bank != millionfold.world.TILES {
-                c.f.murk[bank] = std.f32.min(c.f.murk[bank] + dirt, 1.5)
-                c.fouled = true
-            }
-        }
+        let got = c.province.grids.service(b)
+        let road: u8 = if c.doors[i] == millionfold.traffic.NONE { 0 } else { millionfold.world.ROAD }
+        let sewer = (got & millionfold.grids.SEWER) != 0
+        c.w.buildings[i].flags = (b.flags & (DOWN | millionfold.world.REFUSE)) | road | (got & (millionfold.world.POWER | millionfold.world.WATER))
+        c.w.buildings[i].drained = sewer
         if b.kind == .Homes {
             let n = b.used.to_f32()
             people += n
-            if s.power { lit += n }
-            if s.water { wet += n }
-            if s.sewer { drained += n }
+            if (got & millionfold.world.POWER) != 0 { lit += n }
+            if (got & millionfold.world.WATER) != 0 { wet += n }
+            if sewer { drained += n }
         }
     }
-    c.stats.well_water = if wells > 0.0 { well_sum / wells } else { 1.0 }
     let all = std.f32.max(people, 1.0)
-    c.stats.lit = if people > 0.0 { lit / all } else { 1.0 }
-    c.stats.watered = if people > 0.0 { wet / all } else { 1.0 }
-    c.stats.drained = if people > 0.0 { drained / all } else { 1.0 }
+    let s = c.stats
+    s.lit = if people > 0.0 { lit / all } else { 1.0 }
+    s.watered = if people > 0.0 { wet / all } else { 1.0 }
+    s.drained = if people > 0.0 { drained / all } else { 1.0 }
+    s.power_made = c.province.grids.power.ready().to_f32()
+    s.power_need = c.province.grids.power.wanted().to_f32()
+    s.water_made = c.province.grids.water.ready().to_f32()
+    s.water_need = c.province.grids.water.wanted().to_f32()
+    s.taint = c.province.grids.water.report.taint.to_f32() / 1000.0
+    s.charge = 0.0
+    s.charge_room = 0.0
+    for b in c.province.grids.power.buses {
+        if !b.alive || b.role != .Battery { continue }
+        s.charge += b.charge.to_f32()
+        s.charge_room += millionfold.power.BATTERY_ROOM.to_f32()
+    }
+    c.stats = s
 }
 
-pub fn City.utilities(mut c: City) {
-    let loads = c.loads()
-    let supply = c.deliver(loads)
-    c.receive(loads, supply)
+/// Room a public building has today, as a multiple of what its kind usually handles.
+pub fn City.vigour(c: City, i: u64, layer: u64) -> f32 {
+    let b = c.w.buildings[i]
+    let does = c.bureau.facilities.does(i, b)
+    strength(b) * millionfold.ledger.quality(c, layer) * does.share * does.room * does.skill
 }
 
 /// Every service building at work today, with what it can handle.
@@ -280,12 +184,28 @@ priv fn City.posts(c: City) -> Vec<millionfold.services.Post> {
         let piece = c.piece_of(i)
         if full || piece == millionfold.traffic.NONE { continue }
         let tile = millionfold.ground.centre(b)
-        posts.push(millionfold.services.Post {
-            who: i.to_u32(), layer: d.layer, x: (tile % n).to_f32(), y: (tile / n).to_f32()
-            radius: d.radius, room: d.room * strength(b) * c.funding[d.layer] * c.boost(i), piece
-        })
+        let does = c.bureau.facilities.does(i, b)
+        let room = d.room * c.vigour(i, d.layer)
+        if room <= 0.0 { continue }
+        let post = millionfold.services.Post {
+            who: i.to_u32(), layer: d.layer, x: (tile % n).to_f32(), y: (tile / n).to_f32(), radius: d.radius * does.reach, room, piece
+        }
+        if i < c.bureau.facilities.items.len() {
+            post.limits = c.bureau.facilities.items[i].limits
+            post.districts = c.bureau.facilities.items[i].districts
+        }
+        posts.push(post)
     }
     posts
+}
+
+/// The district of each cell, taken in its middle; empty while no building of the city is limited to some.
+priv fn City.cell_districts(c: City, posts: Vec<millionfold.services.Post>) -> Vec<u8> {
+    let any = false
+    for p in posts { if p.limits > 0 { any = true } }
+    if !any { return [] }
+    let half = millionfold.services.CELL / 2
+    [c.dist.of[millionfold.world.at(i % millionfold.services.SIDE * millionfold.services.CELL + half, i / millionfold.services.SIDE * millionfold.services.CELL + half)] for i in 0..millionfold.services.CELLS]
 }
 
 /// Shares out care, safety, schooling and collection by capacity and distance, and does the rounds.
@@ -341,7 +261,7 @@ pub fn City.serve(mut c: City) {
         g.need[HEALTH * cells + cell] = g.sick[cell] + g.people[cell] * 0.002
         g.need[FAREWELL * cells + cell] = g.bodies[cell]
     }
-    g.serve(mut posts)
+    g.serve(mut posts, c.cell_districts(posts))
     for p in posts {
         let load = std.f32.min(p.load, 65000.0).to_u16()
         match c.w.buildings[p.who].kind {
@@ -422,6 +342,31 @@ priv fn City.tourism(mut c: City) {
     }
 }
 
+/// Cents a tourist spends in a day, and a customer of the shops below homes for each of their staff.
+pub const TOURIST_SPENDS: i64 = 3_000
+const FLOOR_TRADE: i64 = 1_100
+
+/// What tourists and the small shops below homes bring. They are no firms of the economy, so their part of the
+/// day's money goes straight to the ledger and to the purse of the residents; no coin is made on the way.
+pub fn City.host(mut c: City) {
+    let rate = c.taxes.shops
+    let spent: i64 = 0
+    let floors: i64 = 0
+    for b in c.w.buildings {
+        if !b.alive || (b.flags & millionfold.world.ABANDONED) != 0 { continue }
+        // Businesses in the dark, or under repair, earn little.
+        let open: i64 = if (b.flags & (millionfold.world.POWER | millionfold.world.DAMAGED)) == millionfold.world.POWER { 10 } else { 3 }
+        if b.kind == .Hotel { spent += b.guests.to_i64() * TOURIST_SPENDS * open / 10 }
+        else if b.shop_used > 0 { floors += b.shop_used.to_i64() * FLOOR_TRADE * (4 + b.level.to_i64()) * open / 40 }
+    }
+    let tax = (spent.to_f64() * rate.to_f64()).to_i64()
+    let kept = (spent - tax) * 6 / 10
+    let due = (floors.to_f64() * rate.to_f64()).to_i64()
+    c.books.book_cents(millionfold.ledger.SHOP_TAX, tax + due)
+    c.eco.purse += kept - due
+    c.eco.abroad -= tax + kept
+}
+
 pub fn hotel_beds(b: millionfold.world.Building) -> u16 {
     (b.size.to_u32() * b.size.to_u32() * 14 * (b.level.to_u32() + 3)).to_u16()
 }
@@ -436,15 +381,22 @@ pub fn City.appraise(mut c: City) {
     for i in 0..c.w.buildings.len() {
         let b = c.w.buildings[i]
         if !b.alive || (b.flags & millionfold.world.ABANDONED) != 0 {
+            // Everybody who still worked here leaves today, see `live`. A firm that has just closed left them in place.
+            if b.alive {
+                c.w.buildings[i].used = 0
+                c.w.buildings[i].shop_used = 0
+                c.w.buildings[i].guests = 0
+            }
             places.push(Place {})
             continue
         }
         let at = millionfold.ground.centre(b)
         let cell = millionfold.services.cell_of(at)
         let schooling = if b.kind == .Homes { 0 } else { millionfold.services.schooling(b.kind, b.level) }
-        let wage: i16 = match schooling { 0 => 17, 1 => 22, 2 => 30, _ => 42 }
+        let usual: f32 = match schooling { 0 => 17.0, 1 => 22.0, 2 => 30.0, _ => 42.0 }
+        let wage = std.f32.min((usual + b.level.to_f32()) * c.eco.pay + 0.5, 1000.0).to_i16()
         if b.kind != .Homes {
-            places.push(Place { schooling, wage: wage + b.level.to_i16(), open: true })
+            places.push(Place { schooling, wage, open: true })
             continue
         }
         let mood = millionfold.causes.Sum {}
@@ -452,7 +404,7 @@ pub fn City.appraise(mut c: City) {
         let health = millionfold.causes.Sum {}
         c.home_health(i, mut health)
         places.push(Place {
-            want: mood.total, goal: health.total, rent: c.rent(b), wage: wage + b.level.to_i16()
+            want: mood.total, goal: health.total, rent: c.rent(b), wage, district: c.dist.of[at]
             crime: std.f32.min(c.grid.crime[cell] * 40.0, 200.0).to_u8()
             care: (c.grid.access[HEALTH * cells + cell] * 10.0).to_u8(), open: true
         })
@@ -526,7 +478,8 @@ pub const GAS_SMOKE: f32 = 20.0
 priv const PLUME: u64 = 9
 
 pub fn City.pollute(mut c: City) needs { std.tasks.Tasks } {
-    for b in c.w.buildings {
+    for k in 0..c.w.buildings.len() {
+        let b = c.w.buildings[k]
         if !b.alive { continue }
         let i = millionfold.ground.centre(b)
         let staff = b.used.to_f32()
@@ -539,10 +492,11 @@ pub fn City.pollute(mut c: City) needs { std.tasks.Tasks } {
             }
             .GasPlant => {
                 // A tall chimney: the smoke comes down along the wind.
+                let does = c.bureau.facilities.does(k, b)
                 for k in 0u64..PLUME {
                     let x = std.f32.clamp(b.x.to_f32() + 1.0 + c.weather.toward_x * k.to_f32(), 0.0, (millionfold.world.N - 1).to_f32())
                     let z = std.f32.clamp(b.y.to_f32() + 1.0 + c.weather.toward_z * k.to_f32(), 0.0, (millionfold.world.N - 1).to_f32())
-                    c.f.smoke[millionfold.world.at(x.to_u64(), z.to_u64())] += GAS_SMOKE / PLUME.to_f32()
+                    c.f.smoke[millionfold.world.at(x.to_u64(), z.to_u64())] += does.smoke * GAS_SMOKE / PLUME.to_f32()
                 }
             }
             .Landfill => {
@@ -636,5 +590,6 @@ pub fn City.paint_cover(mut c: City) needs { std.tasks.Tasks } {
 pub fn City.serve_again(mut c: City) {
     c.refresh_doors()
     let posts = c.posts()
-    c.grid.serve(mut posts)
+    let districts = c.cell_districts(posts)
+    c.grid.serve(mut posts, districts)
 }

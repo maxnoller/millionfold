@@ -1,0 +1,571 @@
+/// What happens behind the frames. Days, saving, loading and founding take longer than a frame, so
+/// each is an errand: `App.next_errand` hands it out, `Errand.run` does it anywhere, and
+/// `App.welcome` takes the answer. One is out at a time.
+namespace millionfold.app
+
+// ---- Where things are kept ----
+
+/// Folders the game uses. `play` looks them up; tests give folders of their own.
+pub struct Places {
+    /// Saved cities and maps.
+    saves: str = ""
+    /// Where files to and from other players lie.
+    share: str = ""
+    /// Folders with mods: the game's own and the player's.
+    mods: Vec<str> = []
+}
+
+/// The player's folder for downloads, or a folder beside the saves.
+priv fn downloads(saves: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return "$saves/share"
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    // The desktop notes its folders as XDG_DOWNLOAD_DIR="$HOME/Downloads".
+    let text: Option<str> = try std.sys.Fs.read_text("$config/user-dirs.dirs")
+    if text is .Some(t) {
+        for line in t.lines() {
+            if !line.starts_with("XDG_DOWNLOAD_DIR=\"") || !line.ends_with("\"") { continue }
+            let there = line[18..line.len() - 1].clone().replace("$$HOME", home)
+            if there != home && there != "$home/" && (std.sys.Fs.exists(there) ?? false) { return there }
+        }
+    }
+    if std.sys.Fs.exists("$home/Downloads") ?? false { return "$home/Downloads" }
+    "$saves/share"
+}
+
+pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
+    let saves = millionfold.save.folder()
+    let mods: Vec<str> = []
+    if beside("mods") is .Some(own) { mods.push(own) }
+    mods.push("$saves/mods")
+    Places { share: downloads(saves), mods, saves }
+}
+
+/// A file or folder of the game, looked for where the game was started and then beside the program.
+pub fn beside(name: str) -> Option<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(name) ?? false { return .Some(name.clone()) }
+    let dir = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    while (try dir.rfind("/")).ok() is .Some(cut) {
+        dir = dir[0..cut].clone()
+        if std.sys.Fs.exists("$dir/$name") ?? false { return .Some("$dir/$name") }
+    }
+    .None
+}
+
+/// What lies in the folders.
+pub struct Shelf {
+    cities: Vec<millionfold.save.Listing> = []
+    maps: Vec<millionfold.save.Listing> = []
+    /// Cities and maps in the folder shared with other players.
+    gifts: Vec<millionfold.save.Listing> = []
+    /// Now, and how many seconds the player's clock is ahead of the world's.
+    now: i64 = 0
+    zone: i64 = 0
+}
+
+// ---- Errands ----
+
+/// A city with what the mods keep about it.
+pub struct Realm { city: millionfold.city.City, rules: millionfold.rules.Rules, scripts: millionfold.script.Scripts }
+
+pub enum Job {
+    /// Lives a day.
+    Day
+    Save { title: str }
+    Autosave
+    /// Keeps the land of this city as a map to found others on.
+    KeepMap { title: str }
+    Load { path: str }
+    Found { draft: Draft }
+    /// Draws the land a new city would stand on.
+    Land { ground: str, seed: u64 }
+    /// Reads what lies in the folders.
+    Look
+    /// Puts a copy of a saved city or map where other players' files lie, or takes one in from there.
+    Give { path: str }
+    Take { path: str }
+    Rename { path: str, title: str }
+    Delete { path: str }
+    /// Reads the mods again and brings the running city in line with them.
+    Mods
+}
+
+/// What came of an errand.
+pub enum Answer {
+    Nothing
+    /// It did not work; a pattern for `Ui.sentence` and what goes into its gaps.
+    Wrong { text: str, gaps: Vec<str> }
+    Saved { title: str, auto: bool }
+    Moved { text: str, title: str }
+    /// Another city: what was saved beside it, and remarks about its mods.
+    Opened { session: millionfold.save.Session, remarks: Vec<str>, new: bool }
+    Drawn { key: str, chart: Vec<Run>, dry: f32, gates: u64 }
+    Seen { shelf: Shelf }
+    Modded { mods: Vec<millionfold.mods.Mod>, problems: Vec<millionfold.mods.form.Problem>, gone: Vec<str> }
+}
+
+pub struct Errand {
+    job: Job
+    /// The real city, on errands that need it or bring another; at most one.
+    realm: Vec<Realm>
+    session: millionfold.save.Session
+    places: Places
+    switches: millionfold.mods.Switches
+    /// The mods in use, for a city that is opened.
+    mods: Vec<millionfold.mods.Mod>
+    catalog: Option<millionfold.mods.data.Catalog> = .None
+    /// The picture to show during the next day.
+    next: Vec<millionfold.city.City> = []
+    answer: Answer = .Nothing
+}
+
+/// A copy of the city to look at, without its people.
+pub fn picture(mut c: millionfold.city.City) -> millionfold.city.City {
+    let people = std.mem.take(mut c.w.residents)
+    let p = c.clone()
+    c.w.residents = move people
+    p
+}
+
+/// Scripts that are not there, to hold the place of those that are away.
+pub fn no_scripts() -> millionfold.script.Scripts {
+    millionfold.script.Scripts { list: [], limits: millionfold.script.Limits {}, news: [], seen: [], seen_rev: 0, troubles: 0 }
+}
+
+/// Lines of a saved text about things from mods that are not there, so that they survive until the mod is back.
+priv fn strays(text: str, now: str) -> str {
+    let kept: str = ""
+    let there: Set<str> = Set.new()
+    for l in now.lines() { there.insert(head(l)) }
+    for l in text.lines() { if l.len() > 0 && !there.contains(head(l)) && !l.starts_with("troubles ") { kept.push("$l\n") } }
+    kept
+}
+
+/// What a line is about: all of it, but for the memory of a script only whose it is.
+priv fn head(l: str) -> str {
+    let w = l.split(" ")
+    if w.len() == 3 && w[0] == "memory" { "memory ${w[1]}" } else { l.clone() }
+}
+
+priv fn Realm.live(mut r: Realm) needs { std.tasks.Tasks } { millionfold.script.pass_day(mut r.city, mut r.rules, mut r.scripts) }
+
+/// Fills in what the mods keep.
+priv fn Realm.note(mut r: Realm, mut s: millionfold.save.Session) {
+    let rules = r.rules.save()
+    let scripts = r.scripts.save()
+    s.rules = "$rules${strays(s.rules, rules)}"
+    s.scripts = "$scripts${strays(s.scripts, scripts)}"
+}
+
+/// Puts a city together with the mods in use and gives them what they kept. Answers what is gone.
+priv fn join(move city: millionfold.city.City, move cat: millionfold.mods.data.Catalog, mods: [millionfold.mods.Mod], s: millionfold.save.Session, new: bool) -> (Realm, Vec<str>) {
+    let r = Realm { city: move city, rules: millionfold.rules.Rules.new(move cat), scripts: no_scripts() }
+    let gone = r.rules.restore(s.rules)
+    r.scripts = millionfold.script.Scripts.open(mods, mut r.city, mut r.rules, millionfold.script.Limits {})
+    if new { r.scripts.start(mut r.city, mut r.rules) } else { r.scripts.restore(mut r.city, mut r.rules, s.scripts) }
+    (move r, move gone)
+}
+
+/// The world a new city would stand on: `ground` names one of the game's maps, or begins with `file:`,
+/// `mod:`, `scenario:` or, for the scenarios of the game itself, `trial:`.
+priv fn grow(ground: str, seed: u64, rules: millionfold.rules.Rules) -> millionfold.city.City
+    needs { std.sys.Fs, std.tasks.Tasks } fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused } {
+    let c = if ground.starts_with("file:") { millionfold.save.found(ground[5..ground.len()].clone(), "")?.0 }
+        else if ground.starts_with("mod:") { rules.found(ground[4..ground.len()].clone(), seed)? }
+        else if ground.starts_with("trial:") { (millionfold.scenario.named(ground[6..ground.len()].clone()) ?? millionfold.scenario.SCENARIOS[0]).open() }
+        else if ground.starts_with("scenario:") { rules.start(ground[9..ground.len()].clone())? }
+        else { millionfold.maps.found(millionfold.maps.by_id(ground), seed) }
+    // Land from elsewhere may come without its lakes and rivers filled in.
+    if c.w.water.len() == 0 { c.w.water = millionfold.terraform.settle(c.w.height) }
+    c
+}
+
+/// A map from above as stretches of one colour.
+priv fn chart_of(w: millionfold.world.World) -> Vec<Run> {
+    let size = CELLS
+    let pixels = millionfold.maps.preview(w, size)
+    let out: Vec<Run> = []
+    for y in 0..size {
+        let last: u32 = 0xFFFFFFFF
+        for x in 0..size {
+            let i = (y * size + x) * 4
+            // Shades nobody can tell apart join into longer stretches.
+            let c: [u32; 3] = [pixels[i].to_u32() / 6, pixels[i + 1].to_u32() / 6, pixels[i + 2].to_u32() / 6]
+            let code = c[0] * 65536 + c[1] * 256 + c[2]
+            if code == last {
+                let k = out.len() - 1
+                out[k].w += 1.0
+            } else {
+                let ink = millionfold.ui.Ink { r: c[0].to_f32() * 6.0 / 255.0, g: c[1].to_f32() * 6.0 / 255.0, b: c[2].to_f32() * 6.0 / 255.0 }
+                out.push(Run { x: x.to_f32(), y: y.to_f32(), w: 1.0, ink })
+            }
+            last = code
+        }
+    }
+    out
+}
+
+/// A name in a folder that is not taken yet.
+priv fn untaken(dir: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dot = (try file.rfind(".")).ok() ?? file.len()
+    let to = std.path.join(dir, file)
+    let k: u64 = 2
+    while std.sys.Fs.exists(to)? {
+        to = std.path.join(dir, "${file[0..dot]} ($k)${file[dot..file.len()]}")
+        k += 1
+    }
+    to
+}
+
+/// Does the errand. What goes wrong becomes an answer; the city it was given always comes back.
+pub fn Errand.run(mut e: Errand) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    e.answer = try { e.perform()? } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .Exists => Answer.Wrong { text: "There is already one by that name.", gaps: [] }
+            .NotFound => Answer.Wrong { text: "This is not there any more: {}", gaps: [path.clone()] }
+            _ => Answer.Wrong { text: "The disk refuses: {} ({})", gaps: [path.clone(), kind.message()] }
+        }
+        millionfold.rules.Refused { text } => Answer.Wrong { text: "{}", gaps: [text.clone()] }
+        t => trouble(t)
+    }
+}
+
+/// The game's sentence for a file it cannot use, with its gaps apart so that it can be translated.
+pub fn trouble(t: millionfold.save.Trouble) -> Answer {
+    match t {
+        .Newer { version } => .Wrong { text: "This city was saved by a newer version of the game (format {}).", gaps: ["$version"] }
+        .OtherSize { tiles } => .Wrong { text: "This city stands on a map of {} tiles, and this version of the game has {}.", gaps: ["$tiles", "${millionfold.world.N}"] }
+        .Damaged { what } => .Wrong { text: "This saved city is damaged ({}).", gaps: [what.clone()] }
+        .NotACity => .Wrong { text: "This file is not a saved city.", gaps: [] }
+    }
+}
+
+priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
+    fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused } {
+    let job = e.job.clone()
+    match job {
+        .Day => {
+            for r in mut e.realm {
+                r.live()
+                e.next.push(picture(mut r.city))
+            }
+            .Nothing
+        }
+        .Save { title } => {
+            e.session.title = title.clone()
+            for r in mut e.realm {
+                r.note(mut e.session)
+                let _ = millionfold.save.store(mut r.city, mut e.session, e.places.saves)?
+            }
+            .Saved { title, auto: false }
+        }
+        .Autosave => {
+            for r in mut e.realm {
+                r.note(mut e.session)
+                let _ = millionfold.save.autosave(mut r.city, mut e.session, e.places.saves)?
+            }
+            .Saved { title: e.session.title.clone(), auto: true }
+        }
+        .KeepMap { title } => {
+            for r in e.realm {
+                if std.sys.Fs.exists(std.path.join(e.places.saves, "${millionfold.save.file_name(title)}.map"))? {
+                    fail std.sys.IoError { kind: .Exists, path: title.clone() }
+                }
+                let _ = millionfold.save.store_map(r.city.w, title, e.places.saves)?
+            }
+            .Moved { text: "The land is kept as {}", title }
+        }
+        .Load { path } => {
+            let (c, s) = millionfold.save.load(path)?
+            let old = millionfold.mods.parse_record(s.record)
+            let now = used(e.mods)
+            let remarks: Vec<str> = []
+            for d in millionfold.mods.compare(old, now) { remarks.push(d.text.clone()) }
+            let cat = std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base()
+            let (r, gone) = join(move c, move cat, e.mods, s, false)
+            for g in gone { remarks.push(g.clone()) }
+            e.realm = [move r]
+            .Opened { session: move s, remarks, new: false }
+        }
+        .Found { draft } => {
+            let seed = std.num.parse_u64(draft.seed) ?? 7
+            let rules = millionfold.rules.Rules.new(std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base())
+            let c = grow(draft.ground, seed, rules)?
+            let s = millionfold.save.Session { map: draft.ground.clone(), hour: 9.0 }
+            let given = draft.name.trim()
+            s.title = if given.len() > 0 { given } else { millionfold.names.city(seed) }
+            s.name = s.title.clone()
+            if draft.ground.starts_with("scenario:") { s.scenario = draft.ground[9..draft.ground.len()].clone() } else if !draft.ground.starts_with("trial:") {
+                c.w.unlimited = draft.funds == 3
+                c.w.money = if draft.funds == 3 { 400_000 } else { FUNDS[draft.funds] }
+            }
+            let millionfold.rules.Rules { cat, .. } = move rules
+            let (r, _) = join(move c, move cat, e.mods, s, true)
+            e.realm = [move r]
+            .Opened { session: move s, remarks: [], new: true }
+        }
+        .Land { ground, seed } => {
+            let rules = millionfold.rules.Rules.new(std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base())
+            let c = grow(ground, seed, rules)?
+            .Drawn { key: "$ground/$seed", chart: chart_of(c.w), dry: millionfold.maps.buildable(c.w), gates: millionfold.maps.connections(c.w).len() }
+        }
+        .Look => {
+            let now = std.sys.Clock.wall()
+            let gifts = millionfold.save.list(e.places.share)
+            for m in millionfold.save.list_maps(e.places.share) { gifts.push(m.clone()) }
+            .Seen { shelf: Shelf {
+                cities: millionfold.save.list(e.places.saves), maps: millionfold.save.list_maps(e.places.saves), gifts
+                now: now.ns, zone: std.sys.Clock.zone_offset(now) ?? 0
+            } }
+        }
+        .Give { path } => {
+            std.sys.Fs.make_dir_all(e.places.share)?
+            let to = untaken(e.places.share, std.path.file_name(path) catch { std.NotFound => "city" })?
+            let _ = std.sys.Fs.copy_file(path, to)?
+            .Moved { text: "A copy lies in {}", title: to }
+        }
+        .Take { path } => .Moved { text: "Brought in: {}", title: millionfold.save.import(path, e.places.saves)?.title }
+        .Rename { path, title } => {
+            let _ = millionfold.save.rename(path, title)?
+            .Nothing
+        }
+        .Delete { path } => {
+            millionfold.save.delete(path)?
+            .Nothing
+        }
+        .Mods => {
+            let millionfold.mods.Loaded { mods, catalog, problems } = millionfold.mods.load_all(e.places.mods, e.switches)
+            let gone: Vec<str> = []
+            if (try e.realm.pop()).ok() is .Some(old) {
+                old.note(mut e.session)
+                let Realm { city, .. } = move old
+                let (r, lost) = join(move city, move catalog, mods, e.session, false)
+                gone = move lost
+                e.realm = [move r]
+            } else { e.catalog = .Some(move catalog) }
+            .Modded { mods: move mods, problems: move problems, gone }
+        }
+    }
+}
+
+priv fn used(mods: [millionfold.mods.Mod]) -> Vec<millionfold.mods.Used> {
+    let out: Vec<millionfold.mods.Used> = []
+    for m in mods { if m.state == .On { out.push(millionfold.mods.Used { id: m.id.clone(), version: m.version.text(), hash: m.hash }) } }
+    out
+}
+
+// ---- Handing out and taking back ----
+
+/// Asks for something to be done behind the frames, once.
+pub fn App.ask_for(mut a: App, move j: Job) { a.jobs.push(move j) }
+
+/// True when the next day should be lived.
+pub fn App.due(a: App) -> bool { !a.away && a.clock >= 1.0 }
+
+/// What the interface wants back with the city.
+pub fn App.session(a: App) -> millionfold.save.Session {
+    let ids: Vec<str> = []
+    for m in a.mods { if m.state == .On { ids.push(m.id.clone()) } }
+    millionfold.save.Session {
+        title: if a.title.len() > 0 { a.title.clone() } else { a.name.clone() }
+        name: a.name.clone(), map: a.ground.clone(), hour: a.hour, x: a.aim.x, z: a.aim.z, turn: a.aim.turn, tilt: a.aim.tilt, dist: a.aim.dist
+        mods: ids, record: millionfold.mods.record_text(used(a.mods)), rules: a.stray_rules.clone(), scripts: a.stray_scripts.clone()
+        scenario: a.scenario.clone(), progress: a.progress()
+    }
+}
+
+/// The next thing to do behind the frames, if there is any and nothing else is out.
+pub fn App.next_errand(mut a: App) -> Option<Errand> {
+    if a.out { return .None }
+    let job: Job = .Day
+    if a.jobs.len() > 0 { job = a.jobs.remove(0) ?? return .None }
+    else if a.due() {}
+    else if a.begun && a.changed && a.settings.autosave > 0 && a.unsaved >= AUTOSAVES[a.settings.autosave].to_f32() * 60.0 {
+        a.unsaved = 0.0
+        job = .Autosave
+    } else { return .None }
+    .Some(a.send_off(move job))
+}
+
+/// Sends an errand on its way, with the real city if it needs it. The player sees a picture meanwhile.
+pub fn App.send_off(mut a: App, move job: Job) -> Errand {
+    a.out = true
+    if job is .Load { .. } | .Found { .. } { a.busy = true }
+    // On the start screen there is no city that mods could play with.
+    let brings = job is .Day | .Save { .. } | .Autosave | .KeepMap { .. } || job is .Mods && a.begun
+    let opens = job is .Load { .. } | .Found { .. } | .Land { .. }
+    let e = Errand {
+        job: move job, realm: [], session: a.session(), places: a.places.clone(), switches: a.switches.clone()
+        mods: if opens { a.mods.clone() } else { [] }, catalog: if opens { .Some(a.rules.cat.clone()) } else { .None }
+    }
+    if !brings { return e }
+    if e.job is .Day { a.clock = 0.0 }
+    let face = a.spare.pop() ?? picture(mut a.city)
+    a.spare.clear()
+    a.away = true
+    let rules = a.rules.clone()
+    e.realm.push(Realm {
+        city: std.mem.replace(mut a.city, move face), rules: std.mem.replace(mut a.rules, move rules), scripts: std.mem.replace(mut a.scripts, no_scripts())
+    })
+    e
+}
+
+/// Takes back an errand. A city that was away gets what the player did meanwhile.
+pub fn App.welcome(mut a: App, move e: Errand) {
+    a.out = false
+    a.busy = false
+    let busy = a.waiting.len() > 0
+    let Errand { job, realm, session, next, answer, catalog, .. } = move e
+    if answer is .Opened { .. } {
+        if (try realm.pop()).ok() is .Some(r) { a.move_in(move r) }
+    } else if (try realm.pop()).ok() is .Some(r) {
+        let Realm { city, rules, scripts } = move r
+        let face = std.mem.replace(mut a.city, move city)
+        a.rules = move rules
+        a.scripts = move scripts
+        a.away = false
+        a.shadow = .None
+        a.spare = move next
+        // After an errand that left the city as it was, its picture is still good.
+        if job is .Save { .. } | .Autosave | .KeepMap { .. } { a.spare.push(move face) }
+        let late = std.mem.take(mut a.waiting)
+        for k in late {
+            if k is .Service(o) {
+                if (try recorded(mut a.city, mut a.past, o)).err() is .Some(why) { a.say(snag(why), true) }
+                if job is .Day { a.repeat(k) }
+                continue
+            }
+            // The day may have cost the money the player had already spent.
+            if (try enact(mut a.city, mut a.rules, mut a.past, k)).err() is .Some(why) {
+                if !(k is .Dab { .. }) { a.say(millionfold.names.refusal(why), true) }
+            }
+            if job is .Day { a.repeat(k) }
+        }
+        if job is .Day { a.day_done() }
+        a.fresh = true
+    }
+    match move answer {
+        .Nothing => {}
+        .Wrong { text, gaps } => {
+            a.warn(text, move gaps)
+            a.leaving = false
+        }
+        .Saved { title, auto } => {
+            a.unsaved = 0.0
+            // What was done while the city was being saved is not in the file.
+            if !auto {
+                a.changed = busy
+                a.title = title.clone()
+            }
+            let line = a.ui.sentence(if auto { "Kept by itself: {}" } else { "Saved: {}" }, [a.ui.own(title)])
+            a.say(line, false)
+            a.sounds.push(.Saved)
+            if a.leaving { a.quit = true }
+        }
+        .Moved { text, title } => {
+            let line = a.ui.sentence(text, [a.ui.own(title)])
+            a.say(line, false)
+        }
+        .Opened { session, remarks, new } => a.open_up(move session, remarks, new)
+        .Drawn { key, chart, dry, gates } => {
+            a.draft.drawn = move key
+            a.draft.chart = move chart
+            a.draft.dry = dry
+            a.draft.gates = gates
+        }
+        .Seen { shelf } => a.shelf = move shelf
+        .Modded { mods, problems, gone } => {
+            if job is .Mods && move catalog is .Some(cat) { a.rules = millionfold.rules.Rules.new(move cat) }
+            a.mods = move mods
+            a.book.asked = "?"
+            a.problems = move problems
+            a.stray_rules = session.rules.clone()
+            a.stray_scripts = session.scripts.clone()
+            for g in gone { a.log.push(millionfold.script.News { who: "", manner: .Bad, text: g.clone() }) }
+            a.hear_scripts()
+            if a.drawer != NO_GROUP && a.tools(a.drawer).is_empty() { a.drawer = NO_GROUP }
+            if a.tool is .Design(_) { a.tool = .Inspect }
+            a.look_over()
+        }
+    }
+    if job is .Save { .. } | .Autosave | .KeepMap { .. } | .Give { .. } | .Take { .. } | .Rename { .. } | .Delete { .. } { a.ask_for(.Look) }
+}
+
+/// Puts another city in the place of this one.
+pub fn App.move_in(mut a: App, move r: Realm) {
+    let Realm { city, rules, scripts } = move r
+    a.city = move city
+    a.rules = move rules
+    a.scripts = move scripts
+    a.away = false
+}
+
+/// Shows a city that was just founded or loaded.
+pub fn App.open_up(mut a: App, move s: millionfold.save.Session, remarks: Vec<str>, new: bool) {
+    a.settle_in()
+    a.begun = true
+    a.name = if s.name.len() > 0 { s.name.clone() } else { s.title.clone() }
+    a.title = if new { "" } else { s.title.clone() }
+    a.ground = s.map.clone()
+    a.scenario = s.scenario.clone()
+    a.stray_rules = s.rules.clone()
+    a.stray_scripts = s.scripts.clone()
+    a.hour = s.hour
+    a.modal = .None
+    a.changed = new
+    if !new {
+        a.aim = millionfold.scene.Camera { x: s.x, z: s.z, turn: s.turn, tilt: s.tilt, dist: s.dist }
+        a.camera = a.aim.clone()
+        a.panel = .None
+        // A loaded city waits until the player has looked around.
+        a.before_pause = 1
+        a.speed = 0
+    }
+    if !new { a.recall_progress(s.progress) }
+    else if s.map.starts_with("trial:") { if millionfold.scenario.named(s.map[6..s.map.len()].clone()) is .Some(t) { a.enter_scenario(t) } }
+    else if s.scenario.len() > 0 {
+        // The goals of a mod's scenario are on a sheet of their own.
+        a.mentor.guide.skip()
+        a.panel = .Steps
+    }
+    for m in remarks { a.log.push(millionfold.script.News { who: "", manner: .Bad, text: m.clone() }) }
+    if remarks.len() > 0 { a.say("The mods have changed since this city was saved. See Menu, Mods.", true) }
+    a.hear_scripts()
+}
+
+/// Does everything that waits, on the spot, for tests and pictures.
+pub fn App.serve(mut a: App) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    while a.next_errand() is .Some(e) {
+        e.run()
+        a.welcome(move e)
+    }
+}
+
+/// Lives a day on the spot, for tests and scripts.
+pub fn App.live_day(mut a: App) needs { std.tasks.Tasks } {
+    millionfold.script.pass_day(mut a.city, mut a.rules, mut a.scripts)
+    a.spare.clear()
+    a.day_done()
+}
+
+/// Founds the city described in the form.
+pub fn App.found(mut a: App) { a.ask_for(.Found { draft: a.draft.clone() }) }
+
+/// Shows what scripts have said since the last time and keeps it in the log.
+pub fn App.hear_scripts(mut a: App) {
+    for n in a.scripts.take_news() {
+        match n.manner {
+            .Print => {}
+            .Good => a.say(a.ui.own(n.text), false)
+            .Bad => a.say(a.ui.own(n.text), true)
+            .Failure => a.warn("A script was switched off: {}", [n.who.clone()])
+        }
+        a.log.push(n.clone())
+    }
+    if a.log.len() > LOG {
+        let extra = a.log.len() - LOG
+        let old = std.mem.take(mut a.log)
+        for i in extra..old.len() { a.log.push(old[i].clone()) }
+    }
+}
+
+priv const LOG: u64 = 300

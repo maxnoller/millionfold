@@ -123,6 +123,8 @@ pub struct Place {
     schooling: u8 = 0
     /// Chance of being hurt today by what struck the building, in 256ths.
     hurt: u8 = 0
+    /// District the building stands in, whose rules its people live by.
+    district: u8 = 0
     /// False sends everyone away: the building is gone or abandoned.
     open: bool = false
 }
@@ -154,6 +156,7 @@ pub struct City {
     net: millionfold.traffic.Net
     net_rev: u64 = 0
     cover_rev: u64 = 0
+    travel: millionfold.travel.Travel
     taxes: Taxes = Taxes {}
     demand: Demand = Demand {}
     stats: Stats = Stats {}
@@ -176,16 +179,12 @@ pub struct City {
     camps: Vec<u32>
     /// Buildings struck since yesterday, and how hard, 0..1.
     struck: Vec<(u32, f32)>
-    /// A factor on what each building does, for add-ons and switched-off buildings; empty means 1 for all.
-    boosts: Vec<f32>
     /// Scales every rent, where 1 is what the land is worth. Rent rules hook in here.
     rent_level: f32 = 1.0
     /// Paid each day to people without work or a pension. Welfare offices hook in here.
     benefit: i16 = 5
     /// Households by make-up, six kinds and the count of strained ones, for each of eight days.
     folk: Vec<u64>
-    /// Spending on each service layer, where 1 is normal; it scales both capacity and upkeep.
-    funding: [f32; 12] = [1.0; 12]
     calls: Vec<Call>
     /// Set to false to play without disasters.
     disasters: bool = true
@@ -203,20 +202,36 @@ pub struct City {
     scars: Vec<Scar>
     /// The largest city this has been, for milestones.
     peak: u64 = 0
+    eco: millionfold.economy.Economy
+    books: millionfold.ledger.Ledger
+    dist: millionfold.districts.Districts
+    prog: millionfold.progress.Progress
+    news: millionfold.chronicle.Chronicle
+    difficulty: millionfold.difficulty.Rules = millionfold.difficulty.Rules {}
     /// Add-ons, depots, car parks, power stations and welfare.
     bureau: millionfold.bureau.Bureau
+    /// Neighbouring towns, railways, harbours, airports, and the grids for power, water and sewage.
+    province: millionfold.regional.Region
 }
 
 pub fn City.new(seed: u64) -> City {
     let t = millionfold.world.TILES
+    let w = millionfold.world.World.new(seed)
     City {
-        w: millionfold.world.World.new(seed)
+        eco: millionfold.economy.Economy.new(w)
+        books: millionfold.ledger.Ledger.new(w.money)
+        dist: millionfold.districts.Districts.new()
+        prog: millionfold.progress.Progress.new()
+        news: millionfold.chronicle.Chronicle.new()
+        province: millionfold.regional.Region.new(w, seed)
+        w: move w
         f: Fields {
             cover: Vec.filled<f32>(t * LAYERS, 0.0), smoke: Vec.filled<f32>(t, 0.0)
             noise: Vec.filled<f32>(t, 0.0), value: Vec.filled<f32>(t, 0.3), spare: Vec.filled<f32>(t, 0.0)
             murk: Vec.filled<f32>(t, 0.0)
         }
         net: millionfold.traffic.Net.empty()
+        travel: millionfold.travel.Travel.new()
         vacant: []
         rng: std.rand.seeded(seed)
         grid: millionfold.services.Grid.new()
@@ -227,7 +242,6 @@ pub fn City.new(seed: u64) -> City {
         tallies: []
         camps: []
         struck: []
-        boosts: []
         folk: Vec.filled<u64>(56, 0)
         calls: []
         blaze: []
@@ -237,37 +251,13 @@ pub fn City.new(seed: u64) -> City {
     }
 }
 
-/// The junction a building's people set out from, or `NONE` when no road is in reach.
+/// The junction a building's people set out from, or `NONE` when no road is in reach. `City.doors` keeps the answers.
 pub fn City.door(c: City, b: millionfold.world.Building) -> u32 {
-    let n = millionfold.world.N
-    if c.net.node_of.len() == 0 { return millionfold.traffic.NONE }
-    let x0 = b.x.to_u64()
-    let y0 = b.y.to_u64()
-    let s = b.size.to_u64()
-    for d in 1u64..5 {
-        for k in 0..s {
-            if y0 >= d {
-                let v = c.net.node_of[millionfold.world.at(x0 + k, y0 - d)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-            if y0 + s - 1 + d < n {
-                let v = c.net.node_of[millionfold.world.at(x0 + k, y0 + s - 1 + d)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-            if x0 >= d {
-                let v = c.net.node_of[millionfold.world.at(x0 - d, y0 + k)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-            if x0 + s - 1 + d < n {
-                let v = c.net.node_of[millionfold.world.at(x0 + s - 1 + d, y0 + k)]
-                if v != millionfold.traffic.NONE { return v }
-            }
-        }
-    }
-    millionfold.traffic.NONE
+    millionfold.tiles.door(c.net, b.x.to_u64(), b.y.to_u64(), b.size.to_u64())
 }
 
-priv fn stamp(mut layer: [f32], at: u64, radius: i64, strength: f32) {
+/// Raises `layer` around a tile, fading towards `radius`.
+pub fn stamp(mut layer: [f32], at: u64, radius: i64, strength: f32, serves: u64 -> bool) {
     let n = millionfold.world.N.to_i64()
     let cx = at.to_i64() % n
     let cy = at.to_i64() / n
@@ -278,7 +268,7 @@ priv fn stamp(mut layer: [f32], at: u64, radius: i64, strength: f32) {
             let d = std.f32.sqrt(dx * dx + dy * dy) / radius.to_f32()
             if d < 1.0 {
                 let i = (y * n + x).to_u64()
-                layer[i] = std.f32.min(layer[i] + strength * std.f32.min(1.0, (1.0 - d) * 2.0), 1.0)
+                if serves(i) { layer[i] = std.f32.min(layer[i] + strength * std.f32.min(1.0, (1.0 - d) * 2.0), 1.0) }
             }
         }
     }
@@ -286,18 +276,11 @@ priv fn stamp(mut layer: [f32], at: u64, radius: i64, strength: f32) {
 
 /// (layer, radius in tiles, strength) of a service building; the layer is `LAYERS` for the rest.
 pub fn reach(k: millionfold.world.Kind) -> (u64, i64, f32) {
-    match k {
-        .BusDepot => (TRANSIT, 50, 0.5)
-        .MetroStop => (TRANSIT, 24, 0.8)
-        _ => match millionfold.services.duty(k) {
-            .Some(d) => (d.layer, d.radius.to_i64(), 1.0)
-            .None => (LAYERS, 1, 0.0)
-        }
+    match millionfold.services.duty(k) {
+        .Some(d) => (d.layer, d.radius.to_i64(), 1.0)
+        .None => (LAYERS, 1, 0.0)
     }
 }
-
-/// A tile of road costs its price in this many days.
-pub const ROAD_DAYS: i64 = 40
 
 pub fn running_cost(k: millionfold.world.Kind) -> i64 {
     match k {
@@ -306,116 +289,31 @@ pub fn running_cost(k: millionfold.world.Kind) -> i64 {
     }
 }
 
-/// Stamps the reach of public transport. The other layers of `cover` follow capacity and need,
-/// and are written by `City.paint_cover`.
-pub fn City.refresh_transit(mut c: City) {
-    if c.cover_rev == c.w.build_rev { return }
-    c.cover_rev = c.w.build_rev
+/// Draws the reach of the lines people ride. The other layers of `cover` follow capacity and need, and are
+/// written by `City.paint_cover`.
+priv fn City.refresh_transit(mut c: City) {
+    let rev = millionfold.bureau_day.rev(c) + c.travel.plan.rev
+    if c.cover_rev == rev { return }
+    c.cover_rev = rev
     let t = millionfold.world.TILES
-    std.slice.fill(mut c.f.cover.items.slice_mut(TRANSIT * t, (TRANSIT + 1) * t), 0.0)
-    for b in c.w.buildings {
-        if !b.alive { continue }
-        let (layer, radius, strength) = reach(b.kind)
-        if layer != TRANSIT { continue }
-        stamp(mut c.f.cover.items.slice_mut(TRANSIT * t, (TRANSIT + 1) * t), millionfold.ground.centre(b), radius, strength)
-    }
+    millionfold.transit.cover(c.travel.plan, mut c.f.cover.items.slice_mut(TRANSIT * t, (TRANSIT + 1) * t))
 }
 
-/// Rebuilds the road graph if the roads changed since the last look.
-pub fn City.refresh_net(mut c: City) {
-    if c.net_rev == c.w.road_rev { return }
-    c.net_rev = c.w.road_rev
-    c.net = millionfold.traffic.Net.build(c.w.road)
+/// Rebuilds the road graph if roads, signs or lines changed since the last look.
+pub fn City.refresh_net(mut c: City) { millionfold.travel.refresh(mut c) }
+
+/// What a plant or pump makes on a usual day.
+pub fn makes_power(k: millionfold.world.Kind) -> f32 { millionfold.grids.makes_power(k) }
+pub fn makes_water(k: millionfold.world.Kind) -> f32 { millionfold.grids.makes_water(k) }
+
+/// Puts the city on other land. The towns around it and all networks begin anew.
+pub fn City.move_to(mut c: City, move w: millionfold.world.World) {
+    c.province = millionfold.regional.Region.new(w, w.seed)
+    c.w = move w
 }
 
-/// What a plant can make on a good day.
-pub fn makes_power(k: millionfold.world.Kind) -> f32 { millionfold.services.power_rating(k) }
-
-/// What a pump beside open water lifts with all its staff.
-pub fn makes_water(k: millionfold.world.Kind) -> f32 { if k == .Pump { millionfold.services.PUMP } else { 0.0 } }
-/// Routes every commute. Runs in parallel over workplaces.
-pub fn City.commute(mut c: City) needs { std.tasks.Tasks } {
-    if c.net.nodes.len() == 0 { return }
-    let doors = Vec.filled<u32>(c.w.buildings.len(), millionfold.traffic.NONE)
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if b.alive { doors[i] = c.door(b) }
-    }
-    // Counting sort by the junction people are going to.
-    let nodes = c.net.nodes.len()
-    let start = Vec.filled<u32>(nodes + 1, 0)
-    let total: u64 = 0
-    c.stats.stranded = 0
-    for i in 0..c.w.residents.len() {
-        let p = c.w.residents[i]
-        if !p.alive || p.home == 0 || p.work == 0 { continue }
-        let g = doors[p.work - 1]
-        if g == millionfold.traffic.NONE || doors[p.home - 1] == millionfold.traffic.NONE {
-            c.stats.stranded += 1
-            continue
-        }
-        start[g.to_u64() + 1] += 1
-        total += 1
-    }
-    for n in 0..nodes { start[n + 1] += start[n] }
-    let trips = Vec.filled<millionfold.traffic.Trip>(total, millionfold.traffic.Trip { goal: 0, start: 0, who: 0 })
-    for i in 0..c.w.residents.len() {
-        let p = c.w.residents[i]
-        if !p.alive || p.home == 0 || p.work == 0 { continue }
-        let g = doors[p.work - 1]
-        let s = doors[p.home - 1]
-        if g == millionfold.traffic.NONE || s == millionfold.traffic.NONE { continue }
-        let slot = start[g]
-        trips[slot] = millionfold.traffic.Trip { goal: g, start: s, who: i.to_u32() }
-        start[g] = slot + 1
-    }
-    // A quarter of commuters are on the road in the busiest hour, fewer with good transit.
-    let transit: f32 = 0.0
-    let t = millionfold.world.TILES
-    for k in 0u64..256 {
-        if total == 0 { break }
-        let p = c.w.residents[trips[k * total / 256].who]
-        transit += c.f.cover[TRANSIT * t + millionfold.ground.centre(c.w.buildings[p.home - 1])] / 256.0
-    }
-    let out = c.net.assign(trips, 0.25 * (1.0 - 0.6 * transit))
-    for k in 0..trips.len() { c.w.residents[trips[k].who].commute = out.minutes[k] }
-    c.stats.stranded += out.lost
-    c.stats.commute = out.mean_minutes
-}
-
-/// Taxes in, wages of the city out. Loans, trade and policies hook in here.
-priv fn City.budget(mut c: City) {
-    let income: f32 = 0.0
-    let upkeep: f32 = 0.0
-    for i in 0..c.w.buildings.len() {
-        let b = c.w.buildings[i]
-        if !b.alive || (b.flags & millionfold.world.ABANDONED) != 0 { continue }
-        let used = b.used.to_f32()
-        let worth = 1.0 + 0.25 * b.level.to_f32()
-        // Businesses in the dark, or under repair, earn little.
-        let open: f32 = if (b.flags & 129) == millionfold.world.POWER { 1.0 } else { 0.3 }
-        match b.kind {
-            .Homes => {
-                let rent = if i < c.places.len() { c.places[i].rent.to_f32() } else { 0.0 }
-                income += used * rent * c.taxes.homes * 1.35 + b.shop_used.to_f32() * worth * c.taxes.shops * 11.0 * open
-            }
-            .Shops => income += used * worth * c.taxes.shops * 11.0 * open
-            .Works => income += used * worth * c.taxes.works * 10.0 * open
-            .Offices => income += used * worth * c.taxes.offices * 13.0 * open
-            .Hotel => income += b.guests.to_f32() * 4.0 * open
-            _ => {
-                let layer = reach(b.kind).0
-                upkeep += running_cost(b.kind).to_f32() * (if layer < LAYERS { c.funding[layer] } else { 1.0 })
-            }
-        }
-    }
-    for r in c.w.road { upkeep += r.price().to_f32() / ROAD_DAYS.to_f32() }
-    // Snow has to be cleared, and care, schooling and policing cost more per head as the city grows.
-    upkeep += c.stats.people.to_f32() * 0.35 * (1.0 + 0.2 * std.f32.min(c.weather.snow / 30.0, 1.0))
-    c.stats.income = income.to_i64()
-    c.stats.upkeep = upkeep.to_i64()
-    c.w.money += c.stats.income - c.stats.upkeep
-}
+/// Everyone's trips of the day at once. Frames should use `phase_step` instead.
+pub fn City.commute(mut c: City) needs { std.tasks.Tasks } { millionfold.travel.run(mut c) }
 
 /// How well the mains keep up, 0..1. Nobody builds or moves to where the taps are dry.
 pub fn City.supply(c: City) -> f32 {
@@ -436,65 +334,88 @@ pub fn City.appeal(c: City) -> f32 {
     mood * work * health * c.supply()
 }
 
-/// Demand as of the latest counts. The formula itself is `City.demand_parts`.
-pub fn City.weigh_demand(mut c: City) {
-    c.demand = Demand {
-        homes: c.demand_for(.Homes), shops: c.demand_for(.Shops), works: c.demand_for(.Works), offices: c.demand_for(.Offices)
-    }
-}
-
-priv fn City.demand_for(c: City, kind: millionfold.world.Kind) -> f32 {
-    let sum = millionfold.causes.Sum {}
-    c.demand_parts(kind, mut sum)
-    std.f32.clamp(sum.total, 0.0, 1.0)
-}
-
 /// A whole day. The game spreads the phases over several frames; tests run them at once.
-pub const PHASES: u64 = 23
+pub const PHASES: u64 = 24
+
+// Phases that others ask for by name.
+/// Roads, doors, weather and mains; afterwards every building knows what it is supplied with.
+pub const MORNING: u64 = 0
+/// Shares out the services.
+pub const SERVE: u64 = 1
+pub const APPRAISE: u64 = 2
+/// `LIVE_SLICES` phases for daily life, then `COUNT_SLICES` for the count and one to close the census.
+pub const LIVE: u64 = 3
+pub const COUNT: u64 = 7
+pub const CENSUS: u64 = 9
+/// Everybody's trips; the only phase `phase_step` can do in parts.
+pub const COMMUTE: u64 = 15
+/// Smoke, noise, land value and the map of the services take three phases.
+pub const AIR: u64 = 16
+pub const SURVEY: u64 = 19
+pub const CALM: u64 = 20
+/// Trade, the ledger, the news and demand.
+pub const MONEY: u64 = 21
+pub const WEAR: u64 = 22
+/// Better and new buildings; ends the day.
+pub const BUILD: u64 = 23
 
 pub fn City.phase(mut c: City, k: u64) needs { std.tasks.Tasks } {
     match k {
         0 => {
+            millionfold.bureau_day.morning(mut c)
             c.refresh_net()
-            c.refresh_transit()
             c.refresh_doors()
-        }
-        1 => {
+            c.refresh_transit()
             c.weather = c.weather.next(c.w.seed, c.w.day)
             c.disaster_day()
             c.utilities()
         }
-        2 => c.serve()
-        3 => c.appraise()
-        4 => c.live(0)
-        5 => c.live(1)
-        6 => c.live(2)
-        7 => c.live(3)
-        8 => c.count_part(0)
-        9 => c.count_part(1)
-        10 => c.census()
-        11 => c.rehouse()
-        12 => c.arrive()
-        13 => c.teach()
-        14 => c.employ(0)
-        15 => c.employ(1)
-        16 => c.commute()
-        17 => c.pollute()
-        18 => c.disperse()
-        19 => c.paint_cover()
-        20 => {
-            c.budget()
-            c.weigh_demand()
+        1 => c.serve()
+        2 => c.appraise()
+        3 => c.live(0)
+        4 => c.live(1)
+        5 => c.live(2)
+        6 => c.live(3)
+        7 => c.count_part(0)
+        8 => c.count_part(1)
+        9 => c.census()
+        10 => c.rehouse()
+        11 => c.arrive()
+        12 => c.teach()
+        13 => c.employ(0)
+        14 => c.employ(1)
+        15 => c.commute()
+        16 => c.pollute()
+        17 => c.disperse()
+        18 => c.paint_cover()
+        19 => millionfold.districts.survey(mut c)
+        20 => millionfold.districts.calm_air(mut c)
+        21 => {
+            // Everything that has to do with money, and the news of the day.
+            millionfold.economy.trade(mut c)
+            c.host()
+            millionfold.ledger.close_day(mut c)
+            millionfold.economy.weigh_demand(mut c)
             c.watch()
+            millionfold.chronicle.listen(mut c)
         }
-        21 => c.wear_down()
+        22 => c.wear_down()
         _ => {
             c.renew()
             c.grow(c.builders())
+            millionfold.style.tend(mut c.w)
             c.peak = std.num.max(c.peak, c.stats.people)
             c.w.day += 1
         }
     }
+}
+
+/// Like `phase`, but spends at most about `budget` nanoseconds on the long one. Answers whether
+/// phase `k` is done; if not, call it again with the same `k` in the next frame.
+pub fn City.phase_step(mut c: City, k: u64, budget: u64) -> bool needs { std.tasks.Tasks } {
+    if k == COMMUTE { return millionfold.travel.step(mut c, budget) }
+    c.phase(k)
+    true
 }
 
 pub fn City.pass_day(mut c: City) needs { std.tasks.Tasks } {

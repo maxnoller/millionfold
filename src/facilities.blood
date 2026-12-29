@@ -4,7 +4,7 @@
 /// Posts are kept in `Building.cap` and staff in `Building.used`, as everywhere else.
 namespace millionfold.facilities
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum Refusal {
     OffMap, Water, Steep, Occupied
     /// No open water near enough.
@@ -49,7 +49,7 @@ pub const SLOTS: u64 = 4
 // Bits of `Building.flags` that stop work: burning and abandoned, and damaged in the city's later version.
 priv const BROKEN: u8 = 152
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Facility {
     sort: millionfold.catalogue.Sort = .None
     on: bool = true
@@ -314,30 +314,49 @@ pub fn Facility.move_fee(f: Facility, kind: millionfold.world.Kind) -> i64 {
     all * 3 / 10
 }
 
-/// Moves a building with its add-ons and staff, and answers the fee. It takes three days to get going again.
-/// The new plot may overlap the old one. Calling it with the old corner moves the building back, for the same fee.
-pub fn Facilities.relocate(mut fs: Facilities, mut w: millionfold.world.World, id: u32, x: u64, y: u64, mut purse: millionfold.purse.Purse) -> i64 fails { Refusal } {
+/// Whether a building may move to this corner. The new plot may overlap the old one.
+pub fn Facilities.fits(fs: Facilities, mut w: millionfold.world.World, id: u32, x: u64, y: u64) fails { Refusal } {
     let f = fs.sound(w, id)?
     let b = w.buildings[id]
     if b.x.to_u64() == x && b.y.to_u64() == y { fail .SamePlace }
-    let fee = f.move_fee(b.kind)
+    let trees = [w.trees[t] for t in plot_of(b)]
     mark(mut w, b, 0)
-    try {
-        check_site(w, f.sort, x, y, b.size.to_u64())?
-        purse.pay(.Moves, fee) catch { millionfold.purse.Short { .. } => fail .NoMoney }
-    } catch {
-        e => {
-            mark(mut w, b, id + 1)
-            fail e
-        }
+    let good = try check_site(w, f.sort, x, y, b.size.to_u64())
+    mark(mut w, b, id + 1)
+    let k: u64 = 0
+    for t in plot_of(b) {
+        w.trees[t] = trees[k]
+        k += 1
     }
+    good?
+}
+
+/// Sets a building down with its corner here, without asking.
+pub fn put(mut w: millionfold.world.World, id: u32, x: u64, y: u64) {
+    let b = w.buildings[id]
+    mark(mut w, b, 0)
     let moved = millionfold.world.Building { x: x.to_u16(), y: y.to_u16(), ..b }
     w.buildings[id] = moved
     mark(mut w, moved, id + 1)
     w.build_rev += 1
+}
+
+/// Moves a building with its add-ons and staff, and answers the fee. It takes three days to get going again.
+/// Calling it with the old corner moves the building back, for the same fee.
+pub fn Facilities.relocate(mut fs: Facilities, mut w: millionfold.world.World, id: u32, x: u64, y: u64, mut purse: millionfold.purse.Purse) -> i64 fails { Refusal } {
+    fs.fits(mut w, id, x, y)?
+    let fee = fs.items[id].move_fee(w.buildings[id].kind)
+    purse.pay(.Moves, fee) catch { millionfold.purse.Short { .. } => fail .NoMoney }
+    put(mut w, id, x, y)
     fs.items[id].warm = 0
     fs.rev += 1
     fee
+}
+
+/// The tiles a building stands on.
+pub fn plot_of(b: millionfold.world.Building) -> Vec<u64> {
+    let size = b.size.to_u64()
+    [millionfold.world.at(b.x.to_u64() + k % size, b.y.to_u64() + k / size) for k in 0..size * size]
 }
 
 /// Writes `mark` on every tile of a building's plot; a building clears the trees and the zone under it.
@@ -412,38 +431,55 @@ pub fn Facilities.forget_district(mut fs: Facilities, district: u8) -> Vec<u32> 
     freed
 }
 
-/// A day for every building the player placed: add-ons age, restarted buildings warm up, and upkeep is paid.
+/// Coins a day a building of the city costs, with or without a record here. Nothing in this module takes that
+/// money: whoever closes the city's books asks for it and books it once.
+pub fn Facilities.cost_of(fs: Facilities, id: u64, b: millionfold.world.Building) -> i64 {
+    if id < fs.items.len() && fs.items[id].sort != .None && fs.items[id].tag == b.seed { fs.items[id].upkeep(b.kind) }
+    else { millionfold.city.running_cost(b.kind) }
+}
+
+/// What a building achieves today. One without a record does what its kind does, neither more nor less.
+pub fn Facilities.does(fs: Facilities, id: u64, b: millionfold.world.Building) -> Working {
+    if id < fs.items.len() && fs.items[id].sort != .None && fs.items[id].tag == b.seed { fs.items[id].working() }
+    else { Working { share: 1.0 } }
+}
+
+/// Whether a building works for this district; one without a record works for all.
+pub fn Facilities.covers(fs: Facilities, id: u64, district: u8) -> bool { id >= fs.items.len() || fs.items[id].serves(district) }
+
+/// A day for every building the player placed: add-ons age and restarted buildings warm up.
 /// At the usual budget an add-on works in full for 160 days and then fades; half the budget halves that time,
-/// and half as much again doubles it.
-pub fn Facilities.pass_day(mut fs: Facilities, w: millionfold.world.World, day: u64, mut purse: millionfold.purse.Purse) -> i64 {
-    let cost: i64 = 0
+/// and half as much again doubles it. `rev` moves when some building works noticeably better or worse.
+pub fn Facilities.pass_day(mut fs: Facilities, w: millionfold.world.World, day: u64) {
+    let felt = false
     for i in fs.list {
         let f = fs.items[i]
         let b = w.buildings[i]
-        cost += f.upkeep(b.kind)
         if (b.flags & BROKEN) != 0 { f.warm = 0 } else if f.on { f.warm = std.num.min(f.warm + 34, 100) }
+        if f.warm != fs.items[i].warm { felt = true }
         for k in 0..SLOTS {
             if f.addons[k] == millionfold.catalogue.NIL { continue }
             let luck = millionfold.world.mix((i * 4 + k.to_u32()) ^ day.to_u32().wrapping_mul(2654435761)) % 100
             // In hundredths of a point.
             let spent = f.budget.to_u32()
             let wear: u32 = if !f.on { 30 } else if spent < 100 { 300 - 2 * spent } else { 200 - spent }
-            f.worn[k] -= std.num.min((wear + luck) / 100, f.worn[k].to_u32()).to_u8()
+            let was = f.worn[k]
+            f.worn[k] -= std.num.min((wear + luck) / 100, was.to_u32()).to_u8()
+            if was <= 96 && was / 12 != f.worn[k] / 12 { felt = true }
         }
         fs.items[i] = f
     }
-    purse.charge(.Upkeep, cost)
-    cost
+    if felt { fs.rev += 1 }
 }
 
-/// Lets staff go where more work than there are posts, and answers how many. The people stay in the city.
+/// Lets staff of the city go where more work than there are posts, and answers how many. The people stay here.
 /// Once a day is enough; it does nothing when no building is overstaffed.
 pub fn let_go(mut w: millionfold.world.World) -> u64 {
     let over = Vec.filled<u16>(w.buildings.len(), 0)
     let all: u64 = 0
     for i in 0..w.buildings.len() {
         let b = w.buildings[i]
-        if b.alive && b.kind != .Homes && b.used > b.cap {
+        if b.alive && b.zone == .None && b.used > b.cap {
             over[i] = b.used - b.cap
             all += over[i].to_u64()
         }
@@ -455,10 +491,12 @@ pub fn let_go(mut w: millionfold.world.World) -> u64 {
     while k > 0 && gone < all {
         k -= 1
         let p = w.residents[k]
-        if !p.alive || p.work == 0 || over[p.work - 1] == 0 { continue }
+        if !p.alive || p.work == 0 || p.studies || over[p.work - 1] == 0 { continue }
         over[p.work - 1] -= 1
         w.buildings[p.work - 1].used -= 1
         w.residents[k].work = 0
+        w.residents[k].idle = 0
+        w.residents[k].commute = 0
         gone += 1
     }
     gone

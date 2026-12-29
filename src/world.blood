@@ -2,7 +2,7 @@
 namespace millionfold.world
 
 /// Tiles along one side of the map; a tile is 16 m square.
-pub const N: u64 = 512
+pub const N: u64 = 1024
 pub const TILES: u64 = N * N
 pub const SEA: f32 = 0.0
 
@@ -23,6 +23,8 @@ pub enum Kind {
     WindFarm, GasPlant, SolarField, Pump, Treatment,
     Clinic, Hospital, FireHouse, Police, School, College, University,
     Park, Plaza, Landfill, Recycler, Cemetery, BusDepot, MetroStop, TownHall,
+    /// One of the city's landmarks; its `level` says which, see `millionfold.progress`.
+    Landmark,
     Reactor, Battery, Outfall, Crematorium, PostOffice, PhoneMast, Shelter, Hotel, Arena, Museum
 }
 
@@ -98,7 +100,7 @@ pub const ADULT: u16 = 216
 pub const PENSION: u16 = 780
 
 @derive(Copy, Eq, Show)
-pub enum Refusal { OffMap, Water, Steep, Occupied, NoMoney, NothingThere, TooFar }
+pub enum Refusal { OffMap, Water, Steep, Occupied, NoMoney, NothingThere, TooFar, NotOurs, Claimed }
 
 pub struct World {
     seed: u64
@@ -121,19 +123,35 @@ pub struct World {
     road_rev: u64 = 1
     build_rev: u64 = 1
     unlimited: bool = false
+    /// Which pieces of land the city owns, see `millionfold.estate`; empty while all land is open.
+    estate: Vec<bool> = []
     /// Height of the water surface over each tile; empty means the flat sea. See `terraform.settle`.
     water: Vec<f32> = []
     roads: millionfold.roads.Roads = millionfold.roads.Roads { joints: [], segments: [], lots: [] }
+    /// Decoration, painted ground, names and colours; see `style`.
+    style: millionfold.style.Style = millionfold.style.Style.new()
+    /// Ground taken by railways, harbours, airfields and utility works.
+    land: millionfold.siting.Land = millionfold.siting.Land.new()
 }
+
+/// True when a railway, harbour, airfield or utility works has taken tile `i`. Whoever builds, zones
+/// or moves earth asks here.
+pub fn World.is_claimed(w: World, i: u64) -> bool { w.land.claim[i] != .Free }
 
 pub fn World.wet(w: World, i: u64) -> bool {
     if w.water.len() == 0 { w.height[i] < SEA } else { w.water[i] > w.height[i] }
 }
 
+/// Whether the city may build on a tile.
+pub fn World.is_ours(w: World, x: u64, y: u64) -> bool { w.estate.len() == 0 || w.estate[millionfold.estate.piece_at(x, y)] }
+
 /// Height of the ground of a tile or of the water over it.
 pub fn World.surface(w: World, i: u64) -> f32 { std.f32.max(w.height[i], if w.water.len() == 0 { SEA } else { w.water[i] }) }
 
 pub fn at(x: u64, y: u64) -> u64 { y * N + x }
+
+/// The middle of the map in tiles, on either axis.
+pub fn middle() -> f32 { N.to_f32() / 2.0 }
 
 @overflow(wrap)
 pub fn mix(x: u32) -> u32 {
@@ -154,11 +172,18 @@ pub fn noise(seed: u32, x: f32, y: f32) -> f32 {
     let fy = std.f32.floor(y)
     let ix = fx.to_i32()
     let iy = fy.to_i32()
-    let tx = std.f32.smoothstep(0.0, 1.0, x - fx)
-    let ty = std.f32.smoothstep(0.0, 1.0, y - fy)
-    let top = std.f32.lerp(lattice(seed, ix, iy), lattice(seed, ix + 1, iy), tx)
-    let low = std.f32.lerp(lattice(seed, ix, iy + 1), lattice(seed, ix + 1, iy + 1), tx)
-    std.f32.lerp(top, low, ty)
+    // Plain arithmetic: the careful `std.f32.lerp` took nine tenths of the time of making a map.
+    let dx = x - fx
+    let dy = y - fy
+    let tx = dx * dx * (3.0 - 2.0 * dx)
+    let ty = dy * dy * (3.0 - 2.0 * dy)
+    let a = lattice(seed, ix, iy)
+    let b = lattice(seed, ix + 1, iy)
+    let c = lattice(seed, ix, iy + 1)
+    let d = lattice(seed, ix + 1, iy + 1)
+    let top = a + (b - a) * tx
+    let low = c + (d - c) * tx
+    top + (low - top) * ty
 }
 
 pub fn fractal(seed: u32, x: f32, y: f32) -> f32 {
@@ -175,6 +200,7 @@ pub fn fractal(seed: u32, x: f32, y: f32) -> f32 {
 
 pub fn World.new(seed: u64) -> World {
     let s = seed.to_u32()
+    let half = N.to_f32() / 2.0
     let height = Vec.with_capacity<f32>(TILES)
     let trees = Vec.with_capacity<u8>(TILES)
     let half = (N / 2).to_f32()
@@ -246,6 +272,7 @@ pub fn Kind.price(k: Kind) -> i64 {
         .BusDepot => 18_000
         .MetroStop => 30_000
         .TownHall => 60_000
+        .Landmark => 90_000
         .Reactor => 420_000
         .Battery => 24_000
         .Outfall => 3_000
@@ -265,7 +292,7 @@ pub fn Kind.footprint(k: Kind) -> u64 {
         .Clinic | .FireHouse | .Police | .School | .Treatment | .BusDepot => 2
         .Battery | .Crematorium | .PostOffice | .Shelter | .Hotel => 2
         .Hospital | .College | .GasPlant | .Recycler | .TownHall | .Cemetery | .Museum => 3
-        .University | .Landfill | .SolarField | .Reactor | .Arena => 4
+        .University | .Landfill | .SolarField | .Landmark | .Reactor | .Arena => 4
         _ => 1
     }
 }
@@ -278,9 +305,11 @@ priv fn World.pay(mut w: World, cost: i64) fails { Refusal } {
 /// Lays or upgrades one tile of road. Water is bridged at four times the price.
 pub fn World.lay_road(mut w: World, x: u64, y: u64, kind: Road) fails { Refusal } {
     if x >= N || y >= N { fail Refusal.OffMap }
+    if !w.is_ours(x, y) { fail Refusal.NotOurs }
     let i = at(x, y)
     if w.plot[i] != 0 { fail Refusal.Occupied }
     if w.road[i] == kind { return }
+    if w.is_claimed(i) { fail Refusal.Claimed }
     let cost = if w.wet(i) { kind.price() * 4 } else { kind.price() }
     w.pay(cost)?
     w.road[i] = kind
@@ -321,7 +350,7 @@ pub fn World.paint_zone(mut w: World, x0: u64, y0: u64, x1: u64, y1: u64, zone: 
     for y in std.num.min(y0, y1)..=std.num.min(std.num.max(y0, y1), N - 1) {
         for x in std.num.min(x0, x1)..=std.num.min(std.num.max(x0, x1), N - 1) {
             let i = at(x, y)
-            if w.road[i] == .None && w.plot[i] == 0 && !w.wet(i) && (zone == .None || w.near_road(x, y)) {
+            if w.road[i] == .None && w.plot[i] == 0 && !w.is_claimed(i) && !w.wet(i) && w.is_ours(x, y) && (zone == .None || w.near_road(x, y)) {
                 w.zone[i] = zone
                 n += 1
             }
@@ -358,8 +387,10 @@ pub fn World.can_place(w: World, x: u64, y: u64, size: u64) fails { Refusal } {
     for ty in y..(y + size) {
         for tx in x..(x + size) {
             let i = at(tx, ty)
+            if !w.is_ours(tx, ty) { fail Refusal.NotOurs }
             if w.wet(i) { fail Refusal.Water }
             if w.plot[i] != 0 || w.road[i] != .None { fail Refusal.Occupied }
+            if w.is_claimed(i) { fail Refusal.Claimed }
             lo = std.f32.min(lo, w.height[i])
             hi = std.f32.max(hi, w.height[i])
         }
@@ -367,7 +398,7 @@ pub fn World.can_place(w: World, x: u64, y: u64, size: u64) fails { Refusal } {
     if hi - lo > 9.0 { fail Refusal.Steep }
 }
 
-/// Puts a building on the map without charging for it; the plot must be clear.
+/// Puts a building on the map without charging for it; the plot must be clear, as `can_place` finds it.
 pub fn World.raise(mut w: World, b: Building) -> u32 {
     let id: u32 = match (try w.free_buildings.pop()).ok() {
         .Some(slot) => {

@@ -25,12 +25,13 @@ touched (`Edit.areas`). **Everything that reads tiles goes on working; everythin
 The shadow leaves out bridges, tunnels and footpaths, and `World.plot` follows lots instead of squares.
 
 ## Steps, in order
-1. **Traffic.** In `travel.refresh` (or `City.refresh_net` while that exists) build from curves: `roadcity.net(mut w)` gives
-   today's `Net`. Once `Net.weave` is on `millionfold`, change the body of `Graph.net` in `roadnet.blood` as below. Nothing else follows.
+1. **Traffic.** Done: `travel.refresh`, `travel.restore` and `foresight` ask `roadcity.net(mut w, rules)`, which builds from curves as soon as
+   the world has any, through `Graph.net` and `Net.weave`. `curved_travel_tests.blood` runs days, lines, footpaths, turn rules and saves on
+   curves. What remains with the writers: after `convert` in a running city call `turns.forget_all(mut c)`, and after every command
+   `turns.forget(mut c, edit.segments)`.
 2. **Loading, new maps, undo.** At the end of `save` loading and after `maps` has drawn its highways: `if !roadcity.is_curved(w)
    { roadcity.convert(mut w) } else { roadcity.restore(mut w) }`. The save already holds every field of the network, `rise_b` and
-   `rise_c` included. A saved `Net` of a converted city must be dropped (`Net.empty()`, `net_rev = 0`), and the `Net.build` in
-   `save.blood` becomes `roadcity.net`. After `undo.roads` call `roadcity.restore`.
+   `rise_c` included. A save holds the traffic by the numbers of the segments and builds the `Net` anew, so nothing need be dropped. After `undo.roads` call `roadcity.restore`.
 3. **Writers** (table below), and `roadtool`: `preview` returns `roadcity.sketch(w, order)`, `commit` calls `roadcity.lay`.
 4. **Growth and siting.** `City.grow` draws a random lot instead of a random tile: skip it unless alive, free and zoned; then
    `roadcity.raise(mut w, lot, building)`. `World.place` calls `Roads.claim` with the footprint, then writes the building and
@@ -47,7 +48,7 @@ The shadow leaves out bridges, tunnels and footpaths, and `World.plot` follows l
    - Heights on a road come from `Roads.height_at` only (cubic, with `rise_b` and `rise_c`; settled, do not change), and near a
      junction from the flat plate of the mesh, whose length `roadlayout` knows.
    - Buildings: `Lot.at` and `Lot.turn`. Until all this is in, the shadow is drawn, blocky but right.
-7. Delete `World.lay_road`, `lay_line`, `paint_zone`, `near_road`, `Net.build` and `tiles.blood`, one reader after another.
+7. Delete `World.lay_road`, `lay_line`, `paint_zone`, `near_road`, `tiles.build` and `tiles.blood`, one reader after another.
 
 Steps 1 to 5 belong into one commit: after the first `convert`, any tile written by old code vanishes with the next edit beside it.
 
@@ -75,7 +76,7 @@ Steps 1 to 5 belong into one commit: after the first `convert`, any tile written
 | `rail` over roads | Yes: level crossings only where the road lies on the ground. `level_crossings` takes `Segment.curve` |
 | `regional`: road at the map's edge | Yes for a road on the ground; exact: `Node.outside` |
 | `City.door`, noise and smoke by `edge_of`, traffic overlay | Yes, through `Graph.net`. Exact: `Graph.node_of[Roads.door(lot)]` |
-| `foresight` (`Net.build`) | No: call `roadcity.net` |
+| `foresight` | Done: it calls `roadcity.net` |
 | `app.way` (walks from tile to tile) | Only without bridges: use `roadcity.way(graph, from, to)` |
 | `streets.course` (cars straight from node to node) | No: drive along `Way.curve` |
 | `streets.walk`, `land` (road surface), `models.facing` | Until curved meshes and `Lot.turn` replace them |
@@ -93,5 +94,6 @@ let ways = [Way {
 } for w in g.ways]
 let net = Net.weave(move spots, ways)
 ```
-Then fill `nodes`, `node_of` and `edge_of` as `Graph.net` does now. The numbers of removed segments are used again, so turn rules and
-closed crossings whose `key / 2` is in `Edit.segments` of a command must be forgotten.
+`Graph.net` does this and then fills `nodes`, `node_of` and `edge_of`. Ways that are barred in both directions (footpaths, streets for walkers)
+carry walkers and cyclists only: they join no pieces, make no junction, and `Net.nearest_road` passes over them. The numbers of removed segments
+are used again, so turn rules and closed crossings whose `key / 2` is in `Edit.segments` of a command must be forgotten: `turns.forget`.

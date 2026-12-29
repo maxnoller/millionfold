@@ -1,0 +1,261 @@
+/// Which segments make up a street, and what the street is called.
+///
+/// A street is a chain of segments that goes on smoothly: at each junction the two arms that continue each other best
+/// belong together. Every street has a number, its `mark`, that its segments remember. When a street is cut, both
+/// parts keep the mark and so the name; when two grow together, the longer one's mark wins, and a name given by the
+/// player counts three times. Marks are the only thing here that must be saved.
+namespace millionfold.streetnames
+
+/// The least straight two arms may be to count as one street: the cosine of 36 degrees.
+const STRAIGHT: f32 = 0.809
+/// What another kind of road costs when arms are paired, as an angle in radians.
+const OTHER_KIND: f32 = 0.35
+
+@derive(Copy)
+struct Memory { curve: millionfold.roads.Curve, mark: u32 }
+
+pub struct Street {
+    mark: u32
+    /// Its segments in order, and whether each is walked from `to` to `from`.
+    parts: Vec<(u32, bool)>
+    /// Length in tiles.
+    length: f32
+    /// The kind of road that makes up most of it.
+    kind: millionfold.world.Road
+}
+
+pub struct Streets {
+    all: Vec<Street> = []
+    /// Index into `all` for each segment, plus one; 0 for a dead one.
+    of: Vec<u32> = []
+    /// Goes up when streets change; labels compare.
+    rev: u64 = 1
+    next: u32 = 1
+    /// Marks from a file, until the roads are there as well.
+    priv saved: Vec<u32> = []
+    priv known: Vec<Memory> = []
+    priv roads_rev: u64 = 0
+}
+
+pub fn Streets.new() -> Streets { Streets {} }
+
+/// The street a segment belongs to.
+pub fn Streets.at(s: Streets, segment: u32) -> Option<view Street> {
+    if segment.to_u64() >= s.of.len() || s.of[segment] == 0 { return .None }
+    .Some(s.all[s.of[segment] - 1])
+}
+
+/// The mark of every segment, for saving.
+pub fn Streets.marks(s: Streets) -> Vec<u32> { [k.mark for k in s.known] }
+
+/// Marks as they were saved. `wake` gives them back to the segments.
+pub fn Streets.restore(marks: Vec<u32>, next: u32) -> Streets { Streets { saved: marks.clone(), next: std.num.clamp(next, 1, 1000000000) } }
+
+/// Takes saved marks up again, once the roads have been loaded.
+pub fn Streets.wake(mut s: Streets, roads: millionfold.roads.Roads) {
+    let marks = std.mem.take(mut s.saved)
+    for i in 0..std.num.min(marks.len(), roads.segments.len()) {
+        let mark = if marks[i] < 4000000000 { marks[i] } else { 0 }
+        s.known.push(Memory { curve: roads.segments[i].curve, mark })
+        s.next = std.num.max(s.next, mark / 4 + 1)
+    }
+}
+
+@derive(Copy)
+struct Arm { segment: u32, back: bool, x: f32, z: f32 }
+
+/// Works the streets out anew when the network has changed. `ways` still has to know the network as it was: new
+/// segments take over the mark of the road that lay there before. True if anything was done.
+pub fn Streets.follow(mut s: Streets, roads: millionfold.roads.Roads, ways: millionfold.ways.Ways, names: millionfold.labels.Names) -> bool {
+    if s.roads_rev == roads.rev && s.of.len() == roads.segments.len() { return false }
+    s.roads_rev = roads.rev
+    let n = roads.segments.len()
+    // What each segment remembers.
+    let old = s.known.len()
+    let fresh: Vec<Memory> = []
+    for i in 0..n {
+        let g = roads.segments[i]
+        if i < old && s.known[i].curve == g.curve {
+            fresh.push(s.known[i])
+            continue
+        }
+        if !g.alive {
+            fresh.push(if i < old { s.known[i] } else { Memory { curve: g.curve, mark: 0 } })
+            continue
+        }
+        let mark: u32 = 0
+        if ways.nearest(g.curve.at(0.5), 0.25) is .Some(hit) {
+            if hit.segment.to_u64() < old {
+                let a = g.curve.heading(0.5)
+                let b = s.known[hit.segment].curve.heading(hit.along)
+                if std.f32.abs(a.x * b.x + a.z * b.z) > 0.9 { mark = s.known[hit.segment].mark }
+            }
+        }
+        fresh.push(Memory { curve: g.curve, mark })
+    }
+    s.known = move fresh
+
+    // Pairs of arms at every joint.
+    let arms: Vec<Vec<Arm>> = Vec.from_fn(roads.joints.len()) { _ => [] }
+    for i in 0..n {
+        let g = roads.segments[i]
+        if !g.alive { continue }
+        let a = g.curve.heading(0.0)
+        let b = g.curve.heading(1.0)
+        arms[g.from].push(Arm { segment: i.to_u32(), back: false, x: a.x, z: a.z })
+        arms[g.to].push(Arm { segment: i.to_u32(), back: true, x: - b.x, z: - b.z })
+    }
+    // What follows each end of a segment: segment * 2 + (1 at its `to` end), plus one.
+    let after = Vec.filled<u32>(n * 2, 0)
+    for list in arms {
+        let pairs: Vec<(f32, u32, u32)> = []
+        for i in 0..list.len() {
+            for k in (i + 1)..list.len() {
+                let p = list[i]
+                let q = list[k]
+                let dot = - (p.x * q.x + p.z * q.z)
+                if dot < STRAIGHT { continue }
+                let a = roads.segments[p.segment].kind
+                let b = roads.segments[q.segment].kind
+                // Motorways end where other roads begin.
+                if a != b && (a == .Highway || b == .Highway) { continue }
+                let bend = std.f32.acos(std.f32.min(dot, 1.0)) + if a == b { 0.0 } else { OTHER_KIND }
+                pairs.push((bend, end_of(p), end_of(q)))
+            }
+        }
+        pairs.sort_by { (a: (f32, u32, u32), b: (f32, u32, u32)) -> Ordering =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { (a.1, a.2).cmp((b.1, b.2)) }
+        }
+        for p in pairs {
+            if after[p.1] != 0 || after[p.2] != 0 || p.1 / 2 == p.2 / 2 { continue }
+            after[p.1] = p.2 + 1
+            after[p.2] = p.1 + 1
+        }
+    }
+
+    // Walk the chains, each from its lowest-numbered loose end; what is left are rings.
+    s.all.clear()
+    s.of = Vec.filled<u32>(n, 0)
+    for pass in 0u64..2 {
+        for i in 0..n {
+            if !roads.segments[i].alive || s.of[i] != 0 { continue }
+            let start = i.to_u32() * 2
+            if pass == 0 {
+                if after[start] == 0 {} else if after[start + 1] == 0 { start += 1 } else { continue }
+            }
+            let street = Street { mark: 0, parts: [], length: 0.0, kind: .None }
+            let enter = start
+            while true {
+                let g = enter / 2
+                if s.of[g] != 0 { break }
+                s.of[g] = s.all.len().to_u32() + 1
+                street.parts.push((g, enter % 2 == 1))
+                let leave = after[enter ^ 1]
+                if leave == 0 { break }
+                enter = leave - 1
+            }
+            s.all.push(move street)
+        }
+    }
+    for k in 0..s.all.len() { s.settle(k, roads, names) }
+    s.rev += 1
+    true
+}
+
+priv fn end_of(a: Arm) -> u32 { a.segment * 2 + if a.back { 1 } else { 0 } }
+
+/// Measures a street and gives it the mark that most of it bears.
+priv fn Streets.settle(mut s: Streets, k: u64, roads: millionfold.roads.Roads, names: millionfold.labels.Names) {
+    let marks: Vec<(u32, f32)> = []
+    let kinds: Vec<(millionfold.world.Road, f32)> = []
+    let whole: f32 = 0.0
+    for p in s.all[k].parts {
+        let g = roads.segments[p.0]
+        let l = g.curve.length()
+        whole += l
+        let mark = s.known[p.0].mark
+        let i: u64 = 0
+        while i < kinds.len() && kinds[i].0 != g.kind { i += 1 }
+        if i == kinds.len() { kinds.push((g.kind, l)) } else { kinds[i].1 += l }
+        if mark == 0 { continue }
+        i = 0
+        while i < marks.len() && marks[i].0 != mark { i += 1 }
+        if i == marks.len() { marks.push((mark, l)) } else { marks[i].1 += l }
+    }
+    let best: (u32, f32) = (0, 0.0)
+    for m in marks {
+        let weight = m.1 * if names.given(.Street, m.0.to_u64()) is .Some(_) { 3.0 } else { 1.0 }
+        if weight > best.1 || (weight == best.1 && m.0 < best.0) { best = (m.0, weight) }
+    }
+    let kind: (millionfold.world.Road, f32) = (.None, -1.0)
+    for q in kinds { if q.1 > kind.1 { kind = q } }
+    if best.0 == 0 { best.0 = s.fresh(kind.0) }
+    s.all[k].mark = best.0
+    s.all[k].length = whole
+    s.all[k].kind = kind.0
+    for p in s.all[k].parts { s.known[p.0].mark = best.0 }
+}
+
+/// Before a street is renamed: if a street elsewhere bears the same mark, this one gets a mark of its own.
+/// Answers the mark to rename, and the one it had.
+pub fn Streets.single_out(mut s: Streets, segment: u32) -> Option<(u32, u32)> {
+    if segment.to_u64() >= s.of.len() || s.of[segment] == 0 { return .None }
+    let k = s.of[segment].to_u64() - 1
+    let was = s.all[k].mark
+    let shared = false
+    for i in 0..s.all.len() { if i != k && s.all[i].mark == was { shared = true } }
+    if !shared { return .Some((was, was)) }
+    let mark = s.fresh(s.all[k].kind)
+    s.set_mark(segment, mark)
+    .Some((mark, was))
+}
+
+/// Gives the street of a segment another mark.
+pub fn Streets.set_mark(mut s: Streets, segment: u32, mark: u32) {
+    if segment.to_u64() >= s.of.len() || s.of[segment] == 0 { return }
+    let k = s.of[segment].to_u64() - 1
+    s.all[k].mark = mark
+    for p in s.all[k].parts { s.known[p.0].mark = mark }
+    s.rev += 1
+}
+
+/// The line down the middle of a street, from one end to the other.
+pub fn Street.path(s: Street, roads: millionfold.roads.Roads) -> millionfold.outline.Path {
+    let p = millionfold.outline.Path { points: [], run: [] }
+    for q in s.parts {
+        let c = roads.segments[q.0].curve
+        let steps = std.f32.clamp(c.length() * 2.0, 1.0, 60.0).to_u64()
+        // Straight ones need no points in between.
+        if straight(c) { steps = 1 }
+        for i in 0..=steps {
+            let t = i.to_f32() / steps.to_f32()
+            p.push(c.at(if q.1 { 1.0 - t } else { t }))
+        }
+    }
+    p
+}
+
+priv fn straight(c: millionfold.roads.Curve) -> bool {
+    millionfold.outline.beside(c.b, c.a, c.d).0 < 0.002 && millionfold.outline.beside(c.c, c.a, c.d).0 < 0.002
+}
+
+// ---- Names the game makes up ----------------------------------------------------------------
+
+/// A new mark. It holds the kind of road the street began as, because that is what its name goes by: a street that
+/// is widened later stays what it is called.
+priv fn Streets.fresh(mut s: Streets, kind: millionfold.world.Road) -> u32 {
+    let k: u32 = match kind { .Lane => 0, .Avenue => 2, .Highway => 3, _ => 1 }
+    s.next += 1
+    (s.next - 1) * 4 + k
+}
+
+/// The name of a street nobody has named, in a city with this seed.
+pub fn made_up(city: u64, mark: u32, language: millionfold.text.Language) -> str {
+    let kind: millionfold.world.Road = match mark % 4 { 0 => .Lane, 1 => .Street, 2 => .Avenue, _ => .Highway }
+    millionfold.names.street(city, mark.to_u64() / 4, kind, language)
+}
+
+/// What a street is called: the player's name for it, or the made-up one.
+pub fn Street.name(s: Street, names: millionfold.labels.Names, city: u64, language: millionfold.text.Language) -> str {
+    names.given(.Street, s.mark.to_u64()) ?? made_up(city, s.mark, language)
+}

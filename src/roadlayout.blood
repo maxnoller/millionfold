@@ -293,6 +293,15 @@ priv fn bearing(c: millionfold.roads.Curve, t: f32) -> (f32, f32, f32) {
     (vx / l, vz / l, (vx * wz - vz * wx) / (l * l * l))
 }
 
+/// Whether a segment is too short for the junctions at its ends, which then become one.
+@derive(Copy, Eq, Show)
+pub enum Gone {
+    No
+    Whole
+    /// Too short as well, but what it joins would not make a junction.
+    Kept
+}
+
 /// How a segment is laid out between its joints. `s0` and `s1` are where the joints' own surfaces take over.
 @derive(Copy)
 pub struct Span {
@@ -324,6 +333,11 @@ pub struct Span {
     /// What lies past each joint, for abutments and portals.
     past0: millionfold.roads.Form = .Ground
     past1: millionfold.roads.Form = .Ground
+    /// Lies whole within a junction, which its joints form together.
+    gone: Gone = .No
+    /// The phase of the signals at each end in which traffic arriving there has green.
+    phase0: u8 = 0
+    phase1: u8 = 0
     chunk: u32 = 0
     lox: f32 = 0.0
     loz: f32 = 0.0
@@ -333,15 +347,27 @@ pub struct Span {
 
 /// Height of the carriageway `s` metres along, where the curve's parameter is `t`. A junction is a level plate, which
 /// covers `s0` metres of a road at its start and the last metres from `s1`; everywhere else the road follows
-/// `Roads.height_at`, but for a stretch of `b0` and `b1` metres next to the plates, where it leaves them smoothly.
+/// `Roads.height_at`, but for a stretch of `b0` and `b1` metres next to the plates, where it leaves them smoothly. Where
+/// these stretches meet, it climbs evenly from plate to plate.
 pub fn Span.height(p: Span, s: f32, t: f32) -> f32 {
+    if p.within() { return p.y0 }
     if s < p.s0 { return p.y0 }
     if s > p.s1 { return p.y1 }
+    let free = p.s1 - p.s0
+    if p.b0 > 0.0 && p.b1 > 0.0 && p.b0 + p.b1 >= free * 0.999 {
+        // No room to join its own height: as even a ramp as can be from plate to plate, eased at both ends.
+        let u = (s - p.s0) / std.f32.max(free, 0.01)
+        let e: f32 = 0.15
+        let f = if u < e { u * u / (2.0 * e) } else if u > 1.0 - e { 1.0 - e - (1.0 - u) * (1.0 - u) / (2.0 * e) } else { u - e * 0.5 }
+        return p.y0 + (p.y1 - p.y0) * f / (1.0 - e)
+    }
     let y = p.road.height(p.j0, p.j1, t)
     if s < p.s0 + p.b0 { return p.y0 + (y - p.y0) * std.f32.smoothstep(p.s0, p.s0 + p.b0, s) }
     if s > p.s1 - p.b1 { return p.y1 + (y - p.y1) * std.f32.smoothstep(0.0, p.b1, p.s1 - s) }
     y
 }
+
+pub fn Span.within(p: Span) -> bool { p.gone == .Whole }
 
 /// How many metres of road next to a plate that covers `cut` metres of it blend into the road's own height, when
 /// `free` metres lie between the plates at both ends.
@@ -394,6 +420,8 @@ pub struct Node {
     key: u64 = 0
     mark: u64 = 0
     shape: Shape = .None
+    /// The shape it would have by itself, if it were not part of a larger junction.
+    alone: Shape = .None
     control: millionfold.roads.Control = .Auto
     x: f32 = 0.0
     y: f32 = 0.0
@@ -404,7 +432,12 @@ pub struct Node {
     arms: u32 = 0
     /// Footpaths that end here at a road.
     paths: u32 = 0
+    /// How many phases its signals have.
+    phases: u8 = 0
     chunk: u32 = 0
+    /// Joints too close to each other form one junction. The first of them has its shape, the others have none and
+    /// name it here; joints on their own say `NONE`.
+    lead: u32 = 4294967295
     /// The two segment ends that run on into each other, or that have right of way where others must give way.
     first: u32 = 4294967295
     second: u32 = 4294967295
@@ -422,6 +455,9 @@ struct Arm {
     a: f32
     dx: f32
     dz: f32
+    /// Where the joint is that it starts from.
+    x: f32
+    z: f32
     bend: f32
     /// The cross-section as seen from the joint.
     p: Profile
@@ -449,8 +485,16 @@ pub struct Works {
     head: Vec<u32>
     next: Vec<u32>
     want: Vec<f32>
+    /// What each joint wants of its arms by itself.
+    base: Vec<f32>
+    /// The signal phase of each segment end.
+    phase: Vec<u8>
     gaps: Vec<Gap>
     blocks: Vec<Block>
+    /// What the plots along each segment look like.
+    plots: Vec<u64>
+    /// The longest side of the box around any segment on the ground, in metres.
+    longest: f32 = 0.0
     rev: u64 = 1
 }
 
@@ -458,7 +502,7 @@ pub fn Works.new(n: u64) -> Works {
     let side = std.num.max((n + CHUNK - 1) / CHUNK, 1)
     let blocks: Vec<Block> = []
     for i in 0..(side * side) { blocks.push(Block { segments: [], joints: [] }) }
-    Works { n, side, spans: [], nodes: [], head: [], next: [], want: [], gaps: [], blocks: move blocks }
+    Works { n, side, spans: [], nodes: [], head: [], next: [], want: [], base: [], phase: [], gaps: [], blocks: move blocks, plots: [] }
 }
 
 fn Works.chunk_at(w: Works, x: f32, z: f32) -> u32 {
@@ -492,7 +536,7 @@ priv fn joint_key(j: millionfold.roads.Joint) -> u64 {
 }
 
 /// The segments at a joint in order of angle; the next arm is the next one to the right.
-fn Works.arms(w: Works, r: millionfold.roads.Roads, j: u64) -> Vec<Arm> {
+fn Works.own_arms(w: Works, r: millionfold.roads.Roads, j: u64) -> Vec<Arm> {
     let list: Vec<Arm> = []
     let e = w.head[j]
     while e != NONE {
@@ -503,7 +547,7 @@ fn Works.arms(w: Works, r: millionfold.roads.Roads, j: u64) -> Vec<Arm> {
         let dx = if out { hx } else { - hx }
         let dz = if out { hz } else { - hz }
         let arm = Arm {
-            seg: i, out, a: std.f32.atan2(dz, dx), dx, dz, bend: (if out { bend } else { - bend }) / TILE
+            seg: i, out, a: std.f32.atan2(dz, dx), dx, dz, x: r.joints[j].at.x * TILE, z: r.joints[j].at.z * TILE, bend: (if out { bend } else { - bend }) / TILE
             p: if out { sp.p } else { sp.p.turned() }, form: sp.form, len: sp.len
         }
         list.push(arm)
@@ -517,10 +561,98 @@ fn Works.arms(w: Works, r: millionfold.roads.Roads, j: u64) -> Vec<Arm> {
     list
 }
 
-/// Angle from one arm round to the next on its right, above zero and up to a full turn.
-priv fn between(a: Arm, b: Arm) -> f32 {
-    let t = b.a - a.a
-    if t <= 0.0 { t + TAU } else { t }
+/// A segment that lies within a junction, met on the way round it after arm `after`. `there` looks along it from the
+/// joint where the way reaches it, `back` from the one where the way goes on.
+@derive(Copy)
+struct Hop { after: u64, there: Arm, back: Arm }
+
+/// The segments that leave a junction, in order round it, each the next one to the right. Angles only grow along the
+/// list, by the whole way round where joints form a junction together. The list is empty but for the first of them.
+fn Works.arms(w: Works, r: millionfold.roads.Roads, j: u64) -> Vec<Arm> { w.round(r, j).0 }
+
+/// The arms of a junction and the segments within it that lie along its edge.
+fn Works.round(w: Works, r: millionfold.roads.Roads, j: u64) -> (Vec<Arm>, Vec<Hop>) {
+    let hops: Vec<Hop> = []
+    let list: Vec<Arm> = []
+    let lead = w.nodes[j].lead
+    if lead != NONE && lead.to_u64() != j { return (list, hops) }
+    let own = w.own_arms(r, j)
+    let simple = true
+    for a in own { if w.spans[a.seg].within() { simple = false } }
+    if simple { return (own, hops) }
+    // Walks round the outside: across a segment that is gone the way goes on at its other end.
+    let at: u64 = 0
+    let first: (u32, bool) = (NONE, false)
+    let turn = own[0].a
+    // Footpaths do not count for what lies along the edge between two roads.
+    let roads: u64 = 0
+    for guard in 0u64..4096 {
+        let a = Arm { a: turn, ..own[at] }
+        if w.spans[a.seg].within() {
+            let to = if a.out { w.spans[a.seg].to } else { w.spans[a.seg].from }
+            own = w.own_arms(r, to.to_u64())
+            for k in 0..own.len() { if own[k].seg == a.seg { at = k } }
+            // Heading back along the same segment counts for half a turn, more or less where it bends.
+            let back = own[at].a
+            turn = back + std.f32.round((turn - PI - back) / TAU) * TAU
+            if first.0 != NONE { hops.push(Hop { after: roads, there: a, back: Arm { a: turn, ..own[at] } }) }
+        } else {
+            if first.0 == a.seg && first.1 == a.out { break }
+            // Starts with a road, so that no footpath comes before the first of them.
+            if first.0 != NONE || !a.p.walk {
+                if first.0 == NONE { first = (a.seg, a.out) }
+                list.push(a)
+                if !a.p.walk { roads += 1 }
+            }
+        }
+        let t = own[(at + 1) % own.len()].a - own[at].a
+        turn += if at + 1 == own.len() { t + TAU } else { t }
+        at = (at + 1) % own.len()
+        if first.0 == NONE && guard > 512 { break }
+    }
+    for k in 0..hops.len() { hops[k].after -= 1 }
+    (list, hops)
+}
+
+/// Angle from arm `i` round to the next on its right, up to a full turn. Below zero where roads of a junction with
+/// several joints run towards each other.
+priv fn between(arms: Vec<Arm>, i: u64) -> f32 {
+    if i + 1 < arms.len() { arms[i + 1].a - arms[i].a } else { arms[0].a + TAU - arms[i].a }
+}
+
+/// A place on the edge of a junction that its corners pass on the way from one arm to the next: `s` metres along a
+/// segment within it, or the next arm itself.
+@derive(Copy)
+struct Post { there: Arm, back: Arm, s: f32 }
+
+/// How far along two roads from one joint their outer edges cross, when `t` is the angle between them.
+priv fn crossing(a: Arm, b: Arm, t: f32) -> (f32, f32) {
+    if t > 2.75 { return (0.0, 0.0) }
+    let sin = std.f32.sin(std.f32.max(t, 0.3))
+    let cos = std.f32.cos(std.f32.max(t, 0.3))
+    ((b.p.w + a.p.w * cos) / sin, (a.p.w + b.p.w * cos) / sin)
+}
+
+/// The places the edge passes between arm `i` and the next: segments within the junction, where there is room to see
+/// their edge between the roads on both sides, and last the next arm.
+priv fn posts(arms: Vec<Arm>, hops: Vec<Hop>, i: u64) -> Vec<Post> {
+    let b = arms[(i + 1) % arms.len()]
+    if i + 1 == arms.len() { b.a += TAU }
+    let list: Vec<Post> = []
+    let own: Vec<Hop> = []
+    for h in hops { if h.after == i { own.push(h) } }
+    for k in 0..own.len() {
+        let h = own[k]
+        let lo: f32 = 0.5
+        let hi = h.there.len - 0.5
+        let before = if k == 0 { arms[i] } else { own[k - 1].back }
+        let past = if k + 1 == own.len() { b } else { own[k + 1].there }
+        lo = std.f32.max(lo, crossing(before, h.there, h.there.a - before.a).1 + 0.3)
+        hi = std.f32.min(hi, h.there.len - crossing(h.back, past, past.a - h.back.a).0 - 0.3)
+        if hi >= lo { list.push(Post { there: h.there, back: h.back, s: std.f32.clamp(h.there.len * 0.5, lo, hi) }) }
+    }
+    list.push(Post { there: b, back: b, s: 0.0 })
+    list
 }
 
 priv fn radius(p: Profile) -> f32 {
@@ -529,8 +661,7 @@ priv fn radius(p: Profile) -> f32 {
 }
 
 /// How far back two neighbouring arms must stop so that their edges part and the corner can be rounded.
-fn Works.corner_cut(w: Works, r: millionfold.roads.Roads, a: Arm, b: Arm, two: bool) -> (f32, f32) {
-    let t = between(a, b)
+fn Works.corner_cut(w: Works, r: millionfold.roads.Roads, a: Arm, b: Arm, t: f32, two: bool) -> (f32, f32) {
     let widen = std.f32.abs(a.p.r.c - b.p.l.c)
     let least: f32 = if two { (if a.p.walk { 1.0 } else { 4.0 }) + 2.5 * widen } else if a.p.walk && b.p.walk { 0.8 } else { 2.0 }
     if t > 2.75 { return (std.f32.max(least, 1.5 * widen), std.f32.max(least, 1.5 * widen)) }
@@ -558,7 +689,13 @@ fn Works.corner_cut(w: Works, r: millionfold.roads.Roads, a: Arm, b: Arm, two: b
     let kb = (a.p.r.c + b.p.l.c * cos) / sin + turn
     let wa = (b.p.w + a.p.w * cos) / sin + 0.6
     let wb = (a.p.w + b.p.w * cos) / sin + 0.6
-    (std.f32.max(std.f32.max(ka, wa), least), std.f32.max(std.f32.max(kb, wb), least))
+    // Where the middle lines meet when the arms start at different joints.
+    let dx = b.x - a.x
+    let dz = b.z - a.z
+    let cross = a.dx * b.dz - a.dz * b.dx
+    let sa = (dx * b.dz - dz * b.dx) / cross
+    let sb = (dx * a.dz - dz * a.dx) / cross
+    (std.f32.max(std.f32.max(ka, wa) + sa, least), std.f32.max(std.f32.max(kb, wb) + sb, least))
 }
 
 priv fn squeezed(a: Arm) -> bool { std.f32.abs(a.bend) * a.p.w > 0.85 }
@@ -574,20 +711,97 @@ priv fn runs_on(a: Arm, b: Arm) -> bool {
         && a.dx * b.dx + a.dz * b.dz < -0.978 && !squeezed(a) && !squeezed(b) && a.end() != b.end() && a.seg != b.seg
 }
 
-/// Decides what a joint looks like and how much of each arm it takes up.
-fn Works.settle(mut w: Works, r: millionfold.roads.Roads, j: u64) -> Node {
+/// How many segments that are not footpaths end at a joint.
+fn Works.ways(w: Works, j: u32) -> u64 {
+    let n: u64 = 0
+    let e = w.head[j]
+    while e != NONE {
+        if !w.spans[e / 2].p.walk { n += 1 }
+        e = w.next[e]
+    }
+    n
+}
+
+/// Half the width of the widest road at a joint, but for one segment.
+fn Works.half_at(w: Works, j: u32, but: u32) -> f32 {
+    let half: f32 = 0.0
+    let e = w.head[j]
+    while e != NONE {
+        if e / 2 != but && !w.spans[e / 2].p.walk { half = std.f32.max(half, w.spans[e / 2].p.w) }
+        e = w.next[e]
+    }
+    half
+}
+
+/// Outer edge and width of the ring that a roundabout with these arms needs.
+priv fn ring_of(arms: Vec<Arm>) -> (f32, f32) {
+    let n = arms.len()
+    let lanes: u64 = 1
+    for a in arms { lanes = std.num.max(lanes, std.num.max(a.leaving(), a.arriving())) }
+    let outer: f32 = if lanes >= 2 { 19.0 } else { 13.5 }
+    for i in 0..n {
+        let b = arms[(i + 1) % n]
+        let t = between(arms, i)
+        if t < PI { outer = std.f32.max(outer, (std.f32.max(arms[i].p.r.c, b.p.l.c) + 2.5) / std.f32.sin(t * 0.5)) }
+    }
+    (std.f32.min(outer, 36.0), if lanes >= 2 { 9.0 } else { 6.2 })
+}
+
+/// Metres of an arm that a roundabout takes up.
+priv fn ring_cut(outer: f32, a: Arm) -> f32 { outer + 6.0 + std.f32.max(a.p.r.c, a.p.l.c) * 0.5 }
+
+/// Whether a roundabout fits between the junctions around it. Where it does not, the joint is an ordinary junction.
+fn Works.room_for_ring(w: Works, arms: Vec<Arm>) -> bool {
+    let (outer, _) = ring_of(arms)
+    for a in arms {
+        let far = if a.out { w.spans[a.seg].to } else { w.spans[a.seg].from }
+        if w.ways(far) < 3 { continue }
+        // The next junction needs room as well.
+        if a.len < ring_cut(outer, a) + 4.0 + w.half_at(far, a.seg) { return false }
+    }
+    true
+}
+
+/// Decides what a joint looks like and how much of each arm it takes up. `mates` lists all joints of a junction that has
+/// several, with `j` first; its shape is `None` if too few roads leave it.
+fn Works.settle(mut w: Works, r: millionfold.roads.Roads, j: u64, mates: Vec<u32>) -> Node {
     let g = r.joints[j]
-    let all = w.arms(r, j)
-    let node = Node { key: w.nodes[j].key, x: g.at.x * TILE, y: g.y, z: g.at.z * TILE, chunk: w.chunk_at(g.at.x * TILE, g.at.z * TILE) }
+    let (all, hops) = w.round(r, j)
+    let node = Node { key: w.nodes[j].key, x: g.at.x * TILE, y: g.y, z: g.at.z * TILE }
+    let many = mates.len() > 1
+    let sum: u64 = 0
+    if many {
+        node.lead = j.to_u32()
+        let n: f32 = 0.0
+        node.x = 0.0
+        node.y = 0.0
+        node.z = 0.0
+        for q in mates {
+            let m = r.joints[q]
+            sum = fold(sum + q.to_u64(), w.nodes[q].key)
+            if strict(m.control) > strict(g.control) { g.control = m.control }
+            // Dead ends that never leave the junction have no say in where it lies.
+            if w.ways(q) < 2 { continue }
+            node.x += m.at.x * TILE
+            node.y += m.y
+            node.z += m.at.z * TILE
+            n += 1.0
+        }
+        node.x /= n
+        node.y /= n
+        node.z /= n
+    }
+    node.chunk = w.chunk_at(node.x, node.z)
     if all.len() == 0 || !g.alive { return node }
     // Footpaths lead up to a road's pavement; only among themselves do they form joints of their own.
     let arms: Vec<Arm> = []
     for a in all { if !a.p.walk { arms.push(a) } }
     let ways = arms.len()
+    if many && ways < 2 { return node }
     if ways == 0 { arms = all.clone() } else { node.paths = (all.len() - ways).to_u32() }
     let n = arms.len()
     node.arms = n.to_u32()
-    let mark = fold(node.key, all.len())
+    let mark = fold(fold(node.key, all.len()), sum)
     for a in all { mark = fold(mark, w.spans[a.seg].key + if a.out { 1u64 } else { 0u64 }) }
     node.mark = mark
     if n == 1 {
@@ -595,24 +809,17 @@ fn Works.settle(mut w: Works, r: millionfold.roads.Roads, j: u64) -> Node {
         node.shape = .Stub
         // Streets end in a turning circle, everything else in a plain rounded end.
         let c = std.f32.max(p.r.c, p.l.c)
-        node.outer = if p.kind == .Street && arms[0].form == .Ground { std.f32.max(c + 2.2, 7.2) } else { c }
+        let round = std.f32.max(c + 2.2, 7.2)
+        node.outer = if p.kind == .Street && arms[0].form == .Ground && arms[0].len > round * 2.0 + 20.0 { round } else { c }
         w.want[arms[0].end()] = if node.outer > c { node.outer + 5.0 } else { 0.5 }
-    } else if g.control == .Roundabout && !arms[0].p.walk {
-        let lanes: u64 = 1
-        for a in arms { lanes = std.num.max(lanes, std.num.max(a.leaving(), a.arriving())) }
+    } else if g.control == .Roundabout && !arms[0].p.walk && !many && w.room_for_ring(arms) {
+        let (outer, ring) = ring_of(arms)
         node.shape = .Ring
         node.control = .Roundabout
-        let ring: f32 = if lanes >= 2 { 9.0 } else { 6.2 }
-        let outer: f32 = if lanes >= 2 { 19.0 } else { 13.5 }
-        for i in 0..n {
-            let b = arms[(i + 1) % n]
-            let t = between(arms[i], b)
-            if t < PI { outer = std.f32.max(outer, (std.f32.max(arms[i].p.r.c, b.p.l.c) + 2.5) / std.f32.sin(t * 0.5)) }
-        }
-        node.outer = std.f32.min(outer, 36.0)
+        node.outer = outer
         node.inner = node.outer - ring
-        for a in arms { w.want[a.end()] = node.outer + 6.0 + std.f32.max(a.p.r.c, a.p.l.c) * 0.5 }
-    } else if n == 2 && runs_on(arms[0], arms[1]) {
+        for a in arms { w.want[a.end()] = ring_cut(node.outer, a) }
+    } else if n == 2 && !many && runs_on(arms[0], arms[1]) {
         node.shape = .Through
         node.first = arms[0].end()
         node.second = arms[1].end()
@@ -627,15 +834,164 @@ fn Works.settle(mut w: Works, r: millionfold.roads.Roads, j: u64) -> Node {
         for a in arms { w.want[a.end()] = 0.0 }
         for i in 0..n {
             let a = arms[i]
-            let b = arms[(i + 1) % n]
-            let (ca, cb) = w.corner_cut(r, a, b, n == 2)
-            w.want[a.end()] = std.f32.max(w.want[a.end()], ca)
-            w.want[b.end()] = std.f32.max(w.want[b.end()], cb)
+            let last = arms[(i + 1) % n].end()
+            for q in posts(arms, hops, i) {
+                let (ca, cb) = w.corner_cut(r, a, q.there, q.there.a - a.a, n == 2 && hops.len() == 0)
+                if a.end() == arms[i].end() { w.want[a.end()] = std.f32.max(w.want[a.end()], ca) }
+                if q.there.end() == last { w.want[last] = std.f32.max(w.want[last], cb) }
+                a = q.back
+            }
         }
         if n > 2 && !arms[0].p.walk { decide(mut node, arms, g.control) }
+        if node.control == .Signals { w.share_green(mut node, arms) }
     }
-    if node.paths > 0 { w.join_paths(node, all) }
+    // Where joints were thrown together, footpaths keep the ends they had at their own joint.
+    if node.paths > 0 && !many { w.join_paths(node, all) }
     node
+}
+
+priv fn strict(c: millionfold.roads.Control) -> u64 {
+    match c { .Auto | .Roundabout => 0, .GiveWay => 1, .AllStop => 2, .Signals => 3 }
+}
+
+/// The joint that a joint's junction is drawn at.
+pub fn Works.lead(w: Works, j: u32) -> u32 {
+    let k = w.nodes[j].lead
+    if k == NONE { j } else { k }
+}
+
+/// Whether the junctions at both ends of a segment leave no room for a road between them, or none it could climb on.
+/// Asks only what each joint needs by itself, so that the answer never depends on the order of edits.
+fn Works.crowded(w: Works, r: millionfold.roads.Roads, i: u64) -> bool {
+    let sp = w.spans[i]
+    if !sp.alive || sp.p.walk || sp.from == sp.to { return false }
+    let a = w.nodes[sp.from].alone
+    let b = w.nodes[sp.to].alone
+    // A dead end that does not get past the pavement of the road it leaves is not to be seen at all.
+    if (a == .Stub && (b == .Meet || b == .Through)) || (b == .Stub && (a == .Meet || a == .Through)) {
+        return sp.len < w.half_at(if a == .Stub { sp.to } else { sp.from }, i.to_u32()) + 1.5
+    }
+    if a != .Meet || b != .Meet { return false }
+    let free = sp.len - w.base[i * 2] - w.base[i * 2 + 1]
+    let climb = std.f32.abs(r.joints[sp.from].y - r.joints[sp.to].y)
+    if free > sp.len * 0.1 && (free > 10.0 || climb < free * 0.3) { return false }
+    if sp.form == .Ground { return true }
+    for j in [sp.from, sp.to] {
+        for o in w.own_arms(r, j.to_u64()) { if o.form != sp.form { return false } }
+    }
+    true
+}
+
+/// All joints that hang together with `j` through segments that are too short. In front the first of the network that a road
+/// leaves, for there the way round the junction starts.
+fn Works.gather(w: Works, j: u32) -> Vec<u32> {
+    let list: Vec<u32> = [j]
+    let best: (bool, u32, u64) = (false, NONE, 0)
+    let k: u64 = 0
+    while k < list.len() {
+        let m = list[k]
+        let leaves = false
+        let e = w.head[m]
+        while e != NONE {
+            let sp = w.spans[e / 2]
+            if sp.gone != .No {
+                let to = if e % 2 == 0 { sp.to } else { sp.from }
+                if !list.contains(to) { list.push(to) }
+            } else if !sp.p.walk { leaves = true }
+            e = w.next[e]
+        }
+        if (leaves && !best.0) || (leaves == best.0 && m < best.1) { best = (leaves, m, k) }
+        k += 1
+    }
+    list.swap(0, best.2)
+    // The order must not depend on where the search began.
+    for a in 2..list.len() {
+        let b = a
+        while b > 1 && list[b - 1] > list[b] {
+            list.swap(b - 1, b)
+            b -= 1
+        }
+    }
+    list
+}
+
+/// Settles all joints with a flag, and makes one junction of those that are too close to each other. Joints this
+/// reaches beyond the flags are flagged as well. Returns what the joints looked like before.
+fn Works.settle_all(mut w: Works, r: millionfold.roads.Roads, mut flag: Vec<u8>) -> Vec<(u32, Node)> {
+    let was: Vec<(u32, Node)> = []
+    let near: Vec<u32> = []
+    for i in 0..w.spans.len() {
+        let sp = w.spans[i]
+        if sp.alive && (flag[sp.from] != 0 || flag[sp.to] != 0) {
+            w.spans[i].gone = .No
+            near.push(i.to_u32())
+        }
+    }
+    // First every joint by itself.
+    for j in 0..w.nodes.len() {
+        if flag[j] == 0 { continue }
+        was.push((j.to_u32(), w.nodes[j]))
+        w.settle_alone(r, j.to_u32())
+    }
+    let tight: Vec<u32> = []
+    for i in near {
+        if w.crowded(r, i.to_u64()) {
+            w.spans[i].gone = .Kept
+            tight.push(i)
+        }
+    }
+    let done: Vec<u32> = []
+    for i in tight {
+        if done.contains(w.spans[i].from) { continue }
+        let mates = w.gather(w.spans[i].from)
+        w.mark_gone(mates, .Kept)
+        for m in mates {
+            done.push(m)
+            if flag[m] == 0 {
+                flag[m] = 2
+                was.push((m, w.nodes[m]))
+            }
+            w.settle_alone(r, m)
+        }
+        w.mark_gone(mates, .Whole)
+        let now = w.settle(r, mates[0].to_u64(), mates)
+        if now.shape == .None {
+            // A knot of short roads that leads nowhere: every joint stays by itself.
+            w.mark_gone(mates, .Kept)
+            for m in mates { w.settle_alone(r, m) }
+            continue
+        }
+        now.alone = w.nodes[mates[0]].alone
+        w.nodes[mates[0]] = now
+        for k in 1..mates.len() {
+            let m = mates[k]
+            let own = w.nodes[m]
+            w.nodes[m] = Node { key: own.key, alone: own.alone, mark: fold(now.mark, m.to_u64()), chunk: now.chunk, lead: mates[0], x: now.x, y: now.y, z: now.z }
+        }
+    }
+    was
+}
+
+fn Works.settle_alone(mut w: Works, r: millionfold.roads.Roads, j: u32) {
+    w.nodes[j].lead = NONE
+    let now = w.settle(r, j.to_u64(), [j])
+    now.alone = now.shape
+    w.nodes[j] = now
+    let e = w.head[j]
+    while e != NONE {
+        w.base[e] = w.want[e]
+        e = w.next[e]
+    }
+}
+
+fn Works.mark_gone(mut w: Works, mates: Vec<u32>, gone: Gone) {
+    for m in mates {
+        let e = w.head[m]
+        while e != NONE {
+            if w.spans[e / 2].gone != .No { w.spans[e / 2].gone = gone }
+            e = w.next[e]
+        }
+    }
 }
 
 /// Right of way at a junction of three roads or more.
@@ -664,7 +1020,37 @@ priv fn decide(mut node: Node, arms: Vec<Arm>, asked: millionfold.roads.Control)
             }
         }
     }
-    node.control = if asked != .Auto { asked } else if top == 4 { .GiveWay } else if big >= 2 { .Signals } else if same && n >= 4 { .AllStop } else { .GiveWay }
+    node.control = if asked != .Auto && asked != .Roundabout { asked } else if top == 4 { .GiveWay } else if big >= 2 { .Signals } else if same && n >= 4 { .AllStop } else { .GiveWay }
+}
+
+/// Arms that face each other have green together, the two with right of way first. Every other arm has a phase of its own.
+fn Works.share_green(mut w: Works, mut node: Node, arms: Vec<Arm>) {
+    let left: Vec<u64> = []
+    for i in 0..arms.len() {
+        w.phase[arms[i].end()] = 0
+        if arms[i].arriving() > 0 { left.push(i) }
+    }
+    node.phases = 0
+    while left.len() > 0 {
+        // The straightest pair: how far the sum of both directions is from nothing.
+        let best: (f32, u64, u64) = (0.7, 0, 0)
+        for i in 0..left.len() {
+            for k in (i + 1)..left.len() {
+                let a = arms[left[i]]
+                let b = arms[left[k]]
+                let off = 1.0 + a.dx * b.dx + a.dz * b.dz
+                if a.end() == node.first && b.end() == node.second || a.end() == node.second && b.end() == node.first { off -= 0.35 }
+                if off < best.0 { best = (off, i, k) }
+            }
+        }
+        w.phase[arms[left[best.1]].end()] = node.phases
+        if best.2 > 0 {
+            w.phase[arms[left[best.2]].end()] = node.phases
+            let _ = try left.remove(best.2)
+        }
+        let _ = try left.remove(best.1)
+        node.phases += 1
+    }
 }
 
 /// Ends the footpaths at a road joint just inside the outer edge of its pavement.
@@ -690,22 +1076,38 @@ fn Works.join_paths(mut w: Works, node: Node, all: Vec<Arm>) {
     }
 }
 
+priv fn firm(s: Shape) -> u64 { match s { .Ring => 2, .Meet => 1, .None | .Through | .Stub => 0 } }
+
 fn Works.layout(w: Works, r: millionfold.roads.Roads, i: u64) -> Span {
     let sp = w.spans[i]
-    let a = w.nodes[sp.from]
-    let b = w.nodes[sp.to]
+    let a = w.nodes[w.lead(sp.from)]
+    let b = w.nodes[w.lead(sp.to)]
     sp.y0 = a.y
     sp.y1 = b.y
-    sp.j0 = a.y
-    sp.j1 = b.y
+    sp.j0 = r.joints[sp.from].y
+    sp.j1 = r.joints[sp.to].y
     let c0 = w.want[i * 2]
     let c1 = w.want[i * 2 + 1]
     // Very short segments share what length there is.
     let most = sp.len * 0.9
     if c0 + c1 > most {
         let f = most / (c0 + c1)
-        c0 *= f
-        c1 *= f
+        // A roundabout cannot do with less, and a dead end needs next to nothing.
+        let (k0, k1) = (firm(a.shape), firm(b.shape))
+        if k0 == k1 {
+            c0 *= f
+            c1 *= f
+        } else if k0 > k1 {
+            c0 = std.f32.min(c0, most - std.f32.min(c1, most * 0.2))
+            c1 = std.f32.min(c1, most - c0)
+        } else {
+            c1 = std.f32.min(c1, most - std.f32.min(c0, most * 0.2))
+            c0 = std.f32.min(c0, most - c1)
+        }
+    }
+    if sp.within() {
+        c0 = sp.len * 0.5
+        c1 = c0
     }
     sp.s0 = c0
     sp.s1 = sp.len - c1
@@ -719,6 +1121,10 @@ fn Works.layout(w: Works, r: millionfold.roads.Roads, i: u64) -> Span {
     }
     sp.b0 = if sp.on0 { 0.0 } else { blend_length(c0, sp.s1 - sp.s0) }
     sp.b1 = if sp.on1 { 0.0 } else { blend_length(c1, sp.s1 - sp.s0) }
+    sp.h0x = 0.0
+    sp.h0z = 0.0
+    sp.h1x = 0.0
+    sp.h1z = 0.0
     if sp.on0 {
         let f: f32 = if a.first == e { 1.0 } else { -1.0 }
         sp.h0x = a.ux * f
@@ -729,11 +1135,15 @@ fn Works.layout(w: Works, r: millionfold.roads.Roads, i: u64) -> Span {
         sp.h1x = b.ux * f
         sp.h1z = b.uz * f
     }
+    // What never reaches a stop line may still carry the phase of an earlier network.
+    let stops = !sp.within() && !sp.p.walk
+    sp.phase0 = if stops && a.control == .Signals { w.phase[i * 2] } else { 0 }
+    sp.phase1 = if stops && b.control == .Signals { w.phase[i * 2 + 1] } else { 0 }
     sp.past0 = w.beyond(sp.from, i)
     sp.past1 = w.beyond(sp.to, i)
     let mid = r.segments[i].curve.at(0.5)
     sp.chunk = w.chunk_at(mid.x * TILE, mid.z * TILE)
-    let h = fold(sp.key, 3)
+    let h = fold(sp.key, if sp.within() { 4u64 } else { 3u64 })
     for f in [sp.s0, sp.s1, sp.y0, sp.y1, sp.j0, sp.j1, sp.b0, sp.b1, sp.h0x, sp.h0z, sp.h1x, sp.h1z] { h = bits(h, f) }
     let flags: u64 = 0
     for f in [sp.on0, sp.on1, sp.past0 == .Bridge, sp.past0 == .Tunnel, sp.past1 == .Bridge, sp.past1 == .Tunnel] {
@@ -745,7 +1155,9 @@ fn Works.layout(w: Works, r: millionfold.roads.Roads, i: u64) -> Span {
         flags = flags * 64 + shape * 8 + c
         flags = flags * 2 + if n.first / 2 == i.to_u32() || n.second / 2 == i.to_u32() { 1u64 } else { 0u64 }
         h = fold(h, n.arms.to_u64() * 64 + n.paths.to_u64())
+        h = fold(h, n.phases.to_u64())
     }
+    h = fold(h, sp.phase0.to_u64() * 256 + sp.phase1.to_u64())
     sp.mark = fold(h, flags)
     sp
 }
@@ -785,9 +1197,15 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     let dirty = Vec.filled<bool>(w.blocks.len(), false)
     let flag = Vec.filled<u8>(std.num.max(nj, w.nodes.len()), 0)
     let changed: Vec<u32> = []
+    // Everything that looks different from before, as it was and as it is.
+    let moved: Vec<Span> = []
+    // Joints of one junction are looked at together, also when one of them is taken away.
+    let near = Vec.filled<bool>(std.num.max(nj, w.nodes.len()), false)
+    for j in nj..std.num.max(nj, w.nodes.len()) { if w.nodes[j].lead != NONE { near[w.nodes[j].lead] = true } }
     // Anything past the new ends is gone.
     for i in ns..std.num.max(ns, w.spans.len()) {
         if w.spans[i].alive {
+            moved.push(w.spans[i])
             dirty[w.spans[i].chunk] = true
             flag[w.spans[i].from] = 1
             flag[w.spans[i].to] = 1
@@ -802,6 +1220,9 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     let blank = millionfold.roads.Segment { from: 0, to: 0, curve: millionfold.roads.straight(nil, nil), kind: .Lane }
     while w.spans.len() < ns { w.spans.push(Span { p: Profile.new(blank), road: blank }) }
     w.want.truncate(ns * 2)
+    w.base.truncate(ns * 2)
+    if w.base.len() < ns * 2 { w.base.append_move(Vec.filled<f32>(ns * 2 - w.base.len(), 0.0)) }
+    if w.phase.len() < ns * 2 { w.phase.append_move(Vec.filled<u8>(ns * 2 - w.phase.len(), 0)) }
     if w.want.len() < ns * 2 { w.want.append_move(Vec.filled<f32>(ns * 2 - w.want.len(), 0.0)) }
     for j in 0..nj {
         let key = joint_key(r.joints[j])
@@ -845,7 +1266,12 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     if !stirred {
         for f in flag { if f != 0 { stirred = true } }
     }
+    let fresh = plot_keys(r, ns)
+    w.plots.truncate(ns)
+    if w.plots.len() < ns { w.plots.append_move(Vec.filled<u64>(ns - w.plots.len(), 0)) }
+    if !stirred { for i in 0..ns { if fresh[i] != w.plots[i] { stirred = true } } }
     if !stirred { return [] }
+    for o in olds { if o.alive { moved.push(o) } }
     // Threads every segment end onto its joint's list.
     w.head.clear()
     w.next.clear()
@@ -868,21 +1294,22 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
         if flag[sp.from] == 1 && flag[sp.to] == 0 { flag[sp.to] = 2 }
         if flag[sp.to] == 1 && flag[sp.from] == 0 { flag[sp.from] = 2 }
     }
-    for j in 0..nj {
-        if flag[j] == 0 { continue }
-        let old = w.nodes[j]
-        let now = w.settle(r, j)
-        if now.mark != old.mark {
+    for j in 0..nj { if flag[j] != 0 && w.nodes[j].lead != NONE { near[w.nodes[j].lead] = true } }
+    for j in 0..nj { if flag[j] == 0 && w.nodes[j].lead != NONE && near[w.nodes[j].lead] { flag[j] = 2 } }
+    for q in w.settle_all(r, mut flag) {
+        let (j, old) = q
+        let now = w.nodes[j]
+        if now.mark != old.mark || now.shape != old.shape {
             if old.shape != .None { dirty[old.chunk] = true }
             if now.shape != .None { dirty[now.chunk] = true }
         }
-        w.nodes[j] = now
     }
     for i in 0..ns {
         let sp = w.spans[i]
         if !sp.alive || (flag[sp.from] == 0 && flag[sp.to] == 0) { continue }
         let now = w.layout(r, i)
         if now.mark != sp.mark {
+            moved.push(now)
             if sp.mark != 0 { dirty[sp.chunk] = true }
             dirty[now.chunk] = true
             dirty[w.nodes[sp.from].chunk] = true
@@ -897,6 +1324,12 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     }
     for i in 0..ns { if w.spans[i].alive { w.blocks[w.spans[i].chunk].segments.push(i.to_u32()) } }
     for j in 0..nj { if w.nodes[j].shape != .None { w.blocks[w.nodes[j].chunk].joints.push(j.to_u32()) } }
+    w.longest = 0.0
+    for i in 0..ns { if w.spans[i].alive && w.spans[i].form == .Ground { w.longest = std.f32.max(w.longest, std.f32.max(w.spans[i].hix - w.spans[i].lox, w.spans[i].hiz - w.spans[i].loz)) } }
+    // Cuttings stop at other roads and at plots, so what lies near a change may look different too.
+    for i in 0..ns { if w.spans[i].alive && fresh[i] != w.plots[i] { moved.push(w.spans[i]) } }
+    w.plots = move fresh
+    w.stir(moved, mut dirty)
     w.rev += 1
     let list: Vec<u32> = []
     for i in 0..dirty.len() {
@@ -928,6 +1361,48 @@ pub fn Works.touch(mut w: Works, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<u32>
         }
     }
     list
+}
+
+/// What the shape of all plots along each segment comes to.
+priv fn plot_keys(r: millionfold.roads.Roads, ns: u64) -> Vec<u64> {
+    let keys = Vec.filled<u64>(ns, 0)
+    for l in r.lots {
+        if !l.alive || l.segment.to_u64() >= ns { continue }
+        let at = std.f32.to_bits(l.at.x).to_u64() << 32 | std.f32.to_bits(l.at.z).to_u64()
+        let size = std.f32.to_bits(l.width).to_u64() << 32 | std.f32.to_bits(l.depth).to_u64()
+        keys[l.segment] = fold(fold(keys[l.segment] + 1, at), size)
+    }
+    keys
+}
+
+/// Marks the chunks of all roads whose cuttings could reach something that moved.
+fn Works.stir(w: Works, moved: Vec<Span>, mut dirty: Vec<bool>) {
+    let pad = REACH
+    if moved.len() < 200 {
+        for m in moved {
+            for c in w.chunks_near(m.lox - pad, m.loz - pad, m.hix + pad, m.hiz + pad) {
+                if dirty[c] { continue }
+                for i in w.blocks[c].segments {
+                    if w.spans[i].form == .Ground && w.spans[i].lox - pad <= m.hix && m.lox <= w.spans[i].hix + pad
+                        && w.spans[i].loz - pad <= m.hiz && m.loz <= w.spans[i].hiz + pad { dirty[c] = true; break }
+                }
+            }
+        }
+        return
+    }
+    // Many changes at once: go by squares of the map instead.
+    let hot = Vec.filled<bool>(dirty.len(), false)
+    for m in moved {
+        let a = w.chunk_at(m.lox - pad, m.loz - pad).to_u64()
+        let b = w.chunk_at(m.hix + pad, m.hiz + pad).to_u64()
+        for z in (a / w.side)..(b / w.side + 1) { for x in (a % w.side)..(b % w.side + 1) { hot[z * w.side + x] = true } }
+    }
+    for sp in w.spans {
+        if !sp.alive || dirty[sp.chunk] || sp.form != .Ground { continue }
+        let a = w.chunk_at(sp.lox, sp.loz).to_u64()
+        let b = w.chunk_at(sp.hix, sp.hiz).to_u64()
+        for z in (a / w.side)..(b / w.side + 1) { for x in (a % w.side)..(b % w.side + 1) { if hot[z * w.side + x] { dirty[sp.chunk] = true } } }
+    }
 }
 
 priv fn overlaps(a: Span, b: Span) -> bool { a.lox <= b.hix && b.lox <= a.hix && a.loz <= b.hiz && b.loz <= a.hiz }
