@@ -1,0 +1,389 @@
+/// Airports with a runway, stands and flights to towns out of reach of a day's drive.
+///
+/// The runway is booked ahead: a plane starts its approach, or leaves its stand, only once the
+/// minutes it will need the runway for are its own. So no two planes are ever on it together.
+/// Lengths are in tiles and times in seconds of the movement clock.
+namespace millionfold.air
+
+pub const NONE: u32 = 4294967295
+const TICK: f32 = 0.5
+/// Tiles from the threshold where an approach begins and a climb ends.
+const FAR: f32 = 400.0
+const APPROACH: f32 = 4.4
+const CLIMB: f32 = 5.0
+const TAXI: f32 = 0.9
+/// Metres up for each metre ahead on the way in and out.
+const GLIDE: f32 = 0.052
+const RISE: f32 = 0.10
+
+@derive(Copy, Eq, Show)
+pub enum Size { Strip, Field, Hub }
+
+/// Length of the runway in tiles, stands, price.
+pub fn Size.figures(s: Size) -> (f32, u64, i64) {
+    match s { .Strip => (70.0, 4, 60_000), .Field => (120.0, 10, 180_000), .Hub => (190.0, 24, 520_000) }
+}
+
+/// Width of an airport across the runway, in tiles.
+pub const WIDTH: f32 = 15.0
+/// Runway, the taxiway out, the taxiway in, and the row of stands, across from the middle line.
+const RUNWAY: f32 = -5.5
+const LANE_OUT: f32 = -2.0
+const LANE_IN: f32 = 0.5
+const STANDS: f32 = 4.0
+
+pub struct Airport {
+    at: millionfold.roads.Point
+    /// Planes land and take off in this direction.
+    along: millionfold.roads.Point
+    y: f32
+    size: Size
+    /// The plane on each stand, or on its way there, plus one.
+    stands: Vec<u32>
+    /// Booked times of the runway as (from, to), in rising order.
+    slots: Vec<(f64, f64)>
+    tiles: Vec<u32>
+    flights: u32 = 0
+    alive: bool = true
+}
+
+@derive(Copy)
+pub struct Route { airport: u32, town: u32, freight: bool, planes: u32 = 0, headway: f32 = 0.0, due: f64 = 0.0, away: f32, alive: bool = true }
+
+@derive(Copy, Eq, Show)
+pub enum State { Away, Arriving, Parked, Leaving }
+
+pub struct Plane {
+    route: u32
+    state: State = .Away
+    /// Seconds since this part of the flight began.
+    time: f32 = 0.0
+    stand: u32 = 0
+    ready: f64 = 0.0
+    hold: Vec<millionfold.regional.Party>
+    alive: bool = true
+}
+
+/// A plane that has parked, pushed back, or is out of sight.
+@derive(Copy)
+pub struct Call { plane: u32, at_town: bool, leaving: bool }
+
+pub struct Air { airports: Vec<Airport>, routes: Vec<Route>, planes: Vec<Plane>, calls: Vec<Call>, now: f64 = 0.0 }
+
+pub fn Air.new() -> Air { Air { airports: [], routes: [], planes: [], calls: [] } }
+
+pub fn capacity(freight: bool) -> u32 { if freight { 4_000 } else { 720 } }
+
+pub fn plane_price(freight: bool) -> i64 { if freight { 95_000 } else { 80_000 } }
+
+pub fn plane_upkeep(freight: bool) -> i64 { if freight { 520 } else { 480 } }
+
+pub fn Air.build_airport(
+    mut a: Air, mut w: millionfold.world.World, mut land: millionfold.siting.Land
+    at: millionfold.roads.Point, turn: f32, size: Size
+) -> u32 fails { millionfold.siting.Refusal } {
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let along = millionfold.siting.point(cos, sin)
+    let (runway, stands, price) = size.figures()
+    let tiles = millionfold.siting.rectangle(at, along, runway + 4.0, WIDTH)?
+    land.clear_site(w, tiles, 24.0)?
+    let (y, earth) = millionfold.siting.survey(w, tiles)
+    millionfold.siting.pay(mut w, price + (earth * millionfold.siting.EARTH).to_i64())?
+    let _ = millionfold.siting.flatten(mut w, tiles, y)
+    land.take(mut w, tiles, .Airfield)
+    a.airports.push(Airport { at, along, y, size, stands: Vec.filled<u32>(stands, 0), slots: [], tiles: move tiles })
+    (a.airports.len() - 1).to_u32()
+}
+
+pub fn Air.remove_airport(mut a: Air, mut land: millionfold.siting.Land, airport: u32) fails { millionfold.siting.Refusal } {
+    if airport.to_u64() >= a.airports.len() || !a.airports[airport].alive { fail millionfold.siting.Refusal.NothingThere }
+    for r in a.routes { if r.alive && r.airport == airport { fail millionfold.siting.Refusal.InUse } }
+    a.airports[airport].alive = false
+    land.give_back(a.airports[airport].tiles)
+}
+
+/// Opens flights to a town `km` away.
+pub fn Air.open_route(mut a: Air, airport: u32, town: u32, km: f32, freight: bool) -> u32 fails { millionfold.siting.Refusal } {
+    if airport.to_u64() >= a.airports.len() || !a.airports[airport].alive { fail millionfold.siting.Refusal.NothingThere }
+    // A plane needs the longer runways to come from far away.
+    if a.airports[airport].size == .Strip && (freight || km > 700.0) { fail millionfold.siting.Refusal.TooShort }
+    for r in a.routes { if r.alive && r.airport == airport && r.town == town && r.freight == freight { fail millionfold.siting.Refusal.Occupied } }
+    a.routes.push(Route { airport, town, freight, away: 60.0 + km * 0.3, due: a.now })
+    (a.routes.len() - 1).to_u32()
+}
+
+/// Buys or sells planes until the route has `count`. Planes are sold empty and out of sight.
+pub fn Air.set_planes(mut a: Air, mut w: millionfold.world.World, route: u32, count: u32) fails { millionfold.siting.Refusal } {
+    if route.to_u64() >= a.routes.len() || !a.routes[route].alive { fail millionfold.siting.Refusal.NothingThere }
+    if count > 40 { fail millionfold.siting.Refusal.Full }
+    let freight = a.routes[route].freight
+    while a.routes[route].planes < count {
+        millionfold.siting.pay(mut w, plane_price(freight))?
+        a.planes.push(Plane { route, hold: [] })
+        a.routes[route].planes += 1
+    }
+    for p in mut a.planes {
+        if a.routes[route].planes <= count { break }
+        if p.alive && p.route == route && p.state == .Away && p.hold.len() == 0 {
+            p.alive = false
+            a.routes[route].planes -= 1
+        }
+    }
+    a.routes[route].headway = (a.routes[route].away + 480.0) / std.num.max(a.routes[route].planes, 1).to_f32()
+    if a.routes[route].planes > count { fail millionfold.siting.Refusal.InUse }
+}
+
+/// Closes a route and sells its planes. Answers what was on board, for the caller to put down.
+pub fn Air.close_route(mut a: Air, route: u32) -> Vec<millionfold.regional.Party> fails { millionfold.siting.Refusal } {
+    if route.to_u64() >= a.routes.len() || !a.routes[route].alive { fail millionfold.siting.Refusal.NothingThere }
+    let left: Vec<millionfold.regional.Party> = []
+    let airport = a.routes[route].airport
+    for i in 0..a.planes.len() {
+        if !a.planes[i].alive || a.planes[i].route != route { continue }
+        a.planes[i].alive = false
+        for s in mut a.airports[airport].stands { if s == i.to_u32() + 1 { s = 0 } }
+        left.append_move(std.mem.take(mut a.planes[i].hold))
+    }
+    a.routes[route].alive = false
+    a.routes[route].planes = 0
+    left
+}
+
+// ---- Where a plane is ------------------------------------------------------------------------------
+
+/// Along the runway from the middle: where wheels touch down, where the plane turns off, and where
+/// it lines up; then the stand.
+priv fn Airport.marks(p: Airport, stand: u32) -> (f32, f32, f32, f32) {
+    let half = p.size.figures().0 / 2.0
+    let n = p.stands.len().to_f32()
+    let step = std.f32.min((half * 2.0 - 16.0) / n, 5.0)
+    (4.0 - half, half * 0.55, 2.0 - half, (stand.to_f32() - (n - 1.0) / 2.0) * step)
+}
+
+/// A walk along corners at one speed: the place after `s` tiles, as (along, across).
+priv fn walk(corners: [(f32, f32)], s: f32) -> (f32, f32) {
+    let left = std.f32.max(s, 0.0)
+    for i in 1..corners.len() {
+        let a = corners[i - 1]
+        let b = corners[i]
+        let d = std.f32.max(std.f32.hypot(b.0 - a.0, b.1 - a.1), 0.0001)
+        if left <= d { return (a.0 + (b.0 - a.0) * left / d, a.1 + (b.1 - a.1) * left / d) }
+        left -= d
+    }
+    corners[corners.len() - 1]
+}
+
+priv fn walk_length(corners: [(f32, f32)]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..corners.len() { sum += std.f32.hypot(corners[i].0 - corners[i - 1].0, corners[i].1 - corners[i - 1].1) }
+    sum
+}
+
+priv fn way_in(turn_off: f32, stand: f32) -> [(f32, f32); 4] {
+    [(turn_off, RUNWAY), (turn_off + 4.0, LANE_IN), (stand - 2.0, LANE_IN), (stand, STANDS)]
+}
+
+priv fn way_out(line_up: f32, stand: f32) -> [(f32, f32); 4] {
+    [(stand, STANDS), (stand - 2.0, LANE_OUT), (line_up, LANE_OUT), (line_up, RUNWAY)]
+}
+
+/// Seconds of approach, roll-out and taxi for a plane bound for `stand`.
+pub fn Airport.times_in(p: Airport, stand: u32) -> (f32, f32, f32) {
+    let (touch, turn_off, _, at) = p.marks(stand)
+    (FAR / APPROACH, 2.0 * (turn_off - touch) / (APPROACH + TAXI), walk_length(way_in(turn_off, at)) / TAXI)
+}
+
+/// Seconds of taxi, take-off roll and climb for a plane from `stand`.
+pub fn Airport.times_out(p: Airport, stand: u32) -> (f32, f32, f32) {
+    let (_, _, line_up, at) = p.marks(stand)
+    let roll = p.size.figures().0 * 0.6
+    (walk_length(way_out(line_up, at)) / TAXI, 2.0 * roll / CLIMB, FAR / CLIMB)
+}
+
+/// Place along and across the runway and height above it, `t` seconds into a part of a flight.
+priv fn Airport.track(p: Airport, state: State, stand: u32, t: f32) -> (f32, f32, f32) {
+    let (touch, turn_off, line_up, at) = p.marks(stand)
+    match state {
+        .Arriving => {
+            let (a, b, _) = p.times_in(stand)
+            if t < a {
+                let left = FAR - t * APPROACH
+                return (touch - left, RUNWAY, left * 16.0 * GLIDE)
+            }
+            if t < a + b {
+                let u = t - a
+                let slow = (APPROACH - TAXI) / b
+                return (touch + APPROACH * u - slow * u * u / 2.0, RUNWAY, 0.0)
+            }
+            let q = walk(way_in(turn_off, at), (t - a - b) * TAXI)
+            (q.0, q.1, 0.0)
+        }
+        .Leaving => {
+            let (a, b, _) = p.times_out(stand)
+            if t < a {
+                let q = walk(way_out(line_up, at), t * TAXI)
+                return (q.0, q.1, 0.0)
+            }
+            if t < a + b {
+                let u = t - a
+                return (line_up + CLIMB / b * u * u / 2.0, RUNWAY, 0.0)
+            }
+            let s = (t - a - b) * CLIMB
+            (line_up + p.size.figures().0 * 0.6 + s, RUNWAY, s * 16.0 * RISE)
+        }
+        _ => (at, STANDS, 0.0)
+    }
+}
+
+/// Where a plane is `ahead` seconds after the last tick.
+priv fn Air.pose(a: Air, i: u64, ahead: f32) -> millionfold.craft.Placed {
+    let q = a.planes[i]
+    let r = a.routes[q.route]
+    let p = a.airports[r.airport]
+    let t = q.time + (if q.state == .Parked { 0.0 } else { ahead })
+    let (s, across, up) = p.track(q.state, q.stand, t)
+    // Nose along the way it goes; on the stand it faces the terminal.
+    let before = p.track(q.state, q.stand, std.f32.max(t - 0.7, 0.0))
+    let after = p.track(q.state, q.stand, t + 0.7)
+    let dx = after.0 - before.0
+    let dz = after.1 - before.1
+    let d = std.f32.sqrt(dx * dx + dz * dz)
+    let (hx, hz) = if d > 0.02 { (dx / d, dz / d) } else { (0.0f32, 1.0f32) }
+    millionfold.craft.Placed {
+        at: millionfold.siting.beside(p.at, p.along, s, across), y: p.y + up
+        heading: millionfold.siting.point(p.along.x * hx - p.along.z * hz, p.along.z * hx + p.along.x * hz)
+        pitch: if d > 0.02 { (after.2 - before.2) / (d * 16.0) } else { 0.0 }
+        kind: if r.freight { .CargoPlane } else { .Airliner }, id: i.to_u32(), tint: millionfold.siting.tint(r.town + 200)
+    }
+}
+
+pub fn Air.place_all(a: Air, ahead: f32, mut out: Vec<millionfold.craft.Placed>) {
+    for i in 0..a.planes.len() { if a.planes[i].alive && a.planes[i].state != .Away { out.push(a.pose(i, ahead)) } }
+}
+
+/// Appends runways and taxiways.
+pub fn Air.draw(a: Air, mut out: Vec<millionfold.craft.Drawn>) {
+    for i in 0..a.airports.len() {
+        let p = a.airports[i]
+        if !p.alive { continue }
+        let half = p.size.figures().0 / 2.0
+        for q in [(RUNWAY, 2.8f32, millionfold.craft.Strand.Runway), (LANE_OUT, 1.4f32, .Taxiway), (LANE_IN, 1.4f32, .Taxiway)] {
+            out.push(millionfold.craft.Drawn {
+                curve: millionfold.roads.straight(millionfold.siting.beside(p.at, p.along, 0.0 - half, q.0), millionfold.siting.beside(p.at, p.along, half, q.0))
+                y0: p.y, y1: p.y, kind: q.2, width: q.1, id: i.to_u32()
+            })
+        }
+    }
+}
+
+// ---- Flights ---------------------------------------------------------------------------------------
+
+/// Books the runway from `from` to `to`, or answers false when it is taken then.
+priv fn Airport.book(mut p: Airport, from: f64, to: f64) -> bool {
+    let at = p.slots.len()
+    for k in 0..p.slots.len() {
+        let s = p.slots[k]
+        if from < s.1 && s.0 < to { return false }
+        if s.0 >= to {
+            at = k
+            break
+        }
+    }
+    // Slots are few; put the new one last and move it down to its place.
+    p.slots.push((from, to))
+    let k = p.slots.len() - 1
+    while k > at {
+        p.slots.swap(k, k - 1)
+        k -= 1
+    }
+    true
+}
+
+/// One tick of the movement clock.
+pub fn Air.tick(mut a: Air) {
+    a.now += TICK.to_f64()
+    let now = a.now
+    for p in mut a.airports {
+        if p.slots.len() > 0 && p.slots[0].1 < now { p.slots.retain { s => s.1 >= now } }
+    }
+    for i in 0..a.planes.len() {
+        if !a.planes[i].alive { continue }
+        let route = a.planes[i].route
+        let airport = a.routes[route].airport
+        let stand = a.planes[i].stand
+        match a.planes[i].state {
+            .Away => {
+                if a.now < a.planes[i].ready || a.now < a.routes[route].due { continue }
+                let free = NONE
+                for k in 0..a.airports[airport].stands.len() {
+                    if a.airports[airport].stands[k] == 0 {
+                        free = k.to_u32()
+                        break
+                    }
+                }
+                if free == NONE { continue }
+                let (down, roll, _) = a.airports[airport].times_in(free)
+                let touch = a.now + down.to_f64()
+                if !a.airports[airport].book(touch - 14.0, touch + roll.to_f64() + 6.0) { continue }
+                a.airports[airport].stands[free] = i.to_u32() + 1
+                a.planes[i].stand = free
+                a.planes[i].state = .Arriving
+                a.planes[i].time = 0.0
+                let gap = a.routes[route].headway.to_f64()
+                a.routes[route].due = std.f64.max(a.routes[route].due + gap, a.now + gap * 0.5)
+                a.calls.push(Call { plane: i.to_u32(), at_town: true, leaving: true })
+            }
+            .Arriving => {
+                a.planes[i].time += TICK
+                let (down, roll, taxi) = a.airports[airport].times_in(stand)
+                if a.planes[i].time >= down + roll + taxi {
+                    a.planes[i].state = .Parked
+                    a.planes[i].time = 0.0
+                    a.planes[i].ready = a.now + 90.0
+                    a.airports[airport].flights += 1
+                    a.calls.push(Call { plane: i.to_u32(), at_town: false, leaving: false })
+                }
+            }
+            .Parked => {
+                if a.now < a.planes[i].ready { continue }
+                let (taxi, roll, _) = a.airports[airport].times_out(stand)
+                let from = a.now + taxi.to_f64()
+                if !a.airports[airport].book(from - 5.0, from + roll.to_f64() + 6.0) { continue }
+                a.airports[airport].stands[stand] = 0
+                a.planes[i].state = .Leaving
+                a.planes[i].time = 0.0
+                a.calls.push(Call { plane: i.to_u32(), at_town: false, leaving: true })
+            }
+            .Leaving => {
+                a.planes[i].time += TICK
+                let (taxi, roll, climb) = a.airports[airport].times_out(stand)
+                if a.planes[i].time >= taxi + roll + climb {
+                    a.planes[i].state = .Away
+                    a.planes[i].time = 0.0
+                    a.planes[i].ready = a.now + a.routes[route].away.to_f64()
+                    a.calls.push(Call { plane: i.to_u32(), at_town: true, leaving: false })
+                }
+            }
+        }
+    }
+}
+
+/// How many planes have their wheels on, or are within 60 m above, the runway right now.
+pub fn Air.on_runway(a: Air, airport: u32) -> u64 {
+    let count: u64 = 0
+    for q in a.planes {
+        if !q.alive || q.state == .Away || q.state == .Parked || a.routes[q.route].airport != airport { continue }
+        let p = a.airports[airport]
+        let (s, across, up) = p.track(q.state, q.stand, q.time)
+        let half = p.size.figures().0 / 2.0
+        if across < RUNWAY + 0.5 && std.f32.abs(s) <= half && up < 60.0 { count += 1 }
+    }
+    count
+}
+
+pub fn Air.upkeep(a: Air) -> i64 {
+    let sum: i64 = 0
+    for p in a.airports { if p.alive { sum += p.size.figures().2 / 90 } }
+    for q in a.planes { if q.alive { sum += plane_upkeep(a.routes[q.route].freight) } }
+    sum
+}
