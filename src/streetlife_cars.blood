@@ -290,6 +290,13 @@ pub struct Fleet {
     wrecks: Vec<Wreck>
     /// Where road crews stand at work: the lane, and how far along it.
     sites: Vec<(u32, f32)>
+    /// Railway crossings in order, and the first of each lane; without any both are empty.
+    rails: Vec<millionfold.streetlife.ways.Rail> = []
+    rail_at: Vec<u32> = []
+    /// Bays that nobody may use because of them.
+    barred: Vec<u32> = []
+    /// Vehicles with a higher number have been put on the road with the window and have not driven yet.
+    fresh: u32 = 4294967295
 }
 
 pub fn Fleet.new(seed: u32) -> Fleet {
@@ -438,6 +445,11 @@ priv fn may_go(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, a: Asker,
         }
     }
     if room < a.len + 1.6 && (busy || bound || to.len > a.len + 1.6) { return .Room }
+    if f.rails.len() > 0 && f.rail_at[t.to] != NONE {
+        // Not to wait before a railway with its rear still in the junction.
+        let r = f.rails[f.rail_at[t.to]]
+        if r.from < a.len + 1.6 && (r.shut || (busy || bound) && room < r.till + a.len + BEHIND) { return .Room }
+    }
     if busy && a.len <= LONG && t.sort == .Car && room < a.len + 30.0 {
         // A long vehicle that has waited for the same place all along would never find it large enough.
         for l in n.lanes..n.turns {
@@ -525,7 +537,8 @@ priv fn decide(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, mut held:
         let c = f.cars[k - 1]
         if c.next == NONE || c.lean != 0 || std.f32.abs(c.slide) > 0.15 || (c.mode != .Drive && c.mode != .Unpark) || c.goal >= 0.0 { continue }
         let t = w.lanes[c.next]
-        let d = w.lanes[l].len - c.s
+        let (d, open) = to_line(f, w.lanes[l], c)
+        if !open { continue }
         let siren = t.sort == .Siren
         // It would stand nose to nose with the other one, and in everybody's way.
         if siren && f.sirens > 1 && opposite(f, w, t.to) != NONE { continue }
@@ -917,6 +930,7 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
     if c.pass && l.from == NONE {
         // Amber takes the pass back from whoever can still stop.
         let n = w.nodes[l.node]
+        let d = to_line(f, l, c).0
         if n.rule == .Signals && l.sort != .Siren && c.next != NONE && d > c.v * c.v / 13.0 {
             let (group, at, green) = n.phase(f.time)
             // Who can still stop does, and so does who would not make it to the line before red.
@@ -924,9 +938,15 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
                 || at > green + 2.0 && d > c.v * 0.5 + 0.2 { c.pass = false }
         }
     } else if f.go[c.lane] == i.to_u32() { c.pass = true }
+    if c.pass && f.rails.len() > 0 && l.from == NONE {
+        // Before closed barriers it leaves the junction to others.
+        let (gap, open) = to_line(f, l, c)
+        if !open && gap + 0.3 > c.v * c.v / 11.0 { c.pass = false }
+    }
     // A siren that is stuck well before the junction does not keep it from the queue that has to clear first.
-    if c.pass && l.sort == .Siren && l.from == NONE && c.wait > STUCK && d > BEFORE { c.pass = false }
+    if c.pass && l.sort == .Siren && l.from == NONE && c.wait > STUCK && to_line(f, l, c).0 > BEFORE { c.pass = false }
     if d < look { scan(f, w, c, l, d, look, led, b.pull, still, mut p) }
+    if f.rails.len() > 0 { mind_rails(f, w, c, c.lane, - c.s, if led { .Some(f.cars[i + 1]) } else { .None }, c.pass, look, mut p) }
 
     // Neighbours who are only half in or out of this lane.
     if l.left != NONE || l.right != NONE {
@@ -1212,6 +1232,115 @@ pub const SWING: f32 = 7.85
 /// Nobody turns off the road later than this before the end of a lane.
 const LAST: f32 = 20.0
 
+/// Metres behind a railway that a vehicle needs beyond its own length: about what it leaves to the one ahead.
+const BEHIND: f32 = 3.0
+
+/// Stops before a railway while the barriers are down, or while there is no room behind it: nobody stands on the rails.
+/// Lane `on` begins `d` metres before the front of the vehicle, less than zero for the one it is on. `lead` is who drives
+/// ahead of it there, `pass` whether it may drive on at the end of that lane. Whoever cannot stop any more drives on.
+priv fn mind_rails(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, on: u32, d: f32, lead: Option<Car>, pass: bool, look: f32, mut p: Pedal) {
+    let k = f.rail_at[on].to_u64()
+    if k == NONE.to_u64() { return }
+    let l = w.lanes[on]
+    while k < f.rails.len() && f.rails[k].on == on {
+        let r = f.rails[k]
+        k += 1
+        let gap = d + r.from
+        if gap > look { return }
+        if gap < -0.3 || gap + 0.3 < c.v * c.v / 11.0 { continue }
+        let held = r.shut
+        if !held {
+            if lead is .Some(o) { held = o.s > r.from && o.back() + o.v * o.v / 9.0 < r.till + c.len + BEHIND }
+            else if l.len - r.till < c.len + 1.0 { held = !pass && w.nodes[l.node].rule != .Edge && (w.nodes[l.node].rule != .Open || on == c.lane && full(f, w, l, c, r)) }
+        }
+        if held {
+            halt(mut p, c.v, std.f32.max(gap, 0.0))
+            return
+        }
+    }
+}
+
+/// Whether somebody stands so close behind an open joint that there is no room between them and a railway before it.
+priv fn full(f: Fleet, w: millionfold.streetlife.ways.Ways, l: millionfold.streetlife.ways.Lane, c: Car, r: millionfold.streetlife.ways.Rail) -> bool {
+    if c.next == NONE { return false }
+    let t = w.lanes[c.next]
+    let k = f.first[c.next]
+    let (o, far) = if k < f.first[c.next.to_u64() + 1] { (k, l.len) } else { (f.first[t.to], l.len + t.len) }
+    if far > l.len && o == f.first[t.to.to_u64() + 1] { return false }
+    let x = f.cars[o]
+    far + x.back() + x.v * x.v / 9.0 < r.till + c.len + BEHIND
+}
+
+/// Metres to where a vehicle waits for its turn at the end of its lane. If it would not fit between a railway and the
+/// junction, that is before the railway, and zero once it is on it; then also whether the barriers let it go.
+priv fn to_line(f: Fleet, l: millionfold.streetlife.ways.Lane, c: Car) -> (f32, bool) {
+    let d = l.len - c.s
+    if f.rails.len() == 0 { return (d, true) }
+    let k = f.rail_at[c.lane].to_u64()
+    while k < f.rails.len() && f.rails[k].on == c.lane {
+        let r = f.rails[k]
+        if l.len - r.till < c.len + 1.0 { return if c.s < r.from + 0.3 { (std.f32.max(r.from - c.s, 0.0), !r.shut) } else if c.back() < r.till { (0.0, true) } else { (d, true) } }
+        k += 1
+    }
+    (d, true)
+}
+
+/// Lays the railway crossings over the lanes. Cars do not park on them.
+pub fn Fleet.lay_rails(mut f: Fleet, w: millionfold.streetlife.ways.Ways, move rails: Vec<millionfold.streetlife.ways.Rail>) needs { std.tasks.Tasks } {
+    f.free_bays()
+    f.rails = move rails
+    f.rail_at = millionfold.streetlife.ways.sort_rails(mut f.rails, w.lanes.len())
+    for r in f.rails {
+        for b in w.bay_of[r.on]..w.bay_of[r.on.to_u64() + 1] {
+            let s = w.bays[b].s
+            // One means that somebody is on the way there.
+            if s < r.from - 4.0 || s > r.till + 4.0 || f.parked[b] == 1 { continue }
+            f.parked[b] = 1
+            f.barred.push(b)
+            f.parked_rev += 1
+        }
+    }
+    if f.rails.len() > 0 { f.clear_rails(w) }
+    f.fresh = NONE
+}
+
+/// Whoever has come with the window and would stand on a railway waits before it instead, or has never been.
+priv fn Fleet.clear_rails(mut f: Fleet, w: millionfold.streetlife.ways.Ways) needs { std.tasks.Tasks } {
+    let gone: Vec<u32> = []
+    // From the last crossing of a lane to its first, and from the foremost vehicle to the hindmost.
+    let k = f.rails.len()
+    while k > 0 {
+        k -= 1
+        let r = f.rails[k]
+        let l = w.lanes[r.on]
+        let i = f.first[r.on.to_u64() + 1]
+        while i > f.first[r.on] {
+            i -= 1
+            let c = f.cars[i]
+            if c.id <= f.fresh || c.mode != .Drive || helper(c.body) || c.s < r.from - c.v * c.v / 11.0 { continue }
+            if c.back() > r.till + 0.5 && c.s > r.from { continue }
+            let free = r.from > c.len + 1.0
+            if i + 1 < f.first[r.on.to_u64() + 1] { free = free && f.cars[i + 1].back() > r.from + 2.0 }
+            if i > f.first[r.on] { let o = f.cars[i - 1]; free = free && o.s + o.v * o.v / 6.0 + 3.0 < r.from - c.len }
+            if free {
+                f.cars[i].s = r.from
+                f.cars[i].v = 0.0
+            } else { gone.push(c.id) }
+        }
+    }
+    if gone.len() == 0 { return }
+    let next: Vec<Car> = []
+    for c in f.cars {
+        if gone.contains(c.id) { f.book.claim(c.trip, c.who, false) } else { next.push(c) }
+    }
+    f.arrange(w, move next)
+}
+
+priv fn Fleet.free_bays(mut f: Fleet) {
+    for b in f.barred { f.parked[b] = 0 }
+    f.barred.clear()
+}
+
 /// Looks past the end of the lane.
 priv fn scan(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millionfold.streetlife.ways.Lane, to_end: f32, look: f32, led: bool, pull: f32, still: f32, mut p: Pedal) {
     let d = to_end
@@ -1249,6 +1378,7 @@ priv fn scan(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millionfo
             let k = f.first[cur.to]
             let to = w.lanes[cur.to]
             ease(mut p, c.v, d, to.speed)
+            if f.rails.len() > 0 { mind_rails(f, w, c, cur.to, d, if k < f.first[cur.to.to_u64() + 1] { .Some(f.cars[k]) } else { .None }, false, look, mut p) }
             if to.sort == .Bike && to.verge != NONE {
                 // Somebody who has moved to the kerb stands in the way there.
                 let j = f.first[to.verge]
@@ -2250,6 +2380,11 @@ pub fn Fleet.attach(mut f: Fleet, w: millionfold.streetlife.ways.Ways, old: mill
     let map = translate(w, old)
     // They count again with the next step.
     f.sites.clear()
+    // `Street.cross` lays them anew.
+    f.fresh = f.serial
+    f.free_bays()
+    f.rails.clear()
+    f.rail_at.clear()
     let segs = w.dirs.len()
     // People keep their trip if it is still in the book.
     let kept: Vec<(u32, Trip)> = []

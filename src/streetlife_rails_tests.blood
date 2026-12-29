@@ -1,0 +1,155 @@
+/// Where railways cross streets on the level, everybody stops at the barriers and nobody waits on the rails.
+namespace millionfold.streetlife.rails
+
+priv const NONE: u32 = 4294967295
+
+priv fn spot(x: f32, z: f32) -> millionfold.roads.Point { millionfold.roads.Point { x, z } }
+
+/// A street with a junction every 160 m, every second one with signals, where queues grow back over the rails.
+priv fn railway_street(flow: f32) -> (millionfold.roads.Roads, millionfold.streetlife.Demand) {
+    let r = millionfold.roads.Roads.new()
+    let line: Vec<u32> = []
+    for k in 0u32..8 {
+        line.push(millionfold.streetlife.samples.joint(mut r, 10.0 + k.to_f32() * 10.0, 40.0, 5.0, if k == 0 || k == 7 { .Auto } else if k % 2 == 0 { .Signals } else { .GiveWay }))
+    }
+    for k in 0u64..7 { let _ = millionfold.streetlife.samples.link(mut r, line[k], line[k + 1], .Street, if k == 5 { 0.8 } else { 0.0 }) }
+    for k in 1u64..7 { for z in [30.0f32, 50.0] {
+        let end = millionfold.streetlife.samples.joint(mut r, 10.0 + k.to_f32() * 10.0, z, 5.0, .Auto)
+        let _ = millionfold.streetlife.samples.link(mut r, line[k], end, .Street, 0.0)
+    } }
+    r.rev = 1
+    let d = millionfold.streetlife.Demand.none()
+    for i in 0..r.segments.len() * 2 { d.flow.push(if i < 14 { flow } else { flow * 0.6 }) }
+    for i in 0..r.segments.len() { d.walk.push(16.0) }
+    (r, d)
+}
+
+@derive(Copy)
+struct Watched { over: u64 = 0, on_rails: u64 = 0, longest: f32 = 0.0, feet_over: u64 = 0, feet_on: u64 = 0, held: u64 = 0, feet_held: u64 = 0, touches: u64 = 0, patient: f32 = 0.0, greedy: u64 = 0, windows: u64 = 0 }
+
+/// Barriers close for 26 of every 80 seconds, each crossing at a time of its own, while the camera wanders.
+priv fn watch(flow: f32, seed: u64) -> Watched needs { std.tasks.Tasks, std.sys.Stdio } {
+    let (r, d) = railway_street(flow)
+    // In the middle of a block, right behind a junction, oblique in a bend, and so close before signals that nobody fits
+    // between the rails and the line.
+    let c = r.segments[5].curve
+    let places: [(u32, millionfold.roads.Point, f32); 4] = [(1, spot(26.0, 40.0), 4.2), (3, spot(41.4, 40.0), 4.2), (5, c.at(0.5), 8.0), (1, spot(29.0, 40.0), 4.2)]
+    let s = millionfold.streetlife.Street.new(seed, .{ radius: 420.0 })
+    let out = Watched {}
+    let since: [f32; 4] = [100.0; 4]
+    let shut: [bool; 4] = [false; 4]
+    let stood: Map<u32, f32> = Map.new()
+    let side: Map<u32, bool> = Map.new()
+    let foot: Map<u32, bool> = Map.new()
+    for k in 0u64..6000 {
+        let now = k.to_f32() * 0.1
+        let at = spot(46.0 + 9.0 * std.f32.sin(now / 45.0), 40.0)
+        if s.look(r, d, at, 8.0) { out.windows += 1 }
+        for q in 0u64..4 {
+            let down = (now + q.to_f32() * 23.0) % 80.0 < 26.0
+            since[q] = if down == shut[q] { since[q] + 0.1 } else { 0.0 }
+            shut[q] = down
+        }
+        s.cross([millionfold.streetlife.Level { segment: places[q].0, at: places[q].1, back: places[q].2, shut: shut[q] } for q in 0u64..4])
+        s.step(8.0, 0.1)
+        if s.ways.local[1] == NONE && s.ways.local[5] == NONE { continue }
+        for x in s.fleet.rails { for b in s.ways.bay_of[x.on]..s.ways.bay_of[x.on.to_u64() + 1] {
+            assert s.fleet.parked[b] <= 1 || s.ways.bays[b].s < x.from - 3.9 || s.ways.bays[b].s > x.till + 3.9
+        } }
+        for i in 0..s.fleet.cars.len() {
+            let q = s.fleet.cars[i]
+            for x in s.fleet.rails {
+                if x.on != q.lane { continue }
+                // Between the barriers, not only before them.
+                let there = q.s > x.from + 0.9 && q.back() < x.till - 0.3
+                if there && x.shut && since[x.who] > 5.0 { out.on_rails += 1 }
+                if there && q.v < 0.1 {
+                    let t = (stood.get(q.id) ?? 0.0) + 0.1
+                    stood.insert(q.id, t)
+                    out.longest = std.f32.max(out.longest, t)
+                } else { stood.insert(q.id, 0.0) }
+                if q.s < x.from + 0.2 && q.s > x.from - 1.0 && q.v < 0.1 {
+                    if x.shut { out.held += 1 }
+                    if q.wait > out.patient { out.patient = q.wait }
+                    if x.shut && since[x.who] > 3.0 && q.pass { out.greedy += 1 }
+                }
+                let one = q.id * 4 + x.who
+                if (side.get(one) ?? false) && q.s > x.till { out.over += 1 }
+                side.insert(one, q.s < x.till)
+            }
+        }
+        for p in s.crowd.people {
+            if p.path == NONE || p.act != .Walk { continue }
+            for x in s.crowd.rails {
+                if x.on != p.path { continue }
+                let there = p.s > x.from + 0.5 && p.s < x.till - 0.5
+                if there && x.shut && since[x.who] > x.till - x.from + 1.0 { out.feet_on += 1 }
+                if x.shut && !there && p.pace < 0.1 { out.feet_held += 1 }
+                let before = if p.way > 0.0 { p.s < x.till } else { p.s > x.from }
+                let one = p.id * 4 + x.who
+                if (foot.get(one) ?? false) && !before { out.feet_over += 1 }
+                foot.insert(one, before)
+            }
+        }
+        if k % 10 == 0 {
+            for i in 0..s.fleet.cars.len() {
+                let q = s.fleet.cars[i]
+                let near = false
+                for x in s.fleet.rails { if x.on == q.lane && q.s > x.from - 12.0 && q.s < x.till + 12.0 { near = true } }
+                if !near || q.mode != .Drive { continue }
+                let me = millionfold.streetlife.stand(s.ways, q)
+                for j in 0..s.fleet.cars.len() {
+                    let o = s.fleet.cars[j]
+                    if j != i && o.mode == .Drive && millionfold.streetlife.trials.touch(me, q.len, millionfold.streetlife.cars.frame(q.body).wide, millionfold.streetlife.stand(s.ways, o), o.len, millionfold.streetlife.cars.frame(o.body).wide, 0.05) { out.touches += 1 }
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("flow $flow seed $seed: ${out.over} vehicles over, ${out.held} steps at the line, on the rails behind closed barriers ${out.on_rails}, stood there ${out.longest} s at most; on foot ${out.feet_over} over, ${out.feet_held} steps waiting, on the rails ${out.feet_on}; touches ${out.touches}, longest wait ${out.patient} s, ${out.greedy} steps with the junction kept, ${out.windows} windows")
+    out
+}
+
+test "at closed barriers everybody stops, and nobody ever waits on the rails" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for q in [(150.0f32, 3u64), (420.0, 5), (420.0, 8)] {
+            let w = watch(q.0, q.1)
+            assert w.over > 80 && w.held > 1000 && w.greedy == 0 && w.patient < 150.0 && w.windows > 3
+            assert w.on_rails == 0 && w.longest < 3.0
+            assert w.feet_over > 5 && w.feet_held > 50 && w.feet_on == 0
+            assert w.touches == 0
+        }
+    }
+}
+
+priv fn road(z: f32) -> millionfold.roads.Order { millionfold.roads.Order { paths: [millionfold.roads.ruler(spot(60.0, z), spot(90.0, z))], kind: .Street } }
+
+test "the barriers of the city stand on the same roads in the street, whatever was built and torn down before" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.city.City.new(1)
+        std.slice.fill(mut c.w.height, 3.0)
+        c.w.unlimited = true
+        millionfold.roadcity.ensure(mut c.w)
+        let _ = millionfold.roadcity.lay(mut c.w, road(60.0))?
+        let _ = millionfold.roadcity.lay(mut c.w, road(66.0))?
+        c.refresh_net()
+        let t = millionfold.streetlife.town.Town.new()
+        for k in 0u64..4 { t.follow(c, spot(75.0, 64.0)) }
+        // Now the numbers of city and street go apart.
+        let .Some(first) = c.w.roads.nearest_segment(spot(75.0, 60.0), 2.0) else { return assert false }
+        let _ = millionfold.roadcity.remove(mut c.w, [first.segment])?
+        let _ = millionfold.roadcity.lay(mut c.w, road(72.0))?
+        c.refresh_net()
+        for k in 0u64..4 { t.follow(c, spot(75.0, 64.0)) }
+        for z in [66.0f32, 72.0] {
+            let .Some(near) = c.w.roads.nearest_segment(spot(75.0, z), 2.0) else { return assert false }
+            let b = millionfold.barrier.Barriers {}
+            b.list.push(millionfold.barrier.Crossing {
+                gate: millionfold.rail.Gate { track: 0, along: 0.0, at: spot(75.0, z) }, segment: near.segment, t: near.t, way: spot(1.0, 0.0), y: 3.0, half: 0.45, back: 0.25, runs: (true, true), shut: true
+            })
+            let own = t.known_to(millionfold.streetlife.town.levels_of(b))
+            assert own.len() == 1 && own[0].shut && own[0].back == 4.0
+            let there = t.roads.segments[own[0].segment]
+            assert there.alive && there.curve.at(near.t).gap(spot(75.0, z)) < 0.1
+        }
+    }
+}
