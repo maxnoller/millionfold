@@ -1,0 +1,134 @@
+/// Who is called out gets there, sooner than others, and the cases are those of the city.
+namespace millionfold.streetlife.rescue
+
+priv fn point(x: f32, z: f32) -> millionfold.roads.Point { millionfold.roads.Point { x, z } }
+
+/// A street with one lane each way and a crossing every 160 m, some of them with signals.
+priv fn long_street(flow: f32, kind: millionfold.world.Road) -> (millionfold.roads.Roads, millionfold.streetlife.Demand) {
+    let r = millionfold.roads.Roads.new()
+    let line: Vec<u32> = []
+    for k in 0u32..8 {
+        line.push(millionfold.streetlife.samples.joint(mut r, 10.0 + k.to_f32() * 10.0, 40.0, 5.0, if k == 0 || k == 7 { .Auto } else if k % 2 == 0 { .Signals } else { .GiveWay }))
+    }
+    // The street itself has the numbers 0 to 6.
+    for k in 0u64..7 { let _ = millionfold.streetlife.samples.link(mut r, line[k], line[k + 1], kind, 0.0) }
+    for k in 1u64..7 {
+        for z in [30.0f32, 50.0] {
+            let end = millionfold.streetlife.samples.joint(mut r, 10.0 + k.to_f32() * 10.0, z, 5.0, .Auto)
+            let _ = millionfold.streetlife.samples.link(mut r, line[k], end, .Street, 0.0)
+        }
+    }
+    r.rev = 1
+    let d = millionfold.streetlife.Demand.none()
+    for i in 0..r.segments.len() * 2 { d.flow.push(if i < 14 { flow } else { flow * 0.35 }) }
+    for i in 0..r.segments.len() { d.walk.push(3.0) }
+    (r, d)
+}
+
+/// Seconds the vehicles take from the middle of the first segment to the middle of the last: the one called out, and
+/// the others who set out within half a minute of it.
+priv fn race(flow: f32) -> (f32, Vec<f32>) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let (r, d) = long_street(flow, .Street)
+    let s = millionfold.streetlife.Street.new(3, .{ radius: 900.0 })
+    let _ = s.look(r, d, point(45.0, 40.0), 8.0)
+    for _ in 0u64..600 { s.step(8.0, 0.1) }
+    let legs: Vec<u32> = [k * 2 for k in 0u32..7]
+    assert s.send(millionfold.streetlife.cars.Task { id: 1, body: .FireEngine, legs: move legs, from: 80.0, to: 100.0, stay: 20.0 })
+    let set: Map<u32, f32> = Map.new()
+    let done: Map<u32, f32> = Map.new()
+    let hits: u64 = 0
+    let mine = NONE
+    for k in 0u64..6000 {
+        s.step(8.0, 0.1)
+        let now = k.to_f32() * 0.1
+        if k % 5 == 0 { hits += millionfold.streetlife.trials.crashes(s, 0.02, hits == 0) }
+        for c in s.fleet.cars {
+            let dir = s.ways.lanes[c.lane].dir
+            if dir == NONE { continue }
+            let code = s.ways.dirs[dir].code
+            if c.body == .FireEngine && mine == NONE { mine = c.id }
+            if code == 2 && !set.contains(c.id) && now < 45.0 { set.insert(c.id, now) }
+            if code == 10 && set.contains(c.id) && !done.contains(c.id) { done.insert(c.id, now - (set.get(c.id) ?? 0.0)) }
+        }
+        if s.fleet.tasks[0].state == .Done && k > 4200 { break }
+    }
+    assert s.fleet.tasks[0].state == .Done
+    assert hits == 0
+    let engine = done.get(mine) ?? 1.0e9
+    let others: Vec<f32> = []
+    for k in done.keys() { if k != mine { others.push(done.get(k) ?? 0.0) } }
+    others.sort_by_key { (x: f32) -> u32 => (x * 10.0).to_u32() }
+    std.sys.Stdio.eprintln("flow $flow: engine $engine s, ${others.len()} others from ${if others.len() > 0 { others[0] } else { 0.0 }} s")
+    (engine, others)
+}
+
+test "on a busy street with two lanes a fire engine is faster than a car at the same time" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (engine, others) = race(420.0)
+        assert others.len() >= 3
+        // Faster than any of them.
+        for t in others { assert engine < t }
+    }
+}
+
+/// The middle of a town with services, and a street in it.
+priv fn town() -> millionfold.city.City needs { std.tasks.Tasks } {
+    let c = millionfold.synth.build(7, 30000) ?? millionfold.city.City.new(7)
+    c.disasters = false
+    c.pass_day()
+    c
+}
+
+test "engines, ambulances and patrols of the city's own cases drive to where they are needed" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let c = town()
+        let mid = millionfold.world.N.to_f32() / 2.0
+        let at = point(mid, mid)
+        // A house burns in the middle of the town.
+        let fire = NONE
+        for i in 0..c.w.buildings.len() {
+            let b = c.w.buildings[i]
+            if b.alive && b.kind == .Homes && near(millionfold.depots.middle(b), at, 14.0) { fire = i.to_u32() }
+        }
+        assert fire != NONE
+        c.w.buildings[fire].flags |= millionfold.world.BURNING
+        c.pass_day()
+        let cases = cases_of(c, at, AROUND)
+        let kinds: [u64; 3] = [0; 3]
+        for x in cases { match x.body { .FireEngine => kinds[0] += 1, .Ambulance => kinds[1] += 1, .Patrol => kinds[2] += 1, _ => {} } }
+        std.sys.Stdio.eprintln("cases ${kinds[0]} ${kinds[1]} ${kinds[2]}, stations ${c.bureau.dispatch.stations.len()}, own calls ${c.calls.len()}")
+        assert kinds[0] > 0 && kinds[1] + kinds[2] > 0
+        let t = millionfold.streetlife.town.Town.new()
+        for _ in 0u64..16 { t.follow(c, at) }
+        let s = millionfold.streetlife.Street.new(7, .{ radius: 700.0 })
+        s.tiles = true
+        let r = Rescue {}
+        let stood: Map<u32, millionfold.streetlife.Pose> = Map.new()
+        let seen: Set<u64> = Set.new()
+        let hits: u64 = 0
+        let blue = false
+        for k in 0u64..3000 {
+            t.follow(c, at)
+            let _ = s.look(t.roads, t.demand, at, 8.0)
+            r.follow(c, t, mut s, at, 0.1)
+            s.step(8.0, 0.1)
+            if k % 5 == 0 { hits += millionfold.streetlife.trials.crashes(s, 0.15, false) }
+            for q in s.fleet.cars {
+                if !millionfold.streetlife.cars.on_call(q.body) || q.trip == NONE { continue }
+                let _ = seen.insert(millionfold.streetlife.index(q.body))
+                if (millionfold.streetlife.lights(s.ways, q) & 8) != 0 { blue = true }
+                if q.mode == .Dwell { stood.insert(s.fleet.book.trips[q.trip].task, millionfold.streetlife.stand(s.ways, q)) }
+            }
+        }
+        std.sys.Stdio.eprintln("sent ${r.sent}, arrived ${r.arrived}, stood ${stood.len()}, hits $hits")
+        assert blue
+        assert seen.contains(millionfold.streetlife.index(.FireEngine)) && seen.len() > 1
+        assert r.sent > 3 && r.arrived + r.out.len() + 1 >= r.sent
+        // One of them stands in front of the burning house.
+        let goal = millionfold.depots.middle(c.w.buildings[fire])
+        let best: f32 = 1.0e9
+        for p in stood.values() { best = std.f32.min(best, std.f32.hypot(p.x / 16.0 - goal.x, p.z / 16.0 - goal.z)) }
+        assert best < 4.0
+        assert hits == 0
+    }
+}
