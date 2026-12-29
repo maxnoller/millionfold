@@ -8,7 +8,7 @@ namespace millionfold.app
 
 /// What the pointer does when none of the game's tools is in hand.
 @derive(Copy, Eq)
-pub enum Hand { None, Rough, Ledges, River, Source, Lake, Paint { ground: millionfold.groundpaint.Ground }, Bury { stock: millionfold.mapedit.Stock }, WayOut }
+pub enum Hand { None, Rough, Ledges, River, Source, Lake, Paint { ground: millionfold.groundpaint.Ground }, Bury { stock: millionfold.mapedit.Stock }, WayOut, ShipsIn }
 
 /// Bends of a river that is drawn by hand.
 const BENDS: u64 = 24
@@ -26,6 +26,8 @@ pub enum Making {
     /// New trees for the whole map.
     Woods { cover: f32, clump: f32, seed: u32 }
     WayOut { side: millionfold.mapedit.Side, at: u64, deep: u64 }
+    /// A channel for ships from the edge, `deep` tiles into the land.
+    ShipsIn { side: millionfold.mapedit.Side, at: u64, deep: u64 }
     /// Adds a resource, or takes it away when `by` is negative.
     Bury { stock: millionfold.mapedit.Stock, at: millionfold.roads.Point, radius: f32, by: f32, stroke: u64 }
     /// All resources anew, as the land suggests.
@@ -86,6 +88,7 @@ pub fn skills(page: u64) -> Vec<MakerTool> {
             MakerTool { name: "Draw a river", note: "Drag from its spring to the water", hand: .River }
             MakerTool { name: "Let a river run", note: "Finds its own way to the water", hand: .Source }
             MakerTool { name: "Lake", note: "Drag from the middle to the shore", hand: .Lake }
+            MakerTool { name: "Channel for ships", note: "From the nearest edge to here", hand: .ShipsIn }
         ]
         2 => [game_tool(.Shape(.Plant)), game_tool(.Shape(.Clear))]
         3 => [MakerTool { name: ground_name(g), note: if g == .Natural { "Takes the paint away" } else { "" }, hand: .Paint { ground: g } } for g in std.Variants.values<millionfold.groundpaint.Ground>()]
@@ -117,7 +120,7 @@ pub fn Making.name(m: Making) -> str {
     match m {
         .Work { tool, .. } => if tool is .Rough { .. } { "Roughen land" } else { "Ledges" }
         .Paint { .. } => "Painted ground", .River { .. } | .Source { .. } => "River", .Lake { .. } => "Lake", .Woods { .. } => "Woods"
-        .WayOut { .. } => "Road out of the map", .Bury { stock, .. } => skills(4)[stock_place(stock)].name.clone(), .Riches { .. } => "Resources", .Clime { .. } => "Climate"
+        .WayOut { .. } => "Road out of the map", .ShipsIn { .. } => "Channel for ships", .Bury { stock, .. } => skills(4)[stock_place(stock)].name.clone(), .Riches { .. } => "Resources", .Clime { .. } => "Climate"
     }
 }
 
@@ -180,6 +183,7 @@ pub fn make(mut w: millionfold.world.World, m: Making) fails { millionfold.world
         .Lake { at, radius, depth, seed } => { let _ = millionfold.mapedit.dig_lake(mut w, at.x, at.z, radius, depth, seed)? }
         .Woods { cover, clump, seed } => millionfold.mapedit.grow_trees(mut w, millionfold.mapedit.Growth { cover, clump, seed })
         .WayOut { side, at, deep } => millionfold.mapedit.lead_road(mut w, side, at, deep)?
+        .ShipsIn { side, at, deep } => { let _ = millionfold.mapedit.lead_ships(mut w, side, at, deep)? }
         .Bury { .. } | .Riches { .. } | .Clime { .. } => {}
     }
 }
@@ -187,8 +191,12 @@ pub fn make(mut w: millionfold.world.World, m: Making) fails { millionfold.world
 /// How far a river's banks reach, in tiles.
 priv fn banks(width: f32) -> f32 { std.f32.clamp(3.0 + width * 0.8, 4.0, 14.0) }
 
-/// The way from a place to the nearest edge: the side, how far along it, and how many tiles away.
-pub fn way_out(at: millionfold.roads.Point) -> (millionfold.mapedit.Side, u64, u64) {
+/// Tiles from the middle of a channel for ships to its banks' ends.
+priv const CHANNEL: u64 = 12
+
+/// The way from a place to the nearest edge: the side, how far along it but not nearer than `room` to a corner, and how
+/// many tiles away.
+pub fn way_out(at: millionfold.roads.Point, room: u64 = 5) -> (millionfold.mapedit.Side, u64, u64) {
     let far = SIDE - 1.0
     let best = at.z
     let side: millionfold.mapedit.Side = .North
@@ -196,10 +204,36 @@ pub fn way_out(at: millionfold.roads.Point) -> (millionfold.mapedit.Side, u64, u
     if at.x < best { best = at.x; side = .West }
     if far - at.x < best { best = far - at.x; side = .East }
     let along = if side == .North || side == .South { at.x } else { at.z }
-    (side, std.num.clamp(along.to_u64(), 5, millionfold.world.N - 6), std.num.max(best.to_u64(), 6))
+    (side, std.num.clamp(along.to_u64(), room, millionfold.world.N - 1 - room), std.num.max(best.to_u64(), 6))
 }
 
 // ---- In and out ----
+
+/// Before the path of a picture that is to become land.
+priv const HEIGHTS: str = "heights:"
+
+/// The land the draft asks for, as `grow` in `errand.blood` reads it: a height map comes with its lowest and highest ground.
+pub fn Draft.land(d: Draft) -> str {
+    if !d.ground.starts_with(HEIGHTS) { return d.ground.clone() }
+    "$HEIGHTS${d.low.to_i64()}:${d.high.to_i64()}:${d.ground[HEIGHTS.len()..d.ground.len()]}"
+}
+
+/// Land from a picture of its heights, named the way `Draft.land` does.
+pub fn from_heights(land: str, seed: u64) -> millionfold.city.City
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, millionfold.png.Refusal, millionfold.mapedit.Refusal } {
+    let rest = land[HEIGHTS.len()..land.len()].clone()
+    let span: [f32; 2] = [0.0, 0.0]
+    for k in 0u64..2 {
+        let end = (try rest.find(":")).ok() ?? 0
+        span[k] = (std.num.parse_f64(rest[0..end]) ?? 0.0).to_f32()
+        rest = rest[end + 1..rest.len()].clone()
+    }
+    let picture = millionfold.png.decode(std.sys.Fs.read(rest)?)?
+    let c = blank(seed)
+    let _ = millionfold.mapedit.import(mut c.w, picture, span[0], span[1])?
+    c.eco.ground = millionfold.economy.Ground.survey(c.w)
+    c
+}
 
 /// Even dry land without a tree, to begin from nothing.
 pub fn blank(seed: u64) -> millionfold.city.City {
@@ -228,6 +262,11 @@ pub fn App.choose_land(mut a: App) {
 pub fn App.lands(a: App) -> Vec<Site> {
     let out: Vec<Site> = [Site { key: "blank", name: "Empty land", text: "Level and bare, for a map from nothing.", seeded: false }]
     for s in a.sites() { if !s.key.starts_with("scenario:") { out.push(s.clone()) } }
+    for p in a.shelf.heights {
+        let file = (try std.path.file_name(p)).ok() ?? p.clone()
+        let about = "Hills and valleys from a picture: dark is low, light is high. Pictures written by this game know their heights themselves."
+        out.push(Site { key: "$HEIGHTS$p", name: file[0..file.len() - 4].clone(), text: about, own: true, seeded: false, kind: "Height map" })
+    }
     out
 }
 
@@ -257,6 +296,7 @@ priv fn App.begin_map(mut a: App, ground: str) {
             a.maker.about = l.about.clone()
         }
     }
+    if ground.starts_with(HEIGHTS) { for s in a.lands() { if s.key == a.draft.ground { a.name = s.name.clone() } } }
     a.changed = false
     a.city.w.unlimited = true
     a.still()
@@ -436,6 +476,10 @@ pub fn App.maker_work(mut a: App, dt: f32) {
             let (side, along, deep) = way_out(at)
             let _ = a.order(.Make(.WayOut { side, at: along, deep }))
         }
+        .ShipsIn => {
+            let (side, along, deep) = way_out(at, CHANNEL)
+            let _ = a.order(.Make(.ShipsIn { side, at: along, deep }))
+        }
         _ => {}
     }
 }
@@ -490,15 +534,16 @@ pub fn App.maker_marks(mut a: App) {
             a.disc_on_ground(l, from.x, from.z, lake_radius(from, at), blue.fade(0.25))
             a.circle(l, from.x, from.z, lake_radius(from, at), blue)
         }
-        .WayOut => {
-            let (side, along, deep) = way_out(at)
+        .WayOut | .ShipsIn => {
+            let ships = hand == .ShipsIn
+            let (side, along, deep) = way_out(at, if ships { CHANNEL } else { 5 })
             let k = along.to_f32() + 0.5
             let d = deep.to_f32()
             let (p, q) = match side {
                 .North => ((k, 0.0f32), (k, d)), .South => ((k, SIDE), (k, SIDE - d)), .West => ((0.0f32, k), (d, k)), .East => ((SIDE, k), (SIDE - d, k))
             }
-            a.stretch(l, millionfold.roads.Point { x: p.0, z: p.1 }, millionfold.roads.Point { x: q.0, z: q.1 }, 5.0, millionfold.ui.OCHRE)
-            a.circle(l, q.0, q.1, 1.5, millionfold.ui.OCHRE)
+            a.stretch(l, millionfold.roads.Point { x: p.0, z: p.1 }, millionfold.roads.Point { x: q.0, z: q.1 }, 5.0, if ships { blue } else { millionfold.ui.OCHRE })
+            a.circle(l, q.0, q.1, if ships { 10.0 } else { 1.5 }, if ships { blue } else { millionfold.ui.OCHRE })
         }
         .None => {}
     }
@@ -513,7 +558,7 @@ pub fn App.maker_label(mut a: App) {
     if a.maker.from is .Some(from) {
         if a.maker.hand is .River | .Lake { s.push("${a.ui.sentence("{} m", [millionfold.names.whole((apart(from, a.hover_at) * 16.0).to_i64())])}\n") }
     }
-    if a.maker.hand == .WayOut { s.push("${a.ui.sentence("{} m", [millionfold.names.whole((way_out(a.hover_at).2 * 16).to_i64())])}\n") }
+    if a.maker.hand == .WayOut || a.maker.hand == .ShipsIn { s.push("${a.ui.sentence("{} m", [millionfold.names.whole((way_out(a.hover_at).2 * 16).to_i64())])}\n") }
     if a.tool is .Road(_) && a.drag is .Some(_) { s.push("${a.ui.sentence("{} m", [millionfold.names.whole(a.plan.count.to_i64())])}\n") }
     if a.maker.hand is .Bury { stock } {
         s.push(a.ui.sentence("{} of what a tile can hold", [millionfold.names.percent(millionfold.mapedit.lode(a.city.eco.ground, i).share(stock))]))
@@ -757,15 +802,15 @@ pub fn App.test_strip(mut a: App) {
 // ---- Windows ----
 
 pub fn App.maker_menu(mut a: App) {
-    let r = a.window("Map editor", 340.0, 436.0)
-    let words: [str; 7] = ["Save the map", "Test play", "Photo mode", "Settings", "Keys and help", "To the start screen", "Leave the game"]
+    let r = a.window("Map editor", 340.0, 482.0)
+    let words: [str; 8] = ["Save the map", "Heights as a picture", "Test play", "Photo mode", "Settings", "Keys and help", "To the start screen", "Leave the game"]
     for k in 0..words.len() {
-        let y = r.y + k.to_f32() * 46.0 + (if k > 4 { 10.0f32 } else { 0.0 })
+        let y = r.y + k.to_f32() * 46.0 + (if k > 5 { 10.0f32 } else { 0.0 })
         if !a.ui.button(millionfold.ui.rect(r.x, y, r.w, 38.0), "Choice ${words[k]}", words[k], false) { continue }
         a.modal = .None
         match k {
-            0 => a.keep_map_form(), 1 => a.try_map(), 2 => a.sit(.Photo), 3 => a.modal = .Settings, 4 => a.modal = .Help
-            5 => a.leave_map(.Home), _ => a.leave_map(.Leave)
+            0 => a.keep_map_form(), 1 => a.ask_for(.Relief { title: a.map_name() }), 2 => a.try_map(), 3 => a.sit(.Photo), 4 => a.modal = .Settings, 5 => a.modal = .Help
+            6 => a.leave_map(.Home), _ => a.leave_map(.Leave)
         }
     }
 }
@@ -793,10 +838,12 @@ pub fn App.make_map_form(mut a: App) {
     let site = lands[at].clone()
     let top = r.y + grid
     let seed = std.num.parse_u64(a.draft.seed) ?? 7
-    let key = "${site.key}/$seed"
-    if a.draft.asked != key {
+    let land = a.draft.land()
+    let key = "$land/$seed"
+    // A picture is read again when its slider is let go.
+    if a.draft.asked != key && !(site.key.starts_with(HEIGHTS) && a.ui.hold != 0) {
         a.draft.asked = key.clone()
-        a.ask_for(.Land { ground: site.key.clone(), seed })
+        a.ask_for(.Land { ground: land, seed })
     }
     let side: f32 = 300.0
     let m = millionfold.ui.rect(r.right() - side, top, side, side)
@@ -816,7 +863,17 @@ pub fn App.make_map_form(mut a: App) {
             a.draft.seed = "${millionfold.world.mix(seed.to_u32() + 77) % 100_000}"
         }
     }
+    if site.key.starts_with(HEIGHTS) {
+        let (low, high) = (a.draft.low, a.draft.high)
+        let (least, most) = (millionfold.terraform.LOWEST, millionfold.terraform.HIGHEST)
+        let form = millionfold.ui.rect(r.x, y, room, 80.0)
+        let black = a.maker_dial(form, y + 8.0, "Black", a.ui.sentence("{} m", [whole_metres(low)]), (low - least) / (most - least))
+        let white = a.maker_dial(form, y + 40.0, "White", a.ui.sentence("{} m", [whole_metres(high)]), (high - least) / (most - least))
+        a.draft.low = std.f32.round(std.f32.min(least + (most - least) * black, high - 1.0))
+        a.draft.high = std.f32.round(std.f32.max(least + (most - least) * white, a.draft.low + 1.0))
+    }
     let _ = a.ui.prose(r.x, top + 170.0, room, 13.0, millionfold.ui.FADED, "Everything on it can be changed: hills, rivers, woods, ground and roads. What you save is listed among your own maps.")
+    let _ = a.ui.prose(r.x, top + 250.0, room, 13.0, millionfold.ui.FADED, a.ui.sentence("Height maps as PNG pictures are found in {}", [a.ui.own("${a.places.saves}/heights")]))
     let low = r.bottom() - 46.0
     if a.ui.button(millionfold.ui.rect(r.right() - side, low, side, 46.0), "Begin the map", "Begin", true) {
         a.unless_lost(.Shape, "Begin without saving")
@@ -828,6 +885,7 @@ pub fn App.make_map_form(mut a: App) {
 pub fn App.shape_map(mut a: App) {
     let d = a.draft.clone()
     d.making = true
+    d.ground = a.draft.land()
     d.free = true
     a.ask_for(.Found { draft: move d })
 }
