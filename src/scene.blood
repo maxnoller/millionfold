@@ -24,6 +24,11 @@ pub struct Weather {
     wind: f32 = 0.3
 }
 
+/// Fine is for graphics cards. Fast draws a smaller picture without smooth edges, mirrored buildings or soft
+/// shadows, for machines that have to draw without one.
+@derive(Copy, Eq)
+pub enum Quality { Fine, Fast }
+
 pub struct View {
     camera: Camera, hour: f32, overlay: Overlay, zones: bool, cursor: Option<(u64, u64)>
     width: i32, height: i32
@@ -50,7 +55,7 @@ const GLOWS: u64 = 5
 
 /// Pictures drawn to before the result reaches the window; made anew when its size changes.
 struct Stage {
-    width: i32 = 0, height: i32 = 0
+    width: i32 = 0, height: i32 = 0, samples: i32 = 0
     /// With four samples a pixel, and the same with one.
     color: u32 = 0, depth: u32 = 0, flat: u32 = 0, deep: u32 = 0
     frame: u32 = 0, flat_frame: u32 = 0
@@ -96,6 +101,11 @@ pub struct Scene {
     turn: u64 = 0
     time: f32 = 0.0
     cost: Cost = Cost {}
+    /// Chosen from what the machine offers; free to change at any time.
+    quality: Quality = .Fine
+    /// With `lap_on`, waits for the card after each pass and notes what the pass took, in nanoseconds.
+    lap_on: bool = false
+    laps: Vec<(str, u64)>, lap_at: u64 = 0
 }
 
 priv fn full(define: str, light: bool, body: str) -> str {
@@ -239,7 +249,8 @@ pub fn Scene.new(font: Vec<u8>) -> Scene needs { millionfold.gl.G } fails { mill
         ui: millionfold.gl.Batch.new(2, false), shining: lamp_batch()
         shadow, shadow_frame, font: glyphs, grain: grain(), pool, pool_frame, town, town_frame
         shade: [none, none, none], shade_at: [nowhere, nowhere, nowhere]
-        stage: Stage { glow: [], glow_frame: [] }, glyphs: move letters
+        stage: Stage { glow: [], glow_frame: [] }, glyphs: move letters, laps: []
+        quality: if in_software() { .Fast } else { .Fine }
     }
 }
 
@@ -255,6 +266,12 @@ priv fn lamp_batch() -> millionfold.gl.Batch needs { millionfold.gl.G } {
         millionfold.gl.G.divisor(i + 3, 1)
     }
     millionfold.gl.Batch { vao, buffer }
+}
+
+/// Whether the machine draws with its processor, for want of a graphics card.
+priv fn in_software() -> bool needs { millionfold.gl.G } {
+    let name = match millionfold.gl.G.name_of(0x1F01) { .Some(c) => (try c.to_str()).ok() ?? "", .None => "" }
+    name.contains("llvmpipe") || name.contains("softpipe") || name.contains("SWR")
 }
 
 priv fn light_picture(size: i32, levels: i32) -> (u32, u32) needs { millionfold.gl.G } {
@@ -277,7 +294,8 @@ priv fn light_picture(size: i32, levels: i32) -> (u32, u32) needs { millionfold.
 
 /// Makes the pictures a frame is built in, for the size of the window.
 priv fn Scene.fit(mut s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
-    if s.stage.width == w && s.stage.height == h { return }
+    let samples: i32 = if s.quality == .Fine { 4 } else { 1 }
+    if s.stage.width == w && s.stage.height == h && s.stage.samples == samples { return }
     if s.stage.width > 0 {
         let old: Vec<u32> = [s.stage.color, s.stage.depth, s.stage.flat, s.stage.deep]
         for t in s.stage.glow { old.push(t) }
@@ -286,12 +304,12 @@ priv fn Scene.fit(mut s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
         for t in s.stage.glow_frame { frames.push(t) }
         millionfold.gl.G.free_frames(frames.len().to_i32(), frames)
     }
-    let g = Stage { width: w, height: h, glow: [], glow_frame: [] }
+    let g = Stage { width: w, height: h, samples, glow: [], glow_frame: [] }
     for k in 0u64..2 {
         let t: u32 = 0
         millionfold.gl.G.gen_textures(1, mut t)
         millionfold.gl.G.bind_texture(0x9100, t)
-        millionfold.gl.G.storage_ms(0x9100, 4, if k == 0 { 0x8C3A } else { 0x81A6 }, w, h, 1)
+        millionfold.gl.G.storage_ms(0x9100, samples, if k == 0 { 0x8C3A } else { 0x81A6 }, w, h, 1)
         if k == 0 { g.color = t } else { g.depth = t }
     }
     millionfold.gl.G.gen_frames(1, mut g.frame)
@@ -619,12 +637,22 @@ pub fn Scene.forget(mut s: Scene) {
     s.streets.park()
 }
 
+priv fn Scene.lap(mut s: Scene, name: str) needs { millionfold.gl.G } {
+    if !s.lap_on { return }
+    millionfold.gl.G.finish()
+    let now = std.perf.now_ns()
+    s.laps.push((name.clone(), now - s.lap_at))
+    s.lap_at = now
+}
+
 /// Draws a frame into the window. Afterwards the window's own buffer is bound, depth testing is off and
 /// blending is on, ready for the interface.
 pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) needs { millionfold.gl.G } {
     s.time += dt
     s.turn += 1
     s.cost = Cost {}
+    s.laps.clear()
+    s.lap_at = std.perf.now_ns()
     let plain = v.overlay != .None
     // Maps are read by daylight in clear weather.
     let hour = if plain { 13.0 } else { v.hour }
@@ -701,7 +729,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let cy: f32 = match v.cursor { .Some(p) => p.1.to_f32(), .None => -1.0 }
     push3(mut block, [if v.zones { 1.0 } else { 0.0 }, paint, cx], cy)
     push3(mut block, [v.width.to_f32(), v.height.to_f32(), sky.wind], if plain { 0.62 } else { l.exposure })
-    push3(mut block, [px, pz, span], 0.0)
+    push3(mut block, [px, pz, span], if s.quality == .Fine { 0.0 } else { 1.0 })
     millionfold.gl.G.bind_buffer(0x8A11, s.frame_buffer)
     millionfold.gl.G.buffer_data(0x8A11, (block.len() * 4).to_i64(), block, 0x88E0)
     millionfold.gl.G.bind_base(0x8A11, 0, s.frame_buffer)
@@ -714,7 +742,8 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let scale = 900.0 / v.height.to_f32()
     let visible = s.look_around(planes, eye, scale)
     s.cost.chunks = visible.len()
-    let main = s.sight(visible, 1.0, false)
+    let rough: f32 = if s.quality == .Fine { 1.0 } else { 2.0 }
+    let main = s.sight(visible, rough, false)
     let smoke_from = s.orders.len()
     if s.stand_ins.buildings {
         for q in visible {
@@ -730,7 +759,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     for k in 0u64..3 {
         if !due[k] { continue }
         let cast = s.look_around(sides(s.shade[k]), eye, scale)
-        shades[k] = s.sight(cast, match k { 0 => 1.6, 1 => 3.0, _ => 7.0 }, true)
+        shades[k] = s.sight(cast, (match k { 0 => 1.6, 1 => 3.0, _ => 7.0 }) * rough, true)
         s.cost.shadow_parts += shades[k].parts
         s.cost.shadow_triangles += shades[k].triangles
     }
@@ -779,12 +808,17 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     s.cost.triangles += (near_cars.to_u64() * s.meshes.count[millionfold.meshes.CAR].to_u64() + heavy.to_u64() * s.meshes.count[millionfold.meshes.TRUCK].to_u64()
         + far_cars.to_u64() * s.meshes.count[millionfold.meshes.BOX].to_u64() + people.to_u64() * s.meshes.count[millionfold.meshes.PERSON].to_u64()) / 3
     let t3 = std.perf.now_ns()
+    s.lap("Blood")
 
-    s.fit(v.width, v.height)
+    // The picture may be smaller than the window; the last step stretches it.
+    let wide = if s.quality == .Fine { v.width } else { std.num.max(v.width * 3 / 5, 1) }
+    let high = if s.quality == .Fine { v.height } else { std.num.max(v.height * 3 / 5, 1) }
+    s.fit(wide, high)
     s.bind_pictures()
     millionfold.gl.G.disable(0x0B71)
     millionfold.gl.G.write_depth(1)
     if lit { s.light_up(px, pz, span, pool, relight, town) }
+    s.lap("lamps")
     millionfold.gl.G.disable(0x0BE2)
     millionfold.gl.G.enable(0x0B71)
     millionfold.gl.G.depth_test(0x0203)
@@ -817,9 +851,10 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     }
     millionfold.gl.G.disable(0x864F)
 
+    s.lap("shadows")
     // What hides most comes first.
     millionfold.gl.G.bind_frame(0x8D40, s.stage.frame)
-    millionfold.gl.G.viewport(0, 0, v.width, v.height)
+    millionfold.gl.G.viewport(0, 0, wide, high)
     millionfold.gl.G.clear(0x100)
     millionfold.gl.G.enable(0x0B44)
     millionfold.gl.G.use_program(s.p.solid)
@@ -832,24 +867,28 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     millionfold.gl.G.bind_vao(s.stock.live_vao)
     carry(live)
     millionfold.gl.G.disable(0x0B44)
+    s.lap("solids and meshes")
     // Leaves fade at their rims by covering fewer samples of a pixel.
     millionfold.gl.G.enable(0x809E)
     millionfold.gl.G.use_program(s.p.flora)
     millionfold.gl.G.bind_vao(s.flora.vao)
     carry(main.flora)
     millionfold.gl.G.disable(0x809E)
+    s.lap("plants")
     millionfold.gl.G.use_program(s.p.land)
     millionfold.gl.G.bind_vao(s.ground.vao)
     millionfold.gl.G.draw_many(4, 0, 1920, s.ground.count)
+    s.lap("land")
     millionfold.gl.G.write_depth(0)
     millionfold.gl.G.use_program(s.p.sky)
     millionfold.gl.G.bind_vao(s.empty)
     millionfold.gl.G.draw(4, 0, 3)
 
+    s.lap("sky")
     // Water mirrors the picture so far.
     millionfold.gl.G.bind_frame(0x8CA8, s.stage.frame)
     millionfold.gl.G.bind_frame(0x8CA9, s.stage.flat_frame)
-    millionfold.gl.G.blit(0, 0, v.width, v.height, 0, 0, v.width, v.height, 0x4100, 0x2600)
+    millionfold.gl.G.blit(0, 0, wide, high, 0, 0, wide, high, 0x4100, 0x2600)
     millionfold.gl.G.bind_frame(0x8D40, s.stage.frame)
     millionfold.gl.G.active(0x84CA)
     millionfold.gl.G.bind_texture(0x0DE1, s.stage.flat)
@@ -861,6 +900,7 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     millionfold.gl.G.use_program(s.p.water)
     millionfold.gl.G.draw(4, 0, 6)
     millionfold.gl.G.write_depth(0)
+    s.lap("water")
     // Smoke and rain bring their own strength.
     millionfold.gl.G.blend(1, 0x0303)
     if !plain {
@@ -876,7 +916,9 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     }
     millionfold.gl.G.disable(0x0BE2)
     millionfold.gl.G.disable(0x0B71)
+    s.lap("smoke and rain")
     s.develop(v.width, v.height)
+    s.lap("glow and tone")
     millionfold.gl.G.write_depth(1)
     millionfold.gl.G.enable(0x0BE2)
     millionfold.gl.G.blend(0x0302, 0x0303)
@@ -949,10 +991,10 @@ priv fn Scene.movers(s: Scene, near: i32, heavy: i32, far: i32, people: i32) nee
 priv fn Scene.develop(s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     millionfold.gl.G.bind_frame(0x8CA8, s.stage.frame)
     millionfold.gl.G.bind_frame(0x8CA9, s.stage.flat_frame)
-    millionfold.gl.G.blit(0, 0, w, h, 0, 0, w, h, 0x4000, 0x2600)
+    let fw = s.stage.width
+    let fh = s.stage.height
+    millionfold.gl.G.blit(0, 0, fw, fh, 0, 0, fw, fh, 0x4000, 0x2600)
     let from = s.stage.flat
-    let fw = w
-    let fh = h
     for k in 0..GLOWS {
         let tw = std.num.max(fw / 2, 1)
         let th = std.num.max(fh / 2, 1)
@@ -965,8 +1007,8 @@ priv fn Scene.develop(s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     millionfold.gl.G.blend(1, 1)
     let k = GLOWS - 1
     while k > 0 {
-        let tw = std.num.max(w >> k.to_i32(), 1)
-        let th = std.num.max(h >> k.to_i32(), 1)
+        let tw = std.num.max(s.stage.width >> k.to_i32(), 1)
+        let th = std.num.max(s.stage.height >> k.to_i32(), 1)
         full_screen(s, s.stage.glow_frame[k - 1], tw, th, s.stage.glow[k], s.p.up, 2.0 / tw.to_f32(), 2.0 / th.to_f32(), 0.0, 1.0)
         k -= 1
     }
