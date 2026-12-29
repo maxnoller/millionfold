@@ -1,0 +1,775 @@
+/// Photo mode and the time lapse in the window. While either is open the game stands still, the interface is gone but
+/// for a slim strip, and the camera flies freely.
+///
+/// `App.studio_frame` takes the place of the usual frame and needs no window, so tests can play it. What needs the
+/// graphics card is asked for in `Studio` and done by `Darkroom.paint`.
+namespace millionfold.app
+
+@derive(Copy, Eq, Show)
+pub enum Sitting { None, Photo, Film }
+
+/// Pictures of the time lapse, on their way to the disk.
+pub struct Reeling { dir: str, count: u64, done: u64 = 0, from: millionfold.camera.Pose }
+
+/// Whether a picture stands for itself, or is one of a time lapse, with more to come or the last.
+@derive(Copy, Eq, Show)
+pub enum Role { Single, More, Last }
+
+/// A picture to be written, and where: into `dir`, under a name that is free.
+pub struct Plate { picture: millionfold.png.Picture, dir: str, name: str, part: Role = .Single }
+
+pub struct Studio {
+    sitting: Sitting = .None
+    photo: millionfold.studio.Photo = millionfold.studio.Photo { pose: millionfold.camera.Pose { x: 0.0, y: 0.0, z: 0.0 } }
+    flight: millionfold.camera.Flight = millionfold.camera.Flight { pose: millionfold.camera.Pose { x: 0.0, y: 0.0, z: 0.0 } }
+    /// Keys for up and down are held.
+    climb: bool = false
+    sink: bool = false
+    /// What the camera must not fly into. Without a library of buildings that is only the ground.
+    walls: Option<millionfold.camera.Obstacles> = .None
+    solid: bool = false
+    /// The strip: its page, the size of the picture, the last style and weather, and whether it is hidden.
+    page: u64 = 0
+    size: u64 = 0
+    grade: millionfold.post.Grade = .Plain
+    weather: millionfold.studio.Weather = .Clear
+    bare: bool = false
+    /// Frames until the shutter opens: the note that says so must be seen first. 0 is no picture wanted.
+    shutter: u64 = 0
+    /// Pieces of a picture that are drawn, and how many it has; none while no picture is being taken.
+    drawn: u64 = 0
+    pieces: u64 = 0
+    /// Pictures that are drawn but not yet on their way to the disk.
+    plates: Vec<Plate> = []
+    /// Where the last picture lies.
+    kept: str = ""
+    /// The time lapse: the city of a day, the day it should be, and days a second.
+    reel: Option<millionfold.timelapse.Reel> = .None
+    day: f32 = 0.0
+    playing: bool = false
+    pace: u64 = 1
+    circle: bool = true
+    length: u64 = 1
+    reeling: Option<Reeling> = .None
+    /// The speed of the game to go back to.
+    speed: u64 = 0
+}
+
+// ---- Tables ----
+
+/// The pages of the strip. The first two are lists of buttons.
+priv const PAGES: [str; 6] = ["Style", "Weather", "Lens", "Light", "Colour", "Air"]
+
+pub fn controls_on(page: u64) -> Vec<millionfold.studio.Control> {
+    match page {
+        2 => [.Angle, .Roll, .Aperture, .Focus, .Vignette, .Grain]
+        3 => [.Hour, .Exposure, .Bloom, .Occlusion]
+        4 => [.Contrast, .Saturation, .Warmth, .Tint, .Fade]
+        5 => [.Haze, .Clouds, .Rain, .Snow, .Season]
+        _ => []
+    }
+}
+
+pub fn lever_name(c: millionfold.studio.Control) -> str {
+    match c {
+        .Angle => "Picture angle", .Roll => "Tilted horizon", .Hour => "Time of day", .Exposure => "Brightness", .Contrast => "Contrast"
+        .Saturation => "Strength of colour", .Warmth => "Warm or cold", .Tint => "Green or rose", .Fade => "Faded", .Vignette => "Dark corners"
+        .Grain => "Grain", .Bloom => "Glow", .Occlusion => "Shade in corners", .Haze => "Haze", .Clouds => "Clouds", .Rain => "Rain"
+        .Snow => "Snow", .Season => "Season", .Aperture => "Blur behind", .Focus => "Sharp at"
+    }
+}
+
+/// A value as the player reads it.
+priv fn App.control_value(mut a: App, c: millionfold.studio.Control, v: f32) -> str {
+    match c {
+        .Angle | .Roll => "${std.f32.round(v).to_i64()}°"
+        .Hour => {
+            let m = std.f32.round(v * 60.0).to_u64() % 1440
+            "${m / 60}:${if m % 60 < 10 { "0" } else { "" }}${m % 60}"
+        }
+        .Focus => a.ui.sentence("{} m", [millionfold.names.whole((v * 16.0).to_i64())])
+        .Season => a.ui.told((["Winter", "Spring", "Summer", "Autumn", "Winter"])[std.f32.round(v * 4.0).to_u64()])
+        .Exposure => "${if v > 0.049 { "+" } else { "" }}${std.f32.round(v * 10.0) / 10.0}"
+        _ => {
+            let (lo, hi, _) = c.range()
+            millionfold.names.percent(v / std.f32.max(hi, - lo))
+        }
+    }
+}
+
+pub fn grade_name(g: millionfold.post.Grade) -> str {
+    match g {
+        .Plain => "As it is", .Harvest => "Harvest", .Harbour => "Harbour", .Album => "Album", .Newsprint => "Newsprint", .Arcade => "Arcade"
+        .Holiday => "Holiday", .Frost => "Frost"
+    }
+}
+
+const WEATHERS: [millionfold.studio.Weather; 6] = [.Clear, .Hazy, .Overcast, .Fog, .Rain, .Snow]
+
+pub fn weather_name(w: millionfold.studio.Weather) -> str {
+    match w { .Clear => "Clear sky", .Hazy => "Hazy", .Overcast => "Overcast", .Fog => "Fog", .Rain => "Rain", .Snow => "Snow" }
+}
+
+/// Sizes of finished pictures in pixels; the first is that of the window.
+pub struct Format { name: str, width: u64, height: u64 }
+
+pub fn sheet_sizes() -> Vec<Format> {
+    [
+        Format { name: "As the window", width: 0, height: 0 }
+        Format { name: "Full HD", width: 1920, height: 1080 }
+        Format { name: "4K", width: 3840, height: 2160 }
+        Format { name: "8K", width: 7680, height: 4320 }
+        Format { name: "Square", width: 3000, height: 3000 }
+        Format { name: "Upright", width: 2160, height: 3840 }
+        // A2 at 300 dots an inch.
+        Format { name: "Poster", width: 7016, height: 4961 }
+        Format { name: "Upright poster", width: 4961, height: 7016 }
+        Format { name: "Panorama", width: 8000, height: 2000 }
+    ]
+}
+
+/// Days a second in the time lapse, and pictures in an exported one.
+const PACES: [f32; 4] = [2.0, 8.0, 30.0, 120.0]
+const LENGTHS: [u64; 4] = [100, 250, 500, 1000]
+
+// ---- In and out ----
+
+pub fn App.in_studio(a: App) -> bool { a.studio.sitting != .None }
+
+/// Opens photo mode or the time lapse where the camera is now.
+pub fn App.sit(mut a: App, s: Sitting) {
+    if !a.begun || s == .None { return }
+    if !a.in_studio() {
+        a.studio.speed = a.speed
+        a.studio.flight = millionfold.camera.Flight { pose: millionfold.camera.Pose.of(a.camera) }
+        a.studio.photo = millionfold.studio.Photo { pose: a.studio.flight.pose, hour: if a.settings.cycle { a.hour } else { 13.0 } }
+        a.studio.grade = .Plain
+        a.studio.weather = .Clear
+    } else if s != a.studio.sitting { a.reset = true }
+    a.studio.sitting = s
+    a.studio.bare = false
+    a.studio.shutter = 0
+    a.studio.walls = .None
+    a.break_off()
+    a.studio.reel = .None
+    if s == .Film {
+        a.studio.day = 0.0
+        a.studio.playing = true
+        a.studio.photo.hour = 13.0
+        a.reset = true
+    }
+    a.speed = 0
+    a.modal = .None
+    a.drag = .None
+    a.held = Held {}
+    a.fresh = true
+}
+
+/// Back to the game, over the place the camera was looking at.
+pub fn App.rise(mut a: App) {
+    if !a.in_studio() { return }
+    if a.studio.sitting == .Film { a.reset = true }
+    a.studio.sitting = .None
+    a.studio.reel = .None
+    a.studio.walls = .None
+    a.studio.shutter = 0
+    a.break_off()
+    a.studio.climb = false
+    a.studio.sink = false
+    if a.studio.speed > 0 { a.before_pause = a.studio.speed }
+    a.speed = a.studio.speed
+    a.held = Held {}
+    a.fresh = true
+}
+
+/// True while a picture is being taken. The window then shows what stood in it, and nothing may change the city.
+pub fn App.exposing(a: App) -> bool { a.studio.pieces > 0 }
+
+/// How much of the picture that is being taken is drawn, 0..1.
+priv fn App.piece_share(a: App) -> f32 { if a.exposing() { a.studio.drawn.to_f32() / a.studio.pieces.to_f32() } else { 0.0 } }
+
+/// Gives up the picture that is being taken, and those that would follow. What was drawn before is still written.
+pub fn App.break_off(mut a: App) {
+    a.studio.pieces = 0
+    if std.mem.replace(mut a.studio.reeling, .None) is .Some(r) { a.studio.photo.pose = r.from }
+}
+
+/// Sends a finished picture to be written, before anything else that waits.
+pub fn App.hand_in(mut a: App, move p: Plate) {
+    a.studio.pieces = 0
+    a.studio.plates.push(move p)
+    let later = std.mem.replace(mut a.jobs, [.Develop])
+    for j in later { a.jobs.push(j.clone()) }
+}
+
+/// After a picture was written.
+pub fn App.developed(mut a: App, path: str, part: Role) {
+    if part == .More { return }
+    let place = if part == .Last { std.path.parent(path) ?? "" } else { path.clone() }
+    a.studio.kept = place.clone()
+    let line = a.ui.sentence(if part == .Last { "The pictures lie in {}" } else { "The picture lies in {}" }, [a.ui.own(place)])
+    a.say(line, false)
+}
+
+// ---- One frame ----
+
+/// The keys that raise and sink the camera are the ones that tilt it in the game.
+pub fn App.hold_height(mut a: App, inbox: [millionfold.gl.Input]) {
+    for e in inbox {
+        if e is .Key { sym, down, again } && !again {
+            for act in a.settings.meant(sym) {
+                if act == .TiltDown { a.studio.climb = down }
+                if act == .TiltUp { a.studio.sink = down }
+            }
+        }
+        if e is .Blur {
+            a.studio.climb = false
+            a.studio.sink = false
+        }
+    }
+}
+
+/// Takes the place of the usual frame. `turn` and `tilt` are how far the mouse has turned the camera.
+pub fn App.studio_frame(mut a: App, dt: f32, turn: f32, tilt: f32) {
+    for k in 0..std.num.min(a.toasts.len(), TOASTS) { a.toasts[k].left -= dt }
+    a.toasts.retain { t => t.left > 0.0 }
+    a.studio_keys()
+    if !a.in_studio() {
+        a.ui.finish()
+        return
+    }
+    a.fly(dt, turn, tilt)
+    if a.studio.sitting == .Film { a.wind(dt) }
+    if a.exposing() && a.studio.reeling is .None { a.progress_line() } else if !a.studio.bare || a.studio.reeling is .Some(_) { a.strip() }
+    a.frame_lines()
+    a.messages()
+    if a.exposing() {
+        a.ui.finish()
+        return
+    }
+    if a.ui.wheel != 0.0 && !a.ui.over { a.studio.photo.set(.Angle, a.studio.photo.get(.Angle) - a.ui.wheel * 3.0) }
+    // A click into the picture makes sharp what is there.
+    if a.ui.released && !a.ui.over && a.ui.hold == 0 && a.studio.sitting == .Photo { a.focus_there() }
+    a.ui.show_tip()
+    a.ui.finish()
+}
+
+priv fn App.studio_keys(mut a: App) {
+    let typed = a.ui.typed.clone()
+    for sym in typed {
+        if sym == ESCAPE {
+            if a.exposing() || a.studio.reeling is .Some(_) { a.break_off() } else { a.rise() }
+            return
+        }
+        if a.exposing() { continue }
+        if sym == 0xFF0D {
+            a.press_shutter()
+            continue
+        }
+        for act in a.settings.meant(sym) {
+            match act {
+                // The key that opens photo mode also takes the pictures.
+                .Photo => a.press_shutter()
+                .Pause => if a.studio.sitting == .Film { a.play_pause() }
+                .Start => a.studio.bare = !a.studio.bare
+                .Closer => a.studio.photo.set(.Angle, a.studio.photo.get(.Angle) - 4.0)
+                .Farther => a.studio.photo.set(.Angle, a.studio.photo.get(.Angle) + 4.0)
+                .FullScreen => a.settings.full = !a.settings.full
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn App.press_shutter(mut a: App) {
+    if a.studio.reeling is .Some(_) || a.exposing() || a.studio.shutter > 0 { return }
+    a.studio.shutter = 2
+}
+
+priv fn App.play_pause(mut a: App) {
+    a.studio.playing = !a.studio.playing
+    // At the end it begins again.
+    if a.footage is .Some(t) && a.studio.playing && a.studio.day >= t.days().to_f32() { a.studio.day = 0.0 }
+}
+
+priv fn axis(less: bool, more: bool) -> f32 { (if more { 1.0f32 } else { 0.0 }) - (if less { 1.0f32 } else { 0.0 }) }
+
+/// Moves the camera.
+priv fn App.fly(mut a: App, dt: f32, turn: f32, tilt: f32) {
+    if a.studio.reeling is .Some(_) || a.exposing() { return }
+    if a.studio.walls is .None { a.studio.walls = .Some(millionfold.camera.Obstacles.new(a.city.w.height, millionfold.world.N, [])) }
+    let h = a.held
+    let s = millionfold.camera.Steer {
+        ahead: axis(h.down, h.up), side: axis(h.left, h.right), rise: axis(a.studio.sink, a.studio.climb), turn: axis(h.turn_l, h.turn_r), fast: h.shift
+    }
+    let f = a.studio.flight
+    f.pose.turn += turn
+    f.pose.tilt = std.f32.clamp(f.pose.tilt + tilt, -1.45, 1.55)
+    // How far one can see belongs to the subject: a camera that stands still keeps it, and so its shadows.
+    let reach = f.pose.reach
+    if a.studio.walls is .Some(o) { f = f.step(s, dt, o) }
+    if s.ahead == 0.0 && s.side == 0.0 && s.rise == 0.0 { f.pose.reach = reach }
+    a.studio.flight = f
+    let p = a.studio.photo.pose
+    a.studio.photo.pose = millionfold.camera.Pose { fov: p.fov, roll: p.roll, ..f.pose }
+}
+
+/// Lets the days of the time lapse pass.
+priv fn App.wind(mut a: App, dt: f32) {
+    if a.exposing() { return }
+    // The tape may be away with the city for a moment.
+    let .Some(t) = std.mem.replace(mut a.footage, .None) else { return }
+    let days = t.days().to_f32()
+    if a.studio.reeling is .Some(r) { a.studio.day = millionfold.studio.days_at(t.days(), r.done.to_f32() / (r.count - 1).to_f32()).to_f32() }
+    else if a.studio.playing {
+        a.studio.day += dt * PACES[a.studio.pace]
+        if a.studio.day >= days {
+            a.studio.day = days
+            a.studio.playing = false
+        }
+    }
+    let r = std.mem.replace(mut a.studio.reel, .None)
+    if r is .None { r = (try t.reel()).ok() }
+    if move r is .Some(q) {
+        let want = std.num.min(a.studio.day.to_u64(), t.days())
+        if want != q.played {
+            let jump = want < q.played || want > q.played + 40
+            let _ = try q.seek(t, want)
+            // What sprang up in between is no building site.
+            if jump || PACES[a.studio.pace] > 4.0 { a.reset = true }
+            a.fresh = true
+        }
+        a.studio.reel = .Some(move q)
+    }
+    a.footage = .Some(move t)
+}
+
+/// The finished picture's width and height.
+pub fn App.sheet_size(a: App) -> (u64, u64) {
+    let s = sheet_sizes()[a.studio.size].clone()
+    if s.width > 0 { return (s.width, s.height) }
+    ((a.ui.width * a.ui.scale).to_u64(), (a.ui.height * a.ui.scale).to_u64())
+}
+
+/// The part of the window that will be in the picture.
+pub fn App.framed(a: App) -> millionfold.ui.Rect {
+    let (w, h) = a.sheet_size()
+    let shape = w.to_f32() / std.num.max(h, 1).to_f32()
+    if shape < a.ui.width / a.ui.height {
+        let wide = a.ui.height * shape
+        return millionfold.ui.rect((a.ui.width - wide) / 2.0, 0.0, wide, a.ui.height)
+    }
+    let high = a.ui.width / shape
+    millionfold.ui.rect(0.0, (a.ui.height - high) / 2.0, a.ui.width, high)
+}
+
+/// Darkens what will not be in the picture.
+priv fn App.frame_lines(mut a: App) {
+    let r = a.framed()
+    let front = std.mem.take(mut a.ui.out)
+    let cuts = std.mem.take(mut a.ui.cuts)
+    let dark = millionfold.ui.INK.fade(0.78)
+    if r.w < a.ui.width - 1.0 {
+        a.ui.fill(millionfold.ui.rect(0.0, 0.0, r.x, a.ui.height), dark)
+        a.ui.fill(millionfold.ui.rect(r.right(), 0.0, a.ui.width - r.right(), a.ui.height), dark)
+    }
+    if r.h < a.ui.height - 1.0 {
+        a.ui.fill(millionfold.ui.rect(0.0, 0.0, a.ui.width, r.y), dark)
+        a.ui.fill(millionfold.ui.rect(0.0, r.bottom(), a.ui.width, a.ui.height - r.bottom()), dark)
+    }
+    a.ui.on_top(move front, cuts)
+}
+
+priv fn App.focus_there(mut a: App) {
+    let r = a.framed()
+    if !r.holds(a.ui.x, a.ui.y) || a.studio.walls is .None { return }
+    let (w, h) = a.sheet_size()
+    let p = millionfold.studio.Photo { width: w, height: h, ..a.studio.photo }
+    if a.studio.walls is .Some(o) { p.focus_on(o, (a.ui.x - r.x) / r.w, (a.ui.y - r.y) / r.h) }
+    a.studio.photo.look.focus = p.look.focus
+}
+
+/// What the scene should show: the picture as it will be, and more of the city beside it where the window is wider.
+pub fn App.studio_view(a: App, width: i32, height: i32) -> millionfold.scene.View {
+    let pose = a.studio.photo.pose
+    let r = a.framed()
+    if r.h < a.ui.height - 1.0 { pose.fov = 2.0 * std.f32.atan(std.f32.tan(pose.fov / 2.0) * a.ui.height / r.h) }
+    millionfold.scene.View {
+        camera: pose.camera(), hour: a.studio.photo.hour, overlay: .None, zones: false, cursor: .None, width, height, fresh: a.fresh
+        quality: a.settings.quality, sky: a.studio.photo.sky, raw: true, names: false
+    }
+}
+
+// ---- The strip ----
+
+/// How far the picture is, in the place of the strip.
+priv fn App.progress_line(mut a: App) {
+    let r = millionfold.ui.rect((a.ui.width - 420.0) / 2.0, a.ui.height - 66.0, 420.0, 56.0)
+    a.ui.panel(r)
+    let _ = a.ui.text(r.x + 16.0, r.y + 18.0, 14.0, millionfold.ui.INK, "Taking the picture")
+    a.ui.gauge(millionfold.ui.rect(r.x + 16.0, r.y + 34.0, r.w - 158.0, 8.0), a.piece_share(), millionfold.ui.TEAL)
+    if a.ui.button(millionfold.ui.rect(r.right() - 126.0, r.y + 12.0, 114.0, 32.0), "Stop the picture", "Break off", false) { a.break_off() }
+}
+
+priv fn App.strip(mut a: App) {
+    let wide = std.f32.min(1180.0, a.ui.width - 16.0)
+    let r = millionfold.ui.rect((a.ui.width - wide) / 2.0, a.ui.height - 102.0, wide, 94.0)
+    a.ui.panel(r)
+    let v = millionfold.ui.rect(r.x + 12.0, r.y + 9.0, r.w - 24.0, r.h - 18.0)
+    if a.studio.reeling is .Some(q) {
+        let line = a.ui.sentence("Picture {} of {}", [millionfold.names.whole((q.done + 1).to_i64()), millionfold.names.whole(q.count.to_i64())])
+        let _ = a.ui.name(v.x + 4.0, v.y + 14.0, 15.0, millionfold.ui.INK, line)
+        a.ui.gauge(millionfold.ui.rect(v.x + 4.0, v.y + 44.0, v.w - 170.0, 12.0), (q.done.to_f32() + a.piece_share()) / q.count.to_f32(), millionfold.ui.TEAL)
+        if a.ui.button(millionfold.ui.rect(v.right() - 140.0, v.y + 20.0, 140.0, 38.0), "Stop pictures", "Break off", false) { a.break_off() }
+        return
+    }
+    let right = v.right()
+    if a.ui.button(millionfold.ui.rect(right - 34.0, v.y, 34.0, 32.0), "Leave the studio", "×", false) {
+        a.rise()
+        return
+    }
+    if a.ui.button(millionfold.ui.rect(right - 118.0, v.y, 78.0, 32.0), "Hide the strip", "Put away", false) {
+        a.studio.bare = true
+        let key = a.ui.told(a.key_of(.Start))
+        let line = a.ui.sentence("{} brings the strip back", [key])
+        a.say(line, false)
+    }
+    if a.ui.on(millionfold.ui.rect(right - 118.0, v.y, 78.0, 32.0)) { a.ui.tip = a.ui.sentence("{} brings the strip back", [a.ui.told(a.key_of(.Start))]) }
+    let shot = millionfold.ui.rect(right - 288.0, v.y, 164.0, 32.0)
+    if a.studio.shutter > 0 { a.ui.middle(shot.x + shot.w / 2.0, shot.y + 16.0, 15.0, millionfold.ui.INK, "One moment ...") }
+    else if a.ui.button(shot, "Take the picture", "Take the picture", true) { a.press_shutter() }
+    let sheets = sheet_sizes()
+    let (w, h) = a.sheet_size()
+    let size = millionfold.ui.rect(right - 446.0, v.y, 152.0, 32.0)
+    let hit = a.ui.hit(size, "Picture size")
+    a.ui.key_face(size, hit, false)
+    a.ui.middle(size.x + size.w / 2.0, size.y + 10.0, 13.0, millionfold.ui.INK, sheets[a.studio.size].name)
+    a.ui.middle(size.x + size.w / 2.0, size.y + 23.0, 11.0, millionfold.ui.FADED, "$w x $h")
+    if hit.hover { a.ui.tip = a.ui.told("The size of the picture on the disk. Click for the next one.") }
+    if hit.clicked { a.studio.size = (a.studio.size + 1) % sheets.len() }
+    let left = millionfold.ui.rect(v.x, v.y, size.x - 10.0 - v.x, 32.0)
+    let low = millionfold.ui.rect(v.x, v.y + 40.0, v.w, 36.0)
+    if a.studio.sitting == .Film { a.film_strip(left, low) } else { a.photo_strip(left, low) }
+}
+
+priv fn App.photo_strip(mut a: App, top: millionfold.ui.Rect, low: millionfold.ui.Rect) {
+    let each = top.w / PAGES.len().to_f32()
+    for k in 0..PAGES.len() {
+        if a.ui.button(millionfold.ui.rect(top.x + k.to_f32() * each, top.y, each - 5.0, top.h), "Studio ${PAGES[k]}", PAGES[k], a.studio.page == k) { a.studio.page = k }
+    }
+    match a.studio.page {
+        0 => {
+            let cell = low.w / millionfold.post.GRADES.len().to_f32()
+            for k in 0..millionfold.post.GRADES.len() {
+                let g = millionfold.post.GRADES[k]
+                if a.ui.button(millionfold.ui.rect(low.x + k.to_f32() * cell, low.y, cell - 6.0, low.h), "Style ${grade_name(g)}", grade_name(g), a.studio.grade == g) {
+                    // Each style starts from the plain picture, or the marks of the last one would stay.
+                    let plain = millionfold.post.Look {}
+                    a.studio.photo.look = (millionfold.post.Look { grain: plain.grain, vignette: plain.vignette, bloom: plain.bloom, darks: plain.darks, lights: plain.lights, ..a.studio.photo.look }).with(g)
+                    a.studio.grade = g
+                }
+            }
+        }
+        1 => {
+            let cell = low.w / WEATHERS.len().to_f32()
+            for k in 0..WEATHERS.len() {
+                let q = WEATHERS[k]
+                if a.ui.button(millionfold.ui.rect(low.x + k.to_f32() * cell, low.y, cell - 6.0, low.h), "Weather ${weather_name(q)}", weather_name(q), a.studio.weather == q) {
+                    a.studio.photo = a.studio.photo.under(q)
+                    a.studio.weather = q
+                }
+            }
+        }
+        p => {
+            let list = controls_on(p)
+            let cell = low.w / list.len().to_f32()
+            for k in 0..list.len() { a.control(millionfold.ui.rect(low.x + k.to_f32() * cell, low.y, cell - 14.0, low.h), list[k]) }
+        }
+    }
+}
+
+/// A name, a value and a slider.
+priv fn App.control(mut a: App, r: millionfold.ui.Rect, c: millionfold.studio.Control) {
+    let v = a.studio.photo.get(c)
+    let (lo, hi, step) = c.range()
+    let value = a.control_value(c, v)
+    let room = r.w - a.ui.measure(12.0, value) - 8.0
+    let _ = a.ui.name(r.x, r.y + 7.0, 12.0, millionfold.ui.FADED, a.ui.fitted(12.0, room, lever_name(c)))
+    a.ui.right(r.right(), r.y + 7.0, 12.0, millionfold.ui.INK, value)
+    // Distances reach from a hand to the horizon, so the near ones get most of the way.
+    let curve: f32 = if c == .Focus { 4.0 } else { 1.0 }
+    let at = std.f32.pow(std.f32.clamp((v - lo) / (hi - lo), 0.0, 1.0), 1.0 / curve)
+    let new = a.ui.slider(millionfold.ui.rect(r.x, r.y + 14.0, r.w, 24.0), "Control ${lever_name(c)}", at)
+    if new == at { return }
+    let to = lo + (hi - lo) * std.f32.pow(new, curve)
+    a.studio.photo.set(c, if c == .Focus { to } else { lo + std.f32.round((to - lo) / step) * step })
+}
+
+priv fn App.film_strip(mut a: App, top: millionfold.ui.Rect, low: millionfold.ui.Rect) {
+    let .Some(r) = std.mem.replace(mut a.studio.reel, .None) else {
+        let _ = a.ui.text(top.x + 4.0, top.y + 16.0, 15.0, millionfold.ui.INK, "One moment ...")
+        return
+    }
+    let played = r.played
+    a.studio.reel = .Some(move r)
+    let tape = std.mem.replace(mut a.footage, .None)
+    if tape is .Some(t) {
+        let days = t.days()
+        if a.ui.button(millionfold.ui.rect(top.x, top.y, 92.0, top.h), "Play", if a.studio.playing { "Pause" } else { "Play back" }, a.studio.playing) { a.play_pause() }
+        for k in 0..PACES.len() {
+            if a.ui.button(millionfold.ui.rect(top.x + 98.0 + k.to_f32() * 40.0, top.y, 36.0, top.h), "Pace $k", "${PACES[k].to_u64()}", a.studio.pace == k) { a.studio.pace = k }
+            if a.ui.on(millionfold.ui.rect(top.x + 98.0 + k.to_f32() * 40.0, top.y, 36.0, top.h)) { a.ui.tip = a.ui.sentence("{} days a second", ["${PACES[k].to_u64()}"]) }
+        }
+        let x = top.x + 98.0 + PACES.len().to_f32() * 40.0
+        let half = (top.right() - x) / 2.0
+        if a.ui.button(millionfold.ui.rect(x + 2.0, top.y, half - 6.0, top.h), "Circle", if a.studio.circle { "Camera circles" } else { "Camera stands" }, false) { a.studio.circle = !a.studio.circle }
+        if a.ui.on(millionfold.ui.rect(x + 2.0, top.y, half - 6.0, top.h)) { a.ui.tip = a.ui.told("What the camera does while pictures are written") }
+        let many = millionfold.ui.rect(x + half, top.y, half, top.h)
+        if a.ui.button(many, "Write pictures", a.ui.sentence("Write {} pictures", ["${LENGTHS[a.studio.length]}"]), false) { a.roll_out() }
+        if a.ui.on(many) {
+            a.ui.tip = a.ui.told("Writes the time lapse as single pictures, for any program that makes films. Turn the wheel for more or fewer.")
+            if a.ui.wheel > 0.0 && a.studio.length + 1 < LENGTHS.len() { a.studio.length += 1 }
+            if a.ui.wheel < 0.0 && a.studio.length > 0 { a.studio.length -= 1 }
+        }
+        // The residents over the days, with the day that is shown.
+        let g = millionfold.ui.rect(low.x + 210.0, low.y, low.w - 210.0, low.h)
+        let points = t.series(.People, 0, days, 200)
+        let most: f32 = 1.0
+        for p in points { most = std.f32.max(most, p) }
+        a.ui.plate(g, 3.0, millionfold.ui.RULE.fade(0.4))
+        for k in 1..points.len() {
+            let w = g.w / (points.len() - 1).to_f32()
+            let p = (g.x + (k - 1).to_f32() * w, g.bottom() - 2.0 - points[k - 1] / most * (g.h - 5.0))
+            let q = (g.x + k.to_f32() * w, g.bottom() - 2.0 - points[k] / most * (g.h - 5.0))
+            a.ui.quad(p, q, (q.0, g.bottom()), (p.0, g.bottom()), millionfold.ui.TEAL.fade(0.35))
+        }
+        let hit = a.ui.hit(g, "Days")
+        if hit.held {
+            a.studio.day = std.f32.round(std.f32.clamp((a.ui.x - g.x) / g.w, 0.0, 1.0) * days.to_f32())
+            a.studio.playing = false
+        }
+        let at = g.x + g.w * std.f32.min(a.studio.day / std.num.max(days, 1).to_f32(), 1.0)
+        a.ui.fill(millionfold.ui.rect(at - 1.0, g.y - 3.0, 3.0, g.h + 6.0), millionfold.ui.BRICK)
+        if played > 0 {
+            let s = t.samples[played - 1]
+            let _ = a.ui.text(low.x + 4.0, low.y + 9.0, 15.0, millionfold.ui.INK, a.date(s.day))
+            let _ = a.ui.name(low.x + 4.0, low.y + 28.0, 13.0, millionfold.ui.FADED, a.ui.sentence("{} residents", [millionfold.names.whole(s.people.to_i64())]))
+        } else { let _ = a.ui.text(low.x + 4.0, low.y + 9.0, 15.0, millionfold.ui.INK, "Before the first day") }
+    }
+    a.footage = move tape
+}
+
+/// Begins to write the time lapse as pictures.
+priv fn App.roll_out(mut a: App) {
+    a.studio.playing = false
+    a.studio.reeling = .Some(Reeling { dir: "", count: LENGTHS[a.studio.length], from: a.studio.photo.pose })
+}
+
+/// Where the camera stands for picture `i`: a third of a circle around what it looks at, or still.
+pub fn Reeling.pose(r: Reeling, i: u64, circle: bool) -> millionfold.camera.Pose {
+    if !circle { return r.from }
+    let t = i.to_f32() / std.num.max(r.count - 1, 1).to_f32()
+    let c = r.from.camera()
+    c.turn += (t - 0.5) * 2.0
+    let q = millionfold.camera.Pose.of(c)
+    millionfold.camera.Pose { fov: r.from.fov, roll: r.from.roll, ..q }
+}
+
+// ---- With the graphics card ----
+
+/// Finishes the scene's light into a picture, in the window and on the disk.
+pub struct Darkroom {
+    kit: Option<millionfold.post.Kit> = .None
+    stage: Option<millionfold.post.Stage> = .None
+    /// The picture that is being taken, where it goes, and what the window shows meanwhile.
+    shot: Option<millionfold.studio.Exposure> = .None
+    dir: str = ""
+    name: str = ""
+    role: Role = .Single
+    still: Option<millionfold.post.Stage> = .None
+    /// The card refused, so the scene is shown as it always is.
+    plain: bool = false
+}
+
+/// The buffers for a window of this size.
+priv fn Darkroom.lay_out(mut d: Darkroom, w: i32, h: i32) needs { millionfold.gl.G, millionfold.post.P } {
+    if d.plain { return }
+    if d.kit is .None {
+        d.kit = (try millionfold.post.Kit.new()).ok()
+        if d.kit is .None {
+            d.plain = true
+            return
+        }
+    }
+    if d.stage is .Some(s) && s.w == w && s.h == h { return }
+    if std.mem.replace(mut d.stage, .None) is .Some(s) { s.drop() }
+    d.stage = (try millionfold.post.Stage.new(w, h, .High)).ok()
+    if d.stage is .None { d.plain = true }
+}
+
+/// Frees the buffers when nobody needs them.
+pub fn Darkroom.close(mut d: Darkroom) needs { millionfold.post.P } {
+    if std.mem.replace(mut d.stage, .None) is .Some(s) { s.drop() }
+    d.put_away()
+}
+
+/// Ends the taking of a picture, if one is being taken.
+priv fn Darkroom.put_away(mut d: Darkroom) needs { millionfold.post.P } {
+    if std.mem.replace(mut d.shot, .None) is .Some(e) { let _ = e.finish() }
+    if std.mem.replace(mut d.still, .None) is .Some(s) { s.drop() }
+}
+
+/// Draws a frame of photo mode or of the time lapse, and takes the pictures that were asked for.
+pub fn Darkroom.paint(mut d: Darkroom, mut s: millionfold.scene.Scene, mut life: millionfold.streetlife.town.Life, mut a: App, w: i32, h: i32)
+    needs { millionfold.gl.G, millionfold.post.P, std.tasks.Tasks, std.sys.Fs } {
+    if d.shot is .Some(_) {
+        if a.exposing() {
+            d.go_on(mut s, mut a, w, h)
+            return
+        }
+        d.put_away()
+        a.fresh = true
+    }
+    d.lay_out(w, h)
+    if !a.studio.solid || a.studio.walls is .None {
+        // A city that is replayed changes under the camera, so there only the ground stops it.
+        if a.studio.sitting == .Photo { a.studio.walls = .Some(millionfold.camera.Obstacles.of_world(a.city.w, s.buildings.library)) }
+        a.studio.solid = true
+    }
+    if a.reset {
+        a.reset = false
+        s.forget()
+    }
+    let view = a.studio_view(w, h)
+    view.raw = !d.plain
+    let reel = std.mem.replace(mut a.studio.reel, .None)
+    match reel {
+        .Some(r) => s.draw(r.city, view, 0.0)
+        .None => {
+            life.play(mut s, a.city, view, 0.0)
+            s.draw(a.city, view, 0.0)
+        }
+    }
+    a.fresh = false
+    a.studio.reel = move reel
+    d.light(s, a, view, 0)
+    a.ui.show(mut s, w, h)
+    if d.plain {
+        if a.studio.shutter > 0 || a.studio.reeling is .Some(_) { a.warn("The graphics card cannot take pictures.", []) }
+        a.studio.shutter = 0
+        a.break_off()
+        return
+    }
+    // The city must be at home, and the picture before this one on its way: each takes a hundred megabytes.
+    let ready = !a.away && a.studio.plates.is_empty()
+    if a.studio.shutter > 1 { a.studio.shutter -= 1 }
+    else if a.studio.shutter == 1 && ready {
+        a.studio.shutter = 0
+        d.dir = a.places.pictures.clone()
+        d.name = if a.studio.reel is .Some(r) { "${a.name}, ${a.date(r.city.w.day)}" } else { a.name.clone() }
+        d.role = .Single
+        d.expose(mut s, mut life, mut a, view)
+    }
+    else if ready && a.studio.reeling is .Some(_) { d.roll(mut s, mut life, mut a, view) }
+}
+
+/// Finishes the scene that was just drawn into framebuffer `out`, 0 for the window.
+priv fn Darkroom.light(d: Darkroom, s: millionfold.scene.Scene, a: App, view: millionfold.scene.View, out: u32) needs { millionfold.gl.G, millionfold.post.P } {
+    if d.plain { return }
+    if d.stage is .Some(stage) && d.kit is .Some(kit) {
+        let look = a.studio.photo.look
+        look.rain = std.f32.max(look.rain, view.sky.rain)
+        look.snow = std.f32.max(look.snow, view.sky.snow)
+        let lens = millionfold.post.Lens { camera: view.camera, mood: s.mood, near: view.camera.front, far: millionfold.scene.FAR, aspect: view.width.to_f32() / view.height.to_f32() }
+        let (colour, depth) = s.raw()
+        let off = millionfold.post.Meter.off()
+        stage.apply(kit, colour, depth, look, lens, out, 0, mut off)
+        millionfold.gl.G.bind_frame(0x8D40, 0)
+    }
+}
+
+/// Begins to take a picture. The window keeps what it shows now until that is done.
+priv fn Darkroom.expose(mut d: Darkroom, mut s: millionfold.scene.Scene, mut life: millionfold.streetlife.town.Life, mut a: App, view: millionfold.scene.View) needs { millionfold.gl.G, millionfold.post.P, std.tasks.Tasks } {
+    let (w, h) = a.sheet_size()
+    let p = millionfold.studio.Photo { width: w, height: h, ..a.studio.photo }
+    d.still = (try millionfold.post.Stage.new(view.width, view.height, .Off)).ok()
+    if d.still is .Some(q) { d.light(s, a, view, q.output()) }
+    let reel = std.mem.replace(mut a.studio.reel, .None)
+    if d.kit is .Some(kit) {
+        match reel {
+            .Some(r) => d.shot = (try millionfold.studio.Exposure.begin(mut s, kit, r.city, p, PIECE)).ok()
+            .None => {
+                life.play(mut s, a.city, a.studio_view(w.to_i32(), h.to_i32()), 0.0)
+                d.shot = (try millionfold.studio.Exposure.begin(mut s, kit, a.city, p, PIECE)).ok()
+            }
+        }
+    }
+    a.studio.reel = move reel
+    millionfold.gl.G.bind_frame(0x8D40, 0)
+    if d.shot is .Some(e) {
+        a.studio.drawn = 0
+        a.studio.pieces = e.pieces()
+    } else {
+        d.put_away()
+        a.break_off()
+        a.warn("The graphics card cannot take pictures.", [])
+    }
+}
+
+/// Pixels along a piece. Smaller ones let the window go on more often, but the edges that are thrown away weigh more.
+const PIECE: u64 = 2048
+
+/// One frame while a picture is being taken: the picture as it stood in the window, and another piece of the large one.
+priv fn Darkroom.go_on(mut d: Darkroom, mut s: millionfold.scene.Scene, mut a: App, w: i32, h: i32) needs { millionfold.gl.G, millionfold.post.P } {
+    if d.still is .Some(q) {
+        millionfold.gl.G.bind_frame(0x8CA8, q.output())
+        millionfold.gl.G.bind_frame(0x8CA9, 0)
+        millionfold.gl.G.blit(0, 0, q.w, q.h, 0, 0, w, h, 0x4000, 0x2601)
+        millionfold.gl.G.bind_frame(0x8D40, 0)
+    }
+    a.ui.show(mut s, w, h)
+    let .Some(e) = std.mem.replace(mut d.shot, .None) else { return }
+    let reel = std.mem.replace(mut a.studio.reel, .None)
+    if d.kit is .Some(kit) { match reel { .Some(r) => e.step(mut s, kit, r.city), .None => e.step(mut s, kit, a.city) } }
+    a.studio.reel = move reel
+    a.studio.drawn = e.done
+    if e.done < e.pieces() {
+        d.shot = .Some(move e)
+        return
+    }
+    a.hand_in(Plate { picture: e.finish(), dir: d.dir.clone(), name: d.name.clone(), part: d.role })
+    d.put_away()
+    a.fresh = true
+    // The next picture of a time lapse waits for its day.
+    let .Some(r) = std.mem.replace(mut a.studio.reeling, .None) else { return }
+    r.done += 1
+    if r.done < r.count {
+        a.studio.photo.pose = r.pose(r.done, a.studio.circle)
+        a.studio.reeling = .Some(move r)
+    } else { a.studio.photo.pose = r.from }
+}
+
+/// Begins the next picture of the time lapse.
+priv fn Darkroom.roll(mut d: Darkroom, mut s: millionfold.scene.Scene, mut life: millionfold.streetlife.town.Life, mut a: App, view: millionfold.scene.View) needs { millionfold.gl.G, millionfold.post.P, std.tasks.Tasks, std.sys.Fs } {
+    let .Some(r) = std.mem.replace(mut a.studio.reeling, .None) else { return }
+    // The city of the day it wants comes with the next frame.
+    if r.dir.len() == 0 {
+        match try untaken(a.places.pictures, "${millionfold.save.file_name(a.name)} time lapse") {
+            .Ok(dir) => r.dir = dir.clone()
+            .Err(_) => {
+                a.warn("The picture could not be kept in {}", [a.places.pictures.clone()])
+                return
+            }
+        }
+        a.studio.photo.pose = r.pose(0, a.studio.circle)
+        a.studio.reeling = .Some(move r)
+        return
+    }
+    let number = "${10000 + r.done}"
+    d.dir = r.dir.clone()
+    d.name = number[1..5].clone()
+    d.role = if r.done + 1 < r.count { .More } else { .Last }
+    a.studio.reeling = .Some(move r)
+    s.forget()
+    d.expose(mut s, mut life, mut a, view)
+}
