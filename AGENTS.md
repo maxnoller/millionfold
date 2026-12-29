@@ -24,6 +24,11 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - 12 cores are shared by about sixteen agents: `BLOOD_THREADS=2 BLOOD_JOBS=2` for builds, tests and runs.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
-- Render under `xvfb-run -a`, never on the user's display; never play sound on the user's speakers.
+- Never open a window on the user's display and never play sound on the user's speakers. Unset `DISPLAY` and
+  `WAYLAND_DISPLAY` in your shell. Software rendering takes every core it finds, so always limit it, one run at a time:
+  `flock /tmp/millionfold-render.lock env LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
+  Take few and small pictures while you work.
+- Once `millionfold` has the off-screen option of `shot` and `ui-shot`, use that instead, under
+  `flock /tmp/millionfold-gpu.lock` and for a few seconds at a time: the card also draws the user's desktop.
 - Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
 - Before finishing: `blood check`, `blood lint` on your files, `blood test --release`.
