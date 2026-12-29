@@ -60,11 +60,12 @@ pub fn work(mut w: millionfold.world.World, tool: Tool, x: f32, z: f32, radius: 
     let a = around(x, z, radius)
     if a.x0 >= a.x1 || a.z0 >= a.z1 { fail millionfold.world.Refusal.OffMap }
     let kept = millionfold.terraform.built(w, a.x0, a.z0, a.x1, a.z1)
+    let roads = millionfold.terraform.leeway(w, a.x0, a.z0, a.x1, a.z1)
     let wide = a.x1 - a.x0
     let new: Vec<f32> = []
     for tz in a.z0..a.z1 { for tx in a.x0..a.x1 { new.push(w.height[tz * n + tx]) } }
     if tool is .Slide { drop } {
-        for pass in 0u64..4 { slide(mut new, kept, wide, std.f32.max(drop, 0.05), strength) }
+        for pass in 0u64..4 { slide(mut new, w, kept, roads, wide, std.f32.max(drop, 0.05), strength) }
     } else {
         for k in 0..new.len() {
             let tx = a.x0 + k % wide
@@ -87,7 +88,8 @@ pub fn work(mut w: millionfold.world.World, tool: Tool, x: f32, z: f32, radius: 
     let plan: Vec<(u32, f32)> = []
     for k in 0..new.len() {
         let i = (a.z0 + k / wide) * n + a.x0 + k % wide
-        if new[k] != w.height[i] { plan.push((i.to_u32(), held(new[k], w.height[i]))) }
+        let to = roads.held(i, w.height[i], held(new[k], w.height[i]))
+        if to != w.height[i] { plan.push((i.to_u32(), to)) }
     }
     if plan.len() == 0 { fail millionfold.world.Refusal.NothingThere }
     let r = millionfold.terraform.Report { tiles: plan.len() }
@@ -100,7 +102,7 @@ priv fn held(new: f32, old: f32) -> f32 {
     std.f32.clamp(new, std.f32.min(old, millionfold.terraform.LOWEST), std.f32.max(old, millionfold.terraform.HIGHEST))
 }
 
-priv fn slide(mut h: Vec<f32>, kept: millionfold.terraform.Mask, wide: u64, drop: f32, strength: f32) {
+priv fn slide(mut h: Vec<f32>, w: millionfold.world.World, kept: millionfold.terraform.Mask, roads: millionfold.terraform.Leeway, wide: u64, drop: f32, strength: f32) {
     let high = h.len() / wide
     for i in 0..h.len() {
         let x = i % wide
@@ -114,26 +116,30 @@ priv fn slide(mut h: Vec<f32>, kept: millionfold.terraform.Mask, wide: u64, drop
         if z + 1 < high && h[i + wide] < h[low] && !kept.has(kept.x0 + x, kept.y0 + z + 1) { low = i + wide }
         let over = h[i] - h[low] - drop
         if over > 0.0 {
-            h[i] -= over * 0.5 * strength
-            h[low] += over * 0.5 * strength
+            // No more than what roads close by allow at either end.
+            let much = over * 0.5 * strength
+            let from = millionfold.world.at(kept.x0 + x, kept.y0 + z)
+            let to = millionfold.world.at(kept.x0 + low % wide, kept.y0 + low / wide)
+            much = std.f32.min(much, h[i] - roads.held(from, w.height[from], h[i] - much))
+            much = std.f32.min(much, roads.held(to, w.height[to], h[low] + much) - h[low])
+            if much <= 0.0 { continue }
+            h[i] -= much
+            h[low] += much
         }
     }
 }
 
-/// Lowers ground. Roads in the way become bridges; anything else that is built there refuses it.
+/// Lowers ground and lets water in. Roads that lose the ground under them or would get wet become bridges, wherever
+/// the water runs. Refuses, changing nothing, where a bridge would have no room above the water, where a tunnel would
+/// lose its cover, and where anything else is built.
 priv fn lower(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>) -> millionfold.terraform.Report fails { millionfold.world.Refusal } {
     if plan.len() == 0 { fail millionfold.world.Refusal.NothingThere }
+    millionfold.roadcity.ensure(mut w)
     let r = millionfold.terraform.Report { tiles: plan.len() }
-    let road = w.road.clone()
-    for p in plan { w.road[p.0] = .None }
-    let roads = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
-    let done = try millionfold.terraform.pour(mut w, mut plan, mut r)
-    w.road = move road
-    w.roads = move roads
-    done?
-    let sunk: Vec<u32> = [p.0 for p in plan]
-    millionfold.roadcity.undermine(mut w, sunk)
-    millionfold.roadcity.renew(mut w, sunk)
+    let segments = w.roads.segments.clone()
+    let (lifted, moved) = millionfold.terraform.sink(mut w, mut plan, mut r, segments)?
+    millionfold.roadcity.undermine(mut w, lifted)
+    millionfold.roadcity.renew(mut w, moved)
     r
 }
 
@@ -568,11 +574,18 @@ pub fn check(w: millionfold.world.World, g: millionfold.economy.Ground, name: st
     let shore = distance(w, false)
     let seen = Vec.filled<bool>(TILES, false)
     let stack = millionfold.maps.connections(w)
-    let roads = stack.len()
+    // A road that only leads out of the map brings nobody in.
+    let roads = if w.roads.live { w.roads.exits().count({ e => e.into > 0.0 }) } else { stack.len() }
     if roads == 0 { problems.push(.NoRoadIn) }
     for t in stack {
         seen[t] = true
         if !w.wet(t.to_u64()) && steepness(w, t.to_u64()) > STEEP * 2.0 { problems.push(.SteepArrival { x: t.to_u64() % n, z: t.to_u64() / n }) }
+    }
+    // Whoever has come in drives on over long bridges and through tunnels, and gets out where the road lies on the ground.
+    for t in landings(w) {
+        if seen[t] { continue }
+        seen[t] = true
+        stack.push(t)
     }
     while (try stack.pop()).ok() is .Some(tile) {
         let i = tile.to_u64()
@@ -610,6 +623,24 @@ pub fn check(w: millionfold.world.World, g: millionfold.economy.Ground, name: st
     }
     if wooded * 50 < TILES { problems.push(.Bare) }
     Verdict { water: wet.to_f32() / all, buildable: good.to_f32() / all, reachable: reach.to_f32() / all, wooded: wooded.to_f32() / all, problems: move problems }
+}
+
+/// Tiles where roads that lead out of the map lie on the ground.
+priv fn landings(w: millionfold.world.World) -> Vec<u32> {
+    if !w.roads.live { return [] }
+    let g = w.roads.graph()
+    let (piece, count) = g.pieces(true)
+    let open = Vec.filled<bool>(count, false)
+    for v in 0..g.nodes.len() { if g.nodes[v].outside && piece[v] != millionfold.roads.NONE { open[piece[v]] = true } }
+    let out: Vec<u32> = []
+    for k in 0..g.ways.len() / 2 {
+        let d = g.ways[k * 2]
+        let s = w.roads.segments[d.key / 2]
+        if s.form != .Ground || piece[d.from] == millionfold.roads.NONE || !open[piece[d.from]] { continue }
+        let p = s.curve.at(0.5)
+        if millionfold.siting.tile(p) is .Some(i) { if !w.wet(i) { out.push(i.to_u32()) } }
+    }
+    out
 }
 
 /// Whether some edge has the nine tiles of deep water side by side that `regional` wants for its fairway.
@@ -679,6 +710,7 @@ pub fn import(mut w: millionfold.world.World, p: millionfold.png.Picture, low: f
         w.height[i] = std.f32.clamp(new[i], millionfold.terraform.LOWEST, millionfold.terraform.HIGHEST)
     }
     w.water = millionfold.terraform.settle(w.height)
+    w.rivers = millionfold.rivers.Rivers { rev: w.rivers.rev + 1 }
     let rev = w.roads.rev + 1
     w.roads = millionfold.roads.Roads.new()
     w.roads.rev = rev

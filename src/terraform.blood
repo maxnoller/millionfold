@@ -1,8 +1,9 @@
 /// Shaping the land, and the water that follows it.
 ///
 /// While the player holds the button, call `apply` about ten times a second; for a ramp call `slope`
-/// once, when the drag ends. Land under buildings and roads never moves, and the outermost tiles
-/// stay as they are because rivers enter and leave the map there.
+/// once, when the drag ends. Land under buildings and roads never moves, land beside roads, under bridges
+/// and over tunnels leaves them the room they need, and the outermost tiles stay as they are because rivers
+/// enter and leave the map there.
 namespace millionfold.terraform
 
 @derive(Copy, Eq, Show, std.Variants)
@@ -122,6 +123,99 @@ pub fn Mask.has(m: Mask, x: u64, y: u64) -> bool {
 }
 
 priv fn Mask.tile(m: Mask, i: u64) -> bool { m.has(i % millionfold.world.N, i / millionfold.world.N) }
+
+/// How high the ground may rise and how deep it may sink beside roads, on each tile of a rectangle.
+pub struct Leeway { x0: u64, y0: u64, x1: u64, y1: u64, lo: Vec<f32>, hi: Vec<f32> }
+
+/// The rules by which roads are planned go on when the ground is moved: a road stands at most `BANK` metres over the
+/// ground and lies at most `CUT` metres under it, a tunnel lies deeper than that, and a bridge has room under its deck.
+const BANK: f32 = 4.6
+const CUT: f32 = 6.5
+const ROOM: f32 = 2.0
+const FREE: f32 = 1.0e9
+
+/// The leeway curved roads leave in a rectangle of tiles.
+pub fn leeway(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) -> Leeway {
+    let many = (x1 - x0) * (y1 - y0)
+    let l = Leeway { x0, y0, x1, y1, lo: Vec.filled<f32>(many, 0.0 - FREE), hi: Vec.filled<f32>(many, FREE) }
+    for s in w.roads.segments {
+        if !s.alive { continue }
+        let c = s.curve
+        let half = s.width / 2.0
+        let wide = half + 1.0
+        if std.f32.max(std.f32.max(c.a.x, c.b.x), std.f32.max(c.c.x, c.d.x)) + wide < x0.to_f32() || std.f32.min(std.f32.min(c.a.x, c.b.x), std.f32.min(c.c.x, c.d.x)) - wide > x1.to_f32() { continue }
+        if std.f32.max(std.f32.max(c.a.z, c.b.z), std.f32.max(c.c.z, c.d.z)) + wide < y0.to_f32() || std.f32.min(std.f32.min(c.a.z, c.b.z), std.f32.min(c.c.z, c.d.z)) - wide > y1.to_f32() { continue }
+        let (from, to) = (w.roads.joints[s.from].y, w.roads.joints[s.to].y)
+        let steps = std.f32.clamp(c.length() * 3.0, 1.0, 4000.0).to_u64() + 1
+        let last = c.a
+        for k in 0..=steps {
+            let t = k.to_f32() / steps.to_f32()
+            let p = c.at(t)
+            let e = (if k == 0 { c.at(1.0 / steps.to_f32()).minus(p) } else { p.minus(last) }).right().unit()
+            last = p
+            let y = s.height(from, to, t)
+            let (lo, hi) = match s.form { .Ground => (y - BANK, y + CUT), .Bridge => (0.0 - FREE, y - ROOM), .Tunnel => (y + CUT, FREE) }
+            let across = (half * 4.0).to_u64() + 1
+            for q in 0..=across { l.hold(w.height, p.beyond(e, (q.to_f32() / across.to_f32() * 2.0 - 1.0) * half), lo, hi) }
+        }
+    }
+    l
+}
+
+/// Holds the four tiles from which the height of the ground at a point follows. If one of them is beyond a limit
+/// already, as on rough ground, the others may not go that way at all.
+priv fn Leeway.hold(mut l: Leeway, height: Vec<f32>, p: millionfold.roads.Point, lo: f32, hi: f32) {
+    let top = millionfold.world.N - 2
+    let x = std.num.min(std.f32.max(p.x - 0.5, 0.0).to_u64(), top)
+    let y = std.num.min(std.f32.max(p.z - 0.5, 0.0).to_u64(), top)
+    let (over, under) = (false, false)
+    for q in 0u64..4 {
+        let h = height[millionfold.world.at(x + q % 2, y + q / 2)]
+        over = over || h > hi
+        under = under || h < lo
+    }
+    for ty in y..y + 2 {
+        for tx in x..x + 2 {
+            if tx < l.x0 || ty < l.y0 || tx >= l.x1 || ty >= l.y1 { continue }
+            let k = (ty - l.y0) * (l.x1 - l.x0) + tx - l.x0
+            let h = height[millionfold.world.at(tx, ty)]
+            l.lo[k] = std.f32.max(l.lo[k], if under { std.f32.max(lo, h) } else { lo })
+            l.hi[k] = std.f32.min(l.hi[k], if over { std.f32.min(hi, h) } else { hi })
+        }
+    }
+}
+
+/// The height nearest to `new` that a tile `old` metres high may take. Ground that is beyond its limits already may only
+/// come back.
+pub fn Leeway.held(l: Leeway, i: u64, old: f32, new: f32) -> f32 {
+    let x = i % millionfold.world.N
+    let y = i / millionfold.world.N
+    if x < l.x0 || y < l.y0 || x >= l.x1 || y >= l.y1 { return new }
+    let k = (y - l.y0) * (l.x1 - l.x0) + x - l.x0
+    if l.lo[k] > l.hi[k] { return old }
+    std.f32.clamp(new, std.f32.min(old, l.lo[k]), std.f32.max(old, l.hi[k]))
+}
+
+/// Whether water that rises from `before` to `water` would run over a road or the deck of a bridge.
+priv fn drowns(w: millionfold.world.World, before: Vec<f32>, was: Vec<bool>, water: Vec<f32>) -> bool {
+    let n = millionfold.world.N
+    for s in w.roads.segments {
+        if !s.alive || s.form == .Tunnel { continue }
+        let (from, to) = (w.roads.joints[s.from].y, w.roads.joints[s.to].y)
+        let room: f32 = if s.form == .Bridge { ROOM } else { 0.0 }
+        let steps = std.f32.clamp(s.curve.length(), 1.0, 4000.0).to_u64() + 1
+        for k in 0..=steps {
+            let t = k.to_f32() / steps.to_f32()
+            let p = s.curve.at(t)
+            if p.x < 0.0 || p.z < 0.0 || p.x >= n.to_f32() || p.z >= n.to_f32() { continue }
+            let i = millionfold.world.at(p.x.to_u64(), p.z.to_u64())
+            if water[i] <= w.height[i] || water[i] <= s.height(from, to, t) - room { continue }
+            // Where the water stood as high before, the road was built so.
+            if !was[i] || water[i] > (if before.len() == 0 { millionfold.world.SEA } else { before[i] }) { return true }
+        }
+    }
+    false
+}
 
 /// The mask of everything within `reach` tiles of a rectangle.
 priv fn near(w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64, reach: u64) -> Mask {
@@ -283,6 +377,7 @@ priv fn reshape(mut w: millionfold.world.World, m: Mask, mut plan: Vec<(u32, f32
 /// Holds new heights to what the ground allows, and prices them.
 priv fn price(w: millionfold.world.World, m: Mask, mut plan: Vec<(u32, f32)>, mut r: Report) fails { millionfold.world.Refusal } {
     let moved: f32 = 0.0
+    let roads = leeway(w, m.x0, m.y0, m.x1, m.y1)
     for k in 0..plan.len() {
         let i = plan[k].0.to_u64()
         let old = w.height[i]
@@ -294,6 +389,7 @@ priv fn price(w: millionfold.world.World, m: Mask, mut plan: Vec<(u32, f32)>, mu
             let p = w.height[j]
             new = std.f32.clamp(new, std.f32.min(old, p - STEP), std.f32.max(old, p + STEP))
         }
+        new = roads.held(i, old, new)
         plan[k].1 = new
         if new != old { r.tiles += 1 }
         moved += std.f32.abs(new - old)
@@ -329,7 +425,12 @@ pub fn pour(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Re
                 }
             }
         }
-        w.water = move water
+        if drowns(w, w.water, was, water) {
+            swap(mut w, mut plan)
+            fail millionfold.world.Refusal.Water
+        }
+        let before = std.mem.replace(mut w.water, move water)
+        millionfold.rivers.recast(mut w, before, was)
         for i in 0..millionfold.world.TILES {
             if w.wet(i) == was[i] { continue }
             if was[i] { r.dried += 1 } else {
@@ -346,6 +447,88 @@ pub fn pour(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Re
     if stirred { for i in 0..millionfold.world.TILES { if w.wet(i) != was[i] { moved.push(i.to_u32()) } } }
     millionfold.roadcity.renew(mut w, moved)
     w.build_rev += 1
+}
+
+/// Digs without regard for roads: sets heights as `pour` does, and says which of these `segments` have to become
+/// bridges now, and which tiles changed. They are the roads as they are to be afterwards, by their place in the list.
+/// Refuses, changing nothing, where a road could be saved by no bridge, or where a building stands in the way.
+/// Nothing is done to the roads and their lots; see `roadcity.undermine` and `renew`.
+pub fn sink(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Report, segments: [millionfold.roads.Segment]) -> (Vec<u32>, Vec<u32>)
+    fails { millionfold.world.Refusal } {
+    let n = millionfold.world.N
+    let was: Vec<bool> = [w.wet(i) for i in 0..millionfold.world.TILES]
+    // While the ground moves the world knows of no road, only of the lots with a building.
+    let shadow = std.mem.replace(mut w.road, Vec.filled<millionfold.world.Road>(millionfold.world.TILES, .None))
+    let bare = millionfold.roads.Roads.new()
+    bare.lots = w.roads.lots.clone()
+    let roads = std.mem.replace(mut w.roads, move bare)
+    let taken = built(w, 0, 0, n, n)
+    // The outermost rim of a bank may end before a house.
+    plan.retain { p => !taken.tile(p.0.to_u64()) || std.f32.abs(p.1 - w.height[p.0]) > 0.3 }
+    let done: Result<Vec<u32>, millionfold.world.Refusal> = .Ok([])
+    for p in plan { if taken.tile(p.0.to_u64()) { done = .Err(.Occupied) } }
+    if done.is_ok() {
+        let height = w.height.clone()
+        for p in plan { height[p.0] = p.1 }
+        let water = settle(height)
+        done = try strain(w, roads.joints, segments, height, water)
+    }
+    if done.is_ok() && (try pour(mut w, mut plan, mut r)) is .Err(e) { done = .Err(e) }
+    w.road = move shadow
+    w.roads = move roads
+    let lifted = done?
+    let moved: Vec<u32> = [p.0 for p in plan]
+    for i in 0..millionfold.world.TILES { if w.wet(i) != was[i] { moved.push(i.to_u32()) } }
+    (move lifted, move moved)
+}
+
+/// What new ground and new water do to roads: those on the ground that would hang too high above it or get wet have
+/// to become bridges. Fails if a bridge had water or earth up to its deck, if a road were buried, or a tunnel bared.
+/// Whatever is no worse than it was is let be.
+priv fn strain(w: millionfold.world.World, joints: [millionfold.roads.Joint], segments: [millionfold.roads.Segment], height: Vec<f32>, water: Vec<f32>) -> Vec<u32>
+    fails { millionfold.world.Refusal } {
+    let old = millionfold.roadcity.ground(w)
+    let new = millionfold.roads.Land { side: millionfold.world.N, height, water }
+    let hair: f32 = 0.001
+    let out: Vec<u32> = []
+    for i in 0..segments.len {
+        let s = segments[i]
+        if !s.alive { continue }
+        let (from, to) = (joints[s.from].y, joints[s.to].y)
+        let steps = std.f32.clamp(s.curve.length() * 3.0, 1.0, 4000.0).to_u64() + 1
+        let half = s.half()
+        let across = (half * 4.0).to_u64() + 1
+        let lift = false
+        let deep = false
+        for k in 0..=steps {
+            let t = k.to_f32() / steps.to_f32()
+            let y = s.height(from, to, t)
+            let p = s.curve.at(t)
+            let e = s.curve.heading(t).right()
+            for b in 0..=across {
+                let q = p.beyond(e, (b.to_f32() / across.to_f32() * 2.0 - 1.0) * half)
+                if !new.holds(q) { continue }
+                let (before, now) = (old.at(q), new.at(q))
+                let rises = now > before + hair
+                let falls = now < before - hair
+                // A brook narrower than the steps still covers the middle of a tile.
+                let tile = millionfold.world.at(std.num.min(q.x.to_u64(), millionfold.world.N - 1), std.num.min(q.z.to_u64(), millionfold.world.N - 1))
+                let soaked = (new.wet(q) || height[tile] < water[tile]) && (!(old.wet(q) || w.wet(tile)) || new.level(q) > old.level(q) + hair)
+                if soaked && new.level(q) > y - ROOM { deep = true }
+                match s.form {
+                    .Tunnel => if falls && now < y + CUT { fail millionfold.world.Refusal.Occupied }
+                    .Bridge => if rises && now > y - ROOM { fail millionfold.world.Refusal.Occupied }
+                    .Ground => {
+                        if rises && now > y + CUT { fail millionfold.world.Refusal.Occupied }
+                        if soaked || (falls && y - now > BANK) { lift = true }
+                    }
+                }
+            }
+        }
+        if deep && s.form != .Tunnel { fail millionfold.world.Refusal.Water }
+        if lift { out.push(i.to_u32()) }
+    }
+    out
 }
 
 /// The surface noted for a dry tile: below its ground, but level with the water beside it if there is
@@ -386,7 +569,10 @@ priv fn stirs(w: millionfold.world.World, i: u64, new: f32) -> bool {
 priv fn garden(mut w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> Report fails { millionfold.world.Refusal } {
     let (plan, r) = beds(w, x, y, brush)?
     if !w.unlimited { w.money -= r.cost }
-    for p in plan { w.trees[p.0] = p.1 }
+    for p in plan {
+        if p.1 > w.trees[p.0] { w.woods.plant(p.0.to_u64(), w.trees[p.0], w.day) }
+        w.trees[p.0] = p.1
+    }
     w.build_rev += 1
     r
 }
@@ -424,7 +610,8 @@ priv fn beds(w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> (Vec<(
 }
 
 /// Where water comes in and where it goes: tiles on the edge of the map that lie below the sea.
-struct Rim { sources: Vec<u32>, outlets: Vec<u32> }
+/// `mouths` are the rivers among the sources: where each begins in that list and where it ends.
+pub struct Rim { sources: Vec<u32>, outlets: Vec<u32>, mouths: Vec<(u64, u64)> }
 
 /// The `k`th tile of a walk around the edge: along the north, down the east, back along the south.
 priv fn rim_tile(k: u64) -> u64 {
@@ -440,11 +627,11 @@ priv fn rim_tile(k: u64) -> u64 {
 
 /// Long stretches of water at the edge are the sea. Of the rivers, all flow in when there is a sea to
 /// reach; otherwise the last one on the walk around the map flows out.
-priv fn rim(height: [f32]) -> Rim {
+pub fn rim(height: [f32]) -> Rim {
     let len = 4 * (millionfold.world.N - 1)
     let low: Vec<bool> = []
     for k in 0..len { low.push(height[rim_tile(k)] < millionfold.world.SEA) }
-    let out = Rim { sources: [], outlets: [] }
+    let out = Rim { sources: [], outlets: [], mouths: [] }
     let start: u64 = 0
     while start < len && low[start] { start += 1 }
     if start == len {
@@ -468,10 +655,12 @@ priv fn rim(height: [f32]) -> Rim {
     }
     let drains = if out.outlets.len() == 0 && rivers.len() > 0 { rivers.len() - 1 } else { rivers.len() }
     for r in 0..rivers.len() {
+        let first = out.sources.len()
         for j in rivers[r].0..rivers[r].1 {
             let t = rim_tile((start + j) % len).to_u32()
             if r == drains { out.outlets.push(t) } else { out.sources.push(t) }
         }
+        if r != drains { out.mouths.push((first, out.sources.len())) }
     }
     out
 }
