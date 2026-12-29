@@ -19,6 +19,8 @@ const DRY: f32 = -1000.0
 const SHEET: f32 = 0.03
 /// Corners around a change whose hidden water levels are drawn anew with it.
 const MARGIN: u64 = 24
+/// Chunks with new plots whose land is cut in one frame.
+const PATCH: u64 = 8
 
 /// How the picture shows the water of one tile.
 @derive(Copy, Eq)
@@ -34,6 +36,8 @@ pub struct Land {
     raw: Vec<f32>, works: millionfold.roadmesh.Works, graded: millionfold.roadmesh.Graded
     /// Chunks of roads whose land has moved, and the revision of the roads that are cut in; 0 for none.
     cut: Vec<u32>, roads_rev: u64 = 0
+    /// Chunks where only plots have changed, which are cut a few at a time, and whether that has moved any land yet.
+    later: Vec<u32>, stirred: bool = false
     /// Ground and water of the tiles as last taken in, in metres.
     taken: Vec<f32>, drunk: Vec<f32>
     /// 255 on tiles where a stream runs.
@@ -98,7 +102,7 @@ pub fn Land.blank() -> Land {
     Land {
         corner: Vec.filled<f32>(CORNERS * CORNERS, 0.0), deck: Vec.filled<f32>(millionfold.world.TILES, NO_DECK), side: []
         brim: Vec.filled<f32>(CORNERS * CORNERS, DRY), sea: Vec.filled<f32>(CORNERS * CORNERS, 0.0)
-        flows: [], raw: [], works: millionfold.roadmesh.Works.new(1), graded: millionfold.roadmesh.Graded.new([0.0], 1, 1), cut: []
+        flows: [], raw: [], works: millionfold.roadmesh.Works.new(1), graded: millionfold.roadmesh.Graded.new([0.0], 1, 1), cut: [], later: []
         taken: [], drunk: [], runs: Vec.filled<u8>(millionfold.world.TILES, 0)
         apart: Vec.filled<u16>(CORNERS * CORNERS, 0), pools: Vec.filled<bool>(CHUNKS, true)
         highs: Vec.filled<f32>(ACROSS, 1.0), lows: Vec.filled<f32>(ACROSS, -1.0)
@@ -222,20 +226,38 @@ pub fn Land.sense(mut l: Land, w: millionfold.world.World) {
     for c in l.works.touch(x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32()) { l.cut.push(c) }
 }
 
-/// Cuts and banks the land for curved roads, wherever they or the land have changed.
-fn Land.carve(mut l: Land, w: millionfold.world.World) needs { std.tasks.Tasks } {
+/// Cuts and banks the land for curved roads, wherever they or the land have changed. Where only plots have, that waits
+/// for `patch` unless `all` is set.
+fn Land.carve(mut l: Land, w: millionfold.world.World, all: bool = true) needs { std.tasks.Tasks } {
     l.sense(w)
     let rev = if w.roads.live { w.roads.rev } else { 0 }
     if rev != l.roads_rev || !l.begun {
-        let none = millionfold.roads.Roads.new()
-        for c in l.works.update(if w.roads.live { w.roads } else { none }) { l.cut.push(c) }
+        let _ = if w.roads.live { l.works.update(w.roads) } else { l.works.update(millionfold.roads.Roads.new()) }
+        l.cut.append_copy(l.works.shifted)
+        l.later.append_copy(l.works.nudged)
         l.roads_rev = rev
+        l.later.sort()
+        l.later.dedup()
     }
+    if all { l.cut.append_move(std.mem.take(mut l.later)) }
     if l.cut.len() == 0 { return }
     l.cut.sort()
     l.cut.dedup()
     let chunks = std.mem.take(mut l.cut)
     let _ = l.graded.update(l.works, w.roads, w.height, chunks)
+}
+
+/// Cuts some of the chunks that wait. A growing city puts up houses all over the map every day, which seldom moves any
+/// land and need not show in the same frame. The drawn land takes it in when all of them are done.
+fn Land.patch(mut l: Land, w: millionfold.world.World) needs { std.tasks.Tasks } {
+    if l.later.len() == 0 || !w.roads.live || w.roads.rev != l.roads_rev { return }
+    let left = l.later.len() - std.num.min(l.later.len(), PATCH)
+    let chunks = l.later.view_of()[left..l.later.len()].to_vec()
+    l.later.truncate(left)
+    if l.graded.update(l.works, w.roads, w.height, chunks).len() > 0 { l.stirred = true }
+    if left > 0 || !l.stirred { return }
+    l.stirred = false
+    l.ask()
 }
 
 /// Whether ground or water in a row of chunks differs from what was last taken in.
@@ -247,17 +269,16 @@ pub fn Land.moved(l: Land, w: millionfold.world.World, row: u64) -> bool {
     w.water.len() > 0 && l.drunk.view_of()[from..to] != w.water.view_of()[from..to]
 }
 
-/// Heights of ground and water at the corners in the rows of chunks `row`. Returns whether a corner fell dry or got wet.
-priv fn Land.survey(mut l: Land, w: millionfold.world.World, row: u64) -> bool {
+/// Heights of ground and water at some corners. Returns whether a corner fell dry or got wet.
+priv fn Land.survey(mut l: Land, w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) -> bool {
     let shores = false
-    let high: f32 = -1000.0
-    let low: f32 = 1000.0
-    for y in row * SIDE..row * SIDE + SIDE + 1 {
+    for y in y0..y1 {
         let up = std.num.max(y, 1) - 1
         let down = std.num.min(y, N - 1)
         // Left and right half of what surrounds a corner: ground, open water and how many tiles of it, streams.
-        let before = l.column(w, up * N, down * N)
-        for x in 0..CORNERS {
+        let left = std.num.max(x0, 1) - 1
+        let before = l.column(w, up * N + left, down * N + left)
+        for x in x0..x1 {
             let here = if x < N { l.column(w, up * N + x, down * N + x) } else { before }
             let h = (before.ground + here.ground) / 64.0
             let many = before.open + here.open
@@ -266,14 +287,22 @@ priv fn Land.survey(mut l: Land, w: millionfold.world.World, row: u64) -> bool {
             l.corner[k] = h
             if (l.brim[k] == DRY) != (brim == DRY) { shores = true }
             l.brim[k] = brim
-            high = std.f32.max(high, h)
-            low = std.f32.min(low, h)
             before = here
         }
     }
+    shores
+}
+
+/// The highest and the lowest corner in a row of chunks.
+priv fn Land.bound(mut l: Land, row: u64) {
+    let high: f32 = -1000.0
+    let low: f32 = 1000.0
+    for h in l.corner.view_of()[row * SIDE * CORNERS..(row * SIDE + SIDE + 1) * CORNERS] {
+        high = std.f32.max(high, h)
+        low = std.f32.min(low, h)
+    }
     l.highs[row] = high
     l.lows[row] = low
-    shores
 }
 
 @derive(Copy)
@@ -327,12 +356,14 @@ priv fn Land.settle(mut l: Land, x0: u64, y0: u64, x1: u64, y1: u64) {
     for y in y0..y1 {
         for k in y * CORNERS + x0..y * CORNERS + x1 { if l.apart[k] == far { l.sea[k] = std.f32.min(0.0, l.corner[k] - 1.0) } }
     }
-    for id in 0..CHUNKS {
-        let any = false
-        for y in id / ACROSS * SIDE..id / ACROSS * SIDE + SIDE + 1 {
-            for x in id % ACROSS * SIDE..id % ACROSS * SIDE + SIDE + 1 { if l.apart[y * CORNERS + x] == 0 { any = true } }
+    for cz in (std.num.max(y0, 1) - 1) / SIDE..std.num.min((y1 - 1) / SIDE + 1, ACROSS) {
+        for cx in (std.num.max(x0, 1) - 1) / SIDE..std.num.min((x1 - 1) / SIDE + 1, ACROSS) {
+            let any = false
+            for y in cz * SIDE..cz * SIDE + SIDE + 1 {
+                for x in cx * SIDE..cx * SIDE + SIDE + 1 { if l.apart[y * CORNERS + x] == 0 { any = true } }
+            }
+            l.pools[cz * ACROSS + cx] = any
         }
-        l.pools[id] = any
     }
     l.peak = 0.0
     l.floor = 0.0
@@ -389,48 +420,103 @@ pub fn Land.study(mut l: Land, w: millionfold.world.World) {
     l.taken = l.graded.height.clone()
     l.drunk = w.water.clone()
     for i in 0..millionfold.world.TILES { l.runs[i] = if wetness(w, i) == .Stream { 255 } else { 0 } }
-    for row in 0..ACROSS { let _ = l.survey(w, row) }
+    let _ = l.survey(w, 0, 0, CORNERS, CORNERS)
+    for row in 0..ACROSS { l.bound(row) }
     l.settle(0, 0, CORNERS, CORNERS)
     l.span(w)
 }
 
-/// Takes in only what has changed since the last time, for a new road or a lifted field. Returns the corners to send to
-/// the graphics card: all of them where shores have moved, because water levels run on below the land.
-pub fn Land.follow(mut l: Land, w: millionfold.world.World) -> (u64, u64, u64, u64) {
-    let all = (0u64, 0u64, CORNERS, CORNERS)
+/// Takes in only what has changed since the last time, for a new road or a lifted field. Returns the parts of the
+/// corners to send to the graphics card: all of them where shores have moved, because water levels run on below the land.
+pub fn Land.follow(mut l: Land, w: millionfold.world.World) -> Vec<Part> {
+    let all = Part { x0: 0, y0: 0, x1: CORNERS, y1: CORNERS }
     l.sense(w)
     if l.taken.len() == 0 || l.drunk.len() != w.water.len() {
         l.study(w)
-        return all
+        return [all]
     }
-    let (x0, x1, y0, y1) = (N, 0u64, N, 0u64)
+    // The tiles that changed, chunk by chunk.
+    let parts: Vec<Part> = []
+    let slot: Vec<u32> = []
     for y in 0..N {
         let from = y * N
+        if y % SIDE == 0 { slot = Vec.filled<u32>(ACROSS, NOWHERE) }
         let ground = l.taken.view_of()[from..from + N] != l.graded.height.view_of()[from..from + N]
         let water = w.water.len() > 0 && l.drunk.view_of()[from..from + N] != w.water.view_of()[from..from + N]
         if !ground && !water { continue }
-        y0 = std.num.min(y0, y)
-        y1 = y + 1
         for x in 0..N {
             let i = from + x
             if l.taken[i] == l.graded.height[i] && (!water || l.drunk[i] == w.water[i]) { continue }
-            x0 = std.num.min(x0, x)
-            x1 = std.num.max(x1, x + 1)
+            if slot[x / SIDE] == NOWHERE {
+                slot[x / SIDE] = parts.len().to_u32()
+                parts.push(Part { x0: x, y0: y, x1: x + 1, y1: y + 1 })
+            } else {
+                let k = slot[x / SIDE]
+                parts[k] = parts[k].with(Part { x0: x, y0: y, x1: x + 1, y1: y + 1 })
+            }
             l.taken[i] = l.graded.height[i]
             if water { l.drunk[i] = w.water[i] }
             l.runs[i] = if wetness(w, i) == .Stream { 255 } else { 0 }
         }
     }
-    if x1 == 0 { return (0, 0, 0, 0) }
-    // Shared corners belong to the row of chunks before and after.
+    if parts.len() == 0 { return [] }
     let shores = false
-    for row in (std.num.max(y0, 1) - 1) / SIDE..std.num.min(y1 / SIDE + 1, ACROSS) { if l.survey(w, row) { shores = true } }
-    let q = if shores { all } else {
-        (std.num.max(x0, MARGIN) - MARGIN, std.num.max(y0, MARGIN) - MARGIN, std.num.min(x1 + 1 + MARGIN, CORNERS), std.num.min(y1 + 1 + MARGIN, CORNERS))
+    let rows = Vec.filled<bool>(ACROSS, false)
+    for p in parts {
+        // A tile has a say in the corners around it, and shared corners belong to the row of chunks before and after.
+        if l.survey(w, p.x0, p.y0, p.x1 + 1, p.y1 + 1) { shores = true }
+        for row in (std.num.max(p.y0, 1) - 1) / SIDE..std.num.min(p.y1 / SIDE + 1, ACROSS) { rows[row] = true }
     }
-    l.settle(q.0, q.1, q.2, q.3)
+    for row in 0..ACROSS { if rows[row] { l.bound(row) } }
+    let list = if shores { [all] } else {
+        joined([
+            Part {
+                x0: std.num.max(p.x0, MARGIN) - MARGIN, y0: std.num.max(p.y0, MARGIN) - MARGIN
+                x1: std.num.min(p.x1 + 1 + MARGIN, CORNERS), y1: std.num.min(p.y1 + 1 + MARGIN, CORNERS)
+            } for p in parts
+        ])
+    }
+    for q in list { l.settle(q.x0, q.y0, q.x1, q.y1) }
     l.span(w)
-    q
+    list
+}
+
+/// A rectangle of the map, `x1` and `y1` not included.
+@derive(Copy, Eq, Show)
+pub struct Part { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+priv fn Part.with(a: Part, b: Part) -> Part {
+    Part { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+priv fn Part.size(p: Part) -> u64 { (p.x1 - p.x0) * (p.y1 - p.y0) }
+
+/// The same parts, with those thrown together that are cheaper to look at as one.
+priv fn joined(move parts: Vec<Part>) -> Vec<Part> {
+    // A flood or a new shape of the land: one look at all of it.
+    if parts.len() > 200 {
+        let whole = parts[0]
+        for p in parts { whole = whole.with(p) }
+        return [whole]
+    }
+    let k: u64 = 0
+    while k < parts.len() {
+        let grown = false
+        let i = k + 1
+        while i < parts.len() {
+            let one = parts[k].with(parts[i])
+            if one.size() > parts[k].size() + parts[i].size() {
+                i += 1
+                continue
+            }
+            parts[k] = one
+            grown = true
+            let _ = try parts.swap_remove(i)
+        }
+        // A larger part may now swallow what it was too small for.
+        if !grown { k += 1 }
+    }
+    parts
 }
 
 /// Bridges rise from the banks at a drivable slope until ships could pass below.
@@ -913,7 +999,8 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
     let hx = (std.f32.clamp(x, 0.0, EDGE).to_u64() / SIDE).to_i64()
     let hz = (std.f32.clamp(z, 0.0, EDGE).to_u64() / SIDE).to_i64()
     if whole { l.row = 0 }
-    if l.row == 0 { l.carve(c.w) }
+    if l.row == 0 { l.carve(c.w, whole) }
+    if !whole { l.patch(c.w) }
     if whole { l.shape(c.w) }
     if l.row == 0 {
         l.middle = hz.to_u64()
@@ -931,8 +1018,7 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
         // Ground or water moved: all of that is taken in at once. Rows already seen in this sweep get their turn in
         // the next.
         if !whole && l.moved(c.w, row) {
-            let (x0, y0, x1, y1) = l.follow(c.w)
-            if x1 > 0 { l.send(x0, y0, x1, y1) }
+            for q in l.follow(c.w) { l.send(q.x0, q.y0, q.x1, q.y1) }
             l.again = true
         }
         l.scan(c, row, overlay, now, mut flora)

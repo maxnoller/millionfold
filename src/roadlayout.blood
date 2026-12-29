@@ -491,8 +491,14 @@ pub struct Works {
     phase: Vec<u8>
     gaps: Vec<Gap>
     blocks: Vec<Block>
-    /// What the plots along each segment look like.
-    plots: Vec<u64>
+    /// The network as it was last taken in, to find what differs. A segment without its joints counts as gone here.
+    seen: Vec<millionfold.roads.Segment>
+    places: Vec<millionfold.roads.Joint>
+    plots: Vec<millionfold.roads.Lot>
+    /// The chunks around which the last update may have changed the land. Roads that only wear leave it as it is.
+    shifted: Vec<u32>
+    /// Further chunks where only plots have changed, which shape the land beside roads that are cut into it.
+    nudged: Vec<u32>
     /// The longest side of the box around any segment on the ground, in metres.
     longest: f32 = 0.0
     rev: u64 = 1
@@ -502,7 +508,7 @@ pub fn Works.new(n: u64) -> Works {
     let side = std.num.max((n + CHUNK - 1) / CHUNK, 1)
     let blocks: Vec<Block> = []
     for i in 0..(side * side) { blocks.push(Block { segments: [], joints: [] }) }
-    Works { n, side, spans: [], nodes: [], head: [], next: [], want: [], base: [], phase: [], gaps: [], blocks: move blocks, plots: [] }
+    Works { n, side, spans: [], nodes: [], head: [], next: [], want: [], base: [], phase: [], gaps: [], blocks: move blocks, seen: [], places: [], plots: [], shifted: [], nudged: [] }
 }
 
 fn Works.chunk_at(w: Works, x: f32, z: f32) -> u32 {
@@ -519,13 +525,14 @@ priv fn rank(k: millionfold.world.Road) -> u64 {
     match k { .None => 0, .Lane => 1, .Street => 2, .Avenue => 3, .Highway => 4 }
 }
 
+/// What the shape of a segment comes to. Its wear shows in the surface alone.
 priv fn segment_key(s: millionfold.roads.Segment) -> u64 {
     if !s.alive { return 1 }
     let form: u64 = match s.form { .Ground => 0, .Bridge => 1, .Tunnel => 2 }
     let h = fold(s.from.to_u64() << 32 | s.to.to_u64(), rank(s.kind) << 24 | form << 16 | s.ahead.to_u64() << 8 | s.back.to_u64())
     h = bits(bits(bits(bits(h, s.curve.a.x), s.curve.a.z), s.curve.b.x), s.curve.b.z)
     h = bits(bits(bits(bits(h, s.curve.c.x), s.curve.c.z), s.curve.d.x), s.curve.d.z)
-    h = bits(fold(h, s.right.to_u64() << 24 | s.left.to_u64() << 4 | wear(s.condition)), s.width)
+    h = bits(fold(h, s.right.to_u64() << 24 | s.left.to_u64() << 4), s.width)
     bits(bits(h, s.rise_b), s.rise_c) | 2
 }
 
@@ -916,21 +923,15 @@ fn Works.gather(w: Works, j: u32) -> Vec<u32> {
 }
 
 /// Settles all joints with a flag, and makes one junction of those that are too close to each other. Joints this
-/// reaches beyond the flags are flagged as well. Returns what the joints looked like before.
-fn Works.settle_all(mut w: Works, r: millionfold.roads.Roads, mut flag: Vec<u8>) -> Vec<(u32, Node)> {
+/// reaches beyond the flags are flagged as well. `hot` lists the joints with a flag. Returns what they looked like before.
+fn Works.settle_all(mut w: Works, r: millionfold.roads.Roads, mut flag: Vec<u8>, mut hot: Vec<u32>) -> Vec<(u32, Node)> {
     let was: Vec<(u32, Node)> = []
-    let near: Vec<u32> = []
-    for i in 0..w.spans.len() {
-        if w.spans[i].alive && (flag[w.spans[i].from] != 0 || flag[w.spans[i].to] != 0) {
-            w.spans[i].gone = .No
-            near.push(i.to_u32())
-        }
-    }
+    let near = w.roads_at(hot)
+    for i in near { w.spans[i].gone = .No }
     // First every joint by itself.
-    for j in 0..w.nodes.len() {
-        if flag[j] == 0 { continue }
-        was.push((j.to_u32(), w.nodes[j]))
-        w.settle_alone(r, j.to_u32())
+    for j in hot {
+        was.push((j, w.nodes[j]))
+        w.settle_alone(r, j)
     }
     let tight: Vec<u32> = []
     for i in near {
@@ -948,6 +949,7 @@ fn Works.settle_all(mut w: Works, r: millionfold.roads.Roads, mut flag: Vec<u8>)
             done.push(m)
             if flag[m] == 0 {
                 flag[m] = 2
+                hot.push(m)
                 was.push((m, w.nodes[m]))
             }
             w.settle_alone(r, m)
@@ -1189,65 +1191,175 @@ fn Works.beyond(w: Works, j: u32, but: u64) -> millionfold.roads.Form {
     if first { .Ground } else { seen }
 }
 
-/// Brings the layout in line with the network and returns the chunks whose meshes are out of date.
+/// Puts a segment's end onto its joint's list, which is kept in order.
+fn Works.hook(mut w: Works, j: u32, e: u32) {
+    let k = w.head[j]
+    if k > e {
+        w.next[e] = k
+        w.head[j] = e
+        return
+    }
+    while w.next[k] < e { k = w.next[k] }
+    w.next[e] = w.next[k]
+    w.next[k] = e
+}
+
+fn Works.unhook(mut w: Works, j: u32, e: u32) {
+    if w.head[j] == e {
+        w.head[j] = w.next[e]
+        return
+    }
+    let k = w.head[j]
+    while k != NONE {
+        if w.next[k] == e {
+            w.next[k] = w.next[e]
+            return
+        }
+        k = w.next[k]
+    }
+}
+
+/// All segments at some joints, each once and in order.
+fn Works.roads_at(w: Works, joints: Vec<u32>) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for j in joints {
+        let e = w.head[j]
+        while e != NONE {
+            list.push(e / 2)
+            e = w.next[e]
+        }
+    }
+    list.sort()
+    list.dedup()
+    list
+}
+
+/// Adds a number to a list in order, or takes it out.
+priv fn enter(mut list: Vec<u32>, x: u32) {
+    list.push(x)
+    let k = list.len() - 1
+    while k > 0 && list[k - 1] > x {
+        list.swap(k - 1, k)
+        k -= 1
+    }
+}
+
+priv fn leave(mut list: Vec<u32>, x: u32) {
+    for k in 0..list.len() {
+        if list[k] != x { continue }
+        let _ = try list.remove(k)
+        return
+    }
+}
+
+/// Whether two segments lie and look the same but for their wear.
+priv fn same_shape(a: millionfold.roads.Segment, b: millionfold.roads.Segment) -> bool {
+    if !a.alive && !b.alive { return true }
+    a.alive == b.alive && a.from == b.from && a.to == b.to && a.kind == b.kind && a.ahead == b.ahead && a.back == b.back && a.width == b.width
+        && a.form == b.form && a.right == b.right && a.left == b.left && a.rise_b == b.rise_b && a.rise_c == b.rise_c && a.curve == b.curve
+}
+
+priv fn same_plot(a: millionfold.roads.Lot, b: millionfold.roads.Lot) -> bool {
+    if !a.alive && !b.alive { return true }
+    a.alive == b.alive && a.segment == b.segment && a.at.x == b.at.x && a.at.z == b.at.z && a.width == b.width && a.depth == b.depth
+}
+
+/// Gives a joint a flag: 1 where something changed, 2 where a change only reaches.
+priv fn mark(mut flag: Vec<u8>, mut hot: Vec<u32>, j: u32, value: u8) {
+    if flag[j] == 0 {
+        hot.push(j)
+        flag[j] = value
+    } else if value == 1 { flag[j] = 1 }
+}
+
+/// Brings the layout in line with the network and returns the chunks whose meshes are out of date. Costs a look at
+/// everything and work for what differs.
 pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
     let ns = r.segments.len()
     let nj = r.joints.len()
+    let had = w.nodes.len()
     let dirty = Vec.filled<bool>(w.blocks.len(), false)
-    let flag = Vec.filled<u8>(std.num.max(nj, w.nodes.len()), 0)
+    let flag = Vec.filled<u8>(std.num.max(nj, had), 0)
+    let hot: Vec<u32> = []
     let changed: Vec<u32> = []
+    let worn: Vec<u32> = []
     // Everything that looks different from before, as it was and as it is.
+    let olds: Vec<Span> = []
     let moved: Vec<Span> = []
     // Joints of one junction are looked at together, also when one of them is taken away.
-    let near = Vec.filled<bool>(std.num.max(nj, w.nodes.len()), false)
-    for j in nj..std.num.max(nj, w.nodes.len()) { if w.nodes[j].lead != NONE { near[w.nodes[j].lead] = true } }
+    let near: Vec<u32> = []
+    w.shifted.clear()
+    w.nudged.clear()
     // Anything past the new ends is gone.
     for i in ns..std.num.max(ns, w.spans.len()) {
-        if w.spans[i].alive {
-            moved.push(w.spans[i])
-            dirty[w.spans[i].chunk] = true
-            flag[w.spans[i].from] = 1
-            flag[w.spans[i].to] = 1
-        }
+        let old = w.spans[i]
+        if !old.alive { continue }
+        olds.push(old)
+        w.lift(i.to_u32(), old, mut dirty, mut flag, mut hot)
     }
-    for j in nj..std.num.max(nj, w.nodes.len()) { if w.nodes[j].shape != .None { dirty[w.nodes[j].chunk] = true } }
-    let shrunk = w.spans.len() > ns || w.nodes.len() > nj
-    w.spans.truncate(ns)
-    w.nodes.truncate(nj)
-    if w.nodes.len() < nj { w.nodes.append_move(Vec.filled<Node>(nj - w.nodes.len(), Node {})) }
+    for j in nj..std.num.max(nj, had) {
+        let old = w.nodes[j]
+        if old.lead != NONE { near.push(old.lead) }
+        if old.shape == .None { continue }
+        dirty[old.chunk] = true
+        leave(mut w.blocks[old.chunk].joints, j.to_u32())
+    }
+    let shrunk = w.spans.len() > ns || had > nj
     let nil = millionfold.roads.Point { x: 0.0, z: 0.0 }
-    let blank = millionfold.roads.Segment { from: 0, to: 0, curve: millionfold.roads.straight(nil, nil), kind: .Lane }
-    while w.spans.len() < ns { w.spans.push(Span { p: Profile.new(blank), road: blank }) }
+    let blank = millionfold.roads.Segment { from: 0, to: 0, curve: millionfold.roads.straight(nil, nil), kind: .Lane, alive: false }
+    w.spans.truncate(ns)
+    w.seen.truncate(ns)
+    w.next.truncate(ns * 2)
     w.want.truncate(ns * 2)
     w.base.truncate(ns * 2)
-    if w.base.len() < ns * 2 { w.base.append_move(Vec.filled<f32>(ns * 2 - w.base.len(), 0.0)) }
-    if w.phase.len() < ns * 2 { w.phase.append_move(Vec.filled<u8>(ns * 2 - w.phase.len(), 0)) }
-    if w.want.len() < ns * 2 { w.want.append_move(Vec.filled<f32>(ns * 2 - w.want.len(), 0.0)) }
-    for j in 0..nj {
-        let key = joint_key(r.joints[j])
-        if key != w.nodes[j].key {
-            w.nodes[j].key = key
-            flag[j] = 1
-        }
+    let begun = w.spans.len()
+    if begun < ns {
+        let none = Span { p: Profile.new(blank), road: blank }
+        w.spans.append_move(Vec.filled<Span>(ns - begun, none))
+        w.next.append_move(Vec.filled<u32>((ns - begun) * 2, NONE))
+        w.want.append_move(Vec.filled<f32>((ns - begun) * 2, 0.0))
+        w.base.append_move(Vec.filled<f32>((ns - begun) * 2, 0.0))
     }
-    let olds: Vec<Span> = []
+    if w.phase.len() < ns * 2 { w.phase.append_move(Vec.filled<u8>(ns * 2 - w.phase.len(), 0)) }
+    w.nodes.truncate(nj)
+    w.places.truncate(nj)
+    if had < nj {
+        w.nodes.append_move(Vec.filled<Node>(nj - had, Node {}))
+        w.head.append_move(Vec.filled<u32>(nj - had, NONE))
+    }
+    for j in 0..nj {
+        let q = r.joints[j]
+        if j < had {
+            if w.places[j] == q || (!q.alive && !w.places[j].alive) { continue }
+            w.places[j] = q
+        } else { w.places.push(q) }
+        w.nodes[j].key = joint_key(q)
+        mark(mut flag, mut hot, j.to_u32(), 1)
+    }
     for i in 0..ns {
-        let alive = r.segments[i].alive && r.segments[i].from.to_u64() < nj && r.segments[i].to.to_u64() < nj
-        let key = if alive { segment_key(r.segments[i]) } else { 1u64 }
-        if key == w.spans[i].key { continue }
         let s = r.segments[i]
+        if s.alive && (s.from.to_u64() >= nj || s.to.to_u64() >= nj) { s.alive = false }
+        if i < begun {
+            if same_shape(s, w.seen[i]) {
+                if s.condition == w.seen[i].condition { continue }
+                w.seen[i].condition = s.condition
+                if s.alive && wear(s.condition) != w.spans[i].p.worn {
+                    w.spans[i].p.worn = wear(s.condition)
+                    w.spans[i].road.condition = s.condition
+                    worn.push(i.to_u32())
+                }
+                continue
+            }
+            w.seen[i] = s
+        } else { w.seen.push(s) }
         let old = w.spans[i]
-        if old.alive {
-            flag[old.from] = 1
-            flag[old.to] = 1
-            dirty[old.chunk] = true
-        }
+        if old.alive { w.lift(i.to_u32(), old, mut dirty, mut flag, mut hot) }
         olds.push(old)
         changed.push(i.to_u32())
-        let now = Span { key, alive, p: old.p, road: r.segments[i] }
-        if alive {
-            flag[s.from] = 1
-            flag[s.to] = 1
+        let now = Span { key: segment_key(s), alive: s.alive, p: old.p, road: s }
+        if s.alive {
+            mark(mut flag, mut hot, s.from, 1)
+            mark(mut flag, mut hot, s.to, 1)
             let t = Track.new(s.curve)
             now.from = s.from
             now.to = s.to
@@ -1258,54 +1370,83 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
             now.loz = std.f32.min(std.f32.min(t.c.a.z, t.c.b.z), std.f32.min(t.c.c.z, t.c.d.z)) - now.p.w
             now.hix = std.f32.max(std.f32.max(t.c.a.x, t.c.b.x), std.f32.max(t.c.c.x, t.c.d.x)) + now.p.w
             now.hiz = std.f32.max(std.f32.max(t.c.a.z, t.c.b.z), std.f32.max(t.c.c.z, t.c.d.z)) + now.p.w
+            let e = i.to_u32() * 2
+            w.hook(s.from, e)
+            w.hook(s.to, e + 1)
         }
         w.spans[i] = now
     }
-    let stirred = shrunk || changed.len() > 0
-    if !stirred {
-        for f in flag { if f != 0 { stirred = true } }
-    }
-    let fresh = plot_keys(r, ns)
-    w.plots.truncate(ns)
-    if w.plots.len() < ns { w.plots.append_move(Vec.filled<u64>(ns - w.plots.len(), 0)) }
-    if !stirred { for i in 0..ns { if fresh[i] != w.plots[i] { stirred = true } } }
-    if !stirred { return [] }
-    for o in olds { if o.alive { moved.push(o) } }
-    // Threads every segment end onto its joint's list.
-    w.head.clear()
-    w.next.clear()
-    for j in 0..nj { w.head.push(NONE) }
-    for i in 0..(ns * 2) { w.next.push(NONE) }
-    for k in 0..ns {
-        let i = ns - 1 - k
+    w.head.truncate(nj)
+    let sites = w.take_plots(r)
+    if shrunk || hot.len() > 0 || changed.len() > 0 || sites.len() > 0 {
+        for o in olds { if o.alive { moved.push(o) } }
+        w.relay(r, mut flag, mut hot, near, mut dirty, mut moved)
+        w.clear_gaps(r, olds, changed, mut dirty)
+        w.measure(olds, moved)
+        // Cuttings stop at other roads and at plots, so what lies near a change may look different too.
+        w.stir(moved, mut dirty)
+        for i in 0..dirty.len() { if dirty[i] { w.shifted.push(i.to_u32()) } }
+        let plots: Vec<Span> = [w.spans[i] for i in sites if w.spans[i].alive]
+        w.stir(plots, mut dirty)
+        for i in 0..dirty.len() { if dirty[i] { w.nudged.push(i.to_u32()) } }
+        w.nudged.retain { c => !w.shifted.contains(c) }
+    } else if worn.len() == 0 { return [] }
+    for i in worn {
         if !w.spans[i].alive { continue }
-        for e in [i.to_u32() * 2 + 1, i.to_u32() * 2] {
-            let j = if e % 2 == 0 { w.spans[i].from } else { w.spans[i].to }
-            w.next[e] = w.head[j]
-            w.head[j] = e
+        dirty[w.spans[i].chunk] = true
+        dirty[w.nodes[w.spans[i].from].chunk] = true
+        dirty[w.nodes[w.spans[i].to].chunk] = true
+    }
+    w.renew(dirty)
+}
+
+/// Takes a segment out of the layout, before it goes or changes.
+fn Works.lift(mut w: Works, i: u32, old: Span, mut dirty: Vec<bool>, mut flag: Vec<u8>, mut hot: Vec<u32>) {
+    mark(mut flag, mut hot, old.from, 1)
+    mark(mut flag, mut hot, old.to, 1)
+    dirty[old.chunk] = true
+    w.unhook(old.from, i * 2)
+    w.unhook(old.to, i * 2 + 1)
+    leave(mut w.blocks[old.chunk].segments, i)
+}
+
+/// Settles the joints with a flag and lays out their roads again.
+fn Works.relay(mut w: Works, r: millionfold.roads.Roads, mut flag: Vec<u8>, mut hot: Vec<u32>, leads: Vec<u32>, mut dirty: Vec<bool>, mut moved: Vec<Span>) {
+    let nj = w.nodes.len()
+    let first: Vec<u32> = [j for j in hot if j.to_u64() < nj]
+    hot.clear()
+    hot.append_copy(first)
+    // Grades and shared lengths reach one joint further than the edit itself.
+    for j in first {
+        let e = w.head[j]
+        while e != NONE {
+            mark(mut flag, mut hot, if e % 2 == 0 { w.spans[e / 2].to } else { w.spans[e / 2].from }, 2)
+            e = w.next[e]
         }
     }
-    // Grades and shared lengths reach one joint further than the edit itself.
-    for i in 0..ns {
-        if !w.spans[i].alive { continue }
-        let (a, b) = (w.spans[i].from, w.spans[i].to)
-        if flag[a] == 1 && flag[b] == 0 { flag[b] = 2 }
-        if flag[b] == 1 && flag[a] == 0 { flag[a] = 2 }
+    let near = Vec.filled<bool>(flag.len(), false)
+    let any = leads.len() > 0
+    for j in leads { near[j] = true }
+    for j in hot {
+        if w.nodes[j].lead == NONE { continue }
+        near[w.nodes[j].lead] = true
+        any = true
     }
-    for j in 0..nj { if flag[j] != 0 && w.nodes[j].lead != NONE { near[w.nodes[j].lead] = true } }
-    for j in 0..nj { if flag[j] == 0 && w.nodes[j].lead != NONE && near[w.nodes[j].lead] { flag[j] = 2 } }
-    for q in w.settle_all(r, mut flag) {
+    if any { for j in 0..nj { if flag[j] == 0 && w.nodes[j].lead != NONE && near[w.nodes[j].lead] { mark(mut flag, mut hot, j.to_u32(), 2) } } }
+    hot.sort()
+    for q in w.settle_all(r, mut flag, mut hot) {
         let (j, old) = q
         let now = w.nodes[j]
         if now.mark != old.mark || now.shape != old.shape {
             if old.shape != .None { dirty[old.chunk] = true }
             if now.shape != .None { dirty[now.chunk] = true }
         }
+        if old.shape != .None { leave(mut w.blocks[old.chunk].joints, j) }
+        if now.shape != .None { enter(mut w.blocks[now.chunk].joints, j) }
     }
-    for i in 0..ns {
-        if !w.spans[i].alive || (flag[w.spans[i].from] == 0 && flag[w.spans[i].to] == 0) { continue }
+    for i in w.roads_at(hot) {
         let sp = w.spans[i]
-        let now = w.layout(r, i)
+        let now = w.layout(r, i.to_u64())
         if now.mark != sp.mark {
             moved.push(now)
             if sp.mark != 0 { dirty[sp.chunk] = true }
@@ -1313,21 +1454,28 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
             dirty[w.nodes[sp.from].chunk] = true
             dirty[w.nodes[sp.to].chunk] = true
         }
+        // Only new or changed segments have no mark yet and are missing from their chunk.
+        if sp.mark == 0 { enter(mut w.blocks[now.chunk].segments, i) }
         w.spans[i] = now
     }
-    w.clear_gaps(r, olds, changed, mut dirty)
-    for i in 0..w.blocks.len() {
-        w.blocks[i].segments.clear()
-        w.blocks[i].joints.clear()
+}
+
+/// Keeps the longest side of all boxes, given what went and what came.
+fn Works.measure(mut w: Works, olds: Vec<Span>, news: Vec<Span>) {
+    let again = false
+    for o in olds { if o.alive && o.form == .Ground && o.girth() >= w.longest { again = true } }
+    if again {
+        w.longest = 0.0
+        for sp in w.spans { if sp.alive && sp.form == .Ground { w.longest = std.f32.max(w.longest, sp.girth()) } }
+        return
     }
-    for i in 0..ns { if w.spans[i].alive { w.blocks[w.spans[i].chunk].segments.push(i.to_u32()) } }
-    for j in 0..nj { if w.nodes[j].shape != .None { w.blocks[w.nodes[j].chunk].joints.push(j.to_u32()) } }
-    w.longest = 0.0
-    for i in 0..ns { if w.spans[i].alive && w.spans[i].form == .Ground { w.longest = std.f32.max(w.longest, std.f32.max(w.spans[i].hix - w.spans[i].lox, w.spans[i].hiz - w.spans[i].loz)) } }
-    // Cuttings stop at other roads and at plots, so what lies near a change may look different too.
-    for i in 0..ns { if w.spans[i].alive && fresh[i] != w.plots[i] { moved.push(w.spans[i]) } }
-    w.plots = move fresh
-    w.stir(moved, mut dirty)
+    for sp in news { if sp.form == .Ground { w.longest = std.f32.max(w.longest, sp.girth()) } }
+}
+
+priv fn Span.girth(p: Span) -> f32 { std.f32.max(p.hix - p.lox, p.hiz - p.loz) }
+
+/// Gives the marked chunks a new revision and lists them.
+fn Works.renew(mut w: Works, dirty: Vec<bool>) -> Vec<u32> {
     w.rev += 1
     let list: Vec<u32> = []
     for i in 0..dirty.len() {
@@ -1337,6 +1485,28 @@ pub fn Works.update(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
         }
     }
     list
+}
+
+/// Takes in the plots and answers the segments along which one came, went or changed.
+fn Works.take_plots(mut w: Works, r: millionfold.roads.Roads) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for k in r.lots.len()..std.num.max(r.lots.len(), w.plots.len()) { if w.plots[k].alive { list.push(w.plots[k].segment) } }
+    w.plots.truncate(r.lots.len())
+    let had = w.plots.len()
+    for k in 0..had {
+        if same_plot(r.lots[k], w.plots[k]) { continue }
+        if w.plots[k].alive { list.push(w.plots[k].segment) }
+        w.plots[k] = r.lots[k]
+        if r.lots[k].alive { list.push(r.lots[k].segment) }
+    }
+    for k in had..r.lots.len() {
+        w.plots.push(r.lots[k])
+        if r.lots[k].alive { list.push(r.lots[k].segment) }
+    }
+    list.sort()
+    list.dedup()
+    let ns = w.spans.len()
+    [i for i in list if i.to_u64() < ns]
 }
 
 /// Marks every chunk with a road inside a rectangle of tiles, after the land there has changed.
@@ -1350,27 +1520,7 @@ pub fn Works.touch(mut w: Works, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<u32>
             dirty[w.nodes[sp.to].chunk] = true
         }
     }
-    w.rev += 1
-    let list: Vec<u32> = []
-    for i in 0..dirty.len() {
-        if dirty[i] {
-            w.blocks[i].rev = w.rev
-            list.push(i.to_u32())
-        }
-    }
-    list
-}
-
-/// What the shape of all plots along each segment comes to.
-priv fn plot_keys(r: millionfold.roads.Roads, ns: u64) -> Vec<u64> {
-    let keys = Vec.filled<u64>(ns, 0)
-    for l in r.lots {
-        if !l.alive || l.segment.to_u64() >= ns { continue }
-        let at = std.f32.to_bits(l.at.x).to_u64() << 32 | std.f32.to_bits(l.at.z).to_u64()
-        let size = std.f32.to_bits(l.width).to_u64() << 32 | std.f32.to_bits(l.depth).to_u64()
-        keys[l.segment] = fold(fold(keys[l.segment] + 1, at), size)
-    }
-    keys
+    w.renew(dirty)
 }
 
 /// Marks the chunks of all roads whose cuttings could reach something that moved.
@@ -1410,14 +1560,13 @@ fn Works.clear_gaps(mut w: Works, r: millionfold.roads.Roads, olds: Vec<Span>, c
     let fresh: Vec<Gap> = []
     let old = std.mem.take(mut w.gaps)
     let at: u64 = 0
-    for b in 0..w.spans.len() {
+    for b in 0..w.seen.len() {
+        if !w.seen[b].alive || w.seen[b].form != .Bridge { continue }
+        while at < old.len() && old[at].segment.to_u64() < b { at += 1 }
         let from = at
         while at < old.len() && old[at].segment.to_u64() == b { at += 1 }
-        if !w.spans[b].alive || w.spans[b].form != .Bridge { continue }
         let bridge = w.spans[b]
-        let near = for k in 0..changed.len() {
-            if overlaps(bridge, w.spans[changed[k]]) || (olds[k].alive && overlaps(bridge, olds[k])) { break true }
-        } else { false }
+        let near = changed.any({ k => overlaps(bridge, w.spans[k]) }) || olds.any({ o => o.alive && overlaps(bridge, o) })
         if !near {
             for k in from..at { fresh.push(old[k]) }
             continue
