@@ -6,8 +6,8 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 14 | 30 | 9 | 53 |
-| ☐ Partly built: something is missing | 1 | 12 | 3 | 16 |
+| ☑ Built and proven | 14 | 31 | 9 | 54 |
+| ☐ Partly built: something is missing | 1 | 11 | 3 | 15 |
 | ☐ Partly built: there, but the Test is not fully shown | 22 | 21 | 3 | 46 |
 | ☐ Comes with the switch to curved roads | 7 | 5 | 0 | 12 |
 | ☐ Missing | 0 | 0 | 4 | 4 |
@@ -21,26 +21,25 @@ The order is my judgement of how much a player would miss each one, core first. 
 
 | | Entry | Priority | What a player misses | Who could build it, and how | Size |
 |---|---|---|---|---|---|
-| 7 | F62 | core | Resources are not listed before founding. | Tutorial, scenarios, languages (start screens): four more numbers in the preview of a map. | small |
-| 8 | F65 | important | Disasters cannot be switched off. | App and interface: a switch in a new city and in the settings for the existing `City.disasters`. | small |
-| 9 | F30 | important | Power and water have no map, and the overloaded line is not named. | Rail, harbours, airports, grids: colour lines by load, and a notice that leads to the line. | medium |
-| 12 | G10 | important | Zones have no brush and no filling of a block, and the other button does not clear. | App and interface with curved roads: two shapes for the zone tool, one on `fill_block`. | medium |
-| 15 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
-| 16 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 17 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
-| 18 | G8 | important | Lanes cannot be given to directions. | Traffic and city transit: a panel on `turns.set_lanes`, after the switch. | medium |
-| 19 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
-| 20 | G15 | important | Flood water does not move within a day. | Graphics with weather: blend the drawn water between two days by the hour. | medium |
-| 21 | G6 | important | Add-ons do not change the building. | Architecture: a small body for each add-on beside the main one. | medium |
-| 23 | F61 | important | Water has no flow, so a dam changes nothing below it. | Terraforming: carry an amount along each river, once a day. | large |
-| 24 | F84 | important | The map editor sets no climate and keeps unplayable maps without asking. | Map editor: a climate choice, and a refusal with its reason when playing such a map. | medium |
-| 25 | F82 | extra | No camera flight in photo mode. | Photo mode: a list of key positions on the tested `camera.Path`. | medium |
-| 26 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
-| 27 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
-| 28 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
-| 29 | F87 | extra | The slowest frames need a second command, and the game shows only its frame rate. | Scale: put frames and phases into one report. | small |
-| 30 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 31 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 1 | F62 | core | Resources are not listed before founding. | Tutorial, scenarios, languages (start screens): four more numbers in the preview of a map. | small |
+| 2 | F65 | important | Disasters cannot be switched off. | App and interface: a switch in a new city and in the settings for the existing `City.disasters`. | small |
+| 3 | G10 | important | Zones have no brush and no filling of a block, and the other button does not clear. | App and interface with curved roads: two shapes for the zone tool, one on `fill_block`. | medium |
+| 4 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
+| 5 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
+| 6 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
+| 7 | G8 | important | Lanes cannot be given to directions. | Traffic and city transit: a panel on `turns.set_lanes`, after the switch. | medium |
+| 8 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
+| 9 | G15 | important | Flood water does not move within a day. | Graphics with weather: blend the drawn water between two days by the hour. | medium |
+| 10 | G6 | important | Add-ons do not change the building. | Architecture: a small body for each add-on beside the main one. | medium |
+| 11 | F61 | important | Water has no flow, so a dam changes nothing below it. | Terraforming: carry an amount along each river, once a day. | large |
+| 12 | F84 | important | The map editor sets no climate and keeps unplayable maps without asking. | Map editor: a climate choice, and a refusal with its reason when playing such a map. | medium |
+| 13 | F82 | extra | No camera flight in photo mode. | Photo mode: a list of key positions on the tested `camera.Path`. | medium |
+| 14 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
+| 15 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
+| 16 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
+| 17 | F87 | extra | The slowest frames need a second command, and the game shows only its frame rate. | Scale: put frames and phases into one report. | small |
+| 18 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 19 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Comes with the switch to curved roads
 
