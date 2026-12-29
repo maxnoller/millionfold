@@ -174,6 +174,8 @@ pub struct Gate {
 pub struct Source { dir: u32, rate: f32, due: f32, rim: bool, trip: u32 = NONE, leg: u32 = 0 }
 
 pub struct Fleet {
+    /// Nanoseconds of the last step that only one thread could work on, near enough.
+    alone: u64 = 0
     cars: Vec<Car>
     /// The vehicles of lane `l` are `cars[first[l]..first[l + 1]]`, the hindmost first.
     first: Vec<u32>
@@ -1273,6 +1275,7 @@ priv fn Fleet.arrange(mut f: Fleet, w: millionfold.streetlife.ways.Ways, move ne
 priv fn fit(mut v: Vec<Car>, n: u64) {
     if v.len() > n { v.truncate(n) }
     let blank = Car { id: 0, lane: 0, s: 0.0, len: 4.0, body: .Hatch, seed: 0 }
+    v.reserve(n - v.len())
     while v.len() < n { v.push(blank) }
 }
 
@@ -1314,8 +1317,10 @@ pub fn Fleet.step(mut f: Fleet, w: millionfold.streetlife.ways.Ways, asking: [st
     std.tasks.par_for_chunks_mut(mut next, SHARE) { ci, mut out =>
         for k in 0..out.len() { out[k] = drive(f, w, ci * SHARE + k, dt) }
     }
+    let t0 = std.perf.now_ns()
     f.settle(w, mut next)
     f.arrange(w, move next)
+    f.alone = std.perf.now_ns() - t0
 }
 
 /// Follows up on what vehicles did: those that parked fill a bay, those that left free their trip.
@@ -1639,16 +1644,16 @@ pub fn Fleet.attach(mut f: Fleet, w: millionfold.streetlife.ways.Ways, old: mill
     let segs = w.dirs.len()
     // People keep their trip if it is still in the book.
     let kept: Vec<(u32, Trip)> = []
-    if !known { for c in f.cars { kept.push(if c.trip != NONE { (c.trip, f.book.trips[c.trip]) } else { (NONE, Trip { at: 0, count: 0 }) }) } }
+    for c in f.cars { kept.push(if c.trip != NONE { (c.trip, f.book.trips[c.trip]) } else { (NONE, Trip { at: 0, count: 0 }) }) }
     let book = Book.empty()
     book.trips = trips.to_vec()
     book.legs = legs.to_vec()
     book.busy = Vec.filled<bool>(trips.len(), false)
     for i in 0u32..trips.len().to_u32() {
         let who = trips[i].who
-        let first = i
-        if who != NONE { if book.desk.get_view(who) is .Some(k) { first = k } else { book.desk.insert(who, i) } }
-        book.one.push(first)
+        let lead = i
+        if who != NONE { if book.desk.get_view(who) is .Some(k) { lead = k } else { book.desk.insert(who, i) } }
+        book.one.push(lead)
     }
     let counts = Vec.filled<u32>(segs + 1, 0)
     for t in trips {
@@ -1733,18 +1738,26 @@ pub fn Fleet.attach(mut f: Fleet, w: millionfold.streetlife.ways.Ways, old: mill
         if lane == NONE { continue }
         let was = old.lanes[c.lane]
         let l = w.lanes[lane]
-        if !known && c.who != NONE {
-            // Whoever is on the road finds their own way in the new book again, if it is there.
+        if (!known || c.trip != NONE && c.trip.to_u64() >= trips.len()) && (c.who != NONE || c.trip != NONE) {
+            // Whoever is on the road finds their own way in the new book again, if it is there. Ways round
+            // a missed turn were only in the old one.
             let t = kept[i].1
             if c.trip == NONE { t = Trip { who: c.who, way: if c.body == .Bicycle { .Cycle } else { .Car }, at: 0, count: 0 } }
             c.trip = NONE
-            if l.dir != NONE {
-                for k in f.book.by_of[l.dir]..f.book.by_of[l.dir.to_u64() + 1] {
+            // On a turn, the leg it leads to has not been counted yet.
+            let ahead = l.dir == NONE && l.to != NONE && w.lanes[l.to].dir != NONE
+            let dir = if ahead { w.lanes[l.to].dir } else { l.dir }
+            if dir != NONE {
+                for k in f.book.by_of[dir]..f.book.by_of[dir.to_u64() + 1] {
                     let (o, leg) = f.book.by[k]
-                    if f.book.trips[o].who == t.who && f.book.trips[o].way == t.way {
-                        c.trip = o
-                        c.leg = leg
+                    let x = f.book.trips[o]
+                    if x.who != t.who || x.way != t.way || x.who == NONE && (x.colour != t.colour || x.count != t.count) { continue }
+                    if ahead {
+                        if leg == 0 && x.way != .Line { continue }
+                        leg = if leg == 0 { x.count - 1 } else { leg - 1 }
                     }
+                    c.trip = o
+                    c.leg = leg
                 }
             }
         }
