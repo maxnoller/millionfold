@@ -284,14 +284,15 @@ priv fn drift(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.car
         return if c.slide > 0.0 { - k } else { k }
     }
     if c.mode == .Unpark && c.clock < 3.2 && c.v > 0.3 { return -0.2 * std.f32.sin(c.clock / 3.2 * std.f32.PI) }
-    if (c.mode == .Park || c.goal >= 0.0) && c.side > 0.05 {
+    // Only those who go to the kerb, not who made room for a siren on the way.
+    if (c.mode == .Park || c.goal >= 0.0 && c.lean == 0 && c.body == .Bus) && c.side > 0.05 {
         let k = std.f32.clamp(1.0 - (c.goal - c.s) / 11.0, 0.0, 1.0)
         return 0.9 * k * (1.0 - k)
     }
     0.0
 }
 
-/// Lights as bits: 1 braking, 2 left and 4 right indicators, 8 siren, 16 doors open.
+/// Lights as bits: 1 braking, 2 left and 4 right indicators, 8 siren, 16 doors open, 32 the amber light of a tow truck.
 pub fn lights(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car) -> u32 {
     let bits: u32 = 0
     if c.a < -0.7 || c.v < 0.15 { bits |= 1 }
@@ -301,22 +302,45 @@ pub fn lights(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.car
     if turn == .Right || c.lean > 0 || c.slide < -0.4 || c.mode == .Park || c.mode == .TurnOff || c.goal >= 0.0 && c.goal - c.s < 35.0 { bits |= 4 }
     if l.sort == .Siren || millionfold.streetlife.cars.on_call(c.body) && c.trip != NONE { bits |= 8 }
     if c.mode == .Dwell { bits |= 16 }
+    if c.body == .TowTruck && c.trip != NONE { bits |= 32 }
+    // Both sides at once warn of an accident.
+    if c.mode == .Broken { bits = 6 }
     bits
 }
 
 pub fn index(b: millionfold.streetlife.cars.Body) -> u64 {
     match b {
         .Hatch => 0, .Saloon => 1, .Estate => 2, .Van => 3, .Pickup => 4, .Taxi => 5, .Lorry => 6, .Tipper => 7, .Bus => 8
-        .Bicycle => 9, .Scooter => 10, .Ambulance => 11, .FireEngine => 12, .Patrol => 13, .Tram => 14
+        .Bicycle => 9, .Scooter => 10, .Ambulance => 11, .FireEngine => 12, .Patrol => 13, .TowTruck => 14, .Tram => 15
     }
 }
 
 pub fn body_at(i: u64) -> millionfold.streetlife.cars.Body {
     match i {
         0 => .Hatch, 1 => .Saloon, 2 => .Estate, 3 => .Van, 4 => .Pickup, 5 => .Taxi, 6 => .Lorry, 7 => .Tipper, 8 => .Bus
-        9 => .Bicycle, 10 => .Scooter, 11 => .Ambulance, 12 => .FireEngine, 13 => .Patrol, _ => .Tram
+        9 => .Bicycle, 10 => .Scooter, 11 => .Ambulance, 12 => .FireEngine, 13 => .Patrol, 14 => .TowTruck, _ => .Tram
     }
 }
+
+/// What the player may find in the street.
+@derive(Copy, Eq, Show)
+pub enum What {
+    Walker
+    Cyclist
+    Car
+    /// A lorry on business.
+    Goods
+    /// A bus or tram.
+    Line
+    /// Somebody who has been called out.
+    Call
+    /// It had an accident.
+    Broken
+}
+
+/// Where somebody is going.
+@derive(Copy, Eq, Show)
+pub enum Bound { Anywhere, Home, Work }
 
 /// Someone or something the player follows or has clicked on.
 @derive(Copy)
@@ -327,6 +351,12 @@ pub struct Sight {
     who: u32
     id: u32
     driving: bool
+    what: What = .Walker
+    bound: Bound = .Anywhere
+    body: millionfold.streetlife.cars.Body = .Hatch
+    len: f32 = 0.6
+    /// The number of the line a bus or tram belongs to.
+    line: u32 = NONE
 }
 
 /// Where resident `who` is right now, if they are out near the camera.
@@ -337,11 +367,43 @@ pub fn Street.find(s: Street, who: u32) -> Option<Sight> {
 }
 
 priv fn sight(s: Street, c: millionfold.streetlife.cars.Car) -> Sight {
-    Sight { pose: stand(s.ways, c), speed: c.v, who: c.who, id: c.id, driving: true }
+    let t: Option<millionfold.streetlife.cars.Trip> = if c.trip != NONE { .Some(s.fleet.book.trips[c.trip]) } else { .None }
+    let line = if t is .Some(x) { x.line } else { NONE }
+    let what: What = if c.mode == .Broken { .Broken } else {
+        match c.body {
+            .Bicycle => .Cyclist, .Lorry | .Tipper => .Goods, .Bus | .Tram => .Line
+            .Ambulance | .FireEngine | .Patrol | .TowTruck => .Call, _ => .Car
+        }
+    }
+    let bound: Bound = if t is .Some(x) { if x.who == NONE { .Anywhere } else if x.home { .Home } else { .Work } } else { .Anywhere }
+    Sight { pose: stand(s.ways, c), speed: c.v, who: c.who, id: c.id, driving: true, what, bound, body: c.body, len: c.len, line }
 }
 
 priv fn on_foot(p: millionfold.streetlife.walkers.Person) -> Sight {
     Sight { pose: Pose { x: p.x, y: p.y, z: p.z, yaw: p.yaw }, speed: p.pace, who: p.who, id: p.id, driving: false }
+}
+
+/// Everyone within `far` tiles of a place.
+pub fn Street.around(s: Street, at: millionfold.roads.Point, far: f32) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    for c in s.fleet.cars {
+        let p = s.ways.on(c.lane, c.s - c.len / 2.0)
+        if std.f32.hypot(p.x / 16.0 - at.x, p.z / 16.0 - at.z) < far { out.push(sight(s, c)) }
+    }
+    for p in s.crowd.people { if p.act != .Gone && std.f32.hypot(p.x / 16.0 - at.x, p.z / 16.0 - at.z) < far { out.push(on_foot(p)) } }
+    out
+}
+
+/// Finds out which resident drives a car nobody has asked about before, or `NONE`. See `Fleet.adopt`.
+pub fn Street.adopt(mut s: Street, id: u32) -> u32 { s.fleet.adopt(s.ways, id) }
+
+/// From now on this vehicle or person is resident `who`.
+pub fn Street.name(mut s: Street, id: u32, driving: bool, who: u32) {
+    if driving {
+        s.fleet.name(id, who)
+        return
+    }
+    for p in mut s.crowd.people { if p.id == id { p.who = who } }
 }
 
 /// The vehicle or person nearest to a point in tiles, within `reach` metres.
@@ -374,6 +436,20 @@ pub fn Street.call(mut s: Street, trip: u32) -> bool {
     if t.way != .Siren || seg == NONE { return false }
     s.fleet.sources.push(millionfold.streetlife.cars.Source { dir: seg * 2 + s.fleet.book.legs[t.at] % 2, rate: 0.0, due: 1.0, rim: true, trip, leg: 0 })
     true
+}
+
+/// Sends out a vehicle that helps. Answers whether it will be seen: its goal has to be in the window.
+pub fn Street.send(mut s: Street, move t: millionfold.streetlife.cars.Task) -> bool { s.fleet.send(s.ways, move t) }
+
+/// An accident has happened, or is over.
+pub fn Street.wreck(mut s: Street, x: millionfold.streetlife.cars.Wreck) needs { std.tasks.Tasks } { s.fleet.wreck(s.ways, x) }
+
+pub fn Street.clear_wreck(mut s: Street, id: u32, towed: bool) { s.fleet.clear_wreck(s.ways, id, towed) }
+
+/// Whether the end of the direction `code` is within the window.
+pub fn Street.reaches(s: Street, code: u32) -> bool {
+    if code.to_u64() / 2 >= s.ways.local.len() || s.ways.local[code / 2] == NONE { return false }
+    s.ways.dirs[s.ways.local[code / 2] * 2 + code % 2].cars > 0
 }
 
 /// What the signals show to traffic arriving on a segment: `end` is true at its `to` end.
