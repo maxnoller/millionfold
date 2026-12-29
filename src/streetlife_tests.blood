@@ -1,0 +1,341 @@
+/// What must hold on the streets: nobody touches, leaves the road or runs a light, queues clear, and what is
+/// seen agrees with the simulation behind it.
+namespace millionfold.streetlife
+
+/// Plays a scene and wants it calm, with nobody waiting longer than `patience` seconds.
+priv fn calm(scene: str, span: f32, patience: f32) -> millionfold.streetlife.trials.Tally needs { std.tasks.Tasks, std.sys.Stdio } {
+    let t = millionfold.streetlife.trials.play(scene, span, false)
+    assert t.hits == 0
+    assert t.red == 0
+    assert t.off == 0
+    assert t.stuck < patience
+    assert t.moved > 0
+    t
+}
+
+test "a town on tiles with real residents stays calm" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("city", 1.0, 120.0) } }
+test "a quiet town of curved roads stays calm" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("quiet", 1.0, 120.0) } }
+test "the rush hour stays calm" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("rush", 1.0, 120.0) } }
+test "signals are obeyed" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("signals", 1.0, 160.0) } }
+test "side roads give way" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("yield", 1.0, 120.0) } }
+test "an all-way stop works" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("stop", 1.0, 120.0) } }
+test "a roundabout works" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("round", 1.0, 120.0) } }
+test "a siren gets through and nobody is hurt" { provide { std.tasks.PoolTasks, std.sys.Host } { let _ = calm("siren", 1.0, 160.0) } }
+
+test "queues clear when nobody new comes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let t = calm("gone", 4.0, 200.0)
+        assert t.most > 300
+        assert t.still == 0
+    }
+}
+
+/// A number that differs as soon as anybody stands or walks elsewhere.
+priv fn mark(s: Street) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in s.fleet.cars { h = (h ^ (c.id.to_u64() << 32 ^ c.s.to_bits().to_u64())).wrapping_mul(1099511628211) ^ c.lane.to_u64() }
+    for p in s.crowd.people { h = (h ^ (p.id.to_u64() << 32 ^ p.x.to_bits().to_u64())).wrapping_mul(1099511628211) ^ p.z.to_bits().to_u64() }
+    h
+}
+
+priv fn small(seed: u32, total: f32, walkers: f32) -> (millionfold.roads.Roads, Demand) needs { std.tasks.Tasks } {
+    let r = millionfold.streetlife.samples.town(5, seed, 4.0)
+    let d = millionfold.streetlife.samples.demand(r, 1500, total, walkers, 3)
+    (r, d)
+}
+
+priv fn heart() -> millionfold.roads.Point { millionfold.streetlife.samples.point(14.0, 14.0) }
+
+priv fn half_a_minute() -> u64 needs { std.tasks.Tasks } {
+    let (r, d) = small(5, 9000.0, 10.0)
+    let s = Street.new(7, .{ radius: 700.0 })
+    let _ = s.look(r, d, heart(), 8.0)
+    for k in 0u64..300 { s.step(8.0, 0.1) }
+    mark(s)
+}
+
+test "one thread and many give the same street" {
+    let many: u64 = 0
+    let one: u64 = 1
+    provide { std.tasks.PoolTasks } { many = half_a_minute() }
+    provide { std.tasks.Tasks.Deterministic } { one = half_a_minute() }
+    assert many == one
+}
+
+test "as many vehicles pass as the simulation counted" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Four arms with 300 vehicles an hour each way: less than the junction can carry.
+        let r = millionfold.streetlife.samples.cross(.Avenue, .Avenue, .Signals, 14.0)
+        let d = Demand.none()
+        for i in 0..r.segments.len() * 2 { d.flow.push(300.0) }
+        for i in 0..r.segments.len() { d.walk.push(2.0) }
+        let s = Street.new(3, .{ radius: 200.0 })
+        let _ = s.look(r, d, millionfold.streetlife.samples.point(20.0, 20.0), 8.0)
+        for k in 0u64..200 { s.step(8.0, 0.1) }
+        let before = s.fleet.passed.clone()
+        for k in 0u64..12000 { s.step(8.0, 0.1) }
+        let due: f32 = 300.0 * tide(8.0) * 1200.0 / 3600.0
+        let all: f32 = 0.0
+        for i in 0..s.ways.dirs.len() {
+            let n = (s.fleet.passed[i] - before[i]).to_f32()
+
+            all += n / due
+        }
+        let mean = all / s.ways.dirs.len().to_f32()
+        assert mean > 0.9
+        assert mean < 1.1
+    }
+}
+
+test "the window follows the camera and keeps everyone who stays inside" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (r, d) = small(9, 9000.0, 10.0)
+        let s = Street.new(7, .{ radius: 420.0 })
+        let _ = s.look(r, d, heart(), 8.0)
+        for k in 0u64..100 { s.step(8.0, 0.1) }
+        for turn in 1u32..5 {
+            let was: Map<u32, Pose> = Map.new()
+            for c in s.fleet.cars { was.insert(c.id, stand(s.ways, c)) }
+            let n = s.fleet.cars.len()
+            let at = millionfold.streetlife.samples.point(14.0 + turn.to_f32() * 5.0, 14.0)
+            assert s.look(r, d, at, 8.0)
+            assert !s.look(r, d, at, 8.0)
+            let kept: u64 = 0
+            let seen: Map<u32, bool> = Map.new()
+            for c in s.fleet.cars {
+                assert !seen.contains(c.id)
+                seen.insert(c.id, true)
+                if was.get_view(c.id) is .Some(p) {
+                    let q = stand(s.ways, c)
+                    // Nobody jumps when the roads around them are laid out anew.
+                    // At the rim, where nothing is drawn, lanes may begin a little further on.
+                    if std.f32.hypot(q.x / 16.0 - at.x, q.z / 16.0 - at.z) * 16.0 < s.radius * 0.9 { assert std.f32.hypot(p.x - q.x, p.z - q.z) < 0.6 }
+                    kept += 1
+                }
+            }
+            assert kept * 2 > n
+            assert millionfold.streetlife.trials.crashes(s, 0.02, false) == 0
+            for k in 0u64..50 { s.step(8.0, 0.1) }
+            assert millionfold.streetlife.trials.crashes(s, 0.02, false) == 0
+        }
+    }
+}
+
+test "a long ride over the city keeps the books straight" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (r, d) = small(9, 16000.0, 6.0)
+        millionfold.streetlife.samples.line(r, mut d, 2, 27, 60.0, 0x2E8B83)
+        let s = Street.new(7, .{ radius: 560.0 })
+        let detours: u64 = 0
+        for turn in 0u32..160 {
+            // Now and then the simulation has counted anew.
+            if turn % 7 == 6 { d.rev += 1 }
+            let a = turn.to_f32() * 0.4
+            let cut = s.look(r, d, millionfold.streetlife.samples.point(14.0 + 6.0 * std.f32.sin(a), 14.0 + 6.0 * std.f32.cos(a)), 8.0)
+            assert !cut || s.fleet.book.trips.len() == d.trips.len()
+            let known = s.fleet.book.trips.len()
+            for k in 0u64..30 { s.step(8.0, 0.1) }
+            detours += s.fleet.book.trips.len() - known
+            let seen: Map<u32, u32> = Map.new()
+            for c in s.fleet.cars {
+                if c.who == NONE { continue }
+                assert !seen.contains(c.who)
+                seen.insert(c.who, c.id)
+                assert c.trip == NONE || s.fleet.book.trips[c.trip].who == c.who
+            }
+        }
+        assert detours > 5
+    }
+}
+
+test "buses open their doors at their stops" {
+    provide { std.tasks.PoolTasks } {
+        let (r, d) = small(5, 3000.0, 14.0)
+        millionfold.streetlife.samples.line(r, mut d, 2, 27, 60.0, 0x2E8B83)
+        let s = Street.new(7, .{ radius: 700.0 })
+        let _ = s.look(r, d, heart(), 8.0)
+        let doors: Map<u32, bool> = Map.new()
+        let queued: u64 = 0
+        for k in 0u64..2400 {
+            s.step(8.0, 0.1)
+            for c in s.fleet.cars {
+                if c.mode != .Dwell { continue }
+                assert c.body == .Bus
+                assert c.v < 0.3
+                // There is a stop of its line where it stands.
+                let near = false
+                let dir = s.ways.lanes[c.lane].dir
+                for b in s.fleet.book.stops { if b.trip == c.trip && std.f32.abs(b.along - c.s) < 30.0 { near = true } }
+                assert near && dir != NONE
+                doors.insert(c.spot, true)
+            }
+            for p in s.crowd.people { if p.act == .Queue { queued += 1 } }
+        }
+        assert doors.len() >= 3
+        assert queued > 0
+    }
+}
+
+test "some park at the kerb and others drive off again" {
+    provide { std.tasks.PoolTasks } {
+        let (r, d) = small(5, 9000.0, 4.0)
+        let s = Street.new(7, .{ radius: 700.0 })
+        let _ = s.look(r, d, heart(), 8.0)
+        let before = s.fleet.parked.clone()
+        let came: u64 = 0
+        let went: u64 = 0
+        for k in 0u64..1200 { s.step(8.0, 0.1) }
+        for i in 0..before.len() {
+            if before[i] <= 1 && s.fleet.parked[i] > 1 { came += 1 }
+            if before[i] > 1 && s.fleet.parked[i] != before[i] { went += 1 }
+        }
+        assert came > 3
+        assert went > 3
+    }
+}
+
+test "people keep to pavements, cross when it is their turn and are not run over" {
+    provide { std.tasks.PoolTasks } {
+        let (r, d) = small(5, 14000.0, 30.0)
+        let s = Street.new(7, .{ radius: 700.0 })
+        let _ = s.look(r, d, heart(), 8.0)
+        let crossed: u64 = 0
+        for k in 0u64..900 {
+            let was: Map<u32, u32> = Map.new()
+            for p in s.crowd.people { was.insert(p.id, p.path) }
+            s.step(8.0, 0.1)
+            let poses = [stand(s.ways, c) for c in s.fleet.cars]
+            for p in s.crowd.people {
+                if p.act != .Walk || p.path == NONE { continue }
+                let f = s.ways.feet[p.path]
+                assert p.s >= -0.5 && p.s <= f.len + 0.5
+                if f.sort == .Pavement { assert std.f32.abs(p.side) <= f.width / 2.0 + 0.05 }
+                if f.sort != .Crossing { continue }
+                if was.get_view(p.id) is .Some(o) && o != p.path {
+                    crossed += 1
+                    assert s.fleet.gates[f.zebra].open
+                }
+                if k % 5 != 0 { continue }
+                for i in 0..poses.len() {
+                    let q = poses[i]
+                    let dx = p.x - q.x
+                    let dz = p.z - q.z
+                    if dx * dx + dz * dz > 60.0 { continue }
+                    let c = s.fleet.cars[i]
+                    let ahead = dx * std.f32.sin(q.yaw) + dz * std.f32.cos(q.yaw)
+                    let aside = dx * std.f32.cos(q.yaw) - dz * std.f32.sin(q.yaw)
+                    assert std.f32.abs(ahead) > c.len / 2.0 - 0.1 || std.f32.abs(aside) > millionfold.streetlife.cars.frame(c.body).wide / 2.0 - 0.1
+                }
+            }
+        }
+        assert crossed > 50
+    }
+}
+
+test "more are out at noon than at night" {
+    assert tide(8.0) > tide(12.0)
+    assert tide(12.0) > tide(3.0) * 3.0
+    assert bustle(13.0) > bustle(3.0) * 5.0
+    provide { std.tasks.PoolTasks } {
+        let (r, d) = small(5, 9000.0, 20.0)
+        let count: [u64; 2] = [0, 0]
+        for k in 0u64..2 {
+            let s = Street.new(7, .{ radius: 700.0 })
+            let hour: f32 = if k == 0 { 3.0 } else { 17.5 }
+            let _ = s.look(r, d, heart(), hour)
+            for q in 0u64..300 { s.step(hour, 0.1) }
+            count[k] = s.fleet.cars.len() + s.crowd.people.len()
+        }
+        assert count[1] > count[0] * 3
+    }
+}
+
+test "the car of a resident is theirs and goes where they go" {
+    provide { std.tasks.PoolTasks } {
+        let c = millionfold.city.City.new(7)
+        millionfold.shot.town(mut c, 40)
+        millionfold.streetlife.view.people(mut c, 3)
+        let mid = millionfold.world.N.to_f32() / 2.0
+        let at = millionfold.streetlife.samples.point(mid, mid)
+        let t = millionfold.streetlife.town.Town.new()
+        for k in 0u64..40 { t.follow(c, at) }
+        assert t.demand.trips.len() > 100
+        for q in t.demand.trips {
+            let p = c.w.residents[q.who]
+            let home = c.door(c.w.buildings[p.home - 1])
+            let work = c.door(c.w.buildings[p.work - 1])
+            // From door to door without a gap, one way or the other.
+            let here = NONE
+            let start = NONE
+            for k in q.at..q.at + q.count {
+                let code = t.demand.legs[k]
+                let s = t.roads.segments[code / 2]
+                let (a, b) = if code % 2 == 0 { (s.from, s.to) } else { (s.to, s.from) }
+                if here == NONE { start = a } else { assert here == a }
+                here = b
+            }
+            assert start == home && here == work || start == work && here == home
+        }
+        let s = Street.new(7, .{ radius: 700.0 })
+        s.tiles = true
+        let _ = s.look(t.roads, t.demand, at, 8.0)
+        for k in 0u64..100 { s.step(8.0, 0.1) }
+        let theirs: u64 = 0
+        for q in s.fleet.cars {
+            if q.who == NONE { continue }
+            theirs += 1
+            assert q.trip == NONE || s.fleet.book.trips[q.trip].who == q.who
+            if s.find(q.who) is .Some(f) { assert f.driving && f.id == q.id } else { assert false }
+        }
+        assert theirs > 10
+        // While a day is lived elsewhere the city at hand has no residents. Traffic goes on.
+        let flow = t.demand.rev
+        let away = std.mem.take(mut c.w.residents)
+        for e in mut c.net.edges { e.flow *= 1.5 }
+        for k in 0u64..5 { t.follow(c, at) }
+        assert t.demand.rev == flow + 1
+        assert t.demand.trips.len() > 100
+        c.w.residents = move away
+        for k in 0u64..40 { t.follow(c, at) }
+        assert t.demand.rev == flow + 2
+    }
+}
+
+test "a city with curved roads comes to life as well" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (s, t) = millionfold.streetlife.trials.bent(40, 600.0)
+        for k in t.code { assert k != NONE }
+        assert t.demand.trips.len() > 100
+        let hits: u64 = 0
+        for k in 0u64..300 {
+            s.step(8.0, 0.1)
+            if k % 5 == 0 { hits += millionfold.streetlife.trials.crashes(s, 0.02, false) }
+        }
+        assert hits == 0
+        assert s.fleet.cars.len() > 100
+        assert s.crowd.people.len() > 100
+        let known: u64 = 0
+        for q in s.fleet.cars { if q.who != NONE { known += 1 } }
+        assert known > 20
+    }
+}
+
+test "roads rise and fall as the road builders say" {
+    provide { std.tasks.PoolTasks } {
+        let r = millionfold.streetlife.samples.cross(.Street, .Street, .GiveWay, 14.0)
+        r.joints[1].y = 12.0
+        r.segments[0].rise_b = 3.0
+        r.segments[0].rise_c = -2.0
+        let s = Street.new(3, .{ radius: 300.0 })
+        let _ = s.look(r, Demand.none(), millionfold.streetlife.samples.point(20.0, 20.0), 8.0)
+        let d = s.ways.dirs[s.ways.local[0] * 2]
+        let l = s.ways.lanes[d.lane]
+        for k in 0u64..11 {
+            let at = l.len * k.to_f32() / 10.0
+            let p = s.ways.on(d.lane, at)
+            let near = r.segments[0].curve
+            let t = std.f32.hypot(p.x / 16.0 - near.a.x, 0.0) / std.f32.hypot(near.d.x - near.a.x, near.d.z - near.a.z)
+            assert std.f32.abs(p.y - r.height_at(0, t)) < 0.15
+        }
+    }
+}

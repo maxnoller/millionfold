@@ -1,0 +1,220 @@
+/// Small networks and invented residents for trying out the streets without the rest of the game.
+namespace millionfold.streetlife.samples
+
+pub fn point(x: f32, z: f32) -> millionfold.roads.Point { millionfold.roads.Point { x, z } }
+
+pub fn joint(mut r: millionfold.roads.Roads, x: f32, z: f32, y: f32, control: millionfold.roads.Control) -> u32 {
+    r.joints.push(millionfold.roads.Joint { at: point(x, z), y, control })
+    (r.joints.len() - 1).to_u32()
+}
+
+/// Width of the whole road in tiles, pavements included.
+pub fn width(k: millionfold.world.Road) -> f32 { match k { .None => 0.0, .Lane => 0.6, .Street => 0.9, .Avenue => 1.5, .Highway => 1.75 } }
+
+/// Lanes each way.
+priv fn lanes(k: millionfold.world.Road) -> u8 { match k { .Avenue | .Highway => 2, _ => 1 } }
+
+/// Streets have parked cars, avenues lanes for bicycles.
+priv fn sides(k: millionfold.world.Road) -> u16 {
+    match k { .Street => millionfold.roads.SIDE_PARKING, .Avenue => millionfold.roads.SIDE_CYCLE, _ => 0 }
+}
+
+/// A road between two joints, bowed sideways by `bow` tiles.
+pub fn link(mut r: millionfold.roads.Roads, a: u32, b: u32, kind: millionfold.world.Road, bow: f32) -> u32 {
+    let p = r.joints[a].at
+    let q = r.joints[b].at
+    let c = millionfold.roads.straight(p, q)
+    let l = std.f32.max(std.f32.hypot(q.x - p.x, q.z - p.z), 0.001)
+    let nx = - (q.z - p.z) / l * bow * 4.0 / 3.0
+    let nz = (q.x - p.x) / l * bow * 4.0 / 3.0
+    c.b = point(c.b.x + nx, c.b.z + nz)
+    c.c = point(c.c.x + nx, c.c.z + nz)
+    r.segments.push(millionfold.roads.Segment { from: a, to: b, curve: c, kind, ahead: lanes(kind), back: lanes(kind), width: width(kind), right: sides(kind), left: sides(kind) })
+    r.rev += 1
+    (r.segments.len() - 1).to_u32()
+}
+
+/// Four roads that meet at (20, 20).
+pub fn cross(kind: millionfold.world.Road, other: millionfold.world.Road, control: millionfold.roads.Control, arm: f32) -> millionfold.roads.Roads {
+    let r = millionfold.roads.Roads.new()
+    let m = joint(mut r, 20.0, 20.0, 0.0, control)
+    let ends: [(f32, f32); 4] = [(arm, 0.0), (0.0, arm), (- arm, 0.0), (0.0, - arm)]
+    for k in 0u64..4 {
+        let e = joint(mut r, 20.0 + ends[k].0, 20.0 + ends[k].1, 0.0, .Auto)
+        let _ = link(mut r, e, m, if k % 2 == 0 { kind } else { other }, 0.0)
+    }
+    r
+}
+
+priv fn dice(k: u64, s: u32, seed: u32) -> f32 {
+    (millionfold.world.mix(k.to_u32().wrapping_mul(2654435761) ^ s ^ seed.wrapping_mul(97)) >> 8).to_f32() / 16777216.0
+}
+
+priv fn grid_kind(line: u64, n: u64, k: u64, seed: u32) -> millionfold.world.Road {
+    if line % 4 == 2 { .Avenue } else if line == 0 || line == n || dice(k, 9, seed) < 0.12 { .Lane } else { .Street }
+}
+
+/// A town of `n` by `n` blocks that is not quite a grid: bowed streets, avenues, lanes at the edge,
+/// roundabouts, dead ends and a few gaps.
+pub fn town(n: u64, seed: u32, corner: f32) -> millionfold.roads.Roads {
+    let r = millionfold.roads.Roads.new()
+    for y in 0..n + 1 {
+        for x in 0..n + 1 {
+            let k = y * (n + 1) + x
+            let big = x % 4 == 2 || y % 4 == 2
+            let round = !big && x > 0 && y > 0 && x < n && y < n && dice(k, 5, seed) < 0.07
+            let _ = joint(mut r, corner + x.to_f32() * 8.0 + (dice(k, 1, seed) - 0.5) * 2.2, corner + y.to_f32() * 8.0 + (dice(k, 2, seed) - 0.5) * 2.2, 0.0, if round { .Roundabout } else { .Auto })
+        }
+    }
+    for y in 0..n + 1 {
+        for x in 0..n + 1 {
+            let k = y * (n + 1) + x
+            if x < n && (y % 4 == 2 || dice(k, 3, seed) > 0.06) { let _ = link(mut r, k.to_u32(), (k + 1).to_u32(), grid_kind(y, n, k, seed), (dice(k, 11, seed) - 0.5) * 1.6) }
+            if y < n && (x % 4 == 2 || dice(k, 4, seed) > 0.06) { let _ = link(mut r, k.to_u32(), (k + n + 1).to_u32(), grid_kind(x, n, k + 7777, seed), (dice(k, 12, seed) - 0.5) * 1.6) }
+        }
+    }
+    r
+}
+
+/// Seconds along a segment for choosing routes.
+priv fn toll(s: millionfold.roads.Segment) -> f32 {
+    s.curve.length() / s.kind.speed() + 5.0
+}
+
+/// Cheapest ways from one joint to all others: for each joint, the direction it is reached by.
+priv fn tree(r: millionfold.roads.Roads, a: millionfold.streetlife.ways.Atlas, tolls: [f32], from: u32) -> Vec<u32> {
+    let n = r.joints.len()
+    let dist = Vec.filled<f32>(n, 1.0e30)
+    let by = Vec.filled<u32>(n, 4294967295)
+    // Rounds over a queue are quick enough for towns of this size.
+    let queue: Vec<u32> = [from]
+    let inside = Vec.filled<bool>(n, false)
+    dist[from] = 0.0
+    let head: u64 = 0
+    while head < queue.len() {
+        let j = queue[head]
+        head += 1
+        inside[j] = false
+        for k in a.first[j]..a.first[j.to_u64() + 1] {
+            let id = a.ends[k] / 2
+            let s = r.segments[id]
+            let ahead = a.ends[k] % 2 == 0
+            if (if ahead { s.ahead } else { s.back }) == 0 { continue }
+            let o = if ahead { s.to } else { s.from }
+            let d = dist[j] + tolls[id]
+            if d < dist[o] - 0.001 {
+                dist[o] = d
+                by[o] = id * 2 + (if ahead { 0 } else { 1 })
+                if !inside[o] {
+                    inside[o] = true
+                    queue.push(o)
+                }
+            }
+        }
+    }
+    by
+}
+
+/// `many` residents on their way, standing for `total` vehicles an hour, with walkers, two bus lines
+/// per four blocks of size and a park here and there.
+pub fn demand(r: millionfold.roads.Roads, many: u64, total: f32, walkers: f32, seed: u64) -> millionfold.streetlife.Demand needs { std.tasks.Tasks } {
+    let d = millionfold.streetlife.Demand.none()
+    let a = millionfold.streetlife.ways.Atlas.build(r)
+    let tolls = [toll(s) for s in r.segments]
+    let rng = std.rand.seeded(seed)
+    let n = r.joints.len()
+    d.flow = Vec.filled<f32>(r.segments.len() * 2, 0.0)
+    let homes: Vec<u32> = []
+    for i in 0u64..std.num.max(many / 40, 1) { homes.push(rng.below(n).to_u32()) }
+    let trees: Vec<Vec<u32>> = std.tasks.par_map_dynamic(homes, 1) { h => tree(r, a, tolls, h) }
+    let share = total / many.to_f32()
+    let way: Vec<u32> = []
+    for i in 0..many {
+        let h = i % homes.len()
+        // Most jobs are nearer the middle.
+        let to = homes[h]
+        for t in 0u64..4 {
+            let o = rng.below(n).to_u32()
+            if o == homes[h] || trees[h][o] == 4294967295 { continue }
+            to = o
+        }
+        if to == homes[h] { continue }
+        way.clear()
+        let j = to
+        while j != homes[h] {
+            let e = trees[h][j]
+            way.push(e)
+            let s = r.segments[e / 2]
+            j = if e % 2 == 0 { s.from } else { s.to }
+        }
+        let at = d.legs.len().to_u32()
+        let k = way.len()
+        while k > 0 {
+            k -= 1
+            d.legs.push(way[k])
+            d.flow[way[k]] += share
+        }
+        let last = r.segments[way[0] / 2].curve.length() * 16.0
+        let first = r.segments[way[way.len() - 1] / 2].curve.length() * 16.0
+        d.trips.push(millionfold.streetlife.cars.Trip {
+            who: i.to_u32() + 1, at, count: way.len().to_u32(), from: first * (0.3 + 0.4 * rng.unit_f32()), to: last * (0.4 + 0.3 * rng.unit_f32())
+            way: if way.len() < 7 && i % 9 == 0 { .Cycle } else { .Car }
+        })
+    }
+    for i in 0..r.segments.len() {
+        let s = r.segments[i]
+        let busy: f32 = match s.kind { .Lane => 0.3, .Street => 1.0, .Avenue => 2.4, _ => 0.0 }
+        d.walk.push(busy * walkers * s.curve.length() * 16.0 / 100.0 * (0.5 + rng.unit_f32()))
+    }
+    d
+}
+
+/// A bus line back and forth between two joints, with a stop on every other road.
+pub fn line(r: millionfold.roads.Roads, mut d: millionfold.streetlife.Demand, from: u32, to: u32, headway: f32, colour: u32) {
+    let a = millionfold.streetlife.ways.Atlas.build(r)
+    let tolls = [toll(s) * (if s.kind == .Avenue || s.kind == .Street { 1.0 } else { 6.0 }) for s in r.segments]
+    let trip = d.trips.len().to_u32()
+    let at = d.legs.len().to_u32()
+    for lap in 0u64..2 {
+        let start = if lap == 0 { from } else { to }
+        let goal = if lap == 0 { to } else { from }
+        let by = tree(r, a, tolls, start)
+        let way: Vec<u32> = []
+        let j = goal
+        while j != start {
+            let e = by[j]
+            if e == 4294967295 { return }
+            way.push(e)
+            j = if e % 2 == 0 { r.segments[e / 2].from } else { r.segments[e / 2].to }
+        }
+        let k = way.len()
+        while k > 0 {
+            k -= 1
+            d.legs.push(way[k])
+            let l = r.segments[way[k] / 2].curve.length() * 16.0
+            if k % 2 == 0 && l > 90.0 { d.stops.push(millionfold.streetlife.cars.Stop { code: way[k], along: l * 0.62, trip }) }
+        }
+    }
+    d.trips.push(millionfold.streetlife.cars.Trip { way: .Line, at, count: d.legs.len().to_u32() - at, headway, colour })
+}
+
+/// A siren's way between two joints.
+pub fn siren(r: millionfold.roads.Roads, mut d: millionfold.streetlife.Demand, from: u32, to: u32) -> u32 {
+    let a = millionfold.streetlife.ways.Atlas.build(r)
+    let tolls = [toll(s) for s in r.segments]
+    let by = tree(r, a, tolls, from)
+    let way: Vec<u32> = []
+    let j = to
+    while j != from && by[j] != 4294967295 {
+        way.push(by[j])
+        j = if by[j] % 2 == 0 { r.segments[by[j] / 2].from } else { r.segments[by[j] / 2].to }
+    }
+    let at = d.legs.len().to_u32()
+    let k = way.len()
+    while k > 0 {
+        k -= 1
+        d.legs.push(way[k])
+    }
+    d.trips.push(millionfold.streetlife.cars.Trip { way: .Siren, at, count: way.len().to_u32(), to: 60.0 })
+    (d.trips.len() - 1).to_u32()
+}

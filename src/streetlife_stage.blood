@@ -1,0 +1,521 @@
+/// Puts the street into the renderer's stock: every frame a copy of a model for each vehicle, person,
+/// animal and boat the camera can see. Copies are worked out in parallel and handed over in a fixed order.
+namespace millionfold.streetlife.stage
+
+const M: f32 = 0.0625
+const NONE: u32 = 4294967295
+const BODIES: u64 = 14
+const KINDS: u64 = millionfold.streetlife.shapes.FIGURES
+const PEDALS: u64 = 6
+
+/// Up to here, in tiles, wheels turn and lights are models of their own.
+const CLOSE: f32 = 9.0
+const LAMPS: f32 = 26.0
+/// The scene's camera sees this far up and down at one tile's distance.
+const HALF_FOV: f32 = 0.4142
+
+pub struct Stage {
+    /// First model of each kind; what follows is said beside each.
+    open: u32, whole: u32, tails: u32, left: u32, right: u32, tyre: u32, beacon: u32, bulb: u32
+    /// By kind: twelve steps, standing, sitting.
+    figure: u32
+    cyclist: u32, scooter: u32, dog: u32, bird: u32
+    /// By hull: the steps of a stroke.
+    boat: u32
+    leaf: u32, paper: u32
+    pieces: Vec<millionfold.render.Piece>
+    lamps: Vec<millionfold.render.Lamp>
+    /// Footways near the eye, for leaves and litter.
+    verge: Vec<u32>
+    verge_at: [f32; 3] = [-1000.0, 0.0, 0.0]
+    time: f32 = 0.0
+    /// Nanoseconds the last call took.
+    cost: u64 = 0
+}
+
+/// What the camera sees and what the weather is like.
+pub struct Sight {
+    eye: [f32; 3]
+    planes: [[f32; 4]; 5]
+    /// 0 at night, 1 by day.
+    day: f32
+    sky: millionfold.scene.Weather
+}
+
+pub fn Sight.of(v: millionfold.scene.View) -> Sight {
+    let eye = v.camera.eye()
+    let f = v.camera.forward()
+    let l = std.f32.max(std.f32.sqrt(f[0] * f[0] + f[2] * f[2]), 0.0001)
+    let r: [f32; 3] = [- f[2] / l, 0.0, f[0] / l]
+    let u: [f32; 3] = [- r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1]]
+    let high = HALF_FOV
+    let wide = high * v.width.to_f32() / v.height.to_f32()
+    let planes: [[f32; 4]; 5] = [[0.0; 4]; 5]
+    for k in 0u64..5 {
+        let (side, t) = if k < 2 { (r, wide) } else { (u, high) }
+        let sign: f32 = if k == 4 { 0.0 } else if k % 2 == 0 { 1.0 } else { -1.0 }
+        let n: [f32; 3] = [0.0; 3]
+        for i in 0u64..3 { n[i] = f[i] * t + side[i] * sign }
+        let s = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        planes[k] = [n[0] / s, n[1] / s, n[2] / s, - (n[0] * eye[0] + n[1] * eye[1] + n[2] * eye[2]) / s]
+    }
+    let h = v.hour
+    let day = std.f32.clamp((h - 5.6) / 1.4, 0.0, 1.0) * std.f32.clamp((20.4 - h) / 1.4, 0.0, 1.0)
+    Sight { eye, planes, day, sky: v.sky }
+}
+
+@inline
+priv fn Sight.sees(s: Sight, x: f32, y: f32, z: f32, r: f32) -> bool {
+    for p in s.planes { if p[0] * x + p[1] * y + p[2] * z + p[3] < - r { return false } }
+    true
+}
+
+@inline
+priv fn Sight.far2(s: Sight, x: f32, y: f32, z: f32) -> f32 {
+    let dx = x - s.eye[0]
+    let dy = y - s.eye[1]
+    let dz = z - s.eye[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+/// While roads are painted on the tiles of the land, that is where heights come from; free-form roads bring
+/// their own.
+@derive(Copy, Eq)
+pub enum Deck { Ways, Tiles }
+
+pub fn Stage.new(mut stock: millionfold.render.Stock) -> Stage needs { millionfold.gl.G } {
+    let far: f32 = 100_000.0
+    let open: Vec<u32> = []
+    let whole: Vec<u32> = []
+    let tails: Vec<u32> = []
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    for i in 0..BODIES {
+        let b = millionfold.streetlife.body_at(i)
+        open.push(stock.model([(millionfold.streetlife.shapes.body(b, false), far)]))
+        whole.push(stock.model([(millionfold.streetlife.shapes.body(b, true), 24.0), (millionfold.streetlife.shapes.plain(b), far)]))
+        tails.push(stock.model([(millionfold.streetlife.shapes.tails(b), far)]))
+        left.push(stock.model([(millionfold.streetlife.shapes.blinkers(b, false), far)]))
+        right.push(stock.model([(millionfold.streetlife.shapes.blinkers(b, true), far)]))
+    }
+    let tyre = stock.model([(millionfold.streetlife.shapes.tyre(), far)])
+    let bulb = stock.model([(millionfold.streetlife.shapes.bulb(), far)])
+    let beacon = stock.model([(millionfold.streetlife.shapes.beacon(), far)])
+    let figure: u32 = 0
+    for k in 0..KINDS {
+        for t in 0..millionfold.streetlife.shapes.PACES + 2 {
+            let how: millionfold.streetlife.shapes.Posture = if t < millionfold.streetlife.shapes.PACES { .Walk } else if t == millionfold.streetlife.shapes.PACES { .Stand } else { .Sit }
+            let m = millionfold.streetlife.shapes.figure(k, how, t.to_f32() / millionfold.streetlife.shapes.PACES.to_f32())
+            let id = stock.model([(m, 7.0), (millionfold.streetlife.shapes.figure_plain(k), far)])
+            if k == 0 && t == 0 { figure = id }
+        }
+    }
+    let cyclist: u32 = 0
+    for k in 0..KINDS { for t in 0..PEDALS {
+        let id = stock.model([(millionfold.streetlife.shapes.cyclist(k, t.to_f32() / PEDALS.to_f32()), 14.0), (millionfold.streetlife.shapes.plain(.Bicycle), far)])
+        if k == 0 && t == 0 { cyclist = id }
+    } }
+    let scooter: u32 = 0
+    for k in 0..KINDS {
+        let id = stock.model([(millionfold.streetlife.shapes.scooter(k), 14.0), (millionfold.streetlife.shapes.plain(.Scooter), far)])
+        if k == 0 { scooter = id }
+    }
+    let dog: u32 = 0
+    for t in 0..millionfold.streetlife.shapes.TROTS {
+        let id = stock.model([(millionfold.streetlife.shapes.dog(t.to_f32() / millionfold.streetlife.shapes.TROTS.to_f32()), far)])
+        if t == 0 { dog = id }
+    }
+    let bird: u32 = 0
+    for t in 0..millionfold.streetlife.shapes.BEATS + 1 {
+        let id = stock.model([(millionfold.streetlife.shapes.bird(t.to_f32() / millionfold.streetlife.shapes.BEATS.to_f32()), far)])
+        if t == 0 { bird = id }
+    }
+    let boat: u32 = 0
+    let hulls: [millionfold.streetlife.wild.Hull; 4] = [.Rowing, .Sail, .Motor, .Barge]
+    for h in hulls { for t in 0..millionfold.streetlife.shapes.STROKES {
+        let id = stock.model([(millionfold.streetlife.shapes.boat(h, t.to_f32() / millionfold.streetlife.shapes.STROKES.to_f32()), far)])
+        if h == .Rowing && t == 0 { boat = id }
+    } }
+    Stage {
+        open: open[0], whole: whole[0], tails: tails[0], left: left[0], right: right[0], tyre, beacon, bulb, figure, cyclist, scooter, dog, bird, boat
+        leaf: stock.model([(millionfold.streetlife.shapes.scrap(true), far)]), paper: stock.model([(millionfold.streetlife.shapes.scrap(false), far)])
+        pieces: [], lamps: [], verge: []
+    }
+}
+
+/// Models of one body kind lie five apart, in the order open, whole, tails, left, right.
+const APART: u32 = 5
+
+/// Most cars are white, grey or dark.
+priv fn coat(b: millionfold.streetlife.cars.Body, seed: u32, colour: u32) -> f32 {
+    let k: u32 = match b {
+        .Taxi => 4, .Patrol | .Ambulance => 0, .FireEngine => 2
+        .Bus => nearest(colour)
+        _ => { let r = (seed >> 7) % 100; if r < 27 { 0 } else if r < 52 { 5 } else if r < 73 { 1 } else if r < 84 { 2 } else if r < 94 { 3 } else { 4 } }
+    }
+    millionfold.streetlife.shapes.colour(k)
+}
+
+/// The colour of `Paint` that comes closest to 0xRRGGBB.
+priv fn nearest(c: u32) -> u32 {
+    if c == 0 { return 3 }
+    let r = (c >> 16 & 255).to_f32() / 255.0
+    let g = (c >> 8 & 255).to_f32() / 255.0
+    let b = (c & 255).to_f32() / 255.0
+    let all: [[f32; 3]; 6] = [[0.92, 0.92, 0.91], [0.18, 0.21, 0.25], [0.76, 0.24, 0.19], [0.18, 0.46, 0.50], [0.90, 0.68, 0.24], [0.62, 0.65, 0.66]]
+    let best: u32 = 0
+    let least: f32 = 100.0
+    for k in 0u32..6 {
+        let p = all[k]
+        let d = (p[0] - r) * (p[0] - r) + (p[1] - g) * (p[1] - g) + (p[2] - b) * (p[2] - b)
+        if d < least {
+            least = d
+            best = k
+        }
+    }
+    best
+}
+
+/// How large a thing is drawn that is about to pass out of reach.
+@inline
+priv fn fade(d2: f32, reach: f32) -> f32 {
+    if d2 >= reach * reach { return 0.0 }
+    let near = reach * 0.9
+    if d2 <= near * near { 1.0 } else { (reach - std.f32.sqrt(d2)) / (reach - near) }
+}
+
+struct Laid { pieces: Vec<millionfold.render.Piece>, lamps: Vec<millionfold.render.Lamp> }
+
+/// A vehicle standing at `at` in tiles.
+@derive(Copy)
+struct Stood {
+    body: millionfold.streetlife.cars.Body
+    x: f32, y: f32, z: f32, yaw: f32
+    pitch: f32 = 0.0, steer: f32 = 0.0, run: f32 = 0.0, size: f32 = 1.0
+    tint: f32, bits: u32 = 0, seed: u32, parked: bool = false
+}
+
+priv fn Stage.vehicle(g: Stage, s: Sight, mut out: Laid, v: Stood, d2: f32) {
+    let k = v.size * M
+    let i = millionfold.streetlife.index(v.body).to_u32()
+    let near = d2 < CLOSE * CLOSE
+    let night = s.day < 0.5
+    let shine: f32 = if v.parked { 0.0 } else { 1.0 }
+    let sn = std.f32.sin(v.yaw)
+    let cs = std.f32.cos(v.yaw)
+    let base = millionfold.render.Piece { model: 0, x: v.x, y: v.y, z: v.z, turn: v.yaw, sx: k, sy: k, sz: k, tint: v.tint, glow: shine, pitch: v.pitch }
+    let small = v.body == .Bicycle || v.body == .Scooter
+    if small {
+        let who = (v.seed >> 5) % KINDS.to_u32()
+        let step = (std.f32.fract(v.run / 5.2) * PEDALS.to_f32()).to_u32() % PEDALS.to_u32()
+        let own = if v.body == .Bicycle { std.f32.fract((v.seed >> 9 & 255).to_f32() / 255.0) } else { v.tint }
+        out.pieces.push(millionfold.render.Piece { model: if v.body == .Bicycle { g.cyclist + who * PEDALS.to_u32() + step } else { g.scooter + who }, tint: own, ..base })
+    } else {
+        out.pieces.push(millionfold.render.Piece { model: (if near { g.open } else { g.whole }) + i * APART, ..base })
+    }
+    let f = millionfold.streetlife.cars.frame(v.body)
+    if near || small && d2 < 196.0 {
+        // Wheels turn about their axles, the front ones after the steering.
+        let r = millionfold.streetlife.shapes.wheel(v.body)
+        let back = - f.len / 2.0 + f.rear
+        let wide: f32 = match v.body { .Bicycle => 0.035, .Scooter => 0.10, .Lorry | .Tipper | .Bus | .FireEngine => 0.34, _ => 0.20 }
+        let sides: [f32; 2] = if small { [0.0, 0.0] } else { [- (f.wide / 2.0 - wide * 0.46), f.wide / 2.0 - wide * 0.46] }
+        for axle in 0u64..2 {
+            let z = back + f.base * axle.to_f32()
+            for e in 0u64..(if small { 1 } else { 2 }) {
+                let x = sides[e]
+                out.pieces.push(millionfold.render.Piece {
+                    model: g.tyre, x: v.x + (sn * z + cs * x) * k, y: v.y + r * k + std.f32.sin(v.pitch) * z * k, z: v.z + (cs * z - sn * x) * k
+                    turn: v.yaw - (if axle == 1 { v.steer } else { 0.0 }), sx: wide * k, sy: r * k, sz: r * k, glow: 0.0
+                    pitch: - (v.run / r) % std.f32.TAU
+                })
+            }
+        }
+    }
+    // Rear lights: dim at night, bright under braking.
+    if near || !v.parked && d2 < LAMPS * LAMPS && (night || (v.bits & 1) != 0) {
+        out.pieces.push(millionfold.render.Piece { model: g.tails + i * APART, glow: if v.parked { 0.0 } else if (v.bits & 1) != 0 { 5.0 } else { 0.7 }, tint: 0.0, ..base })
+    }
+    if v.parked { return }
+    let beat = std.f32.fract(g.time * 1.4 + (v.seed & 63).to_f32() / 64.0) < 0.5
+    if beat && d2 < LAMPS * LAMPS {
+        if (v.bits & 2) != 0 { out.pieces.push(millionfold.render.Piece { model: g.left + i * APART, glow: 3.0, tint: 0.0, ..base }) }
+        if (v.bits & 4) != 0 { out.pieces.push(millionfold.render.Piece { model: g.right + i * APART, glow: 3.0, tint: 0.0, ..base }) }
+    }
+    if (v.bits & 8) != 0 {
+        let even = std.f32.fract(g.time * 2.6) < 0.5
+        let z: f32 = match v.body { .FireEngine => 2.7, .Ambulance => 1.4, _ => -0.1 }
+        for e in 0u64..2 {
+            if (e == 0) != even { continue }
+            let x: f32 = if e == 0 { -0.34 } else { 0.34 }
+            out.pieces.push(millionfold.render.Piece {
+                model: g.beacon, x: v.x + (sn * z + cs * x) * k, y: v.y + (f.tall - 0.04) * k, z: v.z + (cs * z - sn * x) * k, glow: 9.0, tint: 0.0, ..base
+            })
+        }
+        if night {
+            out.lamps.push(millionfold.render.Lamp { x: v.x, y: v.y, z: v.z, red: 0.15, green: 0.55, blue: 0.75, power: if even { 1.6 } else { 0.5 }, reach: 1.1 })
+        }
+    }
+    if night && d2 < LAMPS * LAMPS && v.body != .Bicycle {
+        let z = f.len / 2.0
+        out.lamps.push(millionfold.render.Lamp {
+            x: v.x + sn * z * k, y: v.y, z: v.z + cs * z * k, red: 1.0, green: 0.9, blue: 0.7, power: 0.75 * v.size, reach: 1.7, turn: v.yaw, cone: true
+        })
+    }
+}
+
+/// Height in tiles of what a thing at (`x`, `z`) stands on.
+@inline
+priv fn level(on: Deck, land: millionfold.land.Land, w: millionfold.world.World, x: f32, z: f32, along_x: bool, own: f32) -> f32 {
+    match on { .Ways => own, .Tiles => land.road_level(w, x, z, along_x) + 0.003 }
+}
+
+/// Shows one lamp of a signal head at (`x`, `y`, `z`) in tiles, which faces (`dx`, `dz`).
+pub fn Stage.lens(g: Stage, mut stock: millionfold.render.Stock, x: f32, y: f32, z: f32, dx: f32, dz: f32, light: millionfold.streetlife.ways.Light) {
+    let (k, up): (u32, f32) = match light { .Green => (3, 0.014), .Amber => (4, 0.035), .Red => (2, 0.056) }
+    stock.live.push(millionfold.render.Piece {
+        model: g.bulb, x: x + dx * 0.0135, y: y + up, z: z + dz * 0.0135, turn: std.f32.atan2(dx, dz), sx: M, sy: M, sz: M
+        tint: millionfold.streetlife.shapes.colour(k), glow: 6.0
+    })
+}
+
+/// Lights the heads that stand on two corners of a junction on tiles, for each way that leads there.
+priv fn Stage.signals(g: Stage, street: millionfold.streetlife.Street, mut stock: millionfold.render.Stock, land: millionfold.land.Land, w: millionfold.world.World, s: Sight) {
+    let ways = street.ways
+    for n in ways.nodes {
+        if n.rule != .Signals { continue }
+        for i in n.lanes..n.turns {
+            let l = ways.lanes[i]
+            if l.dir == NONE || l.many == 0 || ways.dirs[l.dir].lane != i { continue }
+            let p = ways.on(i, l.len)
+            if s.far2(p.x * M, p.y * M, p.z * M) > LAMPS * LAMPS || !s.sees(p.x * M, p.y * M, p.z * M, 1.5) { continue }
+            let h = ways.course(i, l.len)
+            // Well inside the junction's tile, wherever the lane ends.
+            let cx = std.f32.floor(p.x * M + h.x * 0.75) + 0.5
+            let cz = std.f32.floor(p.z * M + h.z * 0.75) + 0.5
+            let y = land.road_level(w, cx, cz, true) + 0.17
+            let light = n.light(ways.lanes[l.turns].group, street.fleet.time)
+            for o in [0.455f32, -0.455] { g.lens(mut stock, cx + o, y, cz + o, - h.x, - h.z, light) }
+        }
+    }
+}
+
+/// Lays out what `s` sees of the street and hands it to the stock. `dt` moves lights, wings and leaves.
+pub fn Stage.lay(mut g: Stage, street: millionfold.streetlife.Street, mut stock: millionfold.render.Stock, land: millionfold.land.Land, w: millionfold.world.World, on: Deck, s: Sight, dt: f32) needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    g.time = (g.time + dt) % 3600.0
+    let reach = std.f32.min(street.limits.reach, std.f32.max(street.radius * 0.95, 80.0)) * M
+    let ways = street.ways
+    // Runs of 512 vehicles, then of parked cars, then of people: each a job of its own.
+    let jobs: Vec<(u8, u64)> = []
+    let i: u64 = 0
+    while i < street.fleet.cars.len() {
+        jobs.push((0, i))
+        i += 512
+    }
+    i = 0
+    while i < ways.bays.len() {
+        jobs.push((1, i))
+        i += 1024
+    }
+    i = 0
+    while i < street.crowd.people.len() {
+        jobs.push((2, i))
+        i += 768
+    }
+    let laid: Vec<Laid> = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let out = Laid { pieces: [], lamps: [] }
+        match j.0 {
+            0 => for k in j.1..std.num.min(j.1 + 512, street.fleet.cars.len()) { g.car(street, land, w, on, s, reach, k, mut out) }
+            1 => for k in j.1..std.num.min(j.1 + 1024, ways.bays.len()) { g.parked(street, land, w, on, s, reach, k, mut out) }
+            _ => for k in j.1..std.num.min(j.1 + 768, street.crowd.people.len()) { g.walker(street, land, w, on, s, reach * 0.55, k, mut out) }
+        }
+        out
+    }
+    let rest = Laid { pieces: [], lamps: [] }
+    g.birds(street, s, mut rest)
+    g.boats(street, s, mut rest)
+    g.litter(street, land, w, on, s, mut rest)
+    for l in laid {
+        stock.live.append_copy(l.pieces)
+        stock.shining.append_copy(l.lamps)
+    }
+    stock.live.append_copy(rest.pieces)
+    if on == .Tiles { g.signals(street, mut stock, land, w, s) }
+    g.cost = std.perf.now_ns() - t0
+}
+
+priv fn Stage.car(g: Stage, street: millionfold.streetlife.Street, land: millionfold.land.Land, w: millionfold.world.World, on: Deck, s: Sight, reach: f32, k: u64, mut out: Laid) {
+    let c = street.fleet.cars[k]
+    // A rough look first; most are elsewhere.
+    let q = street.ways.on(c.lane, c.s)
+    if !s.sees(q.x * M, q.y * M, q.z * M, 1.6) { return }
+    let p = millionfold.streetlife.stand(street.ways, c)
+    let x = p.x * M
+    let z = p.z * M
+    let d2 = s.far2(x, p.y * M, z)
+    let size = fade(d2, reach)
+    if c.mode == .TurnOn { size *= std.f32.clamp(c.age * 1.2, 0.0, 1.0) }
+    if c.mode == .TurnOff { size *= std.f32.clamp((millionfold.streetlife.cars.SWING + c.len - c.side) / 3.5, 0.0, 1.0) }
+    if size <= 0.02 { return }
+    let sn = std.f32.sin(p.yaw)
+    let cs = std.f32.cos(p.yaw)
+    let y = p.y * M
+    let pitch = p.pitch
+    if on == .Tiles {
+        // Both axles stand on the road.
+        let b = millionfold.streetlife.cars.frame(c.body)
+        let h = b.base * 0.5 * M
+        let flat = std.f32.abs(sn) > std.f32.abs(cs)
+        let a = level(on, land, w, x + sn * h, z + cs * h, flat, y)
+        let e = level(on, land, w, x - sn * h, z - cs * h, flat, y)
+        y = (a + e) / 2.0
+        pitch = std.f32.clamp((a - e) / (2.0 * h), -0.5, 0.5)
+    }
+    let colour: u32 = if c.trip != NONE { street.fleet.book.trips[c.trip].colour } else { 0 }
+    g.vehicle(s, mut out, Stood {
+        body: c.body, x, y, z, yaw: p.yaw, pitch, steer: p.steer, run: c.run, size, tint: coat(c.body, c.seed, colour), bits: millionfold.streetlife.lights(street.ways, c), seed: c.seed
+    }, d2)
+}
+
+priv fn Stage.parked(g: Stage, street: millionfold.streetlife.Street, land: millionfold.land.Land, w: millionfold.world.World, on: Deck, s: Sight, reach: f32, k: u64, mut out: Laid) {
+    let seed = street.fleet.parked[k]
+    if seed <= 1 { return }
+    let b = street.ways.bays[k]
+    let p = street.ways.on(b.lane, b.s)
+    if !s.sees(p.x * M, p.y * M, p.z * M, 0.8) { return }
+    let h = street.ways.course(b.lane, b.s)
+    let off = street.ways.lanes[b.lane].bay
+    let x = (p.x - h.z * off) * M
+    let z = (p.z + h.x * off) * M
+    let d2 = s.far2(x, p.y * M, z)
+    let size = fade(d2, reach)
+    if size <= 0.02 { return }
+    let body = millionfold.streetlife.cars.body_for(seed, true)
+    if millionfold.streetlife.cars.frame(body).len > 6.0 || body == .Scooter { body = .Hatch }
+    let y = level(on, land, w, x, z, std.f32.abs(h.x) > std.f32.abs(h.z), p.y * M)
+    g.vehicle(s, mut out, Stood { body, x, y, z, yaw: std.f32.atan2(h.x, h.z), size, tint: coat(body, seed, 0), seed, parked: true }, d2)
+}
+
+priv fn Stage.walker(g: Stage, street: millionfold.streetlife.Street, land: millionfold.land.Land, w: millionfold.world.World, on: Deck, s: Sight, reach: f32, k: u64, mut out: Laid) {
+    let p = street.crowd.people[k]
+    if p.act == .Gone { return }
+    let x = p.x * M
+    let z = p.z * M
+    let y = p.y * M
+    let d2 = s.far2(x, y, z)
+    let size = fade(d2, reach) * std.f32.clamp(p.age * 1.4, 0.0, 1.0)
+    if p.act == .Leave { size *= std.f32.clamp(1.4 - p.clock, 0.0, 1.0) }
+    if size <= 0.02 || !s.sees(x, y, z, 0.2) { return }
+    if on == .Tiles {
+        let kerb = p.patch == NONE && p.path != NONE && street.ways.feet[p.path].sort != .Crossing
+        y = level(on, land, w, x, z, std.f32.abs(std.f32.sin(p.yaw)) > 0.7, y) + (if kerb { millionfold.streetlife.ways.KERB * M } else { 0.0 })
+    }
+    let kind = p.figure.to_u32() % KINDS.to_u32()
+    let paces = millionfold.streetlife.shapes.PACES.to_u32()
+    let tall = 0.93 + 0.14 * (p.seed >> 20 & 255).to_f32() / 255.0
+    if p.figure == 5 && (p.seed >> 3 & 1) == 0 { tall *= 0.70 }
+    let step = if p.act == .Sit { paces + 1 } else if p.pace < 0.15 { paces } else {
+        (std.f32.fract(p.run / (millionfold.streetlife.shapes.STRIDE * tall)) * paces.to_f32()).to_u32() % paces
+    }
+    let h = size * tall * M
+    let tint = (p.seed >> 8 & 4095).to_f32() / 4096.0
+    out.pieces.push(millionfold.render.Piece { model: g.figure + kind * (paces + 2) + step, x, y, z, turn: p.yaw, sx: h, sy: h, sz: h, tint, glow: 0.0 })
+    if p.dog && d2 < 400.0 {
+        let trots = millionfold.streetlife.shapes.TROTS.to_u32()
+        let at = if p.pace < 0.15 { 0 } else { (std.f32.fract(p.run / 0.62) * trots.to_f32()).to_u32() % trots }
+        let sn = std.f32.sin(p.yaw)
+        let cs = std.f32.cos(p.yaw)
+        let big = size * (0.7 + 0.5 * tint) * M
+        out.pieces.push(millionfold.render.Piece {
+            model: g.dog + at, x: x + (sn * 0.8 + cs * 0.45) * M, y, z: z + (cs * 0.8 - sn * 0.45) * M, turn: p.yaw + 0.12 * std.f32.sin(g.time * 0.7 + tint * 40.0)
+            sx: big, sy: big, sz: big, tint: std.f32.fract(tint * 7.0), glow: 0.0
+        })
+    }
+}
+
+@inline
+priv fn dice(a: u32, b: u32) -> f32 { (millionfold.world.mix(a ^ b.wrapping_mul(2654435761)) >> 8).to_f32() / 16777216.0 }
+
+/// Birds circle over parks and squares by day, unless it pours.
+priv fn Stage.birds(g: Stage, street: millionfold.streetlife.Street, s: Sight, mut out: Laid) {
+    if s.day < 0.3 || s.sky.rain > 0.5 { return }
+    let beats = millionfold.streetlife.shapes.BEATS.to_u32()
+    for f in street.wild.flocks {
+        if s.far2(f.x, f.y + 2.0, f.z) > 1600.0 || !s.sees(f.x, f.y + 2.0, f.z, f.wide + 3.0) { continue }
+        for k in 0u32..f.many {
+            let a = dice(f.seed, k * 3 + 1)
+            let b = dice(f.seed, k * 3 + 2)
+            let way: f32 = if (f.seed & 1) == 0 { 1.0 } else { -1.0 }
+            // Together, but not in step: each keeps its own place in the ring.
+            let r = f.wide * (0.45 + 0.55 * a) * (1.0 + 0.18 * std.f32.sin(g.time * 0.23 + b * 9.0))
+            let t = way * g.time * 0.55 / std.f32.max(f.wide * 0.7, 1.0) + b * 2.2 + 0.25 * std.f32.sin(g.time * 0.31 + a * 7.0)
+            let x = f.x + std.f32.cos(t) * r
+            let z = f.z + std.f32.sin(t) * r
+            let y = f.y + 1.1 + 1.7 * b + 0.25 * std.f32.sin(g.time * 0.6 + a * 12.0)
+            let glide = std.f32.sin(g.time * 0.9 + b * 20.0) > 0.35
+            let step = if glide { beats } else { (std.f32.fract(g.time * 2.9 + a) * beats.to_f32()).to_u32() % beats }
+            let big = (1.4 + 0.5 * a) * M
+            out.pieces.push(millionfold.render.Piece {
+                model: g.bird + step, x, y, z, turn: std.f32.atan2(- std.f32.sin(t) * way, std.f32.cos(t) * way), sx: big, sy: big, sz: big
+                tint: dice(f.seed, 77), glow: 0.0
+            })
+        }
+    }
+}
+
+priv fn Stage.boats(g: Stage, street: millionfold.streetlife.Street, s: Sight, mut out: Laid) {
+    let strokes = millionfold.streetlife.shapes.STROKES.to_u32()
+    for b in street.wild.boats {
+        let d2 = s.far2(b.x, 0.0, b.z)
+        let size = fade(d2, 90.0) * std.f32.clamp(b.age, 0.0, 1.0)
+        if size <= 0.02 { continue }
+        let own = dice(b.seed, 5)
+        let small = b.hull != .Barge
+        let step = if b.hull == .Rowing { (std.f32.fract(b.age * 0.45 + own) * strokes.to_f32()).to_u32() % strokes } else { 0 }
+        let k = size * M
+        out.pieces.push(millionfold.render.Piece {
+            model: g.boat + b.hull.id().to_u32() * strokes + step, x: b.x, y: if small { 0.12 * M * std.f32.sin(b.age * 1.1 + own * 6.0) } else { 0.0 }, z: b.z
+            turn: b.yaw, sx: k, sy: k, sz: k, tint: own, glow: 1.0 - s.day, pitch: if small { 0.022 * std.f32.sin(b.age * 0.9 + own * 9.0) } else { 0.0 }
+        })
+    }
+}
+
+/// Leaves, most of all in autumn, and scraps of paper drift along the kerbs near the eye.
+priv fn Stage.litter(mut g: Stage, street: millionfold.streetlife.Street, land: millionfold.land.Land, w: millionfold.world.World, on: Deck, s: Sight, mut out: Laid) {
+    let here: [f32; 3] = [s.eye[0], s.eye[2], street.ways.feet.len().to_f32()]
+    if std.f32.abs(here[0] - g.verge_at[0]) + std.f32.abs(here[1] - g.verge_at[1]) > 2.0 || here[2] != g.verge_at[2] {
+        g.verge_at = here
+        g.verge.clear()
+        for i in 0..street.ways.feet.len() {
+            let f = street.ways.feet[i]
+            if f.sort != .Pavement { continue }
+            let p = street.ways.afoot(i.to_u32(), f.len * 0.5, 0.0)
+            if std.f32.hypot(p.x * M - here[0], p.z * M - here[1]) < 14.0 { g.verge.push(i.to_u32()) }
+        }
+    }
+    if s.sky.cover > 0.3 { return }
+    let autumn = std.f32.max(1.0 - std.f32.abs(s.sky.season - 0.8) * 5.0, 0.0)
+    for id in g.verge {
+        let f = street.ways.feet[id]
+        let many = (f.len / 16.0 * (0.4 + 2.6 * autumn)).to_u32() + 1
+        for k in 0..many {
+            let a = dice(id, k * 5 + 1)
+            let b = dice(id, k * 5 + 2)
+            // Gusts carry them on; between gusts they lie.
+            let gust = g.time * 0.35 * (0.3 + s.sky.wind) + a
+            let blow = gust.floor() + std.f32.clamp(std.f32.fract(gust) * 3.0 - 2.0, 0.0, 1.0)
+            let lift = std.f32.max(std.f32.sin(std.f32.clamp(std.f32.fract(gust) * 3.0 - 2.0, 0.0, 1.0) * std.f32.PI), 0.0)
+            let q = street.ways.afoot(id, (std.f32.fract(b + blow * (0.11 + 0.2 * a)) * f.len), - f.width * (0.35 + 0.15 * a) * f.side)
+            let x = q.x * M
+            let z = q.z * M
+            if s.far2(x, q.y * M, z) > 100.0 { continue }
+            let y = level(on, land, w, x, z, true, q.y * M) + (0.02 + lift * (0.25 + 0.5 * b)) * M
+            let paper = dice(id, k * 5 + 3) > 0.75 + 0.22 * autumn
+            let big: f32 = (0.8 + b) * M
+            out.pieces.push(millionfold.render.Piece {
+                model: if paper { g.paper } else { g.leaf }, x, y, z, turn: a * 20.0 + blow * 9.0, sx: big, sy: big, sz: big, glow: 0.0, pitch: lift * 6.0 * a
+            })
+        }
+    }
+}

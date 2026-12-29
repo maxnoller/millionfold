@@ -1,0 +1,366 @@
+/// The moving city around the camera: vehicles, people, animals and boats that agree with the flows of
+/// the simulation behind them.
+///
+/// `Street.look` cuts out the part of the network around the camera, `Street.step` moves everything, and
+/// `Stage.lay` in `streetlife_stage.blood` puts it into the picture. The same seed, calls and time steps give the same street,
+/// whatever the number of threads.
+namespace millionfold.streetlife
+
+pub const NONE: u32 = 4294967295
+
+/// What the simulation wants to see on the streets. Raise `rev` after every change.
+pub struct Demand {
+    rev: u64 = 1
+    /// Vehicles an hour in the busiest hour, by direction: twice the segment's index, plus one for traffic
+    /// from `to` to `from`. If it is empty, roads get what is usual for their size.
+    flow: Vec<f32>
+    /// People on the pavements of each segment at the busiest hour. May be empty too.
+    walk: Vec<f32>
+    /// Ways of real people, of lines and of sirens. Any fair sample will do.
+    trips: Vec<millionfold.streetlife.cars.Trip>
+    legs: Vec<u32>
+    stops: Vec<millionfold.streetlife.cars.Stop>
+    patches: Vec<millionfold.streetlife.walkers.Patch>
+}
+
+pub fn Demand.none() -> Demand { Demand { flow: [], walk: [], trips: [], legs: [], stops: [], patches: [] } }
+
+@derive(Copy)
+pub struct Limits {
+    /// Metres around the camera that are simulated at most.
+    radius: f32 = 1600.0
+    /// Metres within which things are drawn.
+    reach: f32 = 1300.0
+    cars: u64 = 20000
+    people: u64 = 20000
+}
+
+pub struct Street {
+    limits: Limits
+    seed: u32
+    /// Set this before the first `look` while roads are painted on tiles.
+    tiles: bool = false
+    atlas: millionfold.streetlife.ways.Atlas
+    ways: millionfold.streetlife.ways.Ways
+    fleet: millionfold.streetlife.cars.Fleet
+    crowd: millionfold.streetlife.walkers.Crowd
+    wild: millionfold.streetlife.wild.Wild
+    demand_rev: u64 = 0
+    /// Radius that fits the limits, in metres.
+    radius: f32 = 0.0
+    cost: Cost
+    /// Microseconds the parts of the last new window took: size, roads, vehicles, people.
+    laps: [u64; 4] = [0; 4]
+}
+
+/// Where the time went, in nanoseconds. `alone` is the part of it that more threads do not shorten.
+@derive(Copy)
+pub struct Cost { cut: u64 = 0, cars: u64 = 0, people: u64 = 0, alone: u64 = 0 }
+
+pub fn Street.new(seed: u64, limits: Limits) -> Street {
+    let s = millionfold.world.mix(seed.to_u32() ^ (seed >> 32).to_u32() ^ 1540483477)
+    Street {
+        limits, seed: s, atlas: millionfold.streetlife.ways.Atlas { first: [0], ends: [], rev: 0 }
+        ways: millionfold.streetlife.ways.Ways.empty(), fleet: millionfold.streetlife.cars.Fleet.new(s)
+        crowd: millionfold.streetlife.walkers.Crowd.new(s), wild: millionfold.streetlife.wild.Wild.new(s)
+        cost: Cost {}
+    }
+}
+
+priv fn hump(h: f32, at: f32, wide: f32) -> f32 { std.f32.exp(- (h - at) * (h - at) / (wide * wide)) }
+
+/// Share of the busiest hour's traffic on the road at `hour`.
+pub fn tide(hour: f32) -> f32 {
+    let h = std.f32.rem_euclid(hour, 24.0)
+    std.f32.min(0.05 + 0.82 * hump(h, 8.0, 1.5) + 0.88 * hump(h, 17.4, 1.9) + 0.55 * hump(h, 12.8, 3.4) + 0.22 * hump(h, 20.5, 2.2), 1.0)
+}
+
+/// Share of the busiest hour's people out on foot at `hour`.
+pub fn bustle(hour: f32) -> f32 {
+    let h = std.f32.rem_euclid(hour, 24.0)
+    std.f32.min(0.03 + 0.5 * hump(h, 8.2, 1.2) + 0.8 * hump(h, 12.8, 2.4) + 0.85 * hump(h, 17.5, 2.4) + 0.35 * hump(h, 20.8, 1.8), 1.0)
+}
+
+/// Seconds a vehicle takes along a segment, waiting included, for guessing how many are on it.
+priv fn duration(len: f32, speed: f32) -> f32 { len / (speed * 0.82) + 4.5 }
+
+/// The largest radius whose vehicles and people stay within the limits.
+priv fn fit(r: millionfold.roads.Roads, at: millionfold.roads.Point, d: Demand, lim: Limits) -> f32 {
+    let cars: [f32; 64] = [0.0; 64]
+    let people: [f32; 64] = [0.0; 64]
+    for i in 0..r.segments.len() {
+        let s = r.segments[i]
+        if !s.alive { continue }
+        let a = r.joints[s.from].at
+        let b = r.joints[s.to].at
+        let far = std.f32.min(std.f32.hypot(a.x - at.x, a.z - at.z), std.f32.hypot(b.x - at.x, b.z - at.z)) * 16.0
+        if far >= lim.radius { continue }
+        let k = (far / lim.radius * 64.0).to_u64()
+        let len = std.f32.hypot(a.x - b.x, a.z - b.z) * 16.0
+        let f = if i * 2 + 1 < d.flow.len() { d.flow[i * 2] + d.flow[i * 2 + 1] } else { usual(s) * 2.0 }
+        cars[k] += f / 3600.0 * duration(len, millionfold.streetlife.ways.pace(s.kind))
+        people[k] += if i < d.walk.len() { d.walk[i] } else { len / 25.0 }
+    }
+    let c: f32 = 0.0
+    let p: f32 = 0.0
+    for k in 0u64..64 {
+        c += cars[k]
+        p += people[k]
+        if c > lim.cars.to_f32() * 0.95 || p > lim.people.to_f32() * 0.95 { return lim.radius * k.to_f32() / 64.0 }
+    }
+    lim.radius
+}
+
+priv fn usual(s: millionfold.roads.Segment) -> f32 {
+    match s.kind { .None => 0.0, .Lane => 40.0, .Street => 160.0, .Avenue => 650.0, .Highway => 2200.0 }
+}
+
+/// Follows the camera: `at` is the point it looks at, in tiles. Cuts out a new window when the camera has
+/// moved on, or when roads or demand changed, and keeps everyone who is still inside. Answers whether it did.
+pub fn Street.look(mut s: Street, r: millionfold.roads.Roads, d: Demand, at: millionfold.roads.Point, hour: f32) -> bool needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let moved = std.f32.hypot(at.x - s.ways.centre.x, at.z - s.ways.centre.z) * 16.0
+    let same = s.ways.rev == r.rev && s.demand_rev == d.rev
+    if same && moved < std.f32.max(s.radius * 0.16, 60.0) { return false }
+    if s.atlas.rev != r.rev {
+        s.atlas = millionfold.streetlife.ways.Atlas.build(r)
+        s.atlas.tiles = s.tiles
+    }
+    s.radius = std.f32.max(fit(r, at, d, s.limits), 150.0)
+    let t1 = std.perf.now_ns()
+    let w = millionfold.streetlife.ways.Ways.build(r, s.atlas, at, s.radius, d.flow, s.ways)
+    let t2 = std.perf.now_ns()
+    let old = std.mem.replace(mut s.ways, move w)
+    let known = s.demand_rev == d.rev
+    s.demand_rev = d.rev
+    let first = s.fleet.time == 0.0
+    s.fleet.attach(s.ways, old, d.trips, d.legs, d.stops, known, tide(hour), first)
+    let t3 = std.perf.now_ns()
+    s.crowd.attach(s.ways, old, r, d, known, bustle(hour))
+    s.crowd.stand_by(s.ways, s.fleet)
+    s.wild.attach(s.ways, d.patches)
+    let t4 = std.perf.now_ns()
+    s.cost.cut = t4 - t0
+    s.laps = [(t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000, (t4 - t3) / 1000]
+    true
+}
+
+/// Lets `dt` seconds pass, in steps of at most a tenth.
+pub fn Street.step(mut s: Street, hour: f32, dt: f32) needs { std.tasks.Tasks } {
+    if s.ways.lanes.len() == 0 { return }
+    let n = std.f32.max(std.f32.ceil(dt / 0.1 - 0.001), 1.0).to_u64()
+    let h = dt / n.to_f32()
+    s.cost.cars = 0
+    s.cost.people = 0
+    s.cost.alone = 0
+    for k in 0..n {
+        let t0 = std.perf.now_ns()
+        if s.fleet.cars.len() < s.limits.cars { s.fleet.spawn(s.ways, h, tide(hour)) }
+        s.fleet.step(s.ways, s.crowd.asking, s.crowd.on, h)
+        let t1 = std.perf.now_ns()
+        s.crowd.meet(s.fleet)
+        s.crowd.spawn(s.ways, bustle(hour), s.limits.people)
+        s.cost.alone += s.fleet.alone + (std.perf.now_ns() - t1)
+        s.crowd.step(s.ways, s.fleet.gates, h)
+        let t2 = std.perf.now_ns()
+        s.cost.cars += t1 - t0
+        s.cost.people += t2 - t1
+    }
+    s.wild.step(dt)
+}
+
+/// How something stands: metres, and radians about y with 0 looking along z.
+@derive(Copy)
+pub struct Pose { x: f32, y: f32, z: f32, yaw: f32, pitch: f32 = 0.0, steer: f32 = 0.0 }
+
+/// The point `s` metres along a car's way, which may lie on the lane before.
+priv fn along(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car, s: f32) -> (millionfold.streetlife.ways.Place, millionfold.roads.Point) {
+    let lane = c.lane
+    let at = s
+    if at < 0.0 && c.trail != NONE {
+        lane = c.trail
+        at += w.lanes[lane].len
+        if at < 0.0 && w.lanes[lane].from != NONE {
+            lane = w.lanes[lane].from
+            at += w.lanes[lane].len
+        }
+    }
+    (w.on(lane, at), w.course(lane, at))
+}
+
+/// A quarter circle between the lane and a plot on the right. `q` is how far the point is along it.
+priv fn swing(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car, q: f32) -> millionfold.streetlife.ways.Place {
+    let r = millionfold.streetlife.cars.SWING / std.f32.HALF_PI
+    let off = c.mode == .TurnOff
+    if off && q <= 0.0 || !off && q >= 0.0 {
+        return along(w, c, c.s + q).0
+    }
+    let p = w.on(c.lane, c.s)
+    let h = w.course(c.lane, c.s)
+    let a = std.f32.abs(q)
+    let f = if a < millionfold.streetlife.cars.SWING { r * std.f32.sin(a / r) } else { r }
+    let g = if a < millionfold.streetlife.cars.SWING { r * (1.0 - std.f32.cos(a / r)) } else { r + a - millionfold.streetlife.cars.SWING }
+    let e = if off { f } else { - f }
+    millionfold.streetlife.ways.Place { x: p.x + h.x * e - h.z * g, y: p.y, z: p.z + h.z * e + h.x * g }
+}
+
+/// How far a long nose keeps inside a bend, for each metre it is longer than usual.
+const KEEN: f32 = 1.2
+
+/// Where a vehicle stands, by the places of its axles. The point is the middle of its body on the ground.
+pub fn stand(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car) -> Pose {
+    let b = millionfold.streetlife.cars.frame(c.body)
+    let nose = b.len - b.rear - b.base
+    let tail = b.len - b.rear
+    let f = millionfold.streetlife.ways.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let r = f
+    let hf = millionfold.roads.Point { x: 0.0, z: 1.0 }
+    if c.mode == .TurnOff || c.mode == .TurnOn {
+        f = swing(w, c, c.side - nose)
+        r = swing(w, c, c.side - tail)
+    } else {
+        let (p, h) = along(w, c, c.s - nose)
+        let (q, k) = along(w, c, c.s - tail)
+        // Lane changes and stops at the kerb reach the rear a little later than the front.
+        // Both axles keep a little to the outside of a bend, so that the middle does not cut it. Those with a
+        // long nose keep inside, or it would reach over to whoever waits on the other side.
+        let front = c.side + c.slide - (k.x * h.z - k.z * h.x) * (b.base / 24.0 - std.f32.max(nose - 1.0, 0.0) * KEEN)
+        let rear = front - std.f32.clamp(drift(w, c) * b.base, -0.9, 0.9)
+        f = millionfold.streetlife.ways.Place { x: p.x - h.z * front, y: p.y, z: p.z + h.x * front }
+        r = millionfold.streetlife.ways.Place { x: q.x - k.z * rear, y: q.y, z: q.z + k.x * rear }
+        hf = h
+    }
+    let dx = f.x - r.x
+    let dz = f.z - r.z
+    let l = std.f32.max(std.f32.sqrt(dx * dx + dz * dz), 0.01)
+    let to = b.len / 2.0 - b.rear
+    let yaw = std.f32.atan2(dx, dz)
+    let steer = if c.mode == .TurnOff { 0.4 } else if c.mode == .TurnOn { 0.4 } else {
+        std.f32.clamp((dz * hf.x - dx * hf.z) / l * -1.6, -0.6, 0.6)
+    }
+    let x = r.x + dx / l * to
+    let z = r.z + dz / l * to
+    if c.mode == .TurnOff || c.mode == .TurnOn {
+        // The tail would swing out over the next lane, so the whole body keeps to the plot's side.
+        let h = w.course(c.lane, c.s)
+        let across = std.f32.abs(dx * h.z - dz * h.x) / l
+        let along = std.f32.clamp((dx * h.x + dz * h.z) / l, 0.0, 1.0)
+        let out = std.f32.max(b.rear * across - b.wide / 2.0 * (1.0 - along), 0.0)
+        x -= h.z * out
+        z += h.x * out
+    }
+    Pose { x, y: r.y + (f.y - r.y) / l * to, z, yaw, pitch: (f.y - r.y) / l, steer }
+}
+
+/// Sideways motion per metre driven.
+priv fn drift(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car) -> f32 {
+    let far = std.f32.abs(c.slide)
+    if far > 0.02 {
+        // Straight at first, slanted on the way over, straight again at the end.
+        let all = if c.old != 4294967295 { std.f32.abs(w.lanes[c.old].out - w.lanes[c.lane].out) } else { far }
+        let k = 0.16 * std.f32.min(far, 1.0) * std.f32.clamp(all - far, 0.0, 1.0)
+        return if c.slide > 0.0 { - k } else { k }
+    }
+    if c.mode == .Unpark && c.clock < 3.2 && c.v > 0.3 { return -0.2 * std.f32.sin(c.clock / 3.2 * std.f32.PI) }
+    if (c.mode == .Park || c.goal >= 0.0) && c.side > 0.05 {
+        let k = std.f32.clamp(1.0 - (c.goal - c.s) / 11.0, 0.0, 1.0)
+        return 0.9 * k * (1.0 - k)
+    }
+    0.0
+}
+
+/// Lights as bits: 1 braking, 2 left and 4 right indicators, 8 siren, 16 doors open.
+pub fn lights(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car) -> u32 {
+    let bits: u32 = 0
+    if c.a < -0.7 || c.v < 0.15 { bits |= 1 }
+    let l = w.lanes[c.lane]
+    let turn: millionfold.streetlife.ways.Turn = if l.from != NONE { l.turn } else if c.next != NONE && l.len - c.s < 45.0 { w.lanes[c.next].turn } else { .Ahead }
+    if turn == .Left || turn == .Back || c.lean < 0 || c.slide > 0.4 || c.mode == .Unpark { bits |= 2 }
+    if turn == .Right || c.lean > 0 || c.slide < -0.4 || c.mode == .Park || c.mode == .TurnOff || c.goal >= 0.0 && c.goal - c.s < 35.0 { bits |= 4 }
+    if l.sort == .Siren || millionfold.streetlife.cars.on_call(c.body) && c.trip != NONE { bits |= 8 }
+    if c.mode == .Dwell { bits |= 16 }
+    bits
+}
+
+pub fn index(b: millionfold.streetlife.cars.Body) -> u64 {
+    match b {
+        .Hatch => 0, .Saloon => 1, .Estate => 2, .Van => 3, .Pickup => 4, .Taxi => 5, .Lorry => 6, .Tipper => 7, .Bus => 8
+        .Bicycle => 9, .Scooter => 10, .Ambulance => 11, .FireEngine => 12, .Patrol => 13
+    }
+}
+
+pub fn body_at(i: u64) -> millionfold.streetlife.cars.Body {
+    match i {
+        0 => .Hatch, 1 => .Saloon, 2 => .Estate, 3 => .Van, 4 => .Pickup, 5 => .Taxi, 6 => .Lorry, 7 => .Tipper, 8 => .Bus
+        9 => .Bicycle, 10 => .Scooter, 11 => .Ambulance, 12 => .FireEngine, _ => .Patrol
+    }
+}
+
+/// Someone or something the player follows or has clicked on.
+@derive(Copy)
+pub struct Sight {
+    pose: Pose
+    /// Metres per second.
+    speed: f32
+    who: u32
+    id: u32
+    driving: bool
+}
+
+/// Where resident `who` is right now, if they are out near the camera.
+pub fn Street.find(s: Street, who: u32) -> Option<Sight> {
+    for c in s.fleet.cars { if c.who == who { return .Some(sight(s, c)) } }
+    for p in s.crowd.people { if p.who == who && p.act != .Gone { return .Some(on_foot(p)) } }
+    .None
+}
+
+priv fn sight(s: Street, c: millionfold.streetlife.cars.Car) -> Sight {
+    Sight { pose: stand(s.ways, c), speed: c.v, who: c.who, id: c.id, driving: true }
+}
+
+priv fn on_foot(p: millionfold.streetlife.walkers.Person) -> Sight {
+    Sight { pose: Pose { x: p.x, y: p.y, z: p.z, yaw: p.yaw }, speed: p.pace, who: p.who, id: p.id, driving: false }
+}
+
+/// The vehicle or person nearest to a point in tiles, within `reach` metres.
+pub fn Street.pick(s: Street, at: millionfold.roads.Point, reach: f32) -> Option<Sight> {
+    let best = reach * reach
+    let hit: Option<Sight> = .None
+    for c in s.fleet.cars {
+        let p = s.ways.on(c.lane, c.s - c.len / 2.0)
+        let d = (p.x - at.x * 16.0) * (p.x - at.x * 16.0) + (p.z - at.z * 16.0) * (p.z - at.z * 16.0)
+        if d < best {
+            best = d
+            hit = .Some(sight(s, c))
+        }
+    }
+    for p in s.crowd.people {
+        let d = (p.x - at.x * 16.0) * (p.x - at.x * 16.0) + (p.z - at.z * 16.0) * (p.z - at.z * 16.0)
+        if d < best && p.act != .Gone {
+            best = d
+            hit = .Some(on_foot(p))
+        }
+    }
+    hit
+}
+
+/// Sends a siren along `trip`, whose first leg should start inside the window.
+pub fn Street.call(mut s: Street, trip: u32) -> bool {
+    if trip.to_u64() >= s.fleet.book.trips.len() { return false }
+    let t = s.fleet.book.trips[trip]
+    let seg = s.ways.local[s.fleet.book.legs[t.at] / 2]
+    if t.way != .Siren || seg == NONE { return false }
+    s.fleet.sources.push(millionfold.streetlife.cars.Source { dir: seg * 2 + s.fleet.book.legs[t.at] % 2, rate: 0.0, due: 1.0, rim: true, trip, leg: 0 })
+    true
+}
+
+/// What the signals show to traffic arriving on a segment: `end` is true at its `to` end.
+pub fn Street.signal(s: Street, segment: u32, end: bool) -> millionfold.streetlife.ways.Light {
+    let seg = s.ways.local[segment]
+    if seg == NONE { return .Green }
+    let d = s.ways.dirs[seg * 2 + (if end { 0 } else { 1 })]
+    if !d.inside || d.cars == 0 { return .Green }
+    let l = s.ways.lanes[d.lane]
+    if l.many == 0 { return .Green }
+    s.ways.nodes[l.node].light(s.ways.lanes[l.turns].group, s.fleet.time)
+}
