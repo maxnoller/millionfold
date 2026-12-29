@@ -58,25 +58,30 @@ pub struct Scene {
 @derive(Copy)
 pub struct Volumes { master: f32 = 0.8, music: f32 = 0.6, effects: f32 = 0.8, ambience: f32 = 0.7 }
 
-/// Listens to the city around a point on the map. Set `rain` and `wind` from the weather afterwards.
+const EARS: u64 = 160
+
+/// Listens to the city around a point on the map, and to its weather. Snow falls without a sound.
 pub fn listen(c: millionfold.city.City, x: f32, z: f32, dist: f32, hour: f32) -> Scene {
     let n = millionfold.world.N
     let reach = std.f32.clamp(dist * 0.35, 6.0, 40.0)
     let top = (n - 1).to_f32()
     let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
-    // Eighty-one ears on a square grid.
-    for k in 0u64..81 {
-        let px = std.f32.clamp(x + ((k % 9).to_f32() - 4.0) / 4.0 * reach, 0.0, top)
-        let pz = std.f32.clamp(z + ((k / 9).to_f32() - 4.0) / 4.0 * reach, 0.0, top)
+    // Ears spread evenly but in no rows: on a square grid all of them would stand on the streets of a town laid out in
+    // blocks, and the next moment all of them on its houses.
+    for k in 0..EARS {
+        let (u, v) = (k.to_f32() * 0.7548777 + 0.5, k.to_f32() * 0.5698403 + 0.5)
+        let px = std.f32.clamp(x + (u - std.f32.floor(u) - 0.5) * 2.0 * reach, 0.0, top)
+        let pz = std.f32.clamp(z + (v - std.f32.floor(v) - 0.5) * 2.0 * reach, 0.0, top)
         let i = millionfold.world.at(px.to_u64(), pz.to_u64())
         sum[0] += std.f32.min(c.f.noise[i], 1.0)
         if c.w.plot[i] != 0 { sum[1] += 1.0 }
         if c.w.wet(i) { sum[3] += 1.0 } else { sum[2] += c.w.trees[i].to_f32() / 255.0 }
     }
-    let part: f32 = 1.0 / 81.0
+    let part = 1.0 / EARS.to_f32()
     Scene {
         dist, hour, traffic: std.f32.min(sum[0] * part * 2.5, 1.0), town: std.f32.min(sum[1] * part * 1.6, 1.0)
         trees: std.f32.min(sum[2] * part * 1.6, 1.0), water: std.f32.min(sum[3] * part * 2.0, 1.0)
+        rain: if c.weather.temperature < 1.0 { 0.0 } else { std.f32.clamp(c.weather.rain, 0.0, 1.0) }, wind: std.f32.clamp(c.weather.wind / 18.0, 0.0, 1.0)
     }
 }
 
@@ -290,7 +295,12 @@ struct Shot { clip: u64, at: f32, rate: f32, left: f32, right: f32 }
 
 /// A vehicle going by.
 @derive(Copy)
-struct Pass { t: f32, seconds: f32, from: f32, gain: f32, hum: f32, phase: f32 = 0.0, f: Filter = Filter {} }
+struct Pass { t: f32, seconds: f32, from: f32, gain: f32, hum: f32, phase: f32 = 0.0, f: Filter = Filter {}, left: f32 = 0.0, right: f32 = 0.0 }
+
+/// How loud each steady sound is. All of them move in a line from one block to the next: a step every ten milliseconds
+/// would crackle.
+@derive(Copy)
+struct Gains { wind: f32 = 0.0, hum: f32 = 0.0, lap: f32 = 0.0, shower: f32 = 0.0, insects: f32 = 0.0 }
 
 /// A bird calling: a few syllables of its own, each a short glide.
 @derive(Copy)
@@ -302,6 +312,7 @@ struct Outdoors {
     now: Scene = Scene {}
     gust: f32 = 0.5
     gust_goal: f32 = 0.5
+    was: Gains = Gains {}
     swell: f32 = 0.0
     wind: [Filter; 2] = [Filter {}; 2]
     town: [Filter; 2] = [Filter {}; 2]
@@ -325,8 +336,8 @@ priv fn birdsong(hour: f32) -> f32 {
     daylight(hour) * (0.45 + 0.55 * (1.0 - std.f32.smoothstep(7.5, 11.0, hour)) + 0.25 * std.f32.smoothstep(16.5, 18.5, hour))
 }
 
-/// Adds one block to `out`, which holds left and right samples in turn.
-priv fn Outdoors.block(mut o: Outdoors, goal: Scene, volume: f32, mut out: [f32]) {
+/// Adds one block to `out`, which holds left and right samples in turn. The volume goes from `from` to `to`.
+priv fn Outdoors.block(mut o: Outdoors, goal: Scene, from: f32, to: f32, mut out: [f32]) {
     glide(mut o.now.dist, goal.dist, 0.4)
     glide(mut o.now.traffic, goal.traffic, 0.8)
     glide(mut o.now.town, goal.town, 0.8)
@@ -372,16 +383,29 @@ priv fn Outdoors.block(mut o: Outdoors, goal: Scene, volume: f32, mut out: [f32]
             pan: o.d.between(-0.9, 0.9), gain: o.d.between(0.2, 1.0) * 0.10 * (0.35 + 0.65 * near)
         })
     }
-    let pass_tones: Vec<(Tone, f32, f32, f32)> = []
-    for p in o.passes {
+    let pass_tones: Vec<(Tone, f32, f32, f32, f32, f32)> = []
+    for p in mut o.passes {
         // Bright while it is nearest, and a little higher in pitch before than after.
         let u = p.t / p.seconds * 2.0 - 1.0
         let close = 1.0 / (1.0 + 9.0 * u * u)
         let (l, r) = sides(p.from * u * 0.9)
         let env = close * close * std.f32.min((1.0 - std.f32.abs(u)) * 5.0, 1.0) * p.gain * near
-        pass_tones.push((tone(260.0 + 900.0 * close, 0.7), l * env, r * env, p.hum * (1.0 - 0.05 * u / (0.3 + std.f32.abs(u)))))
+        let (l0, r0) = (p.left, p.right)
+        p.left = l * env
+        p.right = r * env
+        pass_tones.push((tone(260.0 + 900.0 * close, 0.7), l0, l * env - l0, r0, r * env - r0, p.hum * (1.0 - 0.05 * u / (0.3 + std.f32.abs(u)))))
     }
+    let a = o.was
+    let b = Gains { wind, hum, lap, shower, insects }
+    o.was = b
     for i in 0..(out.len() / 2) {
+        let way = (i + 1).to_f32() / BLOCK.to_f32()
+        let volume = from + (to - from) * way
+        let wind = a.wind + (b.wind - a.wind) * way
+        let hum = a.hum + (b.hum - a.hum) * way
+        let lap = a.lap + (b.lap - a.lap) * way
+        let shower = a.shower + (b.shower - a.shower) * way
+        let insects = a.insects + (b.insects - a.insects) * way
         let l: f32 = 0.0
         let r: f32 = 0.0
         l += o.wind[0].run(wind_tone, o.d.noise()).0 * wind
@@ -408,11 +432,11 @@ priv fn Outdoors.block(mut o: Outdoors, goal: Scene, volume: f32, mut out: [f32]
             }
         }
         for k in 0..o.passes.len() {
-            let (t, pl, pr, hz) = pass_tones[k]
+            let (t, l0, dl, r0, dr, hz) = pass_tones[k]
             let q = step(mut o.passes[k].phase, hz)
             let x = o.passes[k].f.run(t, o.d.noise()).0 + (wave(q) + wave(q * 2.0) * 0.6) * 0.16
-            l += x * pl
-            r += x * pr
+            l += x * (l0 + dl * way)
+            r += x * (r0 + dr * way)
         }
         for b in mut o.birds {
             let k = (b.t / b.every).to_u32()
@@ -457,7 +481,7 @@ priv fn Outdoors.block(mut o: Outdoors, goal: Scene, volume: f32, mut out: [f32]
 enum Timbre { Pad, Bass, Glass, Reed, Tick, Wood, Brush }
 
 @derive(Copy)
-struct Note { timbre: Timbre, hz: f32, t: f32, seconds: f32, gain: f32, left: f32, right: f32, p: f32 = 0.0, q: f32 = 0.0 }
+struct Note { timbre: Timbre, hz: f32, t: f32, seconds: f32, gain: f32, left: f32, right: f32, p: f32 = 0.0, q: f32 = 0.0, dying: bool = false }
 
 /// A mood of the day: a scale over a low root, a pace, and how much happens.
 @derive(Copy)
@@ -601,13 +625,16 @@ priv fn Score.tick(mut s: Score) {
     if (part == 3 || part == 6) && s.rhythm[bar % 5] == here { s.add(.Glass, chord + s.figure[(bar + 2) % 5] + 14, 1.6, 0.035, 0.2) }
 }
 
-priv fn Score.block(mut s: Score, kind: Music, hour: f32, volume: f32, mut out: [f32]) {
+priv fn Score.block(mut s: Score, kind: Music, hour: f32, from: f32, to: f32, mut out: [f32]) {
     if kind != s.kind {
         // The old piece rings out and the new one starts from its beginning.
         s.kind = kind
         s.pos = 0
         s.wait = 1.5
-        for n in mut s.notes { n.seconds = std.f32.min(n.seconds, n.t) }
+        for n in mut s.notes {
+            n.seconds = std.f32.min(n.seconds, n.t)
+            n.dying = true
+        }
     }
     s.wait -= 0.01
     if s.wait <= 0.0 {
@@ -622,6 +649,7 @@ priv fn Score.block(mut s: Score, kind: Music, hour: f32, volume: f32, mut out: 
     }
     let light = s.m.light
     for i in 0..(out.len() / 2) {
+        let volume = from + (to - from) * (i + 1).to_f32() / BLOCK.to_f32()
         let l: f32 = 0.0
         let r: f32 = 0.0
         for n in mut s.notes {
@@ -653,6 +681,8 @@ priv fn Score.block(mut s: Score, kind: Music, hour: f32, volume: f32, mut out: 
                 .Tick => (wave(q) + wave(q * 2.0) * 0.5) * fade(n.t, 0.05) * std.f32.min(n.t / 0.003, 1.0)
             }
             n.t += 1.0 / SR
+            // Whatever still rings when the piece changes is damped with the hand, not cut off.
+            if n.dying { n.gain *= 0.99974 }
             l += x * n.gain * n.left
             r += x * n.gain * n.right
         }
@@ -672,6 +702,8 @@ pub struct Mixer {
     /// Seconds for which the music still makes way for a signal, and how far it has.
     priv hush: f32 = 0.0
     priv ducked: f32 = 1.0
+    /// What ambience, music, effects and everything were multiplied by at the end of the last block.
+    priv gain: [f32; 4] = [0.0; 4]
     priv level: Volumes = Volumes {}
     priv clips: Vec<Vec<f32>>
     priv shots: Vec<Shot> = []
@@ -704,7 +736,8 @@ pub fn Mixer.play(mut m: Mixer, e: Effect) {
     if m.since[k] < 5 { return }
     m.since[k] = 0
     if e.is_siren() { m.hush = 7.0 }
-    if m.shots.len() >= 16 { m.shots.truncate(15) }
+    // Among so many nobody would miss one more; but none of them may break off, and a siren always sounds.
+    if m.shots.len() >= 16 && !e.is_siren() { return }
     let tuned = e == .Milestone || e == .Saved || e == .Alert || e == .Panel || e.is_siren()
     let (left, right) = sides(m.d.between(-0.15, 0.15))
     m.shots.push(Shot { clip: k, at: 0.0, rate: if tuned { 1.0 } else { m.d.between(0.93, 1.07) }, left, right })
@@ -727,18 +760,20 @@ priv fn Mixer.block(mut m: Mixer, mut out: [f32]) {
     glide(mut m.level.effects, std.f32.clamp(m.volumes.effects, 0.0, 1.0), 0.05)
     glide(mut m.level.ambience, std.f32.clamp(m.volumes.ambience, 0.0, 1.0), 0.05)
     let v = m.level
-    // Volume controls feel even when they act on the square.
-    if v.ambience > 0.001 { m.out.block(m.scene, v.ambience * v.ambience * 2.0, mut out) }
     m.hush = std.f32.max(m.hush - 0.01, 0.0)
     glide(mut m.ducked, if m.hush > 0.0 { 0.15 } else { 1.0 }, if m.hush > 0.0 { 0.25 } else { 1.5 })
-    if v.music > 0.001 { m.score.block(m.music, m.scene.hour, v.music * v.music * 2.0 * m.ducked, mut out) }
-    let loud = v.effects * v.effects * 1.4
+    // Volume controls feel even when they act on the square.
+    let was = m.gain
+    let now = [v.ambience * v.ambience * 2.0, v.music * v.music * 2.0 * m.ducked, v.effects * v.effects * 1.4, v.master * v.master * 1.5]
+    m.gain = now
+    if v.ambience > 0.001 { m.out.block(m.scene, was[0], now[0], mut out) }
+    if v.music > 0.001 { m.score.block(m.music, m.scene.hour, was[1], now[1], mut out) }
     for s in mut m.shots {
         let clip = m.clips[s.clip].view_of()
         for i in 0..BLOCK {
             let k = s.at.to_u64()
             if k + 1 >= clip.len() { break }
-            let x = std.f32.lerp(clip[k], clip[k + 1], s.at - k.to_f32()) * loud
+            let x = std.f32.lerp(clip[k], clip[k + 1], s.at - k.to_f32()) * (was[2] + (now[2] - was[2]) * (i + 1).to_f32() / BLOCK.to_f32())
             out[i * 2] += x * s.left
             out[i * 2 + 1] += x * s.right
             s.at += s.rate
@@ -748,8 +783,7 @@ priv fn Mixer.block(mut m: Mixer, mut out: [f32]) {
     for c in m.clips { ends.push(c.len().to_f32() - 1.0) }
     m.shots.retain { s => s.at < ends[s.clip] }
     for n in mut m.since { n = std.num.min(n + 1, 1000) }
-    let g = v.master * v.master * 1.5
-    for x in mut out { x = limit(x * g) }
+    for i in 0..out.len() { out[i] = limit(out[i] * (was[3] + (now[3] - was[3]) * (i / 2 + 1).to_f32() / BLOCK.to_f32())) }
 }
 
 /// Leaves quiet sound alone and bends loud peaks so that they never reach full scale.
