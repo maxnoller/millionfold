@@ -2,7 +2,7 @@
 /// the simulation behind them.
 ///
 /// `Street.look` cuts out the part of the network around the camera, `Street.step` moves everything, and
-/// `Street.show` lays out what there is to draw. The same seed, calls and time steps give the same street,
+/// `Stage.lay` in `streetlife_stage.blood` puts it into the picture. The same seed, calls and time steps give the same street,
 /// whatever the number of threads.
 namespace millionfold.streetlife
 
@@ -48,8 +48,6 @@ pub struct Street {
     demand_rev: u64 = 0
     /// Radius that fits the limits, in metres.
     radius: f32 = 0.0
-    /// What `show` prepared.
-    frame: Frame
     cost: Cost
     /// Microseconds the parts of the last new window took: size, roads, vehicles, people.
     laps: [u64; 4] = [0; 4]
@@ -57,20 +55,7 @@ pub struct Street {
 
 /// Where the time went, in nanoseconds.
 @derive(Copy)
-pub struct Cost { cut: u64 = 0, cars: u64 = 0, people: u64 = 0, show: u64 = 0 }
-
-/// Twelve floats for each thing to draw: x, y, z in tiles and the turn about y; pitch, steering, metres
-/// run and how solid it is; a number for its colours, lights, body, and paint.
-pub const FLOATS: u64 = 12
-
-pub struct Frame {
-    /// One per vehicle and per person, in the order of `fleet.cars` and `crowd.people`.
-    cars: Vec<f32>
-    people: Vec<f32>
-    /// Parked cars, renewed only when `parked_rev` changes.
-    parked: Vec<f32>
-    parked_rev: u64
-}
+pub struct Cost { cut: u64 = 0, cars: u64 = 0, people: u64 = 0 }
 
 pub fn Street.new(seed: u64, limits: Limits) -> Street {
     let s = millionfold.world.mix(seed.to_u32() ^ (seed >> 32).to_u32() ^ 1540483477)
@@ -78,7 +63,7 @@ pub fn Street.new(seed: u64, limits: Limits) -> Street {
         limits, seed: s, atlas: millionfold.streetlife.ways.Atlas { first: [0], ends: [], rev: 0 }
         ways: millionfold.streetlife.ways.Ways.empty(), fleet: millionfold.streetlife.cars.Fleet.new(s)
         crowd: millionfold.streetlife.walkers.Crowd.new(s), wild: millionfold.streetlife.wild.Wild.new(s)
-        frame: Frame { cars: [], people: [], parked: [], parked_rev: 0 }, cost: Cost {}
+        cost: Cost {}
     }
 }
 
@@ -217,6 +202,9 @@ priv fn swing(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.car
     millionfold.streetlife.ways.Place { x: p.x + h.x * e - h.z * g, y: p.y, z: p.z + h.z * e + h.x * g }
 }
 
+/// How far a long nose keeps inside a bend, for each metre it is longer than usual.
+const KEEN: f32 = 1.2
+
 /// Where a vehicle stands, by the places of its axles. The point is the middle of its body on the ground.
 pub fn stand(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars.Car) -> Pose {
     let b = millionfold.streetlife.cars.frame(c.body)
@@ -232,8 +220,9 @@ pub fn stand(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars
         let (p, h) = along(w, c, c.s - nose)
         let (q, k) = along(w, c, c.s - tail)
         // Lane changes and stops at the kerb reach the rear a little later than the front.
-        // Both axles keep a little to the outside of a bend, so that the middle does not cut it.
-        let front = c.side + c.slide - (k.x * h.z - k.z * h.x) * b.base / 24.0
+        // Both axles keep a little to the outside of a bend, so that the middle does not cut it. Those with a
+        // long nose keep inside, or it would reach over to whoever waits on the other side.
+        let front = c.side + c.slide - (k.x * h.z - k.z * h.x) * (b.base / 24.0 - std.f32.max(nose - 1.0, 0.0) * KEEN)
         let rear = front - std.f32.clamp(drift(w, c) * b.base, -0.9, 0.9)
         f = millionfold.streetlife.ways.Place { x: p.x - h.z * front, y: p.y, z: p.z + h.x * front }
         r = millionfold.streetlife.ways.Place { x: q.x - k.z * rear, y: q.y, z: q.z + k.x * rear }
@@ -247,7 +236,18 @@ pub fn stand(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.cars
     let steer = if c.mode == .TurnOff { 0.4 } else if c.mode == .TurnOn { 0.4 } else {
         std.f32.clamp((dz * hf.x - dx * hf.z) / l * -1.6, -0.6, 0.6)
     }
-    Pose { x: r.x + dx / l * to, y: r.y + (f.y - r.y) / l * to, z: r.z + dz / l * to, yaw, pitch: (f.y - r.y) / l, steer }
+    let x = r.x + dx / l * to
+    let z = r.z + dz / l * to
+    if c.mode == .TurnOff || c.mode == .TurnOn {
+        // The tail would swing out over the next lane, so the whole body keeps to the plot's side.
+        let h = w.course(c.lane, c.s)
+        let across = std.f32.abs(dx * h.z - dz * h.x) / l
+        let along = std.f32.clamp((dx * h.x + dz * h.z) / l, 0.0, 1.0)
+        let out = std.f32.max(b.rear * across - b.wide / 2.0 * (1.0 - along), 0.0)
+        x -= h.z * out
+        z += h.x * out
+    }
+    Pose { x, y: r.y + (f.y - r.y) / l * to, z, yaw, pitch: (f.y - r.y) / l, steer }
 }
 
 /// Sideways motion per metre driven.
@@ -280,73 +280,6 @@ pub fn lights(w: millionfold.streetlife.ways.Ways, c: millionfold.streetlife.car
     bits
 }
 
-/// How solid something `d` metres from the eye is, fading out towards `reach`.
-@inline
-priv fn veil(d2: f32, reach: f32) -> f32 {
-    if d2 >= reach * reach { return 0.0 }
-    let near = reach * 0.86
-    if d2 <= near * near { return 1.0 }
-    (reach - std.f32.sqrt(d2)) / (reach - near)
-}
-
-/// Lays out everything for drawing, seen from `eye` in tiles.
-pub fn Street.show(mut s: Street, eye: [f32; 3]) needs { std.tasks.Tasks } {
-    let t0 = std.perf.now_ns()
-    let ex = eye[0] * 16.0
-    let ey = eye[1] * 16.0
-    let ez = eye[2] * 16.0
-    // Things must be gone before they reach the edge of the window.
-    let reach = std.f32.min(s.limits.reach, std.f32.max(s.radius * 0.95, 80.0))
-    let out = std.mem.take(mut s.frame.cars)
-    size(mut out, s.fleet.cars.len() * FLOATS)
-    std.tasks.par_for_chunks_mut(mut out, 384 * FLOATS) { ci, mut part =>
-        for k in 0..part.len() / FLOATS {
-            let c = s.fleet.cars[ci * 384 + k]
-            let p = stand(s.ways, c)
-            let dx = p.x - ex
-            let dz = p.z - ez
-            let solid = veil(dx * dx + dz * dz + (p.y - ey) * (p.y - ey), reach)
-            if c.mode == .TurnOn { solid *= std.f32.clamp(c.age * 1.2, 0.0, 1.0) }
-            if c.mode == .TurnOff { solid *= std.f32.clamp((millionfold.streetlife.cars.SWING + c.len - c.side) / 3.5, 0.0, 1.0) }
-            let paint: f32 = if c.trip != NONE { s.fleet.book.trips[c.trip].colour.to_f32() } else { 0.0 }
-            let item: [f32; 12] = [
-                p.x / 16.0, p.y / 16.0, p.z / 16.0, p.yaw, p.pitch, p.steer, c.run % 1000.0, solid
-                (c.seed >> 8 & 4095).to_f32() / 4096.0, lights(s.ways, c).to_f32(), index(c.body).to_f32(), paint
-            ]
-            let _ = std.slice.copy_from(mut part[k * FLOATS..(k + 1) * FLOATS], item)
-        }
-    }
-    s.frame.cars = move out
-    let crowd = std.mem.take(mut s.frame.people)
-    size(mut crowd, s.crowd.people.len() * FLOATS)
-    std.tasks.par_for_chunks_mut(mut crowd, 512 * FLOATS) { ci, mut part =>
-        for k in 0..part.len() / FLOATS {
-            let p = s.crowd.people[ci * 512 + k]
-            let dx = p.x - ex
-            let dz = p.z - ez
-            // People are small and disappear earlier.
-            let solid = veil(dx * dx + dz * dz + (p.y - ey) * (p.y - ey), reach * 0.55) * std.f32.clamp(p.age * 1.4, 0.0, 1.0)
-            if p.act == .Leave { solid *= std.f32.clamp(1.4 - p.clock, 0.0, 1.0) }
-            if p.act == .Gone { solid = 0.0 }
-            let pose: f32 = if p.act == .Sit { 1.0 } else { 0.0 }
-            let item: [f32; 12] = [
-                p.x / 16.0, p.y / 16.0, p.z / 16.0, p.yaw, pose, std.f32.min(p.pace / 1.3, 1.3), p.run % 1000.0, solid
-                (p.seed >> 8 & 4095).to_f32() / 4096.0, 0.93 + 0.14 * (p.seed >> 20 & 255).to_f32() / 255.0, p.figure.to_f32(), if p.dog { 1.0 } else { 0.0 }
-            ]
-            let _ = std.slice.copy_from(mut part[k * FLOATS..(k + 1) * FLOATS], item)
-        }
-    }
-    s.frame.people = move crowd
-    if s.frame.parked_rev != s.fleet.parked_rev { s.rank_and_file() }
-    s.cost.show = std.perf.now_ns() - t0
-}
-
-priv fn size(mut v: Vec<f32>, n: u64) {
-    if v.len() > n { v.truncate(n) }
-    v.reserve(n - v.len())
-    while v.len() < n { v.push(0.0) }
-}
-
 pub fn index(b: millionfold.streetlife.cars.Body) -> u64 {
     match b {
         .Hatch => 0, .Saloon => 1, .Estate => 2, .Van => 3, .Pickup => 4, .Taxi => 5, .Lorry => 6, .Tipper => 7, .Bus => 8
@@ -358,27 +291,6 @@ pub fn body_at(i: u64) -> millionfold.streetlife.cars.Body {
     match i {
         0 => .Hatch, 1 => .Saloon, 2 => .Estate, 3 => .Van, 4 => .Pickup, 5 => .Taxi, 6 => .Lorry, 7 => .Tipper, 8 => .Bus
         9 => .Bicycle, 10 => .Scooter, 11 => .Ambulance, 12 => .FireEngine, _ => .Patrol
-    }
-}
-
-/// Lays out the parked cars. Bays that are only spoken for stay empty.
-priv fn Street.rank_and_file(mut s: Street) {
-    s.frame.parked_rev = s.fleet.parked_rev
-    s.frame.parked.clear()
-    for i in 0..s.ways.bays.len() {
-        let seed = s.fleet.parked[i]
-        if seed <= 1 { continue }
-        let b = s.ways.bays[i]
-        let l = s.ways.lanes[b.lane]
-        let p = s.ways.on(b.lane, b.s)
-        let h = s.ways.course(b.lane, b.s)
-        let body = millionfold.streetlife.cars.body_for(seed, true)
-        if millionfold.streetlife.cars.frame(body).len > 6.0 { body = .Hatch }
-        let item: [f32; 12] = [
-            (p.x - h.z * l.bay) / 16.0, p.y / 16.0, (p.z + h.x * l.bay) / 16.0, std.f32.atan2(h.x, h.z), 0.0, 0.0, 0.0, 1.0
-            (seed >> 8 & 4095).to_f32() / 4096.0, 32.0, index(body).to_f32(), 0.0
-        ]
-        for f in item { s.frame.parked.push(f) }
     }
 }
 

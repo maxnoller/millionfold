@@ -139,11 +139,22 @@ pub struct Book {
     /// Trips that pass each local direction: (trip, leg) in `by[by_of[d]..by_of[d + 1]]`.
     by: Vec<(u32, u32)>
     by_of: Vec<u32>
-    /// Whether a trip is being made right now.
+    /// Whether a trip is being made right now. All trips of one person share the entry of their first, `one[trip]`,
+    /// so that nobody is in two places at once.
     busy: Vec<bool>
+    one: Vec<u32>
+    /// The first trip of each person.
+    desk: Map<u32, u32>
 }
 
-pub fn Book.empty() -> Book { Book { trips: [], legs: [], stops: [], stop_of: [0], by: [], by_of: [0], busy: [] } }
+/// Notes that whoever makes `trip`, or person `who` without a trip, is on the road or no longer so.
+priv fn Book.claim(mut b: Book, trip: u32, who: u32, on: bool) {
+    if who != NONE {
+        if b.desk.get_view(who) is .Some(k) { b.busy[k] = on }
+    } else if trip != NONE && b.trips[trip].way != .Line { b.busy[b.one[trip]] = on }
+}
+
+pub fn Book.empty() -> Book { Book { trips: [], legs: [], stops: [], stop_of: [0], by: [], by_of: [0], busy: [], one: [], desk: Map.new() } }
 
 /// People and vehicles at a crossing.
 @derive(Copy)
@@ -334,6 +345,22 @@ priv fn may_go(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, a: Asker,
         }
     }
     if room < a.len + 1.6 && (busy || bound || to.len > a.len + 1.6) { return .Room }
+    // The nose of a long one sweeps over the place next to the lane it turns into, so it lets whoever waits
+    // there go first, unless they wait for each other.
+    if a.len > LONG && t.turn != .Ahead && t.turn != .Back && to.dir != NONE && f.cars[a.car].wait < 25.0 {
+        let d = w.dirs[to.dir ^ 1]
+        if d.cars > 0 && !d.split {
+            let k = f.first[d.lane.to_u64() + 1]
+            if k > f.first[d.lane] && w.lanes[d.lane].len - f.cars[k - 1].s < 3.0 { return .Room }
+        }
+    }
+    // Two abreast on a stretch too short to straighten out, a long one would brush the other.
+    if to.len < 14.0 && to.sort == .Car {
+        for o in [to.left, to.right] {
+            if o == NONE || w.lanes[o].sort != .Car { continue }
+            for k in f.first[o]..f.first[o.to_u64() + 1] { if a.len > LONG || f.cars[k].len > LONG { return .Room } }
+        }
+    }
     let row = n.table + slot * size
     for h in held {
         if h.slot == slot || w.lanes[n.turns + h.slot].from == t.from { continue }
@@ -731,11 +758,16 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
     // Sirens want the middle of the road.
     let tight = l.tight || l.from != NONE && (w.lanes[l.from].tight || w.lanes[l.to].tight)
     // A siren that comes round the corner leaves room for whoever waits on the other side.
-    let shift = if l.sort == .Siren && l.dir != NONE && c.s < c.len + 4.0 && facing(w, l.dir) != NONE { 0.3 } else if l.sort != .Car || !tight { 0.0 } else if b.wide > 2.1 { if bike_beside(f, w, c, l) { if l.from != NONE && w.lanes[l.from].tight { -0.5 } else { -0.3 } } else { -0.1 } } else { -0.2 }
+    let shift = if l.sort == .Siren && l.dir != NONE && c.s < c.len + 4.0 && facing(w, l.dir) != NONE { 0.3 } else if l.sort != .Car { 0.0 } else if !tight {
+        // Wide ones keep away from the lane beside them.
+        if b.wide < 2.3 || (l.left == NONE) == (l.right == NONE) { 0.0 } else if l.left != NONE { 0.14 } else { -0.14 }
+    } else if b.wide > 2.1 { if bike_beside(f, w, c, l) { if l.from != NONE && w.lanes[l.from].tight { -0.5 } else { -0.3 } } else { -0.1 } } else { -0.2 }
+    // Nobody swings back while a siren may stand beside their rear.
+    if f.sirens > 0 && l.from != NONE && c.s < c.len + 1.5 && std.f32.abs(c.side) > 0.25 { shift = c.side }
     if f.sirens > 0 && l.dir != NONE {
         if l.sort == .Siren { clear_way(f, w, c, l, look, b.pull, mut p) } else if l.shy != 0.0 && siren_near(f, w, c, l) {
             // Not in front of bicycles beside it or just coming out of the junction.
-            if !l.tight || c.s > c.len + 9.0 && clear_beside(f, w, c, l, 1.0) { shift = room_for_siren(w, l, c.body)
+            if !l.tight || clear_beside(f, w, c, l, 1.0) && (c.s > c.len + 9.0 || !bike_coming(f, w, l)) { shift = room_for_siren(w, l, c.body)
                 // Not into those who park there.
                 if l.bay > 0.0 && parked_beside(f, w, c) { shift = std.f32.min(shift, l.bay - 0.95 - b.wide / 2.0) }
                 shift *= l.shy } else if c.side > 0.0 { shift = c.side }
@@ -998,6 +1030,21 @@ priv fn clear_beside(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: m
     k >= f.first[l.verge.to_u64() + 1] || f.cars[k].s - f.cars[k].len > (c.s + more) * scale
 }
 
+/// Whether somebody on a bicycle is on the way through the junction behind onto the lane beside this one.
+priv fn bike_coming(f: Fleet, w: millionfold.streetlife.ways.Ways, l: millionfold.streetlife.ways.Lane) -> bool {
+    let start = w.dirs[l.dir ^ 1]
+    if l.verge == NONE || !start.inside || start.cars == 0 { return false }
+    let n = w.nodes[w.lanes[start.lane].node]
+    for t in n.turns..n.end {
+        if w.lanes[t].to != l.verge { continue }
+        if f.first[t] < f.first[t.to_u64() + 1] { return true }
+        let from = w.lanes[t].from
+        let k = f.first[from.to_u64() + 1]
+        if k > f.first[from] && f.cars[k - 1].pass { return true }
+    }
+    false
+}
+
 /// Whether somebody on a bicycle rides or waits next to a vehicle, or waits where it just turned.
 priv fn bike_beside(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millionfold.streetlife.ways.Lane) -> bool {
     if l.from == NONE {
@@ -1096,6 +1143,15 @@ priv fn clear_way(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: mill
                 if gap < 0.6 { p.room = 0.0 }
             }
             k += 1
+        }
+        // Whoever sets off beside it may still have their rear here.
+        for t in w.lanes[o].turns..w.lanes[o].turns + w.lanes[o].many {
+            let j = f.first[t]
+            if j >= f.first[t.to_u64() + 1] || f.cars[j].s >= f.cars[j].len { continue }
+            let x = f.cars[j]
+            let gap = l.len - c.s + x.s - x.len
+            if gap < look && (x.side + x.slide) * shy < room_for_siren(w, w.lanes[o], x.body) - SQUEEZE { follow(mut p, c.v, pull, std.f32.max(gap, 0.3), x.v, 1.0) }
+            if gap < 0.6 && gap > -4.0 && c.pass == false { p.room = std.f32.min(p.room, 0.0) }
         }
     }
     let back = w.dirs[l.dir ^ 1]
@@ -1273,14 +1329,13 @@ priv fn Fleet.settle(mut f: Fleet, w: millionfold.streetlife.ways.Ways, mut next
                 f.left += 1
                 if c.spot != NONE && f.cars[i].mode == .Park { f.parked[c.spot] = std.num.max(c.seed, 1) }
                 if c.spot != NONE && f.cars[i].mode == .Park { f.parked_rev += 1 }
-                let t = f.cars[i].trip
-                if t != NONE { f.book.busy[t] = false }
-            } else if f.cars[i].trip != NONE && c.trip == NONE { f.book.busy[f.cars[i].trip] = false }
+                f.book.claim(f.cars[i].trip, c.who, false)
+            } else if f.cars[i].trip != NONE && c.trip == NONE && c.who == NONE { f.book.claim(f.cars[i].trip, NONE, false) }
         }
         if c.lost && w.lanes[c.lane].from != NONE {
             next[i].lost = false
             if c.trip != NONE && !f.detour(w, mut next[i]) {
-                f.book.busy[c.trip] = false
+                if c.who == NONE { f.book.claim(c.trip, NONE, false) }
                 next[i].trip = NONE
             }
         }
@@ -1342,7 +1397,9 @@ priv fn Fleet.detour(mut f: Fleet, w: millionfold.streetlife.ways.Ways, mut c: C
             }
             for r in k + 1..t.count { f.book.legs.push(f.book.legs[t.at + r]) }
             f.book.trips.push(Trip { at: at, count: f.book.legs.len().to_u32() - at, ..t })
+            // They are still the same person, whatever way they take.
             f.book.busy.push(true)
+            f.book.one.push(f.book.one[c.trip])
             c.trip = f.book.trips.len().to_u32() - 1
             c.leg = 0
             return true
@@ -1374,6 +1431,8 @@ priv fn free(f: Fleet, w: millionfold.streetlife.ways.Ways, lane: u32, s: f32, l
     true
 }
 
+priv fn who_of(f: Fleet, trip: u32) -> u32 { if trip == NONE { NONE } else { f.book.trips[trip].who } }
+
 /// Someone to drive along leg `d`: a resident whose way leads there, if one is left.
 priv fn Fleet.cast(mut f: Fleet, d: u32, birth: bool, roll: u32) -> (u32, u32) {
     let from = f.book.by_of[d]
@@ -1382,7 +1441,7 @@ priv fn Fleet.cast(mut f: Fleet, d: u32, birth: bool, roll: u32) -> (u32, u32) {
     let start = roll % n
     for k in 0..std.num.min(n, 12) {
         let (t, leg) = f.book.by[from + (start + k) % n]
-        if f.book.busy[t] || f.book.trips[t].way != .Car && f.book.trips[t].way != .Cycle { continue }
+        if f.book.busy[f.book.one[t]] || f.book.trips[t].way != .Car && f.book.trips[t].way != .Cycle { continue }
         if birth && leg != 0 { continue }
         return (t, leg)
     }
@@ -1506,7 +1565,7 @@ priv fn Fleet.enter(mut f: Fleet, w: millionfold.streetlife.ways.Ways, x: Source
     plan(f, w, mut c)
     if !x.rim && c.goal >= 0.0 && c.goal < c.s + 30.0 { c.goal = -1.0 }
     aim(w, mut c)
-    if trip != NONE && f.book.trips[trip].way != .Line { f.book.busy[trip] = true }
+    f.book.claim(trip, who_of(f, trip), true)
     fresh.push(c)
     true
 }
@@ -1585,6 +1644,12 @@ pub fn Fleet.attach(mut f: Fleet, w: millionfold.streetlife.ways.Ways, old: mill
     book.trips = trips.to_vec()
     book.legs = legs.to_vec()
     book.busy = Vec.filled<bool>(trips.len(), false)
+    for i in 0u32..trips.len().to_u32() {
+        let who = trips[i].who
+        let first = i
+        if who != NONE { if book.desk.get_view(who) is .Some(k) { first = k } else { book.desk.insert(who, i) } }
+        book.one.push(first)
+    }
     let counts = Vec.filled<u32>(segs + 1, 0)
     for t in trips {
         if t.way == .Walk { continue }
@@ -1676,14 +1741,14 @@ pub fn Fleet.attach(mut f: Fleet, w: millionfold.streetlife.ways.Ways, old: mill
             if l.dir != NONE {
                 for k in f.book.by_of[l.dir]..f.book.by_of[l.dir.to_u64() + 1] {
                     let (o, leg) = f.book.by[k]
-                    if f.book.trips[o].who == t.who && f.book.trips[o].way == t.way && !f.book.busy[o] {
+                    if f.book.trips[o].who == t.who && f.book.trips[o].way == t.way {
                         c.trip = o
                         c.leg = leg
                     }
                 }
             }
         }
-        if c.trip != NONE && f.book.trips[c.trip].way != .Line { f.book.busy[c.trip] = true }
+        f.book.claim(c.trip, c.who, true)
         c.lane = lane
         c.s *= l.len / was.len
         c.trail = if c.trail != NONE { map[c.trail] } else { NONE }
@@ -1757,7 +1822,7 @@ pub fn Fleet.attach(mut f: Fleet, w: millionfold.streetlife.ways.Ways, old: mill
                     if f.book.trips[trip].way == .Cycle { continue }
                     who = f.book.trips[trip].who
                     seed = millionfold.world.mix(who ^ f.seed)
-                    f.book.busy[trip] = true
+                    f.book.claim(trip, who, true)
                 }
                 let body = body_for(seed, trip != NONE)
                 let len = frame(body).len
@@ -1820,7 +1885,7 @@ priv fn Fleet.part(mut f: Fleet, w: millionfold.streetlife.ways.Ways) needs { st
             front = w.lanes[lane].len + 100.0
         }
         if c.s > front - 1.0 {
-            if c.trip != NONE { f.book.busy[c.trip] = false }
+            f.book.claim(c.trip, c.who, false)
             if c.mode == .Park && c.spot != NONE { f.parked[c.spot] = 0 }
             continue
         }
