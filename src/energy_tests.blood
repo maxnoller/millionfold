@@ -1,13 +1,40 @@
 namespace millionfold.energy
 
-priv struct Town { w: millionfold.world.World, fs: millionfold.facilities.Facilities, e: Energy, purse: millionfold.purse.Purse, day: u64 = 0, need: f32 = 1.0e6 }
+/// A few stations, each with a line of its own to a neighbour who takes `need` kW a day.
+priv struct Town {
+    w: millionfold.world.World, fs: millionfold.facilities.Facilities, e: Energy, purse: millionfold.purse.Purse
+    grids: millionfold.grids.Grids, day: u64 = 0, need: u32 = 1_000_000
+}
 
 priv fn town() -> Town {
-    Town { w: millionfold.service_bench.meadow(), fs: millionfold.facilities.Facilities.new(), e: Energy.new(), purse: millionfold.purse.Purse.open(10_000_000, false) }
+    let grids = millionfold.grids.Grids.new()
+    let _ = grids.power.add(millionfold.power.Bus { at: millionfold.siting.point(1.0, 1.0), role: .Border })
+    Town {
+        w: millionfold.service_bench.meadow(), fs: millionfold.facilities.Facilities.new(), e: Energy.new()
+        purse: millionfold.purse.Purse.open(10_000_000, false), grids: move grids
+    }
 }
 
 priv fn Town.add(mut t: Town, sort: millionfold.catalogue.Sort, x: u64, y: u64) -> u32 {
     millionfold.service_bench.found(mut t.fs, mut t.w, sort, .TownHall, x, y)
+}
+
+/// The part of a day after the deliveries.
+priv fn Town.run(mut t: Town, market: Market, air: Air) {
+    t.e.look(t.w, t.fs, air, t.day, mut t.purse)
+    t.grids.offer(t.e.offers(t.fs, market))
+    t.grids.ready(t.w, millionfold.grids.Sky {})
+    let joined = Vec.filled<bool>(t.grids.power.buses.len(), false)
+    for l in t.grids.power.lines { if l.alive { joined[l.a] = true } }
+    for i in 1..joined.len() {
+        if !t.grids.power.buses[i].alive || joined[i] { continue }
+        t.grids.power.lines.push(millionfold.power.Line { a: i.to_u32(), b: 0, wire: .Trunk, tiles: 0.0 })
+        t.grids.power.rev += 1
+    }
+    t.grids.power.buses[0].want = t.need
+    t.grids.power.step()
+    t.e.settle(t.fs, air, t.grids.power)
+    t.day += 1
 }
 
 priv fn Town.pass(mut t: Town, days: u64, market: Market, air: Air) {
@@ -15,8 +42,7 @@ priv fn Town.pass(mut t: Town, days: u64, market: Market, air: Air) {
         t.fs.sync(t.w)
         t.e.muster(t.w, t.fs)
         t.e.deliver(t.w, t.fs, [], market, t.day, mut t.purse)
-        t.e.run(t.w, t.fs, air, [], [t.need], t.day, mut t.purse)
-        t.day += 1
+        t.run(market, air)
     }
 }
 
@@ -54,7 +80,9 @@ test "a fuel station runs on until its stock is gone, and comes back with the de
     assert only(t.e).made == 30000.0
     // Every unit was paid for.
     let paid = 0 - t.purse.lines[millionfold.purse.Line.Fuel.index()]
-    assert paid == t.e.books.got[8].to_i64() * 4
+    // Each order is rounded up to a whole coin.
+    assert paid * 100 >= t.e.books.got[8].to_i64() * 90
+    assert paid * 100 < t.e.books.got[8].to_i64() * 90 + 100 * t.day.to_i64()
     assert t.purse.coins == 10_000_000 - paid
 }
 
@@ -63,12 +91,12 @@ test "a station burns only for the power it makes" {
     let _ = t.add(.GasPlant, 100, 100)
     t.pass(12, Market {}, Air {})
     let full = t.e.books.burnt[8]
-    t.need = 15000.0
+    t.need = 15000
     t.pass(1, Market {}, Air {})
     assert t.e.books.burnt[8] - full == 150
     assert only(t.e).made == 15000.0
     assert only(t.e).smoke == 4.5
-    t.need = 0.0
+    t.need = 0
     t.pass(1, Market {}, Air {})
     assert t.e.books.burnt[8] - full == 150
 }
@@ -134,11 +162,11 @@ test "a dam follows the river, and saves water when nobody needs power" {
     assert only(t.e).state == .LowWater
     assert t.e.adds_up()
     // The lake fills while the city needs nothing, and what is too much runs over.
-    t.need = 0.0
+    t.need = 0
     t.pass(20, Market {}, wet)
     assert only(t.e).stock == 9000
     assert t.e.books.lost[3] > 0
-    t.need = 1.0e6
+    t.need = 1_000_000
     t.pass(1, Market {}, dry)
     assert only(t.e).made > low * 2.0
     assert t.e.adds_up()
@@ -155,8 +183,14 @@ test "a well cools when it is used hard and recovers when it rests" {
     let later = only(t.e).made
     assert later < first * 0.9
     assert later > first * 0.5
+    // It rests while nobody takes its power, too.
+    let used = only(t.e).warmth
+    t.need = 0
+    t.pass(20, Market {}, Air {})
+    assert only(t.e).warmth > used
+    t.need = 1_000_000
     t.fs.switch(mut t.w, id, false)?
-    t.pass(100, Market {}, Air {})
+    t.pass(80, Market {}, Air {})
     assert only(t.e).made == 0.0 && only(t.e).state == .SwitchedOff
     assert only(t.e).warmth > 0.8
 }
@@ -170,9 +204,10 @@ test "refuse becomes power and ash, unit for unit" {
     let start = heap
     for day in 0u64..3 {
         heap -= t.e.feed(t.fs, [], heap)
-        t.e.run(t.w, t.fs, Air {}, [], [0.0], day, mut t.purse)
+        t.need = if day == 0 { 1_000_000 } else { 0 }
+        t.run(Market {}, Air {})
+        assert (only(t.e).made > 0.0) == (day == 0)
     }
-    assert only(t.e).made > 0.0
     assert heap == start - 130_000
     let burnt = t.e.books.burnt[5]
     assert burnt == 130_000
@@ -241,7 +276,7 @@ test "cheap sources run first and fuel fills the gap" {
     let _ = t.add(.GasPlant, 110, 100)
     let _ = t.add(.OilPlant, 120, 100)
     let _ = t.add(.WoodPlant, 130, 100)
-    t.need = 20000.0
+    t.need = 20000
     t.pass(20, Market {}, Air { wind: 9.5 })
     assert t.e.made[0] == 1500.0
     assert t.e.made[7] == 14000.0
@@ -250,15 +285,56 @@ test "cheap sources run first and fuel fills the gap" {
     assert t.e.adds_up()
 }
 
-test "each network is served by its own stations" {
+priv fn Town.asks(t: Town, i: u64) -> u32 { t.e.offers(t.fs, Market {})[i].price }
+
+test "a full lake runs before bought fuel, an empty one after it" {
     let t = town()
     let _ = t.add(.GasPlant, 100, 100)
-    let _ = t.add(.GasPlant, 110, 100)
-    t.need = 0.0
-    t.pass(12, Market {}, Air {})
-    t.e.run(t.w, t.fs, Air {}, [1, 0], [500.0, 9000.0], 12, mut t.purse)
-    assert t.e.plants[0].made == 9000.0
-    assert t.e.plants[1].made == 500.0
+    let _ = t.add(.RiverDam, 130, 100)
+    t.pass(1, Market {}, Air {})
+    assert t.asks(0) == 900
+    t.e.plants[1].stock = 0
+    assert t.asks(1) > 1250
+    t.e.plants[1].stock = 9000
+    assert t.asks(1) == 0
+    // Dear gas moves behind dear oil.
+    assert t.e.offers(t.fs, Market { price: 200 })[0].price == 1800
+}
+
+test "homes on the grid go dark when the fuel lorries stop, and the fuel is paid only once" {
+    provide { std.tasks.PoolTasks } {
+        let t = town()
+        t.grids = millionfold.grids.Grids.new()
+        let _ = t.add(.GasPlant, 100, 100)
+        let home = t.w.raise(millionfold.world.Building {
+            x: 110, y: 100, kind: .Homes, zone: .HomesHigh, size: 1, level: 1, cap: 9000, used: 9000, seed: 1
+        })
+        let lit: Vec<bool> = []
+        for day in 0u64..60 {
+            let market = Market { gas: day < 20 }
+            t.fs.sync(t.w)
+            t.e.muster(t.w, t.fs)
+            t.e.deliver(t.w, t.fs, [], market, day, mut t.purse)
+            t.e.look(t.w, t.fs, Air {}, day, mut t.purse)
+            t.grids.offer(t.e.offers(t.fs, market))
+            t.grids.step(t.w, millionfold.grids.Sky {})
+            t.e.settle(t.fs, Air {}, t.grids.power)
+            let r = t.grids.power.report
+            assert r.fuel == 0
+            assert r.made == r.served + r.lost
+            assert only(t.e).made.to_i64() == r.made
+            lit.push((t.grids.service(t.w.buildings[home]) & 1) != 0)
+        }
+        assert !lit[0] && lit[10] && lit[30] && !lit[59]
+        assert only(t.e).stock * 30 < 9020
+        assert t.e.adds_up()
+        // Without a record in `Energy` the station would sell for the table's price, as before.
+        t.grids.offer([])
+        t.w.buildings[0].kind = .GasPlant
+        t.grids.step(t.w, millionfold.grids.Sky {})
+        assert t.grids.power.buses.len() == 1 && t.grids.power.buses[0].make == 30_000
+        assert t.grids.power.report.fuel == t.grids.power.report.made * 900 / 1000
+    }
 }
 
 priv fn pile() -> (Town, u32) {
@@ -330,7 +406,7 @@ test "broken rules lead to incidents, and only all of them together to a leak" {
             t.e.plants[0].down = 0
             t.e.plants[0].unchecked = 33
             t.e.plants[0].sound = if bad == 1 { 0.2 } else { 1.0 }
-            t.w.buildings[id].used = if bad == 1 { 300 } else { 350 }
+            t.w.buildings[id].used = if bad == 1 { 240 } else { 350 }
             t.pass(1, Market {}, Air { rain: 0.3 })
             for v in t.e.events {
                 if v.what == .Leak {
