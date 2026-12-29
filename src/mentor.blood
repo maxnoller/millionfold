@@ -1,0 +1,280 @@
+/// What stands beside the city and watches it for the player: the guide, the advisor, a scenario with its rules,
+/// honours and life stories. The panels are in `mentor_cards.blood`, the windows in `mentor_windows.blood`.
+///
+/// The game calls `mentor_new` for another city, `mentor_look` after each change, `mentor_day` after each day and
+/// `mentor_frame` in each frame. `App.begin_scenario` starts a scenario, from anywhere.
+namespace millionfold.app
+
+pub struct Mentor {
+    facts: millionfold.facts.Facts
+    guide: millionfold.guide.Guide
+    run: Option<millionfold.scenario.Run> = .None
+    /// The numbers behind the goals and the conditions of the scenario, as of the last look.
+    goals: Vec<f32>
+    keeps: Vec<f32>
+    shelf: millionfold.scenario.Shelf = millionfold.scenario.Shelf {}
+    lives: millionfold.lives.Lives
+    advice: Vec<millionfold.advisor.Advice>
+    /// How many days in a row each trouble has lasted, and the one that is told in the row of notices.
+    lasting: Vec<(millionfold.advisor.Rule, u64)>
+    chief: Option<millionfold.advisor.Rule> = .None
+    /// A scenario on its way: it is opened between two frames, after the note about it has been seen.
+    wanted: Option<millionfold.scenario.Scenario> = .None
+    noted: bool = false
+    /// The outcome has not been shown yet.
+    news: bool = false
+    /// What the windows show: the scenario on the page, and the open story.
+    pick: millionfold.scenario.Scenario = .ThinPurse
+    story: Option<u64> = .None
+    /// Someone to follow as soon as the city is back from its day.
+    waiting: Vec<(u32, i64)>
+    /// Where the cards at the right end, so that the small map can step aside.
+    low: f32 = 0.0
+}
+
+pub fn Mentor.new() -> Mentor {
+    Mentor {
+        facts: millionfold.facts.Facts.blank(), guide: millionfold.guide.Guide.new(), goals: [], keeps: []
+        lives: millionfold.lives.Lives.new(), advice: [], lasting: [], waiting: []
+    }
+}
+
+/// Starts afresh with another city.
+pub fn App.mentor_new(mut a: App) {
+    let pick = a.mentor.pick
+    a.mentor = Mentor.new()
+    a.mentor.pick = pick
+    a.mentor_look()
+}
+
+/// A longer text in the player's language, ready to be drawn.
+pub fn App.tells(mut a: App, key: str) -> str { a.ui.own(a.book.texts(a.settings.german).say(key).to_owned()) }
+
+/// The same with its gaps filled.
+pub fn App.fills(mut a: App, key: str, parts: [(str, str)]) -> str { a.ui.own(a.book.texts(a.settings.german).fill(key, parts)) }
+
+// ---- Watching ----
+
+/// Looks at the city again, after the player has changed something.
+pub fn App.mentor_look(mut a: App) {
+    a.mentor.facts = millionfold.facts.Facts.look(a.city)
+    let .Some(r) = a.mentor.run else { return }
+    // What a goal counts may need the residents, who are not in the picture of a city that is away. Conditions do not.
+    let keeps: Vec<f32> = []
+    for g in r.scenario.rules().keep { keeps.push(r.measure(g.measure, a.city, a.mentor.facts)) }
+    a.mentor.keeps = move keeps
+}
+
+/// Judges the day that has just been lived. The city must be back, with its residents.
+pub fn App.mentor_day(mut a: App) {
+    a.mentor_look()
+    let late = std.mem.take(mut a.mentor.waiting)
+    for w in late { a.begin_story(w.0, w.1) }
+    let lives = std.mem.replace(mut a.mentor.lives, millionfold.lives.Lives.new())
+    lives.day(a.city)
+    a.mentor.lives = move lives
+    a.mentor_goals()
+    let earned = a.mentor.shelf.follow(a.mentor.facts)
+    if earned.len() == 1 {
+        let name = a.tells("${earned[0]}")
+        a.say(a.fills("honour.earned", [("name", name)]), false)
+    } else if earned.len() > 1 { a.say(a.ui.own(a.book.texts(a.settings.german).count("honour.several", earned.len(), [])), false) }
+    a.mentor.advice = millionfold.advisor.advise(a.mentor.facts)
+    a.choose_chief()
+}
+
+priv fn App.mentor_goals(mut a: App) {
+    let .Some(r) = std.mem.replace(mut a.mentor.run, .None) else { return }
+    let before = r.outcome
+    let after = r.follow(a.city, a.mentor.facts)
+    let goals: Vec<f32> = []
+    for g in r.scenario.rules().goals { goals.push(r.measure(g.measure, a.city, a.mentor.facts)) }
+    a.mentor.goals = move goals
+    a.mentor.run = .Some(move r)
+    if before == .Running && after != .Running { a.mentor.news = true }
+}
+
+/// Every frame: the guide counts the seconds a step takes, and an outcome is shown when no other window is open.
+pub fn App.mentor_frame(mut a: App, dt: f32) {
+    if a.modal != .None { return }
+    if a.mentor.news {
+        a.mentor.news = false
+        a.modal = .Verdict
+        return
+    }
+    let g = std.mem.replace(mut a.mentor.guide, millionfold.guide.Guide.new())
+    let done = g.follow(a.mentor.facts, a.speed == 0, dt)
+    a.mentor.guide = move g
+    if done.is_some() && a.mentor.guide.finished { a.say(a.tells("guide.finished"), false) }
+}
+
+pub fn App.resume_guide(mut a: App) {
+    a.mentor.guide.resume()
+    // A guide that has nothing left to say would vanish at once.
+    if millionfold.guide.current(a.mentor.facts).is_none() {
+        a.mentor.guide.finished = true
+        a.say(a.tells("guide.nothing"), false)
+    }
+}
+
+// ---- The advisor's one line among the notices ----
+
+/// Troubles that the notices about buildings already tell.
+priv fn told_elsewhere(r: millionfold.advisor.Rule) -> bool {
+    r is .Roadless | .PowerMissing | .PowerApart | .PowerShort | .WaterMissing | .WaterApart | .WaterShort | .FireUnanswered | .FireAnswered
+}
+
+/// A trouble must weigh this much and last this long before the advisor speaks up by itself.
+pub const HEAVY: f32 = 2.0
+pub const LASTING: u64 = 3
+
+/// Picks the trouble that is told without being asked. It stays until it is over or something far worse comes up.
+priv fn App.choose_chief(mut a: App) {
+    let now: Vec<(millionfold.advisor.Rule, u64)> = []
+    for d in a.mentor.advice {
+        if told_elsewhere(d.rule) { continue }
+        let days: u64 = 1
+        for l in a.mentor.lasting { if l.0 == d.rule { days = l.1 + 1 } }
+        now.push((d.rule, days))
+    }
+    a.mentor.lasting = move now
+    let best: Option<millionfold.advisor.Advice> = .None
+    let old: f32 = 0.0
+    // The list begins with the heaviest.
+    for d in a.mentor.advice {
+        if a.mentor.chief is .Some(c) && c == d.rule { old = d.weight }
+        for l in a.mentor.lasting { if best.is_none() && l.0 == d.rule && l.1 >= LASTING && d.weight >= HEAVY { best = .Some(d) } }
+    }
+    if old >= HEAVY / 2.0 && !(best is .Some(b) && b.weight > old * 2.0) { return }
+    a.mentor.chief = match best { .Some(b) => .Some(b.rule), .None => .None }
+}
+
+/// What the advisor says in the row of notices, or nothing. While the guide leads, it is quiet.
+pub fn App.chief_line(a: App) -> str {
+    let .Some(c) = a.mentor.chief else { return "" }
+    if a.mentor.guide.active() { return "" }
+    for d in a.mentor.advice { if d.rule == c { return d.words(a.mentor.facts, a.book.texts(a.settings.german)).title } }
+    ""
+}
+
+/// Adds that line to the notices.
+pub fn App.note_chief(mut a: App) { if a.chief_line().len() > 0 { a.notices.push(Notice { text: "", bad: false, spots: [], chief: true }) } }
+
+// ---- Scenarios ----
+
+/// Starts a scenario: this is all the start screen or a menu has to call. The city comes a frame or two later.
+pub fn App.begin_scenario(mut a: App, s: millionfold.scenario.Scenario) {
+    a.mentor.pick = s
+    a.mentor.wanted = .Some(s)
+    a.mentor.noted = false
+}
+
+/// Opens the scenario that is wanted, between two frames. Some have a past, and living through it takes a second.
+pub fn App.open_wanted(mut a: App) needs { std.tasks.Tasks } {
+    let .Some(s) = a.mentor.wanted else { return }
+    if a.away || !a.mentor.noted { return }
+    a.city = s.open()
+    a.name = millionfold.names.city(s.rules().seed)
+    a.settle_in()
+    a.enter_scenario(s)
+}
+
+/// Sets the goals beside a city that `Scenario.open` made and `settle_in` has shown.
+pub fn App.enter_scenario(mut a: App, s: millionfold.scenario.Scenario) {
+    a.modal = .None
+    // Whoever plays for medals knows the first steps. The guide can still be asked back.
+    a.mentor.guide.skip()
+    a.mentor.run = .Some(millionfold.scenario.Run.new(s, a.city))
+    a.mentor_look()
+    let goals: Vec<f32> = []
+    if a.mentor.run is .Some(r) { for g in s.rules().goals { goals.push(r.measure(g.measure, a.city, a.mentor.facts)) } }
+    a.mentor.goals = move goals
+    // A town that is there already is looked at first.
+    if a.mentor.facts.homes > 0 { a.go_to(a.mentor.facts.x, a.mentor.facts.y) }
+    a.camera = a.aim.clone()
+}
+
+/// The scenario whose rules hold now.
+pub fn App.trial(a: App) -> Option<millionfold.scenario.Scenario> {
+    let .Some(r) = a.mentor.run else { return .None }
+    if r.outcome == .Running { .Some(r.scenario) } else { .None }
+}
+
+/// Why the scenario does not let the player use a tool, or an empty text.
+pub fn App.tool_ban(a: App, t: Tool) -> str {
+    let .Some(s) = a.trial() else { return "" }
+    let r = s.rules()
+    let free = match t { .Zone(z) => r.allows_zone(z), .Place(k) => r.allows_kind(k), .Road(k) => r.allows_road(k), _ => true }
+    if free { return "" }
+    let text = a.book.texts(a.settings.german)
+    text.fill("goal.refused", [("name", text.say("$s").to_owned())])
+}
+
+/// Why the scenario forbids a command, or an empty text.
+pub fn App.command_ban(a: App, k: Command) -> str {
+    match k {
+        .Road(stroke) => a.tool_ban(.Road(stroke.kind))
+        .Build { tool, .. } => a.tool_ban(tool)
+        .Taxes(rates) => {
+            let .Some(s) = a.trial() else { return "" }
+            let text = a.book.texts(a.settings.german)
+            for g in s.rules().keep {
+                let top = std.f32.max(std.f32.max(rates.homes, rates.shops), std.f32.max(rates.works, rates.offices))
+                if g.measure == .Tax && top > g.amount { return text.fill("goal.taxes", [("name", text.say("$s").to_owned()), ("amount", text.language.percent(g.amount))]) }
+            }
+            ""
+        }
+    }
+}
+
+/// Refuses what the scenario forbids, with the reason. Answers whether the command may go on.
+pub fn App.allowed(mut a: App, k: Command) -> bool {
+    let why = a.command_ban(k)
+    if why.len() == 0 { return true }
+    a.say(a.ui.own(why), true)
+    false
+}
+
+// ---- Life stories ----
+
+/// Keeps the story of a resident from now on. While the city is away it waits until it is back.
+pub fn App.begin_story(mut a: App, who: u32, born: i64) {
+    if a.away {
+        a.mentor.waiting.push((who, born))
+        return
+    }
+    if who.to_u64() >= a.city.w.residents.len() { return }
+    let p = a.city.w.residents[who]
+    if !p.alive || millionfold.lives.born(a.city, p) != born { return }
+    if !a.mentor.lives.follow(a.city, who) {
+        let text = a.book.texts(a.settings.german).count("life.full", millionfold.lives.ROOM, [])
+        a.say(a.ui.own(text), true)
+    }
+}
+
+/// The story of a resident, if one is kept.
+pub fn App.story_of(a: App, who: u32, born: i64) -> Option<u64> {
+    for i in 0..a.mentor.lives.list.len() { if a.mentor.lives.list[i].who == who && a.mentor.lives.list[i].born == born { return .Some(i) } }
+    .None
+}
+
+// ---- Saving ----
+
+/// What a saved city keeps of all this.
+pub fn App.progress(a: App) -> millionfold.save.Progress {
+    let run: Option<millionfold.scenario.Run> = match a.mentor.run { .Some(r) => .Some(r.clone()), .None => .None }
+    millionfold.save.Progress { guide: a.mentor.guide.clone(), run, shelf: a.mentor.shelf, lives: a.mentor.lives.clone() }
+}
+
+/// Takes it up again beside the loaded city, after `settle_in`.
+pub fn App.recall_progress(mut a: App, p: millionfold.save.Progress) {
+    a.mentor.guide = p.guide.clone()
+    a.mentor.run = match p.run { .Some(r) => .Some(r.clone()), .None => .None }
+    a.mentor.shelf = p.shelf
+    a.mentor.lives = p.lives.clone()
+    a.mentor_look()
+    let goals: Vec<f32> = []
+    if a.mentor.run is .Some(r) { for g in r.scenario.rules().goals { goals.push(r.measure(g.measure, a.city, a.mentor.facts)) } }
+    a.mentor.goals = move goals
+    a.mentor.advice = millionfold.advisor.advise(a.mentor.facts)
+}
