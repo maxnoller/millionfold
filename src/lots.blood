@@ -1,0 +1,379 @@
+/// Building land: divides the ground along roads into lots, and lets the player zone and build on them.
+namespace millionfold.roads
+
+/// Smallest and largest sides of a lot in tiles.
+pub const NARROW: f32 = 1.0
+pub const SHALLOW: f32 = 1.0
+pub const DEEP: f32 = 3.0
+
+/// Gap between pavement and front edge, so that neighbours never touch by rounding.
+priv const VERGE: f32 = 0.01
+
+/// The lot that fronts a segment from `s0` to `s1` tiles along it, or nothing where the road bends too much.
+pub fn Roads.plot(r: Roads, segment: u32, side: i8, s0: f32, s1: f32, depth: f32) -> Option<Lot> {
+    let s = r.segments[segment]
+    let k = r.index.tracks[segment]
+    let away = s.half() + VERGE
+    let out = side.to_f32()
+    let t0 = k.t_at(s0)
+    let t1 = k.t_at(s1)
+    let h0 = s.curve.heading(t0)
+    let h1 = s.curve.heading(t1)
+    let p = s.curve.at(t0).beyond(h0.right(), away * out)
+    let q = s.curve.at(t1).beyond(h1.right(), away * out)
+    let e = q.minus(p).unit()
+    // Behind the front the land may run backwards on the inside of a tight bend.
+    if e.dot(h0) < 0.5 || e.dot(h1) < 0.5 { return .None }
+    let n = e.right().times(out)
+    let push: f32 = 0.0
+    let width = q.gap(p)
+    if k.n > 1 {
+        for i in 1u64..4 {
+            let t = t0 + (t1 - t0) * i.to_f32() / 4.0
+            let m = s.curve.at(t).beyond(s.curve.heading(t).right(), away * out)
+            push = std.f32.max(push, m.minus(p).dot(n))
+        }
+        // On the inside of a bend neighbours would meet behind: give each its own wedge.
+        let closing = std.f32.atan2(h0.cross(h1), h0.dot(h1)) * out
+        if closing > 0.0 { width -= 2.0 * (depth + push) * std.f32.tan(closing / 2.0) }
+    }
+    if width < NARROW * 0.8 { return .None }
+    .Some(Lot {
+        segment, side, along: (s0 + s1) / 2.0, at: p.mix(q, 0.5).beyond(n, push)
+        turn: std.f32.atan2(0.0 - n.x, 0.0 - n.z), width, depth
+    })
+}
+
+/// Why the ground cannot carry a lot: off the map, wet, too steep, or far below or above the road.
+pub fn Roads.fault(r: Roads, g: Land, l: Lot) -> Option<Why> {
+    let m = l.middle()
+    let lo = g.at(m)
+    let hi = lo
+    let wet = g.wet(m)
+    for p in l.corners() {
+        if !g.holds(p) { return .Some(.OffMap) }
+        if g.wet(p) { wet = true }
+        let y = g.at(p)
+        lo = std.f32.min(lo, y)
+        hi = std.f32.max(hi, y)
+    }
+    if wet { return .Some(.Water) }
+    let road = r.height_at(l.segment, r.index.tracks[l.segment].t_at(l.along))
+    if hi - lo > 9.0 || std.f32.abs(road - g.at(l.at)) > 5.0 { .Some(.TooSteep) } else { .None }
+}
+
+pub fn Roads.sound(r: Roads, g: Land, l: Lot) -> bool { r.fault(g, l) is .None }
+
+/// Whether no road lies on the lot and no other lot shares its ground; `but` may.
+pub fn Roads.is_clear(r: Roads, l: Lot, but: u32) -> bool {
+    let b = l.bounds()
+    let q = Slab.of(l)
+    for id in r.index.segments.find(b) {
+        let s = r.segments[id]
+        if s.form != .Tunnel && r.index.tracks[id].slab_gap(q) < s.half() - 0.004 { return false }
+    }
+    for id in r.index.lots.find(b) { if id != but && Slab.of(r.lots[id]).overlaps(q) { return false } }
+    true
+}
+
+/// How far `q` must move in direction `e` to leave a lot; zero outside.
+priv fn Slab.exit(a: Slab, q: Point, e: Point) -> f32 {
+    if a.gap(q) > 0.02 { return 0.0 }
+    let v = q.minus(a.at)
+    let out: f32 = 1.0e9
+    for side in [(v.dot(a.face), e.dot(a.face), a.deep), (v.cross(a.face), e.cross(a.face), a.wide)] {
+        let (at, go, half) = side
+        if std.f32.abs(go) > 0.001 { out = std.f32.min(out, ((if go > 0.0 { half } else { 0.0 - half }) - at) / go) }
+    }
+    std.f32.max(out, 0.0)
+}
+
+/// How far one can go from `p` in direction `n` before meeting a road, up to `most`.
+priv fn open_road(r: Roads, p: Point, n: Point, most: f32, own: u32) -> f32 {
+    let b = Bounds.around(p, 0.0).with(p.beyond(n, most))
+    let road = most
+    for id in r.index.segments.find(b) {
+        let s = r.segments[id]
+        if s.form == .Tunnel { continue }
+        let k = r.index.tracks[id]
+        let x: f32 = if id == own { 0.6 } else { 0.0 }
+        for step in 0u64..24 {
+            let (_, d) = k.near(p.beyond(n, x))
+            d -= s.half()
+            if d < 0.01 || x >= road { break }
+            x += d
+        }
+        road = std.f32.min(road, x)
+    }
+    road
+}
+
+/// How far one can go from `p` in direction `n` before meeting a lot, up to `most`; and, when that is not
+/// far enough for anybody, how far along `e` that lot goes on being in the way.
+priv fn open_lot(r: Roads, p: Point, n: Point, most: f32, e: Point) -> (f32, f32) {
+    let b = Bounds.around(p, 0.0).with(p.beyond(n, most))
+    let lot = most
+    let skip: f32 = 0.0
+    for id in r.index.lots.find(b) {
+        let l = Slab.of(r.lots[id])
+        let x: f32 = 0.0
+        for step in 0u64..24 {
+            let d = l.gap(p.beyond(n, x))
+            if d < 0.01 || x >= lot { break }
+            x += d
+        }
+        lot = std.f32.min(lot, x)
+        if x < SHALLOW { skip = std.f32.max(skip, l.exit(p.beyond(n, x + 0.02), e)) }
+    }
+    (lot, skip)
+}
+
+/// Widths people like along a kind of road, from `h` in 0..1.
+priv fn liking(kind: millionfold.world.Road, h: f32) -> f32 {
+    let lo: f32 = if kind is .Avenue { 1.4 } else { 1.0 }
+    let hi: f32 = match kind { .None | .Lane => 1.9, .Street => 2.4, _ => 3.4 }
+    // Narrow lots are the commonest.
+    lo + (hi - lo) * h * h
+}
+
+/// Tries to put a lot at `s0`; answers where to try next.
+priv fn settle(mut r: Roads, g: Land, segment: u32, side: i8, s0: f32, end: f32, faded: [Lot]) -> f32 {
+    // Feel the way past a corner in small steps, so that the first lot starts right at it.
+    let on = s0 + 0.125
+    let s = r.segments[segment]
+    let k = r.index.tracks[segment]
+    let t = k.t_at(s0 + NARROW / 2.0)
+    let ahead = s.curve.heading(t)
+    let n = ahead.right().times(side.to_f32())
+    let p = s.curve.at(t).beyond(n, s.half() + VERGE)
+    let (lot, skip) = open_lot(r, p, n, DEEP + 0.05, ahead)
+    if lot < SHALLOW { return s0 + std.f32.max(if k.n == 1 { skip } else { skip * 0.7 }, 0.125) }
+    let road = open_road(r, p, n, DEEP * 2.0 + 0.5, segment)
+    // Land between two roads is shared, unless one half would be too shallow for anybody.
+    let most = std.f32.min(if road >= DEEP * 2.0 { DEEP } else if road >= SHALLOW * 2.0 { road / 2.0 } else { road }, lot) - 0.01
+    if most < SHALLOW { return on }
+    // Chance comes from the place alone, so redrawing a street gives the same lots.
+    let h = millionfold.world.mix((p.x * 8.0).to_u32() * 7919 + (p.z * 8.0).to_u32())
+    let wide = liking(s.kind, (h & 1023).to_f32() / 1023.0)
+    let deep = std.f32.min(1.9 + 1.1 * ((h >> 10) & 1023).to_f32() / 1023.0, most)
+    // Nobody wants the strip that is left when the last lot is a little too narrow.
+    let rest = end - s0
+    if rest < wide + NARROW { wide = if rest <= wide * 1.4 { rest } else { rest / 2.0 } }
+    if wide < NARROW { wide = std.f32.min(NARROW, rest) }
+    let sizes = [
+        (wide, deep), (wide, std.f32.max(deep * 0.7, SHALLOW)), (std.f32.max(wide * 0.7, NARROW), deep)
+        (NARROW, deep), (NARROW, SHALLOW)
+    ]
+    for q in sizes {
+        let .Some(l) = r.plot(segment, side, s0, s0 + q.0, q.1) else { continue }
+        if !r.sound(g, l) || !r.is_clear(l, NONE) { continue }
+        let m = l.middle()
+        for f in faded { if f.holds(m) { l.zone = f.zone } }
+        let _ = r.put_lot(l)
+        return s0 + q.0
+    }
+    on
+}
+
+/// Divides whatever is free along both sides of a segment. New lots take the zone of the `faded` lots
+/// that lay there before.
+pub fn Roads.divide(mut r: Roads, g: Land, segment: u32, faded: [Lot]) {
+    let s = r.segments[segment]
+    if !s.alive || s.form != .Ground || !s.spec().lots { return }
+    let long = r.length(segment)
+    let sides: [i8; 2] = [1, -1]
+    for side in sides {
+        if ((if side == 1 { s.right } else { s.left }) & SIDE_BARE) != 0 { continue }
+        // The stretches between the lots that are there already.
+        let taken: Vec<(f32, f32)> = []
+        for id in r.index.fronts[segment] {
+            let l = r.lots[id]
+            if l.side != side { continue }
+            taken.push((l.along - l.width / 2.0, l.along + l.width / 2.0))
+        }
+        taken.sort_unstable_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        taken.push((long, long))
+        let from: f32 = 0.0
+        for gap in taken {
+            let at = from
+            while at + NARROW <= gap.0 + 0.02 {
+                let end = std.f32.max(gap.0, at + NARROW)
+                at = settle(mut r, g, segment, side, at, end, faded)
+            }
+            from = std.f32.max(from, gap.1)
+        }
+    }
+}
+
+/// Zones the free lots whose middle lies within `reach` of a point; answers how many changed.
+pub fn Roads.paint(mut r: Roads, p: Point, reach: f32, zone: millionfold.world.Zone) -> u64 {
+    let n: u64 = 0
+    for id in r.index.lots.find(Bounds.around(p, reach)) {
+        if r.lots[id].middle().gap(p) <= reach && r.zone_lot(id, zone) { n += 1 }
+    }
+    n
+}
+
+/// Zones the free lots whose middle lies in a box.
+pub fn Roads.paint_box(mut r: Roads, b: Bounds, zone: millionfold.world.Zone) -> u64 {
+    let n: u64 = 0
+    for id in r.index.lots.find(b) {
+        if Bounds.around(r.lots[id].middle(), 0.0).meets(b) && r.zone_lot(id, zone) { n += 1 }
+    }
+    n
+}
+
+/// Zones the free lots on one side of a segment, or on both when `side` is 0.
+pub fn Roads.paint_side(mut r: Roads, segment: u32, side: i8, zone: millionfold.world.Zone) -> u64 {
+    let n: u64 = 0
+    for k in 0..r.index.fronts[segment].len() {
+        let id = r.index.fronts[segment][k]
+        if (side == 0 || r.lots[id].side == side) && r.zone_lot(id, zone) { n += 1 }
+    }
+    n
+}
+
+/// Zones one lot. Built lots and lots that have the zone already stay as they are.
+pub fn Roads.zone_lot(mut r: Roads, lot: u32, zone: millionfold.world.Zone) -> bool {
+    if r.lots[lot].building != 0 || r.lots[lot].zone == zone { return false }
+    r.lots[lot].zone = zone
+    true
+}
+
+/// The segments and sides that surround the block on one side of a segment. On open land, which no
+/// ring of roads encloses, that is this side alone. Footpaths do not divide a block.
+pub fn Roads.block(r: Roads, segment: u32, side: i8) -> Vec<(u32, i8)> {
+    let out: Vec<(u32, i8)> = []
+    let id = segment
+    let way = side
+    // Walk with the block on the right hand and take the rightmost turn at every joint.
+    let area: f32 = 0.0
+    for step in 0u64..1000 {
+        out.push((id, way))
+        let s = r.segments[id]
+        let k = r.index.tracks[id]
+        for i in 1..=k.n {
+            let twice = k.points[i - 1].cross(k.points[i])
+            area += if way == 1 { twice } else { 0.0 - twice }
+        }
+        let joint = if way == 1 { s.to } else { s.from }
+        let dir = s.leaving(joint).times(-1.0)
+        let best = id
+        let most: f32 = -10.0
+        for a in r.index.links[joint] {
+            let q = r.segments[a]
+            if a == id || q.is_foot() { continue }
+            let v = q.leaving(joint)
+            let turn = std.f32.atan2(dir.cross(v), dir.dot(v))
+            if turn > most {
+                most = turn
+                best = a
+            }
+        }
+        let next: i8 = if best == id { 0 - way } else if r.segments[best].from == joint { 1 } else { -1 }
+        id = best
+        way = next
+        if id == segment && way == side { return if area > 0.0 { out } else { [(segment, side)] } }
+    }
+    [(segment, side)]
+}
+
+/// Zones every free lot of the block around a point, up to the roads; `None` clears it.
+pub fn Roads.fill_block(mut r: Roads, p: Point, zone: millionfold.world.Zone) -> u64 {
+    let .Some(lot) = r.nearest_lot(p, 3.0, false) else { return 0 }
+    let n: u64 = 0
+    for q in r.block(r.lots[lot].segment, r.lots[lot].side) { n += r.paint_side(q.0, q.1, zone) }
+    n
+}
+
+/// Ground for a building of the player's choice.
+pub struct Site { lot: Lot, cleared: Vec<u32>, displaced: Vec<u32> }
+
+/// Finds ground of exactly `width` by `depth` tiles at the road nearest to `p`, moving a little along the
+/// road where something stands in the way. Free lots give way; built ones only if `clear`.
+pub fn Roads.plan_site(r: Roads, g: Land, p: Point, width: f32, depth: f32, clear: bool) -> Site fails { Refused } {
+    let best = Near { segment: NONE, t: 0.0, along: 0.0, at: p, gap: depth + 3.0 }
+    for id in r.index.segments.find(Bounds.around(p, depth + 3.0)) {
+        let s = r.segments[id]
+        if s.form != .Ground || !s.spec().lots { continue }
+        let (t, gap) = r.index.tracks[id].near(p)
+        if gap < best.gap { best = Near { segment: id, t, along: r.index.tracks[id].along_at(t), at: p, gap } }
+    }
+    if best.segment == NONE { fail Refused { why: .NothingThere, at: p } }
+    let s = r.segments[best.segment]
+    let side: i8 = if s.curve.heading(best.t).cross(p.minus(s.curve.at(best.t))) >= 0.0 { 1 } else { -1 }
+    let first = Refused { why: .Blocked, at: p }
+    for i in 0u64..17 {
+        let step = ((i + 1) / 2).to_f32() * (if i % 2 == 0 { -0.25 } else { 0.25 })
+        let along = best.along + step
+        if along < 0.0 || along > r.length(best.segment) { continue }
+        match try r.site_at(g, best.segment, side, along, width, depth, clear) {
+            .Ok(found) => return found
+            .Err(e) => if i == 0 { first = e }
+        }
+    }
+    fail first
+}
+
+priv fn Roads.site_at(r: Roads, g: Land, segment: u32, side: i8, along: f32, width: f32, depth: f32, clear: bool) -> Site fails { Refused } {
+    let s = r.segments[segment]
+    if ((if side == 1 { s.right } else { s.left }) & SIDE_BARE) != 0 { fail Refused { why: .Blocked, at: s.curve.at(0.5) } }
+    let k = r.index.tracks[segment]
+    let t = k.t_at(along)
+    let n = s.curve.heading(t).right().times(side.to_f32())
+    let l = Lot { segment, side, along, at: s.curve.at(t).beyond(n, s.half() + VERGE), turn: std.f32.atan2(0.0 - n.x, 0.0 - n.z), width, depth }
+    // On the outside of a bend the building stands back until its corners are clear.
+    for i in 0u64..20 {
+        if k.lot_gap(l) >= s.half() - 0.004 { break }
+        l.at = l.at.beyond(n, 0.05)
+    }
+    if r.fault(g, l) is .Some(why) { fail Refused { why, at: l.middle() } }
+    let b = l.bounds()
+    for id in r.index.segments.find(b) {
+        let q = r.segments[id]
+        if q.form != .Tunnel && r.index.tracks[id].lot_gap(l) < q.half() - 0.004 { fail Refused { why: .Blocked, at: l.middle() } }
+    }
+    let out = Site { lot: l, cleared: [], displaced: [] }
+    for id in r.index.lots.find(b) {
+        if !r.lots[id].overlaps(l) { continue }
+        if r.lots[id].building != 0 {
+            if !clear { fail Refused { why: .Blocked, at: r.lots[id].middle() } }
+            out.displaced.push(r.lots[id].building - 1)
+        }
+        out.cleared.push(id)
+    }
+    out
+}
+
+pub struct Claim { lot: u32, edit: Edit }
+
+/// Takes ground for a building, given as its index plus one, and divides what is left around it anew.
+pub fn Roads.claim(mut r: Roads, g: Land, p: Point, width: f32, depth: f32, building: u32, clear: bool) -> Claim fails { Refused } {
+    r.refresh()
+    let s = r.plan_site(g, p, width, depth, clear)?
+    let faded: Vec<Lot> = []
+    let near: Vec<Bounds> = [r.lots[id].bounds().grown(0.3) for id in s.cleared]
+    r.fell(s.cleared, mut faded)
+    let lot = r.put_lot(Lot { building, ..s.lot })
+    r.regrow(g, [], near, faded)
+    Claim { lot, edit: r.finish(std.mem.take(mut s.displaced), 0) }
+}
+
+/// Puts a building, given as its index plus one, on a free lot.
+pub fn Roads.occupy(mut r: Roads, lot: u32, building: u32) { r.lots[lot].building = building }
+
+/// Frees a lot whose building is gone. A zoned lot stays for the next one; ground that was taken for
+/// a building of the player's choice becomes ordinary lots again.
+pub fn Roads.vacate(mut r: Roads, g: Land, lot: u32) -> Edit {
+    r.refresh()
+    let l = r.lots[lot]
+    if !l.alive { return r.finish([], 0) }
+    if l.zone != .None {
+        r.lots[lot].building = 0
+        r.index.touched_lots.push(lot)
+        return r.finish([], 0)
+    }
+    r.drop_lot(lot)
+    r.regrow(g, [], [l.bounds().grown(0.3)], [])
+    r.finish([], 0)
+}
