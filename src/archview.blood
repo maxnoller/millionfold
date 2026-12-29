@@ -1,0 +1,437 @@
+/// Draws sheets of buildings into image files: `arch SHEET HOUR OUT.ppm`. Needs a display, so run it under `xvfb-run`.
+/// Sheets: `HomesLow:1` (any zone and size), `services:0` (twelve kinds from there on), `states`, `detail`, `street`
+/// and `close` (a town drawn from the library, from above and from a low roof). `arch library` measures the library.
+namespace millionfold.archview
+
+const VERTEX: str = r#"#version 430 core
+layout(location=0) in vec4 a; layout(location=1) in vec4 b; layout(location=2) in vec4 c;
+layout(location=3) in vec4 ia; layout(location=4) in vec4 ib; layout(location=5) in vec4 ic;
+uniform mat4 view; out vec3 pos; out vec3 nor; out vec3 own; out vec2 uv; out float glow; flat out vec4 info; flat out vec4 inst;
+void main(){ float s=sin(ia.w),k=cos(ia.w); mat3 R=mat3(k,0,-s,0,1,0,s,0,k); pos=ia.xyz+R*(a.xyz*ib.xyz); nor=R*(b.xyz/ib.xyz); own=b.xyz;
+ uv=c.xy; glow=b.w; info=vec4(a.w,c.z,c.w,ib.w); inst=ic; gl_Position=view*vec4(pos,1); }"#
+
+const FRAGMENT: str = r#"
+in vec3 pos; in vec3 nor; in vec3 own; in vec2 uv; in float glow; flat in vec4 info; flat in vec4 inst; out vec4 o;
+uniform vec4 sun; uniform vec4 eye; uniform mat4 shade; layout(binding=2) uniform sampler2D shadows;
+float lit(vec3 p){ vec4 q=shade*vec4(p,1); vec3 c=q.xyz*0.5+0.5; float s=0.0;
+ for(int i=0;i<9;i++){ vec2 d=vec2(i%3-1,i/3-1)/4096.0; s+=texture(shadows,c.xy+d).r<c.z-0.0006?0.0:1.0; } return s/9.0; }
+vec3 sky(vec3 d){ return mix(mix(vec3(0.05,0.06,0.10),vec3(0.80,0.85,0.88),sun.w),mix(vec3(0.02,0.03,0.07),vec3(0.36,0.55,0.78),sun.w),clamp(d.y*1.6,0.0,1.0)); }
+void main(){ vec3 n=normalize(nor),c,g; float gloss; arch_surface(int(info.x+0.5),info.y,uv,info.z,glow,own,inst.z,info.w,inst.x,inst.y,1.0-sun.w,c,g,gloss);
+ vec3 e=eye.w>0.5?normalize(eye.xyz-pos):normalize(eye.xyz); float d=max(dot(n,sun.xyz),0.0)*lit(pos+n*0.01);
+ vec3 warm=mix(vec3(1.0,0.60,0.34),vec3(1.0,0.96,0.88),smoothstep(0.1,0.5,sun.y));
+ vec3 amb=mix(mix(vec3(0.10,0.10,0.13),vec3(0.36,0.34,0.31),sun.w),mix(vec3(0.17,0.20,0.32),vec3(0.50,0.57,0.66),sun.w),0.5+0.5*n.y);
+ vec3 col=c*(warm*d*1.0*sun.w+amb); vec3 r=reflect(-e,n); float fr=0.10+0.75*pow(1.0-max(dot(n,e),0.0),4.0); col=mix(col,sky(r),gloss*fr);
+ col+=gloss*pow(max(dot(r,sun.xyz),0.0),90.0)*sun.w*0.8*d; o=vec4(pow(col+g,vec3(1.0)),1); }"#
+
+const SHADOW_F: str = r#"#version 430 core
+void main(){}"#
+
+struct Item { plan: millionfold.architecture.Plan, detail: millionfold.architecture.Detail, x: f32, z: f32, turn: f32, tone: f32 = 0.5, light: f32 = 1.0, wear: f32 = 0.0 }
+
+struct Sheet { items: Vec<Item>, wide: f32, deep: f32, high: f32, floor: u64 = 0 }
+
+priv fn plan(zone: millionfold.world.Zone, level: u8, size: u8, seed: u32) -> millionfold.architecture.Plan {
+    let family: millionfold.architecture.Family = match seed % 4 { 0 => .Quay, 1 => .Vale, 2 => .Alder, _ => .Plate }
+    millionfold.architecture.Plan { kind: millionfold.architecture.kind_of(zone), zone, level, size, family, seed }
+}
+
+/// Rows of buildings: `cols` a row, all seen from the front and a little from the right.
+priv fn grid(move list: Vec<Item>, cols: u64, cell: f32, high: f32) -> Sheet {
+    let rows = (list.len() + cols - 1) / cols
+    let gap = cell + high * 1.1
+    let out: Vec<Item> = []
+    for i in 0..list.len() {
+        let x = ((i % cols).to_f32() + 0.5) * cell
+        let z = ((i / cols).to_f32() + 0.5) * gap
+        out.push(Item { x, z, plan: list[i].plan, detail: list[i].detail, turn: list[i].turn, tone: list[i].tone, light: list[i].light, wear: list[i].wear })
+    }
+    Sheet { items: move out, wide: cols.to_f32() * cell, deep: rows.to_f32() * gap, high }
+}
+
+priv fn zone_of(name: view str) -> Option<millionfold.world.Zone> {
+    let list: [millionfold.world.Zone; 7] = [.HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+    let names: [str; 7] = ["HomesLow", "HomesMid", "HomesHigh", "ShopsLow", "ShopsHigh", "Industry", "Offices"]
+    for i in 0u64..7 { if names[i] == name { return .Some(list[i]) } }
+    .None
+}
+
+/// Tallest building to expect, in tiles, for spacing the rows.
+priv fn stature(zone: millionfold.world.Zone, size: u8) -> f32 {
+    let s = size.to_f32()
+    match zone { .HomesLow | .ShopsLow => 0.5, .HomesMid | .ShopsHigh => 1.0 + 0.3 * s, .HomesHigh => 2.4 + s * 1.2, .Offices => 2.6 + s * 1.7, _ => 0.8 }
+}
+
+priv fn sheet(name: str) -> Option<Sheet> {
+    let parts = name.split(":")
+    let turn: f32 = 0.5
+    if zone_of(parts[0]) is .Some(zone) {
+        let size: u8 = if parts.len() > 1 { (std.num.parse_u64(parts[1]) ?? 1).to_u8() } else { 1 }
+        let cols: u64 = match size { 1 => 9, 2 => 7, 3 => 6, _ => 5 }
+        let list: Vec<Item> = []
+        let rows: u64 = if zone == .Offices || zone == .HomesHigh { 3 } else { 5 }
+        for r in 0..rows {
+            for c in 0..cols {
+                let level = if rows == 5 { r + 1 } else { r * 2 + 1 }
+                list.push(Item { plan: plan(zone, level.to_u8(), size, (c + r * cols).to_u32()), detail: .Near, x: 0.0, z: 0.0, turn, tone: ((c * 7 + r * 3) % 10).to_f32() / 10.0 })
+            }
+        }
+        return .Some(grid(move list, cols, size.to_f32() * 1.42, stature(zone, size)))
+    }
+    if parts[0] == "services" {
+        let list: Vec<Item> = []
+        let from = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+        for i in from..std.num.min(from + 12, 80) {
+            let kind = millionfold.architecture.services()[i % 20]
+            list.push(Item {
+                plan: millionfold.architecture.Plan { kind, size: kind.footprint().to_u8(), seed: (i / 20).to_u32(), family: match i / 20 % 4 { 0 => .Quay, 1 => .Vale, 2 => .Alder, _ => .Plate } }
+                detail: .Near, x: 0.0, z: 0.0, turn
+            })
+        }
+        return .Some(grid(move list, 4, 5.4, 1.6))
+    }
+    if parts[0] == "detail" {
+        // Each building three times: full, middle and far.
+        let list: Vec<Item> = []
+        let zones: [millionfold.world.Zone; 7] = [.HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+        let details: [millionfold.architecture.Detail; 3] = [.Near, .Mid, .Far]
+        for d in 0u64..3 {
+            for i in 0u64..7 { list.push(Item { plan: plan(zones[i], 3, 2, (i + 4).to_u32()), detail: details[d], x: 0.0, z: 0.0, turn }) }
+        }
+        return .Some(grid(move list, 7, 2.9, 4.2))
+    }
+    if parts[0] == "states" {
+        let list: Vec<Item> = []
+        let zones: [millionfold.world.Zone; 7] = [.HomesLow, .HomesMid, .HomesHigh, .ShopsLow, .ShopsHigh, .Industry, .Offices]
+        let states: [millionfold.architecture.State; 6] = [.Footings, .Frame, .Shell, .Standing, .Derelict, .Burnt]
+        for i in 0u64..6 {
+            for z in 0u64..7 {
+                let p = plan(zones[z], 2, if z == 0 { 1 } else { 2 }, (z + 4).to_u32())
+                list.push(Item {
+                    plan: millionfold.architecture.Plan { state: states[i], ..p }, detail: .Near, x: 0.0, z: 0.0, turn
+                    wear: match i { 4 => 1.0, 5 => 2.0, _ => 0.0 }
+                })
+            }
+        }
+        return .Some(grid(move list, 7, 2.9, 2.2))
+    }
+    .None
+}
+
+priv fn multiply(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let m: [f32; 16] = [0.0; 16]
+    for c in 0u64..4 {
+        for r in 0u64..4 {
+            for k in 0u64..4 { m[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k] }
+        }
+    }
+    m
+}
+
+/// Looks along the unit vector `f` from `e`.
+priv fn look(e: [f32; 3], f: [f32; 3]) -> [f32; 16] {
+    let l = std.f32.max(std.f32.sqrt(f[0] * f[0] + f[2] * f[2]), 0.0001)
+    let sx = - f[2] / l
+    let sz = f[0] / l
+    let ux = - sz * f[1]
+    let uy = sz * f[0] - sx * f[2]
+    let uz = sx * f[1]
+    let m: [f32; 16] = [
+        sx, ux, - f[0], 0.0, 0.0, uy, - f[1], 0.0, sz, uz, - f[2], 0.0,
+        - (sx * e[0] + sz * e[2]), - (ux * e[0] + uy * e[1] + uz * e[2]), f[0] * e[0] + f[1] * e[1] + f[2] * e[2], 1.0
+    ]
+    m
+}
+
+priv fn ortho(rx: f32, ry: f32, depth: f32) -> [f32; 16] {
+    let m: [f32; 16] = [1.0 / rx, 0.0, 0.0, 0.0, 0.0, 1.0 / ry, 0.0, 0.0, 0.0, 0.0, -2.0 / depth, 0.0, 0.0, 0.0, -1.0, 1.0]
+    m
+}
+
+@derive(Copy)
+struct Run { first: i32, count: i32, from: u64, many: i32 }
+
+/// What to draw and from where: `eye.w` is 1 for a point the rays start at, 0 for a direction towards the viewer.
+struct Shot { view: [f32; 16], eye: [f32; 4], x: f32, z: f32, reach: f32, hour: f32, width: i32, height: i32 }
+
+/// Draws runs of instances over one buffer of vertices, with a shadow pass first.
+priv fn paint(vertices: Vec<f32>, instances: Vec<f32>, runs: Vec<Run>, s: Shot, path: str) needs { std.Unsafe, std.sys.Fs, millionfold.gl.X, millionfold.gl.G } fails { millionfold.gl.Failure, std.sys.IoError } {
+    let _ = millionfold.gl.Window.make(true, s.width, s.height)?
+    let head: str = "#version 430 core\n"
+    head.push(millionfold.architecture.surface_glsl())
+    head.push(FRAGMENT)
+    let solid = millionfold.gl.program(VERTEX, head)?
+    let depth = millionfold.gl.program(VERTEX, SHADOW_F)?
+    let shape = millionfold.gl.Batch.new(3, false)
+    shape.fill(vertices, 12)
+    let many: u32 = 0
+    millionfold.gl.G.gen_buffers(1, mut many)
+    millionfold.gl.G.bind_buffer(0x8892, many)
+    millionfold.gl.G.buffer_data(0x8892, (instances.len() * 4).to_i64(), instances, 0x88E4)
+    for i in 3u32..6 {
+        millionfold.gl.G.attrib(i)
+        millionfold.gl.G.divisor(i, 1)
+    }
+    let shadow = millionfold.gl.texture(0x8CAC, 4096, 4096, 0x2600)
+    let frame: u32 = 0
+    millionfold.gl.G.gen_frames(1, mut frame)
+    millionfold.gl.G.bind_frame(0x8D40, frame)
+    millionfold.gl.G.frame_texture(0x8D40, 0x8D00, shadow, 0)
+    millionfold.gl.G.draw_buffer(0)
+    let arc = (s.hour - 6.0) / 12.0 * 3.14159
+    let day = std.f32.smoothstep(-0.08, 0.25, std.f32.sin(arc))
+    let sx = std.f32.cos(arc) * 0.8 + 0.25
+    let up = std.f32.max(std.f32.sin(arc), 0.15)
+    let l = std.f32.sqrt(sx * sx + up * up + 0.36)
+    let sun: [f32; 3] = [sx / l, up / l, 0.6 / l]
+    let away: [f32; 3] = [s.x + sun[0] * 100.0, sun[1] * 100.0, s.z + sun[2] * 100.0]
+    let down: [f32; 3] = [- sun[0], - sun[1], - sun[2]]
+    let shade = multiply(ortho(s.reach, s.reach, 200.0), look(away, down))
+    millionfold.gl.G.enable(0x0B71)
+    millionfold.gl.G.enable(0x0B44)
+    millionfold.gl.G.viewport(0, 0, 4096, 4096)
+    millionfold.gl.G.clear(0x100)
+    millionfold.gl.G.use_program(depth)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(depth, c"view"), 1, 0, shade)
+    draw(many, runs)
+    millionfold.gl.G.bind_frame(0x8D40, 0)
+    millionfold.gl.G.viewport(0, 0, s.width, s.height)
+    millionfold.gl.G.clear_color(std.f32.lerp(0.03, 0.70, day), std.f32.lerp(0.045, 0.80, day), std.f32.lerp(0.09, 0.87, day), 1.0)
+    millionfold.gl.G.clear(0x4100)
+    millionfold.gl.G.active(0x84C2)
+    millionfold.gl.G.bind_texture(0x0DE1, shadow)
+    millionfold.gl.G.use_program(solid)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(solid, c"view"), 1, 0, s.view)
+    millionfold.gl.G.set_m4(millionfold.gl.G.uniform(solid, c"shade"), 1, 0, shade)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(solid, c"sun"), sun[0], sun[1], sun[2], day)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(solid, c"eye"), s.eye[0], s.eye[1], s.eye[2], s.eye[3])
+    draw(many, runs)
+    if millionfold.gl.G.error() != 0 { fail millionfold.gl.Failure { what: "OpenGL reported an error" } }
+    millionfold.gl.G.align(0x0D05, 1)
+    millionfold.shot.save(s.width, s.height, path)?
+}
+
+priv fn draw(many: u32, runs: Vec<Run>) needs { millionfold.gl.G } {
+    millionfold.gl.G.bind_buffer(0x8892, many)
+    for r in runs {
+        if r.count == 0 || r.many == 0 { continue }
+        for i in 0u32..3 { millionfold.gl.G.pointer(3 + i, 4, 0x1406, 0, 48, r.from * 48 + i.to_u64() * 16) }
+        millionfold.gl.G.draw_many(4, r.first, r.count, r.many)
+    }
+}
+
+priv fn lay(mut v: Vec<f32>, x: f32, y: f32, z: f32, turn: f32, tone: f32, light: f32, wear: f32, seed: f32) {
+    let item: [f32; 12] = [x, y, z, turn, 1.0, 1.0, 1.0, tone, light, wear, seed, 0.0]
+    for f in item { v.push(f) }
+}
+
+priv fn flat(x: f32, z: f32, y: f32) -> millionfold.mesh.Vertex { millionfold.mesh.Vertex { x, y, z, u: x * 16.0, v: - z * 16.0 } }
+
+/// The ground under a sheet.
+priv fn floor(mut m: millionfold.mesh.Mesh, x0: f32, x1: f32, z0: f32, z1: f32, y: f32) {
+    m.quad(flat(x0, z1, y), flat(x1, z1, y), flat(x1, z0, y), flat(x0, z0, y), .Asphalt, 0.95, 0.0)
+}
+
+priv fn show(s: Sheet, hour: f32, path: str) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } fails { millionfold.gl.Failure, std.sys.IoError } {
+    let all = millionfold.mesh.Mesh.new()
+    let inst: Vec<f32> = []
+    let runs: Vec<Run> = []
+    floor(mut all, -20.0, s.wide + 20.0, -30.0, s.deep + 30.0, -0.02)
+    lay(mut inst, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0)
+    runs.push(Run { first: 0, count: 6, from: 0, many: 1 })
+    let report: str = ""
+    for i in s.items {
+        let m = millionfold.architecture.build(i.plan, i.detail)
+        runs.push(Run { first: all.vertices().to_i32(), count: m.vertices().to_i32(), from: inst.len() / 12, many: 1 })
+        lay(mut inst, i.x, 0.0, i.z, i.turn, i.tone, i.light, i.wear, millionfold.world.noise(i.plan.seed, i.x, i.z))
+        report.push("${m.vertices() / 3} ")
+        all.data.append_move(move m.data)
+    }
+    std.sys.Stdio.eprintln("triangles: $report")
+    // Seen from 40 degrees above without perspective, so that every cell has the same scale.
+    let tilt: f32 = 0.70
+    let width: i32 = 1280
+    let ry = (s.deep * std.f32.sin(tilt) + s.high * std.f32.cos(tilt) * 0.5) / 2.0
+    let rx = s.wide / 2.0
+    let height = std.num.clamp((width.to_f32() * ry / rx).to_i32(), 300, 1500)
+    let f: [f32; 3] = [0.0, - std.f32.sin(tilt), - std.f32.cos(tilt)]
+    let cx = s.wide / 2.0
+    let cz = s.deep / 2.0 - s.high * 0.35
+    let e: [f32; 3] = [cx - f[0] * 200.0, - f[1] * 200.0, cz - f[2] * 200.0]
+    let shot = Shot {
+        view: multiply(ortho(rx, rx * height.to_f32() / width.to_f32(), 400.0), look(e, f)), eye: [- f[0], - f[1], - f[2], 0.0]
+        x: cx, z: cz, reach: std.f32.sqrt(rx * rx + s.deep * s.deep / 4.0) + 1.0, hour, width, height
+    }
+    paint(all.data, inst, runs, shot, path)?
+}
+
+/// The town of the `street` sheet: blocks between roads, dense in the middle and loose at the rim.
+priv fn town() -> Vec<millionfold.architecture.Site> {
+    let out: Vec<millionfold.architecture.Site> = []
+    for by in 0u64..9 {
+        for bx in 0u64..9 {
+            let ox = bx.to_f32() * 9.4
+            let oz = by.to_f32() * 9.4
+            let dx = bx.to_f32() - 4.0
+            let dz = by.to_f32() - 4.0
+            let far = std.f32.sqrt(dx * dx + dz * dz)
+            let h = millionfold.architecture.hash(77, (by * 9 + bx).to_u32())
+            let family: millionfold.architecture.Family = match h >> 6 & 3 { 0 => .Quay, 1 => .Vale, 2 => .Alder, _ => .Plate }
+            let zone: millionfold.world.Zone = if far < 1.5 { if h % 3 == 0 { .ShopsHigh } else { .Offices } } else if far < 2.6 { if h % 4 == 0 { .ShopsHigh } else { .HomesHigh } } else if far < 3.7 { if h % 5 == 0 { .ShopsLow } else { .HomesMid } } else if h % 6 == 0 { .Industry } else { .HomesLow }
+            let size: u64 = match zone { .HomesLow => 1, .Offices | .HomesHigh => if h % 2 == 0 { 4 } else { 2 }, _ => 2 }
+            // A few blocks hold a public building instead.
+            if (by * 9 + bx) % 7 == 3 {
+                let kind = millionfold.architecture.services()[(by * 3 + bx) % 20]
+                let s = kind.footprint()
+                let rows = 8 / s / 2
+                for i in 0..std.num.max(rows, 1) {
+                    out.push(millionfold.architecture.Site { kind, size: s.to_u8(), seed: h + i.to_u32(), x: ox + (i.to_f32() + 0.5) * s.to_f32(), y: 0.0, z: oz + 8.0 - s.to_f32() / 2.0, family: .Some(family) })
+                }
+            } else {
+                let n = 8 / size
+                for j in 0..n {
+                    if size == 1 && j != 0 && j != n - 1 { continue }
+                    for i in 0..n {
+                        let front = j * 2 >= n
+                        let seed = millionfold.architecture.hash(h, (j * 8 + i).to_u32())
+                        out.push(millionfold.architecture.Site {
+                            kind: millionfold.architecture.kind_of(zone), zone, size: size.to_u8(), level: (1 + seed % 5).to_u8(), seed
+                            family: .Some(family), light: 0.4 + 0.6 * (seed >> 8 & 255).to_f32() / 255.0
+                            state: match seed >> 12 & 127 { 0 => .Derelict, 1 => .Burnt, 2 => .Shell, 3 | 4 => .Frame, _ => .Standing }
+                            x: ox + (i.to_f32() + 0.5) * size.to_f32(), y: 0.0, z: oz + (j.to_f32() + 0.5) * size.to_f32(), turn: if front { 0.0 } else { 3.1415927 }
+                        })
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Draws the town through the library, sorted by model and level of detail.
+priv fn street(hour: f32, low: bool, path: str) needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } fails { millionfold.gl.Failure, std.sys.IoError } {
+    let lib = millionfold.architecture.Library.new(millionfold.architecture.Stock {})
+    let ground = millionfold.mesh.Mesh.new()
+    floor(mut ground, -90.0, 180.0, -140.0, 140.0, -0.02)
+    for i in 0u64..81 {
+        let x = (i % 9).to_f32() * 9.4
+        let z = (i / 9).to_f32() * 9.4
+        ground.quad(flat(x - 0.2, z + 8.2, 0.0), flat(x + 8.2, z + 8.2, 0.0), flat(x + 8.2, z - 0.2, 0.0), flat(x - 0.2, z - 0.2, 0.0), .Grass, 0.2, 0.0)
+        if i % 9 < 8 {
+            for q in 0u64..14 {
+                let a = z - 0.1 + q.to_f32() * 0.6
+                ground.quad(flat(x + 8.79, a + 0.3, 0.0), flat(x + 8.81, a + 0.3, 0.0), flat(x + 8.81, a, 0.0), flat(x + 8.79, a, 0.0), .Marking, 0.05, 0.0)
+            }
+        }
+    }
+    let eye: [f32; 3] = if low { [27.0, 2.2, 66.0] } else { [18.0, 34.0, 112.0] }
+    let aim: [f32; 3] = if low { [44.0, 1.6, 38.0] } else { [42.0, 0.0, 44.0] }
+    let buckets: Vec<Vec<f32>> = []
+    for i in 0..(lib.models.len() * 3) { buckets.push([]) }
+    let counts: [u64; 3] = [0, 0, 0]
+    let triangles: u64 = 0
+    for s in town() {
+        let i = lib.instance(s)
+        let m = lib.models[i.model]
+        let ex = s.x - eye[0]
+        let ey = s.y - eye[1]
+        let ez = s.z - eye[2]
+        let d = millionfold.architecture.detail_at(std.f32.sqrt(ex * ex + ey * ey + ez * ez), m.height, 1.0)
+        let k: u64 = match d { .Near => 0, .Mid => 1, .Far => 2 }
+        counts[k] += 1
+        for f in i.data { buckets[i.model.to_u64() * 3 + k].push(f) }
+    }
+    let inst: Vec<f32> = []
+    let runs: Vec<Run> = []
+    lay(mut inst, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0)
+    runs.push(Run { first: (lib.vertices.len() / 12).to_i32(), count: ground.vertices().to_i32(), from: 0, many: 1 })
+    let close = std.mem.take(mut ground.data)
+    for i in 0..buckets.len() {
+        if buckets[i].is_empty() { continue }
+        let m = lib.models[i / 3]
+        let s = match i % 3 { 1 => m.mid, 2 => m.far, _ => {
+            let near = lib.mesh((i / 3).to_u32(), .Near)
+            let first = ((lib.vertices.len() + close.len()) / 12).to_u32()
+            close.append_copy(near.data)
+            millionfold.architecture.Span { first, count: near.vertices().to_u32() }
+        } }
+        let many = buckets[i].len() / 12
+        triangles += s.count.to_u64() / 3 * many
+        runs.push(Run { first: s.first.to_i32(), count: s.count.to_i32(), from: inst.len() / 12, many: many.to_i32() })
+        inst.append_copy(buckets[i])
+    }
+    std.sys.Stdio.eprintln("buildings near ${counts[0]} mid ${counts[1]} far ${counts[2]}, ${triangles} triangles in ${runs.len()} draws")
+    let all = std.mem.take(mut lib.vertices)
+    all.append_move(move close)
+    let fx = aim[0] - eye[0]
+    let fy = aim[1] - eye[1]
+    let fz = aim[2] - eye[2]
+    let l = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+    let f: [f32; 3] = [fx / l, fy / l, fz / l]
+    let near: f32 = 0.4
+    let far: f32 = 400.0
+    let k: f32 = 2.2
+    let lens: [f32; 16] = [k * 720.0 / 1280.0, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, (far + near) / (near - far), -1.0, 0.0, 0.0, 2.0 * far * near / (near - far), 0.0]
+    paint(all, inst, runs, Shot { view: multiply(lens, look(eye, f)), eye: [eye[0], eye[1], eye[2], 1.0], x: aim[0], z: aim[2], reach: if low { 34.0 } else { 66.0 }, hour, width: 1280, height: 720 }, path)?
+}
+
+/// Builds the library and all close-ups, and reports sizes and times.
+priv fn measure() needs { std.tasks.Tasks, std.sys.Stdio } {
+    let from = std.perf.now_ns()
+    let lib = millionfold.architecture.Library.new(millionfold.architecture.Stock {})
+    let us = (std.perf.now_ns() - from) / 1000
+    let mid: u64 = 0
+    let far: u64 = 0
+    for m in lib.models {
+        mid += m.mid.count.to_u64() / 3
+        far += m.far.count.to_u64() / 3
+    }
+    let n = lib.models.len()
+    std.sys.Stdio.eprintln("library: ${n} models, ${lib.sound} of them sound and finished, in $us us, ${lib.vertices.len() * 4 / 1_000_000} MB; mean triangles mid ${mid / n} far ${far / n}")
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    let start = std.perf.now_ns()
+    let sizes = std.tasks.par_map_dynamic(ids.view_of(), 8) { i =>
+        let t = std.perf.now_ns()
+        let count = lib.mesh(i, .Near).vertices() / 3
+        (count, (std.perf.now_ns() - t) / 1000)
+    }
+    let all = (std.perf.now_ns() - start) / 1000
+    let sum: u64 = 0
+    let most: u64 = 0
+    let time: u64 = 0
+    let longest: u64 = 0
+    for s in sizes {
+        sum += s.0
+        most = std.num.max(most, s.0)
+        time += s.1
+        longest = std.num.max(longest, s.1)
+    }
+    std.sys.Stdio.eprintln("close-ups: mean ${sum / n} triangles, most $most; ${time / n} us each on one thread, longest $longest us; all of them $all us, ${sum * 144 / 1_000_000} MB")
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } {
+    if args.len() == 2 && args[1] == "library" {
+        measure()
+        return 0
+    }
+    try {
+        let hour = std.num.parse_f64(args[2])?.to_f32()
+        if args[1] == "street" || args[1] == "close" {
+            street(hour, args[1] == "close", args[3])?
+            return 0
+        }
+        match sheet(args[1]) {
+            .Some(s) => {
+                show(s, hour, args[3])?
+                0
+            }
+            .None => {
+                std.sys.Stdio.eprintln("no such sheet")
+                2
+            }
+        }
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: millionfold arch SHEET HOUR OUT.ppm"); 1 }
+    }
+}
