@@ -7,10 +7,10 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
 | ☑ Built and proven | 37 | 62 | 18 | 117 |
-| ☐ Partly built: something is missing | 0 | 1 | 0 | 1 |
+| ☐ Partly built: something is missing | 0 | 1 | 1 | 2 |
 | ☐ Partly built: there, but the Test is not fully shown | 7 | 7 | 1 | 15 |
 | ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
-| ☐ Missing | 0 | 6 | 2 | 8 |
+| ☐ Missing | 0 | 6 | 1 | 7 |
 | All | 44 | 76 | 21 | 141 |
 
 Of the 141 abilities, 44 were gaps in the first plan (G1 to G44), 10 were found missing in this list itself (G45 to G54), and 87 were in somebody's brief (F).
@@ -29,7 +29,7 @@ The order is my judgement of how much a player would miss each one, core first. 
 | 6 | G50 | important | Nothing in the city can be found by its name. | App and interface with names: search the given names first, then streets, firms and residents. | medium |
 | 7 | G16 | important | Bicycle stands do nothing. | Traffic and city transit: count the stands near a destination in the choice of the bicycle. | small |
 | 8 | G53 | extra | Places of the camera cannot be kept. | App and interface: a short list of cameras, saved with the city. | small |
-| 9 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 9 | G43 | extra | Cars keep right where the roads keep left. | Street life: mirror at its edges. Traffic: costs of turns and the side of stops, asking `Roads.keeps_left`. | medium |
 
 ### Waits for a branch
 
@@ -106,7 +106,7 @@ I read code and tests and ran none of them, so "proven" rests on the suite passi
 | ☑ G40 | Traffic | see through traffic between neighbours use the city's roads | The motorway is empty until the city fills it. | On an empty map the motorway carries cars. A shorter route between two edges draws some of them. | **Proven.** `getabout` "strangers cross the map between its edges when that is quicker"; `getabout` "a road from edge to edge carries strangers through an empty map". | extra | GAP; part: traffic and city transit (outside connections), rail, harbours, airports, grids (neighbours) | [S2](#s2) |
 | ☑ G41 | Sound | choose between kinds of music, and hear the news when something serious happens | The same music plays for hours, and a disaster is silent. | Two choices differ measurably in tempo and instruments. A disaster lowers the music and plays a signal. | **Proven.** `sound` "the two kinds of music differ in pace and in instruments"; `sound` "fire, storm, flood and quake each lower the music with their alarm, and it comes back"; `hearing` "every disaster sounds its own alarm when it is announced and when it strikes, and only then"; `hearing` "a quake is told of on the day it strikes, with its alarm, and strikes once" | extra | GAP; part: saves, terraforming, maps, undo, sound (score by time of day) | [S13](#s13) |
 | ☑ G42 | Sharing | give a city, map or mod to a friend as one file | Players mail folders around. | Export and import on a second data directory gives the same city. A missing mod is named. | **Proven.** `save` "a city or map given away as one file is the same elsewhere, and missing mods are named"; `start` "a save is renamed, given away, thrown away and brought in again". | extra | GAP; part: saves, terraforming, maps, undo, sound (saves), mods (folders), photo mode, time lapse, map editor (height maps) | [S16](#s16) |
-| ☐ G43 | Setup | choose traffic on the left when starting a city | Players from many countries drive on the wrong side. | With the setting on, no visible car is on the right-hand side, and roundabouts turn the other way. | **Missing.** Nothing in the code or the interface. | extra | GAP | [S8](#s8) |
+| ☐ G43 | Setup | choose traffic on the left when starting a city | Players from many countries drive on the wrong side. | With the setting on, no visible car is on the right-hand side, and roundabouts turn the other way. | **Partly, gap.** The side is chosen when a city is founded and saved; ramps, loops, rings, lanes, lines, arrows, signals and signs are the mirror image: `keepleft` "where traffic keeps left, rings, ramps and loops are the mirror image", `keepleft_mesh` "lines, arrows, stop lines and signals of a city that keeps left are the mirror image". The cars one sees and the costs of turns still keep right. | extra | GAP; part: traffic, street life | [S8](#s8) |
 | ☑ G44 | Interface | play with a game controller | Players on a sofa cannot join. | A town of 100 residents can be founded with a controller alone. | **Proven.** `gamepad_panel` "a town of 100 residents is founded with a controller alone". | extra | GAP | [S15](#s15) |
 | ☐ G45 | Interface | pick a tool from the map: point at a building, road or zone and take the same kind in hand | To build another one, the player searches the toolbox for what already stands in view. | Over each kind of building, road and zone, one key puts the matching tool in hand, with the same options for a road. | **Missing.** No key does it; the toolbox and its search are the only ways to a tool. | important | GAP | J |
 | ☐ G46 | Services | turn a building before placing it, or choose which road it faces | A station on a corner shows its back to the square. | On a corner plot the player chooses either road: the preview, the finished building and its entrance all face it, also after loading. | **Missing.** The game picks the side by itself (`models.facing`), and no key or button changes it. | important | GAP | J |
