@@ -1,0 +1,300 @@
+/// Draws the names that `label_place` puts on the map, with the letters of the interface.
+///
+/// Names of streets lie on the ground and grow fainter where a building hides them. Going from one zoom level to the
+/// next, the old names fade out while the new ones fade in. Upright names push away the street names under them.
+namespace millionfold.label_draw
+
+/// Floats in one letter: place and size, corners, corners on the sheet, direction, strength and style.
+const LETTER: u64 = 16
+/// Street names are written up to this many camera distances away; beyond, they are too small to read.
+const FAR: f32 = 3.4
+
+/// The names of one zoom level near the camera, ready to draw.
+struct Page {
+    level: i32 = 0
+    window: millionfold.label_place.Window = millionfold.label_place.Window { x: 0.0, z: 0.0, half: 0.0 }
+    /// How visible the whole page is.
+    alpha: f32 = 0.0
+    words: Vec<millionfold.label_place.Word> = []
+    /// The words that have letters in `data`: which one, its first letter, and how visible it is.
+    out: Vec<(u32, u32, f32)> = []
+    data: Vec<f32> = []
+    dirty: bool = false
+    /// Where the camera was when the letters were set.
+    x: f32 = 0.0, z: f32 = 0.0, turn: f32 = 100.0
+}
+
+pub struct Writer {
+    program: u32
+    batches: Vec<millionfold.gl.Batch>
+    courses: Vec<millionfold.label_place.Course> = []
+    now: Page = Page {}
+    old: Page = Page {}
+    spots: Vec<millionfold.label_place.Spot> = []
+    marks: Vec<millionfold.label_place.Mark> = []
+    districts: Vec<(u8, millionfold.roads.Point, u32)> = []
+    /// What the courses and spots were made from.
+    priv streets_rev: u64 = 0
+    priv names_rev: u64 = 0
+    priv build_rev: u64 = 0
+    priv stale: bool = true
+    priv language: millionfold.text.Language = .English
+    priv size: f32 = 0.0
+    priv clock: u64 = 0
+    priv eye: f32 = 0.0
+    priv boxes: Vec<Option<millionfold.label_place.Box>> = []
+    /// How long the last layout of a level took, in nanoseconds, and the last frame.
+    laid: u64 = 0
+    took: u64 = 0
+}
+
+pub fn Writer.new() -> Writer needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    Writer {
+        program: millionfold.scene.program(VERTEX, FRAGMENT, false)?
+        batches: [millionfold.gl.Batch.new(4, true), millionfold.gl.Batch.new(4, true), millionfold.gl.Batch.new(4, true)]
+    }
+}
+
+/// The district of every tile, 0 for none; call it when districts change. Their names stand in their middle.
+pub fn Writer.set_districts(mut l: Writer, of: [u8]) {
+    l.districts = millionfold.label_place.anchors(of)
+    l.stale = true
+}
+
+/// Names that are visible now, upright ones only.
+pub fn Writer.shown(l: Writer) -> u64 {
+    let n: u64 = 0
+    for m in l.marks { if m.shown { n += 1 } }
+    n
+}
+
+/// Street names whose letters are set, and all names on this zoom level.
+pub fn Writer.written(l: Writer) -> (u64, u64) { (l.now.out.len(), l.now.words.len()) }
+
+/// Draws all names over the finished picture. Blending must be on and depth testing off.
+/// `deep` is the picture's depth; `view` turns places into the picture. With `at_once` nothing fades.
+pub fn Writer.draw(
+    mut l: Writer, w: millionfold.world.World, land: millionfold.land.Land, font: millionfold.glyphs.Font, sheet: u32
+    cam: millionfold.scene.Camera, view: [f32; 16], width: f32, height: f32, deep: u32, language: millionfold.text.Language, at_once: bool
+) needs { millionfold.gl.G } {
+    let began = std.perf.now_ns()
+    let seconds = if at_once || l.clock == 0 { 10.0 } else { std.f32.min((began - l.clock).to_f32() / 1000000000.0, 0.1) }
+    l.clock = began
+    l.eye = cam.dist
+    l.gather(w, language)
+    l.turn_page(land, font, cam, seconds)
+    l.stand_up(land, font, view, width, height, seconds)
+    l.make_room(view, width, height, land, seconds)
+
+    millionfold.gl.G.use_program(l.program)
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(l.program, c"sheet"), font.em, height / 720.0, 0.0, 0.0)
+    millionfold.gl.G.active(0x84CB)
+    millionfold.gl.G.bind_texture(0x0DE1, deep)
+    millionfold.gl.G.active(0x84C3)
+    millionfold.gl.G.bind_texture(0x0DE1, sheet)
+    let pass = millionfold.gl.G.uniform(l.program, c"pass")
+    let pages: [f32; 3] = [l.old.alpha, l.now.alpha, 1.0]
+    for k in 0u64..3 {
+        if l.batches[k].count == 0 || pages[k] <= 0.0 { continue }
+        millionfold.gl.G.bind_vao(l.batches[k].vao)
+        // First all rims, so that none covers its neighbour's letter.
+        for rim in [1.0f32, 0.0] {
+            millionfold.gl.G.set_v4(pass, rim, pages[k], 0.0, 0.0)
+            millionfold.gl.G.draw_many(4, 0, 6, l.batches[k].count)
+        }
+    }
+    l.took = std.perf.now_ns() - began
+}
+
+/// Takes over new streets, buildings and names.
+priv fn Writer.gather(mut l: Writer, w: millionfold.world.World, language: millionfold.text.Language) {
+    let renamed = l.names_rev != w.style.names.rev || l.language != language
+    l.language = language
+    if renamed || l.streets_rev != w.style.streets.rev {
+        l.courses = [
+            millionfold.label_place.course(s.path(w.roads), s.kind, s.name(w.style.names, w.seed, language), s.mark)
+            for s in w.style.streets.all
+        ]
+        l.now.level = 0
+        l.streets_rev = w.style.streets.rev
+    }
+    if renamed || l.build_rev != w.build_rev || l.stale {
+        let spots = millionfold.label_place.collect(w, l.districts, language)
+        l.marks = millionfold.label_place.carry(l.spots, l.marks, spots)
+        l.spots = move spots
+        l.build_rev = w.build_rev
+        l.stale = false
+        // Letters have to be set anew.
+        l.size = 0.0
+    }
+    l.names_rev = w.style.names.rev
+}
+
+/// Street names: the layout for the zoom level, and the letters near the camera.
+priv fn Writer.turn_page(mut l: Writer, land: millionfold.land.Land, font: millionfold.glyphs.Font, cam: millionfold.scene.Camera, seconds: f32) needs { millionfold.gl.G } {
+    let level = millionfold.label_place.level_at(cam.dist, l.now.level)
+    let far = millionfold.label_place.distance(level)
+    let window = millionfold.label_place.window(cam.x, cam.z, far * FAR)
+    let kept: Map<(u32, u32), f32> = Map.new()
+    let moved = false
+    let t = std.perf.now_ns()
+    if level == l.now.level && window != l.now.window {
+        // The camera went on: new names beyond its sight, the others as they were.
+        for o in l.now.out {
+            let q = l.now.words[o.0]
+            kept.insert((q.course, std.f32.to_bits(q.along)), o.2)
+        }
+        l.now.words = millionfold.label_place.lay_out(l.courses, font, level, window)
+        l.now.window = window
+        l.now.out.clear()
+        moved = true
+        l.laid = std.perf.now_ns() - t
+    }
+    if level != l.now.level {
+        // After a change to the streets the names swap without a fade.
+        let zoomed = l.now.level != 0
+        let next = Page { level, window, words: millionfold.label_place.lay_out(l.courses, font, level, window) }
+        next.alpha = if zoomed { 0.0 } else { 1.0 }
+        let last = std.mem.replace(mut l.now, move next)
+        if zoomed && last.alpha > l.old.alpha {
+            l.old = move last
+            l.old.dirty = true
+        }
+        l.laid = std.perf.now_ns() - t
+    }
+    l.now.alpha = std.f32.min(l.now.alpha + seconds * 4.0, 1.0)
+    l.old.alpha = std.f32.max(l.old.alpha - seconds * 4.0, 0.0)
+    let turned = std.f32.abs(std.f32.sin((cam.turn - l.now.turn) * 0.5))
+    if !moved && l.now.turn < 99.0 {
+        if turned < 0.06 && std.f32.hypot(cam.x - l.now.x, cam.z - l.now.z) < far * 0.4 { return }
+    }
+    let page = std.mem.replace(mut l.now, Page {})
+    page.x = cam.x
+    page.z = cam.z
+    page.turn = cam.turn
+    let was = Map.new<u32, f32>()
+    for o in page.out { was.insert(o.0, o.2) }
+    page.out.clear()
+    page.data.clear()
+    page.dirty = true
+    let em = millionfold.label_place.em(level)
+    for i in 0..page.words.len() {
+        let word = page.words[i]
+        if std.f32.hypot(word.at.x - cam.x, word.at.z - cam.z) > far * FAR { continue }
+        let alpha = if moved { kept.lookup((word.course, std.f32.to_bits(word.along))) ?? 1.0 } else { was.lookup(i.to_u32()) ?? 1.0 }
+        page.out.push((i.to_u32(), (page.data.len() / LETTER).to_u32(), alpha))
+        for q in millionfold.label_place.letters(l.courses[word.course], word, font, em, cam.turn) {
+            let g = q.glyph
+            let letter: [f32; 16] = [
+                q.at.x, std.f32.max(land.level(q.at.x, q.at.z), 0.0) + 0.012, q.at.z, em, g.x0, g.y0, g.x1, g.y1, g.s0, g.t0, g.s1, g.t1
+                q.way.x, q.way.z, alpha, 0.0
+            ]
+            for f in letter { page.data.push(f) }
+        }
+    }
+    l.now = move page
+}
+
+/// Where a place is on the screen, in pixels, if it is in front of the camera.
+priv fn project(m: [f32; 16], x: f32, y: f32, z: f32, width: f32, height: f32) -> Option<(f32, f32)> {
+    let w = m[3] * x + m[7] * y + m[11] * z + m[15]
+    if w < 0.05 { return .None }
+    let a = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w
+    let b = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w
+    .Some(((a * 0.5 + 0.5) * width, (0.5 - b * 0.5) * height))
+}
+
+/// Upright names: which of them show, and their letters.
+priv fn Writer.stand_up(mut l: Writer, land: millionfold.land.Land, font: millionfold.glyphs.Font, view: [f32; 16], width: f32, height: f32, seconds: f32) needs { millionfold.gl.G } {
+    let scale = height / 720.0
+    let boxes: Vec<Option<millionfold.label_place.Box>> = []
+    let eye = l.eye
+    for s in l.spots {
+        boxes.push(.None)
+        if s.near > eye || s.far < eye { continue }
+        let y = std.f32.max(land.level(s.at.x, s.at.z), 0.0) + s.lift
+        let .Some((x, down)) = project(view, s.at.x, y, s.at.z, width, height) else { continue }
+        if x < -80.0 || down < -20.0 || x > width + 80.0 || down > height + 20.0 { continue }
+        let size = millionfold.glyphs.crisp(s.size * scale)
+        let half = font.measure(.Bold, size, s.name) * 0.5
+        boxes[boxes.len() - 1] = .Some(millionfold.label_place.Box { x0: x - half, y0: down - size, x1: x + half, y1: down + size * 0.25 })
+    }
+    millionfold.label_place.choose(mut l.marks, l.spots, boxes)
+    let changed = millionfold.label_place.fade(mut l.marks, seconds)
+    l.boxes = move boxes
+    if !changed && l.size == scale { return }
+    l.size = scale
+    let data: Vec<f32> = []
+    for i in 0..l.spots.len() {
+        if l.marks[i].alpha <= 0.0 { continue }
+        let s = l.spots[i]
+        let size = millionfold.glyphs.crisp(s.size * scale)
+        let y = std.f32.max(land.level(s.at.x, s.at.z), 0.0) + s.lift
+        let style: f32 = match s.kind { .District => 1.0, .Stop => 3.0, .Place => 4.0, _ => 2.0 }
+        let pen = font.measure(.Bold, 1.0, s.name) * -0.5
+        for c in s.name.chars() {
+            let g = font.glyph(.Bold, c)
+            if g.x1 > g.x0 {
+                let letter: [f32; 16] = [
+                    s.at.x, y, s.at.z, 0.0 - size, pen + g.x0, g.y0, pen + g.x1, g.y1, g.s0, g.t0, g.s1, g.t1, 1.0, 0.0, l.marks[i].alpha, style
+                ]
+                for f in letter { data.push(f) }
+            }
+            pen += g.advance
+        }
+    }
+    l.batches[2].fill(data, LETTER)
+}
+
+/// Fades street names that an upright one stands on, and sends letters that changed to the card.
+priv fn Writer.make_room(mut l: Writer, view: [f32; 16], width: f32, height: f32, land: millionfold.land.Land, seconds: f32) needs { millionfold.gl.G } {
+    let over: Vec<millionfold.label_place.Box> = []
+    for i in 0..l.marks.len() { if l.marks[i].shown { if l.boxes[i] is .Some(b) { over.push(b) } } }
+    let page = std.mem.replace(mut l.now, Page {})
+    for k in 0..page.out.len() {
+        let (id, first, alpha) = page.out[k]
+        let word = page.words[id]
+        let free = true
+        if over.len() > 0 {
+            let path = l.courses[word.course].path
+            for part in [-0.5f32, -0.25, 0.0, 0.25, 0.5] {
+                let p = path.at(word.along + part * word.long).0
+                let .Some((x, y)) = project(view, p.x, std.f32.max(land.level(p.x, p.z), 0.0), p.z, width, height) else { continue }
+                for b in over { if x > b.x0 - 8.0 && x < b.x1 + 8.0 && y > b.y0 - 8.0 && y < b.y1 + 8.0 { free = false } }
+            }
+        }
+        let next = std.f32.clamp(alpha + (if free { seconds } else { 0.0 - seconds }) * 4.0, 0.0, 1.0)
+        if next == alpha { continue }
+        page.out[k] = (id, first, next)
+        page.dirty = true
+        let end = if k + 1 < page.out.len() { page.out[k + 1].1.to_u64() } else { page.data.len() / LETTER }
+        for j in first.to_u64()..end { page.data[j * LETTER + 14] = next }
+    }
+    if page.dirty { l.batches[1].fill(page.data, LETTER) }
+    page.dirty = false
+    l.now = move page
+    if l.old.dirty {
+        l.batches[0].fill(l.old.data, LETTER)
+        l.old.dirty = false
+    }
+}
+
+/// a = place, size (tiles on the ground, or minus pixels upright); b = corners in ems; c = corners on the sheet;
+/// d = direction of the text, strength, style.
+const VERTEX: str = r#"
+layout(location=0) in vec4 a; layout(location=1) in vec4 b; layout(location=2) in vec4 c; layout(location=3) in vec4 d;
+out vec2 uv; flat out vec3 how;
+const vec2 C[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));
+void main(){ vec2 k=C[gl_VertexID], e=mix(b.xy,b.zw,k); uv=mix(c.xy,c.zw,k); how=vec3(d.z,d.w,a.w);
+  if(a.w>0.0){ e*=a.w; vec3 p=a.xyz+vec3(d.x*e.x-d.y*e.y,0,d.y*e.x+d.x*e.y); gl_Position=view*vec4(p,1); }
+  else { vec4 p=view*vec4(a.xyz,1); if(p.w<0.05){ gl_Position=vec4(0,0,-2,1); return; } vec2 at=floor((p.xy/p.w*0.5+0.5)*size.xy+0.5); at+=vec2(e.x,-e.y)*-a.w; gl_Position=vec4(at/size.xy*2.0-1.0,0,1); } }"#
+
+const FRAGMENT: str = r#"
+layout(binding=3) uniform sampler2D letters; uniform vec4 sheet; uniform vec4 pass; in vec2 uv; flat in vec3 how; out vec4 o;
+void main(){ vec2 gx=dFdx(uv),gy=dFdy(uv); vec2 st=max(vec2(length(vec2(gx.x,gy.x)),length(vec2(gx.y,gy.y)))*vec2(textureSize(letters,0)),vec2(1e-4)); float k=0.5*(st.x+st.y); float d=texture(letters,uv).r-0.5; float range=10.0/k;
+  float a=how.x*pass.y; if(how.z>0.0){ a*=smoothstep(5.0,8.0,sheet.x/max(st.x,st.y)/sheet.y);
+    // Fainter behind walls, but still there.
+    float z=texture(scene_depth,gl_FragCoord.xy/size.xy).r*2.0-1.0; float there=-ray_z.w/(ray_y.w-z); float slack=0.15+eye.w*0.008; a*=mix(1.0,0.30,smoothstep(slack,slack+0.6,1.0/gl_FragCoord.w-there)); }
+  int s=int(how.y+0.5); vec3 c=s==0?vec3(1.0,0.995,0.97):s==1?vec3(1.0,0.96,0.84):s==3?vec3(0.70,0.93,1.0):s==4?vec3(1.0,0.86,0.55):vec3(0.96,0.97,0.98);
+  vec3 dark=s==3?vec3(0.02,0.12,0.20):vec3(0.07,0.09,0.12);
+  if(pass.x>0.5) o=vec4(dark,a*0.82*smoothstep(-0.46,-0.10,d)); else o=vec4(c,a*clamp(d*range+0.5+0.10,0.0,1.0)); }"#

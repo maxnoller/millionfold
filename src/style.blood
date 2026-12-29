@@ -1,0 +1,264 @@
+/// Everything the player does for looks: decoration, painted ground, names and colours, in one place.
+///
+/// The player's wishes are values of `Order`. The same orders on the same city always do the same, so they can be
+/// replayed on copies of it. `carry_out` checks an order, does it, takes its price and writes down how to take it
+/// back. `undo.History` picks that up by itself, so wrap orders like every other action:
+///
+///     h.begin(c.w)
+///     let done = try millionfold.style.carry_out(mut c.w, order)
+///     h.finish(c.w, order.label(), 0)
+///
+/// After building roads, houses or land, call `make_way` before `finish`: it removes what is in the way, and
+/// the same undo brings it back. `City.phase` does so once a day for what the city builds by itself.
+namespace millionfold.style
+
+/// Orders that `History` may still ask for, and changed items in them.
+const LOG: u64 = 256
+const LOG_SIZE: u64 = 1000000
+
+pub struct Style {
+    decor: millionfold.decor.Decor
+    ground: millionfold.groundpaint.Paint
+    names: millionfold.labels.Names
+    tints: millionfold.tints.Tints
+    streets: millionfold.streetnames.Streets
+    /// How to take back the latest orders, for `undo.History`, and how many there have been in all.
+    log: Vec<Undo> = []
+    logged: u64 = 0
+    /// The last state of roads and buildings that `make_way` has seen.
+    priv swept: u64 = 0
+}
+
+pub fn Style.new() -> Style {
+    Style {
+        decor: millionfold.decor.Decor.new(), ground: millionfold.groundpaint.Paint.new(), names: millionfold.labels.Names.new()
+        tints: millionfold.tints.Tints.new(), streets: millionfold.streetnames.Streets.new()
+    }
+}
+
+/// Lengths in metres, places in tiles, colours by `decor.rgb` with 0 for a thing's own.
+pub enum Order {
+    Place { item: millionfold.decor.Item }
+    Row { path: millionfold.outline.Path, row: millionfold.decor.Row }
+    Fence { corners: Vec<millionfold.roads.Point>, closed: bool, kind: millionfold.decor.Thing, gate: Option<(f32, f32)>, colour: u32 }
+    Pave { outline: Vec<millionfold.roads.Point>, surface: millionfold.decor.Surface, colour: u32 }
+    Scatter { outline: Vec<millionfold.roads.Point>, kinds: Vec<millionfold.decor.Thing>, spacing: f32 }
+    Bed { outline: Vec<millionfold.roads.Point>, kinds: Vec<millionfold.decor.Thing>, spacing: f32 }
+    Shift { what: millionfold.decor.Selection, x: f32, z: f32 }
+    Turn { what: millionfold.decor.Selection, angle: f32 }
+    Resize { what: millionfold.decor.Selection, factor: f32 }
+    Raise { what: millionfold.decor.Selection, metres: f32 }
+    Duplicate { what: millionfold.decor.Selection, x: f32, z: f32 }
+    Remove { what: millionfold.decor.Selection }
+    Dye { what: millionfold.decor.Selection, colour: u32 }
+    Brush { brush: millionfold.groundpaint.Brush, line: Vec<millionfold.roads.Point> }
+    Fill { outline: Vec<millionfold.roads.Point>, ground: millionfold.groundpaint.Ground, soft: f32 }
+    /// An empty name gives the old one back.
+    Name { kind: millionfold.labels.Named, id: u64, name: str }
+    /// The street that a segment belongs to.
+    NameStreet { segment: u32, name: str }
+    /// Buildings (`tints.house`), vehicles or lines.
+    Tint { kind: millionfold.tints.Kind, ids: Vec<u64>, colour: u32 }
+}
+
+/// For the undo button.
+pub fn Order.label(o: Order) -> str {
+    match o {
+        .Place { .. } => "Decoration", .Row { .. } => "Row", .Fence { .. } => "Fence", .Pave { .. } => "Paving", .Scatter { .. } => "Planting"
+        .Bed { .. } => "Flower bed", .Shift { .. } => "Move", .Turn { .. } => "Turn", .Resize { .. } => "Size", .Raise { .. } => "Height"
+        .Duplicate { .. } => "Copy", .Remove { .. } => "Remove decoration", .Dye { .. } | .Tint { .. } => "Colour"
+        .Brush { .. } | .Fill { .. } => "Painted ground", .Name { .. } | .NameStreet { .. } => "Name"
+    }
+}
+
+@derive(Copy, Show)
+pub enum Refusal {
+    Things { why: millionfold.decor.Refusal }
+    Ground { why: millionfold.groundpaint.Refusal }
+    Name { why: millionfold.labels.Refusal }
+    Nothing
+}
+
+/// A sentence for the player.
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Things { why } => match why {
+            .OffMap => "That is off the map.", .Water => "That would stand in water.", .OnRoad => "That would stand on a road."
+            .OnBuilding => "A building stands there.", .TooMany => "There is no room for that many.", .Crowded => "The same thing stands there already."
+            .BadShape => "The outline crosses itself or is too small.", .BadSize => "That size is not possible."
+            .NothingThere => "Nothing is selected.", .NoMoney => "The city cannot pay for that."
+        }
+        .Ground { why } => match why {
+            .OffMap => "That is off the map.", .BadBrush => "That brush is not possible.", .BadShape => "The outline crosses itself or is too small."
+            .NothingChanged => "The ground there already looks like that."
+        }
+        .Name { why } => match why {
+            .TooLong => "A name has ${millionfold.labels.LONGEST} characters at most.", .Unreadable => "The name has characters that cannot be shown."
+            .NothingChanged => "That is its name already.", .NothingThere => "There is no street."
+        }
+        .Nothing => "That is its colour already."
+    }
+}
+
+/// How to take one order back.
+pub struct Undo {
+    things: millionfold.decor.Undo = millionfold.decor.Undo.none()
+    ground: millionfold.groundpaint.Undo = millionfold.groundpaint.Undo.none()
+    tints: millionfold.tints.Undo = millionfold.tints.Undo.none()
+    name: Option<millionfold.labels.Undo> = .None
+    /// A segment and the mark its street had.
+    mark: Option<(u32, u32)> = .None
+}
+
+/// Changed items, to weigh the history.
+pub fn Undo.size(u: Undo) -> u64 {
+    u.things.size() + u.ground.cells() + u.tints.size() + if u.name is .Some(_) { 1 } else { 0 }
+}
+
+pub struct Done {
+    cost: i64 = 0
+    /// Things left out because something is in the way.
+    skipped: u32 = 0
+    /// What was placed or changed, to be shown as selected.
+    touched: millionfold.decor.Selection = millionfold.decor.Selection {}
+}
+
+priv fn things(mut d: millionfold.decor.Decor, w: millionfold.world.World, o: Order) -> millionfold.decor.Done fails { millionfold.decor.Refusal } {
+    match o {
+        .Place { item } => d.place(w, item)?
+        .Row { path, row } => d.row(w, path, row)?
+        .Fence { corners, closed, kind, gate, colour } => d.fence(w, corners, closed, kind, gate, colour)?
+        .Pave { outline, surface, colour } => d.pave(w, outline, surface, colour)?
+        .Scatter { outline, kinds, spacing } => d.scatter(w, outline, kinds, spacing)?
+        .Bed { outline, kinds, spacing } => d.bed(w, outline, kinds, spacing)?
+        .Shift { what, x, z } => d.shift(w, what, x, z)?
+        .Turn { what, angle } => d.turn(w, what, angle)?
+        .Resize { what, factor } => d.resize(w, what, factor)?
+        .Raise { what, metres } => d.raise(what, metres)?
+        .Duplicate { what, x, z } => d.duplicate(w, what, x, z)?
+        .Remove { what } => d.remove(what)?
+        .Dye { what, colour } => d.paint(what, colour)?
+        _ => fail millionfold.decor.Refusal.NothingThere
+    }
+}
+
+/// Does what the player asks, or refuses and changes nothing.
+pub fn carry_out(mut w: millionfold.world.World, o: Order) -> Done fails { Refusal } {
+    follow(mut w)
+    let u = Undo {}
+    let done = Done {}
+    match o {
+        .Brush { brush, line } => u.ground = w.style.ground.stroke(brush, line) catch { why => fail Refusal.Ground { why } }
+        .Fill { outline, ground, soft } => u.ground = w.style.ground.fill(outline, ground, soft) catch { why => fail Refusal.Ground { why } }
+        .Name { kind, id, name } => u.name = .Some(w.style.names.rename(kind, id, name) catch { why => fail Refusal.Name { why } })
+        .NameStreet { segment, name } => {
+            let .Some((mark, was)) = w.style.streets.single_out(segment) else { fail Refusal.Name { why: .NothingThere } }
+            if mark != was {
+                // It keeps the name it shared until now if the new one is refused.
+                u.mark = .Some((segment, was))
+            }
+            match try w.style.names.rename(.Street, mark.to_u64(), name) {
+                .Ok(n) => u.name = .Some(move n)
+                .Err(why) => {
+                    if mark != was { w.style.streets.set_mark(segment, was) }
+                    fail Refusal.Name { why }
+                }
+            }
+        }
+        .Tint { kind, ids, colour } => u.tints = w.style.tints.set(kind, ids, colour) catch { _ => fail Refusal.Nothing }
+        _ => {
+            // The store leaves the world for a moment, because its commands look at the world.
+            let d = std.mem.replace(mut w.style.decor, millionfold.decor.Decor.none())
+            let r = try things(mut d, w, o)
+            w.style.decor = move d
+            match move r {
+                .Ok(it) => {
+                    let millionfold.decor.Done { undo, cost, skipped } = move it
+                    done = Done { cost, skipped, touched: undo.touched() }
+                    u.things = move undo
+                    if !w.unlimited { w.money -= cost }
+                }
+                .Err(why) => fail Refusal.Things { why }
+            }
+        }
+    }
+    w.style.note(move u)
+    done
+}
+
+/// Writes an undo into the log.
+priv fn Style.note(mut s: Style, move u: Undo) {
+    s.log.push(move u)
+    s.logged += 1
+    let sum: u64 = 0
+    for l in s.log { sum += l.size() }
+    while s.log.len() > LOG || (sum > LOG_SIZE && s.log.len() > 1) {
+        sum -= s.log[0].size()
+        let _ = try s.log.remove(0)
+    }
+}
+
+/// The log since it had `from` entries, for `undo.History`.
+pub fn Style.since(s: Style, from: u64) -> Vec<Undo> {
+    let count = std.num.min(s.logged - std.num.min(from, s.logged), s.log.len())
+    [s.log[k].clone() for k in (s.log.len() - count)..s.log.len()]
+}
+
+/// Takes an order back, or an earlier `revert`; the answer does the opposite. The latest order goes first.
+pub fn Style.revert(mut s: Style, move u: Undo) -> Undo {
+    let Undo { things, ground, tints, name, mark } = move u
+    let back = Undo {}
+    if things.size() > 0 { back.things = s.decor.revert(move things) }
+    if ground.cells() > 0 { back.ground = s.ground.revert(ground) }
+    if tints.size() > 0 { back.tints = s.tints.revert(tints) }
+    if name is .Some(n) { back.name = .Some(s.names.revert(n)) }
+    if mark is .Some((segment, was)) {
+        if s.streets.at(segment) is .Some(street) { back.mark = .Some((segment, street.mark)) }
+        s.streets.set_mark(segment, was)
+    }
+    back
+}
+
+/// Lets streets and the search for roads follow the network. Cheap while nothing has changed.
+pub fn follow(mut w: millionfold.world.World) {
+    let s = std.mem.replace(mut w.style.streets, millionfold.streetnames.Streets.new())
+    // Streets look at the old roads to find out where a new piece of road has its name from.
+    let _ = s.follow(w.roads, w.style.decor.ways, w.style.names)
+    w.style.streets = move s
+    w.style.decor.ways.refresh(w.roads)
+}
+
+/// Removes decoration that new roads, buildings or water have reached, and writes that into the log.
+/// Answers how many things had to go.
+pub fn make_way(mut w: millionfold.world.World) -> u64 {
+    follow(mut w)
+    // Each only ever goes up.
+    let now = w.road_rev + w.build_rev + w.roads.rev
+    if w.style.swept == now || w.style.decor.count == 0 { return 0 }
+    w.style.swept = now
+    let d = std.mem.replace(mut w.style.decor, millionfold.decor.Decor.none())
+    let n = millionfold.world.N.to_f32()
+    let things = d.clear(w, 0.0, 0.0, n, n)
+    w.style.decor = move d
+    let gone = things.size()
+    if gone > 0 { w.style.note(Undo { things: move things }) }
+    gone
+}
+
+/// Once a day.
+pub fn tend(mut w: millionfold.world.World) { let _ = make_way(mut w) }
+
+/// After loading: brings what belongs together in line, and forgets names and colours of what is gone.
+pub fn settle(mut w: millionfold.world.World) {
+    w.style.streets.wake(w.roads)
+    let names = std.mem.replace(mut w.style.names, millionfold.labels.Names.new())
+    names.sweep(w)
+    w.style.names = move names
+    w.style.tints.sweep(w.buildings)
+    follow(mut w)
+}
+
+/// What the street of a segment is called now, for panels and messages.
+pub fn street_name(w: millionfold.world.World, segment: u32, language: millionfold.text.Language) -> Option<str> {
+    match w.style.streets.at(segment) { .Some(s) => .Some(s.name(w.style.names, w.seed, language)), .None => .None }
+}

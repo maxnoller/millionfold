@@ -1,0 +1,414 @@
+/// Hands decoration to the renderer: copies of the shapes in `decor_models` through `render.Stock`, trees that keep
+/// their own colours through `flora`, lamps, and areas as meshes laid over the land.
+///
+/// `Artist.step` compares revisions and redoes only chunks that changed, or whose land did. `SURFACE` colours all of
+/// it inside the renderer's own mesh shader: copies are marked by a negative `Piece.look`, areas by materials from 20.
+namespace millionfold.decor_draw
+
+/// Distances in tiles for each metre of size, up to which a level of detail shows: about 45, 14 and 1.6 pixels.
+const FINE_TO: f32 = 1.5
+const MIDDLE_TO: f32 = 4.8
+const COARSE_TO: f32 = 42.0
+/// Up to where areas show with their stone edge, and at all.
+const KERB_TO: f32 = 24.0
+const AREA_TO: f32 = 400.0
+const FIRST_COVER: f32 = 20.0
+
+/// What a chunk was made from.
+@derive(Copy)
+struct Seen { things: u32 = 0, areas: u32 = 0, land: u64 = 0, full: bool = false }
+
+/// The chunks an area reaches, from corner to corner.
+@derive(Copy, Eq)
+struct Reach { x0: u32 = 0, z0: u32 = 0, x1: u32 = 0, z1: u32 = 0, any: bool = false }
+
+pub struct Artist {
+    /// The stock's number for our first model, and our layers.
+    first: u32
+    things: u64
+    areas: u64
+    priv seen: Vec<Seen>
+    /// Goes up for a chunk when an area in it changes.
+    priv area_rev: Vec<u32>
+    priv patch_seen: Vec<u32> = []
+    priv reach: Vec<Reach> = []
+    priv decor_rev: u64 = 0
+    priv turn: u64 = 0
+    priv ids: Vec<u32> = []
+    /// Chunks redone so far.
+    rebuilt: u64 = 0
+}
+
+pub fn Artist.new(mut stock: millionfold.render.Stock) -> Artist needs { millionfold.gl.G } {
+    let first: u32 = 0
+    let all = millionfold.decor.Thing.values()
+    for i in 0..all.len() {
+        let size = all[i].spec().size
+        let at = stock.model([
+            (millionfold.decor.models.build(all[i], 0), size * FINE_TO), (millionfold.decor.models.build(all[i], 1), size * MIDDLE_TO)
+            (millionfold.decor.models.build(all[i], 2), size * COARSE_TO)
+        ])
+        if i == 0 { first = at }
+    }
+    Artist {
+        first, things: stock.layer([], true), areas: stock.layer([KERB_TO, AREA_TO], false)
+        seen: Vec.filled<Seen>(millionfold.render.CHUNKS, Seen {}), area_rev: Vec.filled<u32>(millionfold.render.CHUNKS, 0)
+    }
+}
+
+/// The kind of tree in `flora` that a thing is, unless the player gave it a colour.
+pub fn tree(i: millionfold.decor.Item) -> Option<u32> {
+    if i.colour != 0 { return .None }
+    match i.kind {
+        .Oak => .Some(millionfold.flora.OAK), .Birch => .Some(millionfold.flora.BIRCH), .Poplar => .Some(millionfold.flora.POPLAR)
+        .Pine => .Some(millionfold.flora.PINE), .Spruce => .Some(millionfold.flora.SPRUCE), .Shrub => .Some(millionfold.flora.SHRUB)
+        _ => .None
+    }
+}
+
+/// `Piece.look` of a thing: -1 with its own colours, below that with the player's, in 21 bits.
+priv fn look(colour: u32) -> f32 {
+    if colour == 0 { return -1.0 }
+    let c = (colour >> 17 & 127) * 16384 + (colour >> 9 & 127) * 128 + (colour >> 1 & 127)
+    0.0 - (c + 2).to_f32()
+}
+
+/// How strongly the wind moves a plant; the shader weighs it by the square of the height.
+priv fn sway(t: millionfold.decor.Thing) -> f32 {
+    match t {
+        .Oak | .Birch | .Poplar | .Pine | .Spruce | .Cherry | .Willow | .Palm | .Shrub | .RoseBush | .GrassTuft
+        | .Reeds | .Fern | .Tulips | .Daisies | .Lavender | .Sunflowers => 5.0 / t.spec().size
+        _ => 0.0
+    }
+}
+
+/// The copy that stands for a thing. A panel leans with the ground between its ends.
+pub fn Artist.piece(a: Artist, i: millionfold.decor.Item, land: millionfold.land.Land) -> millionfold.render.Piece {
+    let tile = millionfold.decor.TILE
+    let y = land.level(i.at.x, i.at.z)
+    let lean = sway(i.kind)
+    let sx = i.scale
+    if i.long > 0.0 {
+        let (p, q) = i.ends()
+        let yp = land.level(p.x, p.z)
+        let yq = land.level(q.x, q.z)
+        y = (yp + yq) / 2.0
+        // The place of the wind holds the slope of things that never sway: -12 to -4, below the turn of rotors.
+        lean = - 8.0 - std.f32.clamp((yq - yp) * tile / i.long, -4.0, 4.0)
+        sx = i.long
+    }
+    millionfold.render.Piece {
+        model: a.first + millionfold.decor.number(i.kind).to_u32(), x: i.at.x, y: y + i.lift / tile, z: i.at.z, turn: i.turn
+        sx, sy: i.scale, sz: i.scale, sway: lean, look: look(i.colour)
+    }
+}
+
+/// The land of a chunk in one number.
+priv fn lie(land: millionfold.land.Land, chunk: u64) -> u64 {
+    let side = millionfold.render.SIDE
+    let x0 = chunk % millionfold.render.ACROSS * side
+    let z0 = chunk / millionfold.render.ACROSS * side
+    let sum: u64 = 7
+    for z in z0..=(z0 + side) {
+        let at = z * millionfold.land.CORNERS + x0
+        for i in at..=(at + side) { sum = (sum * 31 + std.f32.to_bits(land.corner[i]).to_u64()) % 1000000007 }
+    }
+    sum
+}
+
+priv fn reach_of(p: millionfold.decor.Patch) -> Reach {
+    if !p.alive || p.outline.len() < 3 { return Reach {} }
+    let lo = p.outline[0]
+    let hi = p.outline[0]
+    for q in p.outline {
+        lo = millionfold.roads.Point { x: std.f32.min(lo.x, q.x), z: std.f32.min(lo.z, q.z) }
+        hi = millionfold.roads.Point { x: std.f32.max(hi.x, q.x), z: std.f32.max(hi.z, q.z) }
+    }
+    let a = millionfold.render.chunk_at(lo.x, lo.z)
+    let b = millionfold.render.chunk_at(hi.x, hi.z)
+    let n = millionfold.render.ACROSS
+    Reach { x0: (a % n).to_u32(), z0: (a / n).to_u32(), x1: (b % n).to_u32(), z1: (b / n).to_u32(), any: true }
+}
+
+priv fn Artist.spoil(mut a: Artist, r: Reach) {
+    if !r.any { return }
+    for z in r.z0..=r.z1 { for x in r.x0..=r.x1 { a.area_rev[z.to_u64() * millionfold.render.ACROSS + x.to_u64()] += 1 } }
+}
+
+/// Notes which chunks are touched by areas that changed.
+priv fn Artist.survey(mut a: Artist, d: millionfold.decor.Decor) {
+    // After another city was loaded there may be fewer.
+    while a.patch_seen.len() > d.patches.len() {
+        a.spoil(a.reach[a.reach.len() - 1])
+        a.reach.truncate(a.reach.len() - 1)
+        a.patch_seen.truncate(a.patch_seen.len() - 1)
+    }
+    while a.patch_seen.len() < d.patches.len() {
+        a.patch_seen.push(0)
+        a.reach.push(Reach {})
+    }
+    for i in 0..d.patches.len() {
+        if a.patch_seen[i] == d.patch_rev[i] { continue }
+        a.patch_seen[i] = d.patch_rev[i]
+        a.spoil(a.reach[i])
+        a.reach[i] = reach_of(d.patches[i])
+        a.spoil(a.reach[i])
+    }
+}
+
+/// Brings the renderer up to date, for about `budget` nanoseconds. `all` forgets what was shown and does everything.
+pub fn Artist.step(
+    mut a: Artist, d: millionfold.decor.Decor, land: millionfold.land.Land, mut stock: millionfold.render.Stock
+    mut flora: millionfold.flora.Flora, budget: u64, all: bool
+) needs { millionfold.gl.G } {
+    let began = std.perf.now_ns()
+    if all { for r in mut a.patch_seen { r = 0 } }
+    if all || a.decor_rev != d.rev { a.survey(d) }
+    a.decor_rev = d.rev
+    a.turn += 1
+    for c in 0..millionfold.render.CHUNKS {
+        let s = a.seen[c]
+        let fresh = s.things != d.chunk_rev[c] || s.areas != a.area_rev[c]
+        // Land is compared for a part of the map in each frame.
+        let look = s.full && (c + a.turn) % 16 == 0
+        if !fresh && !look && !all { continue }
+        if !all && std.perf.now_ns() - began > budget { break }
+        let land_now = if s.full || fresh || all { lie(land, c) } else { 0 }
+        if !fresh && !all && land_now == s.land { continue }
+        a.renew(d, land, mut stock, mut flora, c)
+        a.seen[c].things = d.chunk_rev[c]
+        a.seen[c].areas = a.area_rev[c]
+        a.seen[c].land = land_now
+    }
+}
+
+priv fn Artist.renew(
+    mut a: Artist, d: millionfold.decor.Decor, land: millionfold.land.Land, mut stock: millionfold.render.Stock
+    mut flora: millionfold.flora.Flora, chunk: u64
+) needs { millionfold.gl.G } {
+    let ids = std.mem.take(mut a.ids)
+    ids.clear()
+    d.in_chunk(chunk, mut ids)
+    let areas: Vec<u32> = []
+    let cx = (chunk % millionfold.render.ACROSS).to_u32()
+    let cz = (chunk / millionfold.render.ACROSS).to_u32()
+    for k in 0..a.reach.len() {
+        let r = a.reach[k]
+        if r.any && cx >= r.x0 && cx <= r.x1 && cz >= r.z0 && cz <= r.z1 { areas.push(k.to_u32()) }
+    }
+    let full = ids.len() + areas.len() > 0
+    if !full && !a.seen[chunk].full {
+        a.ids = move ids
+        return
+    }
+    a.seen[chunk].full = full
+    a.rebuilt += 1
+    ids.sort()
+    let pieces: Vec<millionfold.render.Piece> = []
+    let trees: Vec<millionfold.flora.Tree> = []
+    let lamps: Vec<millionfold.render.Lamp> = []
+    for id in ids {
+        let i = d.items[id]
+        if tree(i) is .Some(kind) {
+            let y = land.level(i.at.x, i.at.z) + i.lift / millionfold.decor.TILE
+            let seed = (millionfold.world.mix(id * 7 + 3) & 1023).to_f32() / 1024.0
+            trees.push(millionfold.flora.Tree { x: i.at.x, y, z: i.at.z, size: i.kind.spec().size * i.scale / millionfold.decor.TILE, kind, seed })
+            continue
+        }
+        let p = a.piece(i, land)
+        pieces.push(p)
+        let up = i.kind.light()
+        if up > 0.0 {
+            let small = up < 2.0
+            lamps.push(millionfold.render.Lamp {
+                x: p.x, y: p.y + up * i.scale / millionfold.decor.TILE, z: p.z, green: 0.70, blue: 0.40
+                power: if small { 0.35 } else { 0.9 }, reach: if small { 0.35 } else { 0.95 }
+            })
+        }
+    }
+    stock.stand(a.things, chunk, pieces)
+    stock.light(a.things, chunk, lamps)
+    flora.plant(3, chunk, trees)
+    let near = millionfold.mesh.Mesh.new()
+    let far = millionfold.mesh.Mesh.new()
+    let side = millionfold.render.SIDE.to_f32()
+    let lo = millionfold.roads.Point { x: cx.to_f32() * side, z: cz.to_f32() * side }
+    let hi = millionfold.roads.Point { x: lo.x + side, z: lo.z + side }
+    for k in areas { area(d.patches[k], land, k.to_u64(), lo, hi, mut far) }
+    near.data.append_copy(far.data)
+    for k in areas { if d.patches[k].kerb { kerb(d.patches[k].outline, land, lo, hi, mut near.data) } }
+    stock.put(a.areas, chunk, 0, near)
+    stock.put(a.areas, chunk, 1, far)
+    a.ids = move ids
+}
+
+// ---- Areas ---------------------------------------------------------------------------------
+
+priv fn cover_of(s: millionfold.decor.Surface) -> f32 {
+    match s { .Slabs => 6.0, .Cobbles => 7.0, .Gravel => 5.0, .Planks => 8.0, .Lawn => 1.0, .Soil => 4.0, .Sand => 2.0, .Water => 9.0 }
+}
+
+/// Mesh of the part of an area that lies in a square of the map. `u` and `v` run in metres along its longest side,
+/// and the last number of a vertex is the player's colour.
+priv fn area(p: millionfold.decor.Patch, land: millionfold.land.Land, id: u64, lo: millionfold.roads.Point, hi: millionfold.roads.Point, mut out: millionfold.mesh.Mesh) {
+    let tile = millionfold.decor.TILE
+    let n = p.outline.len()
+    // Slabs and planks follow the longest side.
+    let along: [f32; 2] = [1.0, 0.0]
+    let longest: f32 = 0.0
+    for i in 0..n {
+        let a = p.outline[i]
+        let b = p.outline[(i + 1) % n]
+        let l = millionfold.outline.gap(a, b)
+        if l > longest + 0.001 {
+            longest = l
+            along = [(b.x - a.x) / l, (b.z - a.z) / l]
+        }
+    }
+    let o = p.outline[0]
+    // Later areas lie a hair higher, so that overlapping ones do not flicker.
+    let up = 0.03 + (id % 16).to_f32() * 0.003 - if p.surface == .Water { 0.02 } else { 0.0 }
+    let material = FIRST_COVER + cover_of(p.surface)
+    let colour = millionfold.tints.pack(p.colour)
+    let all = millionfold.outline.drape_within(p.outline, lo, hi)
+    // Corners run clockwise seen from above; the renderer draws the other side.
+    for t in 0..(all.len() / 3) {
+        for k in [t * 3, t * 3 + 2, t * 3 + 1] {
+            let q = all[k]
+            let dx = (q.x - o.x) * tile
+            let dz = (q.z - o.z) * tile
+            for f in [q.x, land.level(q.x, q.z) + up / tile, q.z, material, 0.0, 1.0, 0.0, 0.0, dx * along[0] + dz * along[1], dz * along[0] - dx * along[1], 0.0, colour] { out.data.push(f) }
+        }
+    }
+}
+
+/// A low stone edge around an outline, in pieces short enough to follow the land.
+priv fn kerb(outline: [millionfold.roads.Point], land: millionfold.land.Land, lo: millionfold.roads.Point, hi: millionfold.roads.Point, mut out: Vec<f32>) {
+    let tile = millionfold.decor.TILE
+    let n = outline.len()
+    let wide = 0.16 / tile
+    let turn: f32 = if millionfold.outline.area2(outline) > 0.0 { 1.0 } else { -1.0 }
+    // Corners are mitred: the inner edge runs along the bisector.
+    let inner: Vec<millionfold.roads.Point> = []
+    for i in 0..n {
+        let a = outline[(i + n - 1) % n]
+        let b = outline[i]
+        let c = outline[(i + 1) % n]
+        let la = std.f32.max(millionfold.outline.gap(a, b), 0.00001)
+        let lc = std.f32.max(millionfold.outline.gap(b, c), 0.00001)
+        let n1: [f32; 2] = [- (b.z - a.z) / la * turn, (b.x - a.x) / la * turn]
+        let n2: [f32; 2] = [- (c.z - b.z) / lc * turn, (c.x - b.x) / lc * turn]
+        let k = wide / std.f32.max(1.0 + n1[0] * n2[0] + n1[1] * n2[1], 0.3)
+        inner.push(millionfold.roads.Point { x: b.x + (n1[0] + n2[0]) * k, z: b.z + (n1[1] + n2[1]) * k })
+    }
+    let run: f32 = 0.0
+    for i in 0..n {
+        let a = outline[i]
+        let b = outline[(i + 1) % n]
+        let c = inner[i]
+        let d = inner[(i + 1) % n]
+        let l = millionfold.outline.gap(a, b)
+        let steps = std.f32.clamp(std.f32.ceil(l * 3.0), 1.0, 600.0)
+        let nx = (b.z - a.z) / std.f32.max(l, 0.00001) * turn
+        let nz = - (b.x - a.x) / std.f32.max(l, 0.00001) * turn
+        for k in 0..steps.to_u64() {
+            let t0 = k.to_f32() / steps
+            let t1 = (k + 1).to_f32() / steps
+            let a0 = millionfold.roads.Point { x: a.x + (b.x - a.x) * t0, z: a.z + (b.z - a.z) * t0 }
+            let a1 = millionfold.roads.Point { x: a.x + (b.x - a.x) * t1, z: a.z + (b.z - a.z) * t1 }
+            let c0 = millionfold.roads.Point { x: c.x + (d.x - c.x) * t0, z: c.z + (d.z - c.z) * t0 }
+            let c1 = millionfold.roads.Point { x: c.x + (d.x - c.x) * t1, z: c.z + (d.z - c.z) * t1 }
+            // Each piece belongs to the square its start lies in.
+            if a0.x < lo.x || a0.z < lo.z || a0.x >= hi.x || a0.z >= hi.z { continue }
+            let u0 = (run + l * t0) * tile
+            let u1 = (run + l * t1) * tile
+            let h0 = land.level(a0.x, a0.z) * tile
+            let h1 = land.level(a1.x, a1.z) * tile
+            let top: f32 = 0.11
+            // Top, then the outer and inner faces.
+            strip(mut out, a0, h0 + top, a1, h1 + top, c1, h1 + top, c0, h0 + top, u0, u1, [0.0, 1.0, 0.0])
+            strip(mut out, a0, h0 - 0.15, a1, h1 - 0.15, a1, h1 + top, a0, h0 + top, u0, u1, [nx, 0.2, nz])
+            strip(mut out, c0, h0 - 0.1, c1, h1 - 0.1, c1, h1 + top, c0, h0 + top, u0, u1, [- nx, 0.2, - nz])
+        }
+        run += l
+    }
+}
+
+/// Two triangles whose front is on the side of `n`.
+priv fn strip(
+    mut out: Vec<f32>, a: millionfold.roads.Point, ya: f32, b: millionfold.roads.Point, yb: f32
+    c: millionfold.roads.Point, yc: f32, d: millionfold.roads.Point, yd: f32, u0: f32, u1: f32, n: [f32; 3]
+) {
+    let tile = millionfold.decor.TILE
+    let p: [(millionfold.roads.Point, f32, f32, f32); 4] = [(a, ya / tile, u0, 0.0), (b, yb / tile, u1, 0.0), (c, yc / tile, u1, 0.16), (d, yd / tile, u0, 0.16)]
+    let (ex, ey, ez) = (p[1].0.x - p[0].0.x, p[1].1 - p[0].1, p[1].0.z - p[0].0.z)
+    let (fx, fy, fz) = (p[2].0.x - p[0].0.x, p[2].1 - p[0].1, p[2].0.z - p[0].0.z)
+    let front = (ey * fz - ez * fy) * n[0] + (ez * fx - ex * fz) * n[1] + (ex * fy - ey * fx) * n[2]
+    let turns: [u64; 6] = if front >= 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] }
+    for t in turns {
+        let q = p[t]
+        for f in [q.0.x, q.1, q.0.z, FIRST_COVER + 10.0, n[0], n[1], n[2], 0.0, q.2, q.3, 0.0, 0.0] { out.push(f) }
+    }
+}
+
+// ---- Shaders -------------------------------------------------------------------------------
+
+/// Lines for `shaders.MESH_V`: the slope of panels, and areas that keep in front of the land from afar.
+pub const PLACE: str = r#"
+// l is the place within the copy, w in the world.
+void decor_place(float mat,float lean,vec3 l,inout vec3 w){ if(lean<-3.0) w.y-=(lean+8.0)*l.x; if(mat>19.5){ vec3 e=eye.xyz-w; float d=length(e); w+=e/d*max(d-8.0,0.0)*0.01; } }
+"#
+
+/// `decor_surface` for `shaders.MESH_F`; needs `COVERS`.
+/// `code` is the last number of a vertex: for things a dye (see `decor_models`), for areas the player's colour.
+pub const SURFACE: str = r#"
+vec3 decor_five(float t,vec3 a,vec3 b,vec3 c,vec3 d,vec3 e){ float k=clamp(t,0.0,0.999)*5.0; return k<1.0?a:k<2.0?b:k<3.0?c:k<4.0?d:e; }
+void decor_surface(int m,float t,vec2 uv,float code,vec3 p,float look,float own,float w,inout vec3 n,out vec3 c,inout vec3 g,inout float gloss,inout float open,inout float holds,inout vec3 at){
+  if(m>19){ int k=m-20; vec4 v=cover(k,uv,w); c=v.rgb; if(k!=10){ const float e=0.5; vec2 q=p.xz; n=normalize(vec3(ground(q-vec2(e,0))-ground(q+vec2(e,0)),2.0*e,ground(q-vec2(0,e))-ground(q+vec2(0,e)))); }
+    if(code>0.5){ float q=code-1.0; vec3 d=vec3(floor(q/65536.0),mod(floor(q/256.0),256.0),mod(q,256.0))/255.0; c=d*clamp(dot(c,vec3(0.33))/0.55,0.35,1.35); }
+    if(k==9){ gloss=0.75; holds=0.1; n=normalize(n+vec3(soft_noise(uv*2.0+zenith.w*0.7)-0.5,0.0,soft_noise(uv*2.0-zenith.w*0.6+9.0)-0.5)*0.12); } return; }
+  bool leafy=m==12||m==11; float near=1.0-smoothstep(0.02,0.14,w); float a=soft_noise(uv*0.7+t*31.0+own*7.0), f=soft_noise(uv*9.0+t*17.0); c=vec3(0.7);
+  if(m==0) c=vec3(.88,.83,.74)*(0.93+0.1*a);
+  else if(m==1){ c=decor_five(t,vec3(.70,.41,.31),vec3(.80,.62,.47),vec3(.62,.57,.52),vec3(.84,.76,.65),vec3(.62,.47,.39))*(0.88+0.22*a); }
+  else if(m==2) c=mix(vec3(.76,.74,.70),vec3(.62,.61,.59),t)*(0.90+0.12*a+0.10*(f-0.5)*near);
+  else if(m==3){ c=decor_five(t,vec3(.60,.44,.29),vec3(.47,.33,.23),vec3(.72,.56,.38),vec3(.88,.86,.80),vec3(.42,.40,.37)); c*=0.86+0.2*a+0.14*(soft_noise(vec2(uv.x*1.5,uv.y*38.0))-0.5)*near; }
+  else if(m==4){ c=mix(vec3(.66,.68,.69),vec3(.22,.24,.26),t); gloss=0.4; }
+  else if(m==5){ c=vec3(.12,.18,.21); gloss=0.8; }
+  else if(m==6){ c=decor_five(t,vec3(.62,.33,.24),vec3(.44,.38,.36),vec3(.72,.45,.31),vec3(.33,.42,.44),vec3(.52,.30,.25))*(0.9+0.2*a); c*=mix(1.0,0.75+0.25*band(fract(uv.y/0.2),0.15,1.1,w/0.2),near); }
+  else if(m==9){ c=mix(vec3(.76,.73,.68),vec3(.66,.62,.57),t)*(0.92+0.1*a); c*=mix(1.0,0.82+0.18*band(fract(uv.x/0.6),0.05,1.1,w/0.6)*band(fract(uv.y/0.6),0.05,1.1,w/0.6),near); }
+  else if(m==11) c=season(mix(vec3(.38,.50,.25),vec3(.48,.56,.30),t));
+  else if(m==12){ c=season(decor_five(t*0.9+0.18*(own-0.5)+0.05,vec3(.17,.30,.18),vec3(.24,.38,.18),vec3(.31,.45,.19),vec3(.40,.52,.22),vec3(.50,.58,.28))); c*=0.86+0.28*soft_noise(p.xz*9.0+p.y*13.0); open=0.9; }
+  else if(m==13) c=mix(vec3(.30,.23,.18),vec3(.46,.38,.30),t)*(0.75+0.5*soft_noise(vec2(uv.x*9.0,uv.y*2.0)));
+  else if(m==14) c=mix(vec3(.52,.40,.28),vec3(.34,.25,.18),t)*(0.8+0.4*f);
+  else if(m==15){ c=vec3(.9); gloss=0.18; }
+  else if(m==16) c=vec3(.97,.94,.84);
+  else if(m==17){ float k=soft_noise(uv*2.6+zenith.w*vec2(0.6,0.4))+soft_noise(uv*4.1-zenith.w*vec2(0.5,-0.7)); c=mix(vec3(.16,.42,.46),vec3(.40,.68,.68),0.5*k); gloss=0.7; holds=0.1; }
+  // Dyes, and the colour the player gave it.
+  bool swap=code>0.5&&code<1.5; if(code>=2.0){ float k=code-2.0; swap=mod(k,2.0)>0.5; k=floor(k*0.5); vec3 d=vec3(floor(k/1024.0),mod(floor(k/32.0),32.0),mod(k,32.0))/31.0;
+    float dim=m==2?0.84+0.32*a:m==12?(0.44+0.62*t)*(0.86+0.28*soft_noise(p.xz*11.0+p.y*17.0)):m==3||m==13?0.90+0.2*a:0.97+0.06*a; c=d*dim; }
+  if(swap&&look<-1.5){ float q=-look-2.0; vec3 mine=vec3(floor(q/16384.0),mod(floor(q/128.0),128.0),mod(q,128.0))/127.0; c=mine*(leafy?0.72+0.55*soft_noise(p.xz*9.0+p.y*13.0):0.86+0.26*a); }
+  // Leaves let light through, and are shaded only by what stands a hand or more away.
+  if(leafy){ open*=mix(0.72,1.06,smoothstep(-0.7,0.8,n.y)); vec3 e=normalize(eye.xyz-p); g+=lin(c)*vec3(0.9,1.0,0.45)*lamp.w*0.20*pow(max(dot(-e,lamp.xyz),0.0),2.0); if(dot(n,lamp.xyz)<0.0) n=normalize(n+lamp.xyz*0.4); at=p+lamp.xyz*0.05; }
+  // Feet of things are darker, where little sky reaches them.
+  open*=mix(0.72,1.0,smoothstep(0.0,0.035,p.y-ground(p.xz))); }
+"#
+
+/// Textures made on the spot, for areas and painted ground. `m` runs in metres; `w` is how many of them a pixel covers.
+/// `cover` answers colour and, in w, height 0..1, by which two grounds grow into each other.
+pub const COVERS: str = r#"
+float soft_noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
+float many(vec2 p){ return 0.5*soft_noise(p)+0.27*soft_noise(p*2.1+7.0)+0.15*soft_noise(p*4.3+3.0)+0.08*soft_noise(p*8.9+1.0); }
+// Distance to the nearest stone's rim, and which stone.
+vec3 stones(vec2 p){ vec2 i=floor(p),f=fract(p); float a=9.0,b=9.0; vec2 who=vec2(0); for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){ vec2 c=vec2(x,y); vec2 o=c+0.5+0.38*(vec2(hash(i+c),hash(i+c+57.0))*2.0-1.0)-f; float d=dot(o,o); if(d<a){ b=a; a=d; who=i+c; } else if(d<b) b=d; } return vec3(sqrt(b)-sqrt(a),hash(who+11.0),sqrt(a)); }
+vec4 cover(int kind,vec2 m,float w){ float fine=1.0-smoothstep(0.04,0.22,w), mid=1.0-smoothstep(0.3,1.6,w); float broad=many(m*0.11), small=many(m*1.3); vec3 c=vec3(0.5); float h=0.5;
+  if(kind==1){ c=mix(vec3(0.36,0.47,0.24),vec3(0.46,0.53,0.29),broad)*(0.86+0.26*small*mid+0.13*(1.0-mid)); c*=1.0+0.22*fine*(soft_noise(m*vec2(17.0,9.0))-0.5); c=season(c); h=0.35+0.4*small; }
+  else if(kind==2){ c=mix(vec3(0.80,0.71,0.53),vec3(0.86,0.79,0.62),broad); float r=sin((m.x*0.9+m.y*2.6+3.0*soft_noise(m*0.35))*3.2); c*=1.0+0.045*r*mid+0.10*fine*(hash(floor(m*42.0))-0.5); h=0.3+0.12*r+0.2*small; }
+  else if(kind==3){ vec3 s=stones(m*0.42+0.6*vec2(small,broad)); vec3 t=stones(m*1.7+3.0); c=mix(vec3(0.47,0.45,0.42),vec3(0.62,0.59,0.54),0.6*s.y+0.4*small); c*=mix(1.0,0.62+0.38*smoothstep(0.02,0.16,s.x),mid); c*=mix(1.0,0.82+0.18*smoothstep(0.02,0.14,t.x),fine); h=0.45+0.5*smoothstep(0.0,0.3,s.x)*s.y+0.1; }
+  else if(kind==4){ c=mix(vec3(0.40,0.29,0.20),vec3(0.53,0.40,0.28),0.5*broad+0.5*small); c*=1.0+0.3*fine*(soft_noise(m*13.0)-0.5); h=0.3+0.4*small; }
+  else if(kind==5){ vec3 s=stones(m*9.0); vec3 far=vec3(0.63,0.60,0.55)*(0.92+0.16*small); vec3 near=mix(vec3(0.48,0.46,0.43),vec3(0.80,0.77,0.71),s.y)*(0.55+0.45*smoothstep(0.02,0.22,s.x)); c=mix(far,near,fine); h=0.35+0.45*s.y*fine+0.2*small; }
+  else if(kind==6||kind==10){ vec2 g=kind==6?vec2(1.2,0.8):vec2(1.0,0.5); vec2 p=m/g; p.x+=0.5*mod(floor(p.y),2.0); vec2 i=floor(p), f=fract(p); vec2 e=min(f,1.0-f)*g; float j=smoothstep(0.012,0.012+max(0.018,w),min(e.x,e.y)); c=mix(vec3(0.69,0.66,0.61),vec3(0.78,0.75,0.70),hash(i))*(0.93+0.12*small); if(kind==10) c*=1.05; c*=mix(0.93,0.62+0.38*j,1.0-smoothstep(0.15,0.6,w)); h=0.8+0.1*j; }
+  else if(kind==7){ vec3 s=stones(m*5.2); c=mix(vec3(0.45,0.44,0.44),vec3(0.66,0.62,0.58),s.y); float d=1.0-smoothstep(0.05,0.3,w); c=mix(vec3(0.53,0.51,0.49)*(0.93+0.14*small),c*(0.45+0.55*smoothstep(0.03,0.28,s.x)),d); h=0.7; }
+  else if(kind==8){ float r=m.y/0.15; float i=floor(r); float f=fract(r); float cut=abs(fract(m.x/2.6+hash(vec2(i,3.0)))-0.5); c=mix(vec3(0.55,0.41,0.28),vec3(0.70,0.55,0.38),hash(vec2(i,1.0)))*(0.9+0.2*soft_noise(vec2(m.x*1.5,m.y*30.0))); float d=1.0-smoothstep(0.03,0.12,w); c*=mix(0.93,0.5+0.5*smoothstep(0.02,0.10,min(f,1.0-f))*smoothstep(0.0,0.004,abs(cut)),d); h=0.8; }
+  else if(kind==9){ float t=zenith.w; float r=soft_noise(m*1.4+vec2(t*0.5,t*0.3))+soft_noise(m*2.3-vec2(t*0.4,-t*0.6)); c=mix(vec3(0.12,0.36,0.40),vec3(0.26,0.55,0.56),0.5*r); h=0.0; }
+  return vec4(c,h); }
+"#
