@@ -1,0 +1,115 @@
+/// A network that is made over several frames: it comes out as one made at once, and the old one stays until then.
+namespace millionfold.netdraft
+
+priv fn tile(x: u64, y: u64) -> u64 { millionfold.world.at(x, y) }
+
+/// Streets and an avenue in a grid, with a one-way street, a tunnel, lights, a banned turn and a missing crossing.
+priv fn grid(curved: bool) -> millionfold.city.City fails { millionfold.traffic.Denied, millionfold.world.Refusal } {
+    let c = millionfold.city.City.new(1)
+    std.slice.fill(mut c.w.height, 3.0)
+    c.w.unlimited = true
+    for k in 0u64..6 { let _ = c.w.lay_line(40, 40 + k * 8, 80, 40 + k * 8, if k == 2 { .Avenue } else { .Street })? }
+    for k in 0u64..6 { let _ = c.w.lay_line(40 + k * 8, 40, 40 + k * 8, 80, .Street)? }
+    if curved { let _ = millionfold.roadcity.convert(mut c.w) } else {
+        millionfold.tiles.set_oneway(mut c, 41, 48, 79, 48)?
+        millionfold.tiles.set_control(mut c, 56, 56, .Roundabout)?
+        millionfold.tiles.dig(mut c, 48, 80, 64, 80, .Street)?
+    }
+    c.refresh_net()
+    let some = [e.to_u32() for e in 0..c.net.edges.len() if c.net.first[c.net.edges[e].to.to_u64() + 1] - c.net.first[c.net.edges[e].to] == 4 && !c.net.edges[e].barred]
+    for k in [3u64, 20, 21, 50] {
+        let into = some[k]
+        let n = c.net.edges[into].to.to_u64()
+        for out in c.net.first[n]..c.net.first[n + 1] { if out != c.net.twin[into] && !c.net.edges[out].barred {
+            millionfold.turns.ban(mut c, into, out)?
+            break
+        } }
+        c.refresh_net()
+    }
+    millionfold.turns.set_crossing(mut c, some[33], false)?
+    c.refresh_net()
+    for e in 0..c.net.edges.len() { c.net.edges[e].flow = (e * 37 % 900).to_f32() }
+    c
+}
+
+/// Everything about a network, as numbers.
+priv fn told(n: millionfold.traffic.Net) -> Vec<u64> {
+    let out: Vec<u64> = [n.pieces, n.arms.len(), n.bends.len()]
+    for e in n.edges {
+        for x in [e.from, e.to, e.key, e.flow.to_bits(), e.cost.to_bits(), e.wait.to_bits(), e.full.to_bits(), e.tiles.to_bits()] { out.push(x.to_u64()) }
+        out.push((if e.barred { 1u64 } else { 0 }) + (if e.crash { 2u64 } else { 0 }))
+    }
+    for a in n.arms { out.append_copy([a.into.to_u64(), a.from.to_u64(), a.to.to_u64()]) }
+    for b in n.bends { out.append_copy([b.out.to_u64(), b.share.to_bits().to_u64(), if b.walk { 1u64 } else { 0 }]) }
+    for v in n.first { out.push(v.to_u64()) }
+    for v in n.twin { out.push(v.to_u64()) }
+    for v in n.piece { out.push(v.to_u64()) }
+    for v in n.nodes { out.push(v.to_u64()) }
+    for v in n.node_of { out.push(v.to_u64()) }
+    for v in n.edge_of { out.push(v.to_u64()) }
+    for v in n.near { out.push(v.to_u64()) }
+    for v in n.arm_of { out.push(v.to_u64()) }
+    out
+}
+
+test "a network made a little at a time is the one made at once" {
+    for curved in [false, true] {
+        let a = grid(curved)?
+        let b = a.clone()
+        let _ = a.w.lay_line(44, 40, 44, 72, .Street)?
+        let _ = b.w.lay_line(44, 40, 44, 72, .Street)?
+        a.refresh_net()
+        let before = told(b.net)
+        let rev = b.net_rev
+        let calls: u64 = 1
+        // Without any time, one piece of work is done all the same.
+        while !millionfold.travel.catch_up(mut b, 0) {
+            calls += 1
+            assert calls < 50
+            assert !millionfold.travel.current(b) && b.net_rev == rev && told(b.net) == before
+        }
+        assert calls >= 8
+        assert millionfold.travel.current(b) && told(b.net) != before
+        assert told(a.net) == told(b.net)
+        // A network that is up to date costs nothing.
+        assert millionfold.travel.catch_up(mut b, 0) && told(a.net) == told(b.net)
+    }
+}
+
+test "whatever is built while a network is in the making gets into it" {
+    for curved in [false, true] {
+        for done in [1u64, 4, 8] {
+            let a = grid(curved)?
+            let b = a.clone()
+            let _ = b.w.lay_line(44, 40, 44, 72, .Street)?
+            for _ in 0..done { assert !millionfold.travel.catch_up(mut b, 0) }
+            let _ = b.w.lay_line(60, 44, 72, 44, .Street)?
+            b.travel.plan.closed.clear()
+            b.travel.plan.rev += 1
+            while !millionfold.travel.catch_up(mut b, 0) { }
+            let _ = a.w.lay_line(44, 40, 44, 72, .Street)?
+            let _ = a.w.lay_line(60, 44, 72, 44, .Street)?
+            a.travel.plan.closed.clear()
+            a.travel.plan.rev += 1
+            a.refresh_net()
+            assert told(a.net) == told(b.net)
+        }
+    }
+}
+
+test "each banned turn is banned, and no other" {
+    let c = grid(false)?
+    let rules = c.travel.plan.turns.clone()
+    assert rules.len() >= 4
+    let banned: u64 = 0
+    for into in 0..c.net.edges.len() {
+        let n = c.net.edges[into].to.to_u64()
+        for out in c.net.first[n]..c.net.first[n + 1] {
+            if out == c.net.twin[into] || c.net.edges[out].barred { continue }
+            let ban = rules.any { t => t.into == c.net.edges[into].key && t.out == c.net.edges[out].key && t.lanes == 0 }
+            assert millionfold.turns.allowed(c.net, into.to_u32(), out) == !ban
+            if ban { banned += 1 }
+        }
+    }
+    assert banned == rules.len()
+}
