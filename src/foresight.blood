@@ -12,42 +12,61 @@ pub fn reached(c: millionfold.city.City, kind: millionfold.world.Kind, x: u64, y
     let out = Reached {}
     if layer == millionfold.city.LAYERS { return out }
     let half = kind.footprint() / 2
-    let cx = (x + half).to_i64()
-    let cy = (y + half).to_i64()
     for b in c.w.buildings {
         if !b.alive || b.kind != .Homes { continue }
-        let h = b.size.to_i64() / 2
-        let dx = b.x.to_i64() + h - cx
-        let dy = b.y.to_i64() + h - cy
-        if dx * dx + dy * dy >= radius * radius { continue }
+        let at = millionfold.ground.centre(b)
+        let cell = millionfold.services.cell_of(at)
+        // Transport is stamped around its stops; every other service is shared out over the cells in reach.
+        let near = if layer == millionfold.city.TRANSIT {
+            let dx = (at % millionfold.world.N).to_i64() - (x + half).to_i64()
+            let dy = (at / millionfold.world.N).to_i64() - (y + half).to_i64()
+            dx * dx + dy * dy < radius * radius
+        } else { millionfold.services.reaches(x + half, y + half, radius.to_f32(), cell) }
+        if !near { continue }
         out.people += b.used.to_u64()
-        let at = millionfold.world.at(b.x.to_u64() + h.to_u64(), b.y.to_u64() + h.to_u64())
-        if c.f.cover[layer * millionfold.world.TILES + at] <= 0.0 { out.new += b.used.to_u64() }
+        let had = if layer == millionfold.city.TRANSIT { c.f.cover[layer * millionfold.world.TILES + at] } else { c.grid.access[layer * millionfold.services.CELLS + cell] }
+        if had <= 0.0 { out.new += b.used.to_u64() }
+    }
+    out
+}
+
+/// What the buildings on one connected piece of road make and use on a day like today.
+@derive(Copy)
+struct Balance { power: f32 = 0.0, power_need: f32 = 0.0, water: f32 = 0.0, water_need: f32 = 0.0 }
+
+/// The same for one building; `i` is its number, which its district follows from.
+priv fn balance(c: millionfold.city.City, b: millionfold.world.Building, i: u64, effort: f32) -> Balance {
+    let sky = c.sky()
+    let l = millionfold.grids.load_of(b, sky.use, [millionfold.ledger.power_draw(c, i), millionfold.ledger.water_draw(c, i), effort])
+    let out = Balance { power_need: l.power.to_f32(), water_need: l.water.to_f32() }
+    if b.zone == .None && millionfold.grids.source(b.kind) is .Some(s) {
+        if s.0 == .Power { out.power = s.1.to_f32() * millionfold.grids.share(b.kind, sky) * effort }
+        if s.0 == .Water { out.water = s.1.to_f32() * effort }
     }
     out
 }
 
 /// Power and water of each connected piece of road, kept until the city changes.
-pub struct Mains { key: (u64, u64, u64), net: millionfold.traffic.Net, power: Vec<f32>, water: Vec<f32>, need: Vec<f32>, thirst: Vec<f32> }
+pub struct Mains { key: (u64, u64, u64), net: millionfold.traffic.Net, pieces: Vec<Balance> }
 
 pub fn key(c: millionfold.city.City) -> (u64, u64, u64) { (c.w.build_rev, c.w.road_rev, c.w.day) }
 
 pub fn Mains.new(mut c: millionfold.city.City) -> Mains {
     let net = millionfold.roadcity.net(mut c.w, c.travel.plan.rules)
-    let p = net.pieces
-    let m = Mains { key: key(c), net: move net, power: Vec.filled<f32>(p, 0.0), water: Vec.filled<f32>(p, 0.0), need: Vec.filled<f32>(p, 0.0), thirst: Vec.filled<f32>(p, 0.0) }
+    let m = Mains { key: key(c), pieces: Vec.filled<Balance>(net.pieces, Balance {}), net: move net }
     // The city's own network may be a day old; it is put back untouched, with its traffic.
     std.mem.swap(mut c.net, mut m.net)
-    for b in c.w.buildings {
-        if !b.alive { continue }
-        let d = c.door(b)
+    for i in 0..c.w.buildings.len() {
+        if !c.w.buildings[i].alive { continue }
+        let d = c.door(c.w.buildings[i])
         if d == millionfold.traffic.NONE { continue }
         let k = c.net.piece[d]
-        let load = millionfold.grids.load_of(b, 1.0)
-        m.need[k] += load.power.to_f32()
-        m.thirst[k] += load.water.to_f32()
-        m.power[k] += millionfold.city.makes_power(b.kind)
-        m.water[k] += millionfold.city.makes_water(b.kind)
+        let l = balance(c, c.w.buildings[i], i, c.effort(i).0)
+        let b = m.pieces[k]
+        m.pieces[k] = Balance {
+            power: b.power + l.power, power_need: b.power_need + l.power_need
+            water: b.water + l.water, water_need: b.water_need + l.water_need
+        }
     }
     std.mem.swap(mut c.net, mut m.net)
     m
@@ -57,44 +76,60 @@ pub fn Mains.new(mut c: millionfold.city.City) -> Mains {
 @derive(Copy, Show)
 pub struct Supply { water: bool, makes: f32, joined: bool, have: f32 = 0.0, need: f32 = 0.0 }
 
+/// What a plant or pump would do on a day like today, with all its staff.
 pub fn Mains.supply(mut m: Mains, mut c: millionfold.city.City, kind: millionfold.world.Kind, x: u64, y: u64) -> Option<Supply> {
-    let power = millionfold.city.makes_power(kind)
-    let water = millionfold.city.makes_water(kind)
-    if power + water <= 0.0 { return .None }
-    let b = millionfold.world.Building { x: x.to_u16(), y: y.to_u16(), kind, zone: .None, size: kind.footprint().to_u8(), level: 1, cap: 0, seed: 0 }
+    let water = millionfold.city.makes_water(kind) > 0.0
+    if !water && millionfold.city.makes_power(kind) <= 0.0 { return .None }
+    let staff = millionfold.services.staff(kind)
+    let b = millionfold.world.Building {
+        x: x.to_u16(), y: y.to_u16(), kind, zone: .None, size: kind.footprint().to_u8(), level: 1, cap: staff, used: staff, flags: 7, seed: 0
+    }
+    let l = balance(c, b, c.w.buildings.len(), c.effort_of(b, millionfold.facilities.Working { share: 1.0 }).0)
+    let makes = l.water + l.power
     std.mem.swap(mut c.net, mut m.net)
     let d = c.door(b)
     let k: u64 = if d == millionfold.traffic.NONE { 0 } else { c.net.piece[d].to_u64() }
     std.mem.swap(mut c.net, mut m.net)
-    if d == millionfold.traffic.NONE { return .Some(Supply { water: water > 0.0, makes: power + water, joined: false }) }
-    let have = if water > 0.0 { m.water[k] } else { m.power[k] }
-    .Some(Supply { water: water > 0.0, makes: power + water, joined: true, have: have + power + water, need: if water > 0.0 { m.thirst[k] } else { m.need[k] + millionfold.grids.load_of(b, 1.0).power.to_f32() } })
+    if d == millionfold.traffic.NONE { return .Some(Supply { water, makes, joined: false }) }
+    let now = m.pieces[k]
+    .Some(if water { Supply { water, makes, joined: true, have: now.water + makes, need: now.water_need + l.water_need } }
+        else { Supply { water, makes, joined: true, have: now.power + makes, need: now.power_need + l.power_need } })
 }
 
 /// The grade buildings can reach on land of this value.
 pub fn grade(value: f32) -> u8 {
     let g: u8 = 1
-    while g < 5 && value > 0.22 + 0.1 * g.to_f32() { g += 1 }
+    while g < 5 && value > 0.09 * (g.to_f32() + 2.0) { g += 1 }
     g
 }
 
-/// What a stretch of zoned land would hold.
+/// What a stretch of zoned land would hold. Every building needs a road at its side, so `first` counts the
+/// smallest buildings along the roads, and `best` the largest ones as deep as they reach, at the grade the
+/// land is good for.
 @derive(Copy, Show)
 pub struct Prospect { zone: millionfold.world.Zone, grade: u8 = 1, first: u64 = 0, best: u64 = 0, spoiled: bool = false }
 
 pub fn prospect(c: millionfold.city.City, zone: millionfold.world.Zone, tiles: Vec<(u16, u16, bool)>) -> Option<Prospect> {
+    if zone == .None { return .None }
+    let wide = millionfold.ground.widest(zone)
     let n: u64 = 0
+    let front: u64 = 0
+    let deep: u64 = 0
     let value: f32 = 0.0
     let spoil: f32 = 0.0
     for t in tiles {
         if !t.2 { continue }
         let i = millionfold.world.at(t.0.to_u64(), t.1.to_u64())
         n += 1
+        let away = millionfold.ground.from_road(c.w, i)
+        if away == 1 { front += 1 }
+        if away <= wide { deep += 1 }
         value += c.f.value[i]
         spoil += std.f32.min(c.f.smoke[i] * 0.5, 0.5) + std.f32.min(c.f.noise[i] * 0.2, 0.2)
     }
-    if n == 0 || zone == .None { return .None }
+    if n == 0 { return .None }
     let g = grade(value / n.to_f32())
-    let each = millionfold.city.capacity(zone, 1, 1).to_u64()
-    .Some(Prospect { zone, grade: g, first: n * each, best: n * each * (g.to_u64() + 3) / 4, spoiled: spoil / n.to_f32() > 0.05 })
+    let first = front * millionfold.city.capacity(zone, 1, 1).to_u64()
+    let best = millionfold.city.capacity(zone, wide.to_u8(), g).to_u64() * deep / (wide * wide)
+    .Some(Prospect { zone, grade: g, first, best: std.num.max(best, first), spoiled: spoil / n.to_f32() > 0.05 })
 }

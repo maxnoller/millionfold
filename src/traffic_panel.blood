@@ -1,0 +1,1136 @@
+/// The tools for getting around: lines, taxis, signs at junctions, and where traffic comes from.
+///
+/// What they order are `Works`, see `traffic_orders.blood`. Here is what the player sees of it: the kits for the
+/// toolbox, the switches at the foot of its drawer, and what is drawn over the map.
+namespace millionfold.app
+
+priv const NOBODY: u32 = 4294967295
+
+/// What a press on the map took hold of.
+@derive(Copy, Eq)
+pub enum Grip { None, Ground, Stop { which: u64 }, Leg { before: u64 }, Line { which: u32 } }
+
+/// Where the edge with each lasting key is in the network of revision `rev`, so that a city full of signs is not
+/// searched once for each of them in every frame.
+pub struct Index { rev: u64, size: u64, of: Map<u32, u32> }
+
+/// What these tools remember between two frames.
+pub struct Reins {
+    /// The line being worked on, and the stop its switches are about.
+    line: u32 = NOBODY
+    stop: u64 = 0
+    grip: Grip = .None
+    /// The price under the pointer while its slider is held.
+    fare: Option<u16> = .None
+    /// Why nothing can be done where the pointer is, and for which question that was worked out.
+    why: Option<millionfold.traffic.Denied> = .None
+    asked: u64 = 0
+    /// The rule that the next click gives a junction.
+    control: millionfold.roads.Control = .Signals
+    /// The road, by its key, whose turns are open.
+    into: u32 = NOBODY
+    /// The road or building whose traffic is shown.
+    subject: millionfold.trace.Subject = .None
+    /// Seconds the vehicles in the picture have been on their way.
+    time: f64 = 0.0
+    index: Index = Index { rev: 0, size: 0, of: std.Map.new() }
+}
+
+// ---- The kits ----
+
+/// In the order of their tools in the drawer.
+priv const RIDES: [millionfold.transit.Ride; 5] = [.Bus, .Tram, .Metro, .Train, .Ferry]
+
+/// Colours for lines, far enough apart for most eyes.
+pub const COLOURS: [u32; 8] = [0x2F6DB5, 0xC8452E, 0x3E8E4B, 0xD9962B, 0x7A4E9E, 0x1F9AA0, 0x8C5A2B, 0xC2578F]
+
+priv fn line_craft(name: str, note: str, price: i64) -> Craft {
+    Craft {
+        name: name.clone(), note: note.clone(), price, unit: "each stop", foot: 330.0
+        use: { mut a, t => a.draw_line(t) }
+        marks: { mut a, l => a.route_marks(l) }
+        label: { mut a => a.line_label() }
+        form: { mut a, r => a.route_form(r) }
+        back: { mut a => a.let_go() }
+        drop: { mut a => a.reins = Reins {} }
+    }
+}
+
+pub fn routes_kit() -> Kit {
+    let station = millionfold.world.Kind.MetroStop.price()
+    Kit { group: "Transit", tab: "Lines", crafts: [
+        line_craft("Bus line", "On almost any road", millionfold.transit.Ride.Bus.stop_price())
+        line_craft("Tram line", "Rails on streets and avenues", millionfold.transit.Ride.Tram.stop_price())
+        line_craft("Metro line", "Passes below everything", station)
+        line_craft("Train line", "Far and fast, on a viaduct", station)
+        line_craft("Ferry line", "Between piers at the water", station)
+        Craft {
+            name: "Taxis", note: "They wait at the depots", foot: 128.0
+            use: { mut _a, _t => {} }
+            form: { mut a, r => a.taxi_form(r) }
+        }
+    ] }
+}
+
+pub fn signs_kit() -> Kit {
+    Kit { group: "Roads", tab: "Signs", crafts: [
+        Craft {
+            name: "One-way street", note: "Drag in the direction of travel"
+            use: { mut a, t => a.steer_road(t) }
+            marks: { mut a, l => a.steer_marks(l) }
+            label: { mut a => a.steer_label() }
+            drop: { mut a => a.reins = Reins {} }
+        }
+        Craft {
+            name: "Right of way", note: "Who goes first at a junction", foot: 124.0
+            use: { mut a, t => a.rule_junction(t) }
+            marks: { mut a, l => a.junction_marks(l) }
+            label: { mut a => a.junction_label() }
+            form: { mut a, r => a.junction_form(r) }
+            drop: { mut a => a.reins = Reins {} }
+        }
+        Craft {
+            name: "Turns", note: "Ban or allow them, road by road"
+            use: { mut a, t => a.rule_turn(t) }
+            marks: { mut a, l => a.turn_marks(l) }
+            label: { mut a => a.turn_label() }
+            back: { mut a =>
+                let open = a.reins.into != NOBODY
+                a.reins.into = NOBODY
+                open
+            }
+            drop: { mut a => a.reins = Reins {} }
+        }
+        Craft {
+            name: "Pedestrian crossings", note: "Take them away or put them back"
+            use: { mut a, t => a.rule_crossing(t) }
+            marks: { mut a, l => a.crossing_marks(l) }
+            label: { mut a => a.crossing_label() }
+            drop: { mut a => a.reins = Reins {} }
+        }
+        Craft {
+            name: "Cycle lanes", note: "Along streets and avenues", price: millionfold.tiles.CYCLE_PRICE, unit: "each 16 m"
+            use: { mut a, t => a.lay_cycle(t) }
+            marks: { mut a, l => a.cycle_marks(l) }
+            label: { mut a => a.cycle_label() }
+            drop: { mut a => a.reins = Reins {} }
+        }
+        Craft {
+            name: "Road tunnel", note: "Straight from one road to another"
+            use: { mut a, t => a.dig_tunnel(t) }
+            marks: { mut a, l => a.tunnel_marks(l) }
+            label: { mut a => a.tunnel_label() }
+            drop: { mut a => a.reins = Reins {} }
+        }
+    ] }
+}
+
+pub fn flow_kit() -> Kit {
+    Kit { group: "Roads", tab: "Traffic", crafts: [
+        Craft {
+            name: "Follow the traffic", note: "Where it comes from and where it goes", map: .Traffic, foot: 300.0
+            use: { mut a, t => a.ask_traffic(t) }
+            marks: { mut a, l => a.traffic_marks(l) }
+            label: { mut a => a.traffic_label() }
+            form: { mut a, r => a.traffic_form(r) }
+            back: { mut a =>
+                let shown = a.reins.subject != .None
+                a.reins.subject = .None
+                millionfold.trace.clear(mut a.city)
+                shown
+            }
+            drop: { mut a =>
+                a.reins = Reins {}
+                millionfold.trace.clear(mut a.city)
+            }
+        }
+    ] }
+}
+
+// ---- Drawing over the map ----
+
+/// How near to a thing on the map a click means it, in tiles: more when seen from far away.
+priv fn App.grab(a: App) -> f32 { std.f32.clamp(a.camera.dist * 0.022, 0.7, 5.0) }
+
+/// Whether a place is near enough to the middle of the picture to be worth drawing.
+priv fn App.in_view(a: App, p: millionfold.roads.Point) -> bool {
+    std.f32.abs(p.x - a.camera.x) + std.f32.abs(p.z - a.camera.z) < a.camera.dist * 2.6 + 16.0
+}
+
+priv fn App.lift(a: App, l: Lens, p: millionfold.roads.Point) -> Option<(f32, f32)> {
+    l.see(p.x, ground(a.city.w, std.f32.max(p.x, 0.0).to_u64(), std.f32.max(p.z, 0.0).to_u64()) + 0.12, p.z)
+}
+
+/// A line over the ground through some places.
+priv fn App.path(mut a: App, l: Lens, points: [millionfold.roads.Point], wide: f32, ink: millionfold.ui.Ink) {
+    for i in 1..points.len() {
+        let p = points[i - 1]
+        let q = points[i]
+        let n = std.num.clamp((millionfold.traffic.apart(p, q) / 3.0).to_u64() + 1, 1, 400)
+        let last: Option<(f32, f32)> = .None
+        for k in 0..=n {
+            let t = k.to_f32() / n.to_f32()
+            let m = millionfold.roads.Point { x: p.x + (q.x - p.x) * t, z: p.z + (q.z - p.z) * t }
+            if !a.in_view(m) {
+                last = .None
+                continue
+            }
+            let s = a.lift(l, m)
+            if last is .Some(u) { if s is .Some(v) { a.ui.line(u, v, wide, ink) } }
+            last = s
+        }
+    }
+}
+
+/// A line with a rim, so that it stands out on any ground.
+priv fn App.ribbon(mut a: App, l: Lens, points: [millionfold.roads.Point], wide: f32, ink: millionfold.ui.Ink) {
+    a.path(l, points, wide + 3.0, millionfold.ui.CARD.fade(0.85))
+    a.path(l, points, wide, ink)
+}
+
+/// An arrow head on the ground at `p`, pointing along `d`.
+priv fn App.arrow(mut a: App, l: Lens, p: millionfold.roads.Point, d: millionfold.roads.Point, long: f32, ink: millionfold.ui.Ink) {
+    let tip = a.lift(l, millionfold.roads.Point { x: p.x + d.x * long, z: p.z + d.z * long })
+    let left = a.lift(l, millionfold.roads.Point { x: p.x - d.x * long * 0.4 - d.z * long * 0.6, z: p.z - d.z * long * 0.4 + d.x * long * 0.6 })
+    let right = a.lift(l, millionfold.roads.Point { x: p.x - d.x * long * 0.4 + d.z * long * 0.6, z: p.z - d.z * long * 0.4 - d.x * long * 0.6 })
+    match (tip, left, right) {
+        (.Some(t), .Some(u), .Some(v)) => a.ui.triangle(t, u, v, ink)
+        _ => {}
+    }
+}
+
+/// A round mark with a rim.
+priv fn App.bead(mut a: App, l: Lens, p: millionfold.roads.Point, r: f32, ink: millionfold.ui.Ink, core: millionfold.ui.Ink) {
+    if !a.in_view(p) { return }
+    if a.lift(l, p) is .Some(s) {
+        a.ui.disc(s.0, s.1, r, ink)
+        a.ui.disc(s.0, s.1, r * 0.6, core)
+    }
+}
+
+priv fn App.cross(mut a: App, l: Lens, p: millionfold.roads.Point) {
+    if a.lift(l, p) is .Some(s) {
+        a.ui.disc(s.0, s.1, 9.0, millionfold.ui.BRICK)
+        a.ui.line((s.0 - 4.0, s.1 - 4.0), (s.0 + 4.0, s.1 + 4.0), 2.5, millionfold.ui.CARD)
+        a.ui.line((s.0 + 4.0, s.1 - 4.0), (s.0 - 4.0, s.1 + 4.0), 2.5, millionfold.ui.CARD)
+    }
+}
+
+/// The colour of a line, 0xRRGGBB.
+pub fn ink_of(c: u32) -> millionfold.ui.Ink {
+    millionfold.ui.Ink { r: ((c >> 16) & 255).to_f32() / 255.0, g: ((c >> 8) & 255).to_f32() / 255.0, b: (c & 255).to_f32() / 255.0 }
+}
+
+/// The places along some steps of a way.
+priv fn traced(net: millionfold.traffic.Net, way: [millionfold.traffic.Step]) -> Vec<millionfold.roads.Point> {
+    let out: Vec<millionfold.roads.Point> = []
+    for s in way { for i in 0u64..=6 { out.push(net.curves[s.edge].at(s.from + (s.to - s.from) * i.to_f32() / 6.0)) } }
+    out
+}
+
+/// The line that says why something cannot be done here, or nothing.
+priv fn App.objection(mut a: App) -> str { if a.reins.why is .Some(w) { "\n${a.ui.told(denied(w))}" } else { "" } }
+
+/// Whether the pointer asks something new. Looking for a way through a large city every frame would be slow.
+@overflow(wrap)
+priv fn App.asks(mut a: App, t: Touch) -> bool {
+    let c: view millionfold.city.City = a.city
+    let q: u64 = 7
+    for v in [(t.at.x * 4.0).to_u64(), (t.at.z * 4.0).to_u64(), (t.from.x * 4.0).to_u64(), (t.from.z * 4.0).to_u64(), c.travel.plan.rev, c.w.road_rev, c.w.build_rev, c.w.day, a.reins.line.to_u64(), if t.held { 1u64 } else { 0 }] {
+        q = (q ^ v) * 1099511628211
+    }
+    if q == a.reins.asked { return false }
+    a.reins.asked = q
+    true
+}
+
+// ---- Lines ----
+
+/// The kind of line that the tool in hand draws.
+priv fn App.ride(a: App) -> millionfold.transit.Ride { if a.tool is .Craft { which, .. } { RIDES[std.num.min(which, 4)] } else { .Bus } }
+
+/// The line being worked on, if it is still there.
+priv fn App.held_line(a: App) -> Option<u32> {
+    let id = a.reins.line
+    let all: view Vec<millionfold.transit.Line> = a.city.travel.plan.lines
+    if id.to_u64() < all.len() && all[id].alive && all[id].ride == a.ride() { .Some(id) } else { .None }
+}
+
+/// Lets go of the line; false when none was held.
+priv fn App.let_go(mut a: App) -> bool {
+    let held = a.held_line() is .Some(_)
+    a.reins = Reins {}
+    held
+}
+
+priv fn stop_near(l: millionfold.transit.Line, at: millionfold.roads.Point, reach: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near = reach
+    for k in 0..l.stops.len() {
+        let d = millionfold.traffic.apart(l.stops[k].at, at)
+        if d < near {
+            near = d
+            best = .Some(k)
+        }
+    }
+    best
+}
+
+/// How far a place is from the way between two others.
+priv fn off(p: millionfold.roads.Point, a: millionfold.roads.Point, b: millionfold.roads.Point) -> f32 {
+    let dx = b.x - a.x
+    let dz = b.z - a.z
+    let t = std.f32.clamp(((p.x - a.x) * dx + (p.z - a.z) * dz) / std.f32.max(dx * dx + dz * dz, 0.0001), 0.0, 1.0)
+    millionfold.traffic.apart(p, millionfold.roads.Point { x: a.x + dx * t, z: a.z + dz * t })
+}
+
+/// The leg of a line under a place, as the position a new stop there would take, and how far off it is.
+priv fn leg_near(c: millionfold.city.City, id: u32, at: millionfold.roads.Point, reach: f32) -> Option<(u64, f32)> {
+    let l: view millionfold.transit.Line = c.travel.plan.lines[id]
+    let best: Option<(u64, f32)> = .None
+    let near = reach
+    // The way back runs along the same stops.
+    let legs = if l.ring { l.legs.len() } else { std.num.min(l.legs.len(), std.num.max(l.stops.len(), 1) - 1) }
+    for j in 0..legs {
+        let points: Vec<millionfold.roads.Point> = []
+        l.stretch(c.net, j, mut points)
+        for i in 1..points.len() {
+            let d = off(at, points[i - 1], points[i])
+            if d < near {
+                near = d
+                best = .Some((j + 1, d))
+            }
+        }
+    }
+    best
+}
+
+/// The line of a kind under a place.
+priv fn line_near(c: millionfold.city.City, ride: millionfold.transit.Ride, at: millionfold.roads.Point, reach: f32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let near = reach
+    for id in 0..c.travel.plan.lines.len() {
+        let l: view millionfold.transit.Line = c.travel.plan.lines[id]
+        if !l.alive || l.ride != ride { continue }
+        if stop_near(l, at, near) is .Some(k) {
+            near = millionfold.traffic.apart(l.stops[k].at, at)
+            best = .Some(id.to_u32())
+        }
+        if leg_near(c, id.to_u32(), at, near) is .Some(g) {
+            near = g.1
+            best = .Some(id.to_u32())
+        }
+    }
+    best
+}
+
+/// Whether a click on this stop closes the line to a ring.
+priv fn closes(l: millionfold.transit.Line, k: u64) -> bool { k == 0 && l.stops.len() > 2 && !l.ring }
+
+/// Brings the road network closer to what the player has built, a few milliseconds a frame. Until it is there a pointer
+/// that only hovers sees the one before; pressing and letting go act on the network, so they finish it.
+priv fn App.look_up_roads(mut a: App, t: Touch) {
+    if t.pressed || t.released { a.city.refresh_net() } else { let _ = millionfold.travel.catch_up(mut a.city, 3_000_000) }
+}
+
+priv fn App.draw_line(mut a: App, t: Touch) {
+    a.look_up_roads(t)
+    let ride = a.ride()
+    let reach = a.grab()
+    let held = a.held_line()
+    if t.pressed {
+        a.reins.grip = .Ground
+        match held {
+            .Some(id) => {
+                if stop_near(a.city.travel.plan.lines[id], t.at, reach) is .Some(which) { a.reins.grip = .Stop { which } }
+                else if leg_near(a.city, id, t.at, reach) is .Some(g) { a.reins.grip = .Leg { before: g.0 } }
+            }
+            .None => if line_near(a.city, ride, t.at, reach) is .Some(which) { a.reins.grip = .Line { which } }
+        }
+    }
+    a.price_stop(t, ride, held, reach)
+    if !t.released { return }
+    let grip = a.reins.grip
+    a.reins.grip = .None
+    let moved = millionfold.traffic.apart(t.from, t.at) > reach
+    match held {
+        .Some(id) => match grip {
+            .Stop { which } => {
+                a.reins.stop = which
+                if moved { let _ = a.direct(.Shift { line: id, stop: which, at: t.at }) }
+                else if closes(a.city.travel.plan.lines[id], which) { let _ = a.direct(.Extend { line: id, at: a.city.travel.plan.lines[id].stops[0].at }) }
+            }
+            .Leg { before } => {
+                if moved { if a.direct(.Insert { line: id, before, at: t.at }) { a.reins.stop = before } }
+                else { a.add_stop(id, t.at) }
+            }
+            .Ground | .Line { .. } => a.add_stop(id, t.at)
+            .None => {}
+        }
+        .None => match grip {
+            .Line { which } => a.reins = Reins { line: which, time: a.reins.time }
+            .None => {}
+            _ => {
+                let line = a.city.travel.plan.lines.len().to_u32()
+                if a.direct(.Begin { line, ride, colour: a.new_colour(), at: t.at }) { a.reins = Reins { line, time: a.reins.time } }
+            }
+        }
+    }
+}
+
+priv fn App.add_stop(mut a: App, id: u32, at: millionfold.roads.Point) {
+    if a.direct(.Extend { line: id, at }) { a.reins.stop = std.num.max(a.city.travel.plan.lines[id].stops.len(), 1) - 1 }
+}
+
+/// The colour a line has on the map: the one it was opened with, or what the player chose since.
+pub fn App.hue(a: App, id: u64) -> u32 { millionfold.style.line_colour(a.city.w, id.to_u32(), a.city.travel.plan.lines[id].colour) }
+
+/// The colour that the fewest lines have.
+priv fn App.new_colour(a: App) -> u32 {
+    let best = COLOURS[0]
+    let least: u64 = 1_000_000
+    for c in COLOURS {
+        let n: u64 = 0
+        for k in 0..a.city.travel.plan.lines.len() { if a.city.travel.plan.lines[k].alive && a.hue(k) == c { n += 1 } }
+        if n < least {
+            least = n
+            best = c
+        }
+    }
+    best
+}
+
+/// What a stop under the pointer would cost, or why there can be none.
+priv fn App.price_stop(mut a: App, t: Touch, ride: millionfold.transit.Ride, held: Option<u32>, reach: f32) {
+    if !a.asks(t) { return }
+    a.plan.cost = 0
+    a.reins.why = .None
+    if a.reins.grip is .Stop { .. } | .Leg { .. } | .Line { .. } { return }
+    let went: Result<i64, millionfold.traffic.Denied> = match held {
+        .Some(id) => {
+            if stop_near(a.city.travel.plan.lines[id], t.at, reach) is .Some(_) { return }
+            try millionfold.transit.quote(a.city, id, t.at)
+        }
+        .None => {
+            if line_near(a.city, ride, t.at, reach) is .Some(_) { return }
+            try millionfold.transit.quote_first(a.city, ride, t.at)
+        }
+    }
+    match went {
+        .Ok(cost) => {
+            a.plan.cost = cost
+            if !a.city.w.unlimited && cost > a.city.w.money { a.reins.why = .Some(.NoMoney) }
+        }
+        .Err(why) => a.reins.why = .Some(why)
+    }
+}
+
+priv fn line_title(mut a: App, id: u32) -> str { a.ui.sentence("Line {}", ["${id + 1}"]) }
+
+priv fn App.line_label(mut a: App) -> str {
+    let why = a.objection()
+    if why.len() > 0 { return why }
+    let at = a.hover_at
+    let reach = a.grab()
+    if a.held_line() is .Some(id) {
+        if stop_near(a.city.travel.plan.lines[id], at, reach) is .Some(k) {
+            return "\n${a.ui.told(if closes(a.city.travel.plan.lines[id], k) { "Click to close the line to a ring" } else { "Drag to move the stop" })}"
+        }
+        return "\n${a.ui.told(if a.city.travel.plan.lines[id].ring { "Drag the line to add a stop" } else { "Click for the next stop" })}"
+    }
+    if line_near(a.city, a.ride(), at, reach) is .Some(id) { return "\n${line_title(mut a, id)}" }
+    "\n${a.ui.told("Click to begin a line")}"
+}
+
+priv fn App.route_marks(mut a: App, l: Lens) {
+    let ride = a.ride()
+    let held = a.held_line()
+    let plan = std.mem.take(mut a.city.travel.plan.lines)
+    for turn in 0u64..2 {
+        for id in 0..plan.len() {
+            let g: view millionfold.transit.Line = plan[id]
+            let mine = held is .Some(h) && h.to_u64() == id
+            // The line in hand lies on top of the others.
+            if !g.alive || g.ride != ride || mine != (turn == 1) { continue }
+            a.show_line(l, g, millionfold.style.line_colour(a.city.w, id.to_u32(), g.colour), mine, held is .Some(_))
+        }
+    }
+    if held is .Some(id) { a.reach_out(l, plan[id], millionfold.style.line_colour(a.city.w, id, plan[id].colour)) }
+    a.city.travel.plan.lines = move plan
+    a.show_vehicles(l, ride)
+}
+
+/// The vehicles of a kind as dots, the darker the fuller. They run faster than in life, or one would see nothing move.
+priv fn App.show_vehicles(mut a: App, l: Lens, ride: millionfold.transit.Ride) {
+    let all: Vec<millionfold.transit.Vehicle> = []
+    millionfold.transit.vehicles(a.city.travel.plan, a.city.net, a.reins.time * 6.0, mut all)
+    for v in all {
+        if v.ride != ride || !a.in_view(v.at) { continue }
+        a.bead(l, v.at, 5.5, millionfold.ui.INK, millionfold.ui.CARD.mixed(millionfold.ui.INK, v.load))
+    }
+}
+
+/// One line with its stops. The one in hand is as thick on each leg as that is full.
+priv fn App.show_line(mut a: App, l: Lens, g: millionfold.transit.Line, hue: u32, mine: bool, others: bool) {
+    let ink = ink_of(hue).fade(if mine || !others { 1.0 } else { 0.45 })
+    if g.legs.is_empty() {
+        // There is no way yet: only the stops, joined by a thin thread.
+        a.path(l, [s.at for s in g.stops], 1.5, millionfold.ui.BRICK)
+    } else {
+        // There and back along the same road is drawn once, as full as the fuller side.
+        let n = g.legs.len()
+        for j in 0..(if g.ring { n } else { (n + 1) / 2 }) {
+            let points: Vec<millionfold.roads.Point> = []
+            g.stretch(a.city.net, j, mut points)
+            let load = if g.ring { g.legs[j].load } else { std.f32.max(g.legs[j].load, g.legs[n - 1 - j].load) }
+            let full = load / std.f32.max(g.places(), 1.0)
+            if mine { a.ribbon(l, points, 3.5 + 5.0 * std.f32.min(full, 1.3), ink) } else { a.path(l, points, 3.0, ink) }
+        }
+    }
+    for k in 0..g.stops.len() {
+        let on = mine && a.reins.stop == k
+        a.bead(l, g.stops[k].at, if mine { 9.0 } else { 6.0 }, if on { millionfold.ui.OCHRE } else { ink }, millionfold.ui.CARD)
+    }
+}
+
+/// Where the line would go from here to the pointer.
+priv fn App.reach_out(mut a: App, l: Lens, g: millionfold.transit.Line, hue: u32) {
+    if a.hover is .None || a.ui.over { return }
+    let to = a.hover_at
+    let n = g.stops.len()
+    let ink = (if a.reins.why is .Some(_) { millionfold.ui.BRICK } else { ink_of(hue) }).fade(0.75)
+    match a.reins.grip {
+        .Stop { which } => {
+            if which >= n { return }
+            for k in 0..n {
+                let beside = k + 1 == which || k == which + 1 || (g.ring && (k + which == n - 1) && (k == 0 || which == 0))
+                if beside && k != which { a.path(l, [g.stops[k].at, to], 2.5, ink) }
+            }
+        }
+        .Leg { before } => {
+            if before == 0 || before > n { return }
+            a.path(l, [g.stops[before - 1].at, to, g.stops[before % n].at], 2.5, ink)
+        }
+        _ => if n > 0 && !g.ring { a.path(l, [g.stops[n - 1].at, to], 2.5, ink) }
+    }
+    a.bead(l, to, 7.0, ink, millionfold.ui.CARD)
+}
+
+/// Why a line does not run, in a few words.
+fn line_state(f: millionfold.transit.Fault) -> str {
+    match f {
+        .None => "Running", .New => "Runs from tomorrow", .TooShort => "Needs a second stop", .StopLost => "A stop has lost its road or station"
+        .NoWay => "No way from stop to stop", .NoVehicles => "No vehicles", .NoCrew => "No drivers at the depots"
+    }
+}
+
+/// A small button with a sign on it.
+priv fn App.small(mut a: App, x: f32, y: f32, w: f32, key: str, caption: str) -> bool {
+    a.ui.button(millionfold.ui.rect(x, y - 12.0, w, 24.0), key, caption, false)
+}
+
+priv fn App.route_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let .Some(id) = a.held_line() else {
+        a.list_lines(r)
+        return
+    }
+    let g: view millionfold.transit.Line = a.city.travel.plan.lines[id]
+    let (ride, fault, riders, vehicles, out, stops, colour, old_fare) = (g.ride, g.fault, g.riders, g.vehicles, g.out, g.stops.len(), a.hue(id.to_u64()), g.fare)
+    let (headway, crowd, upkeep, income) = (g.headway, g.crowd, g.upkeep, g.income)
+    let title = line_title(mut a, id)
+    let y = r.y + 26.0
+    let _ = a.ui.bold(r.x, y, 16.0, ink_of(colour), title)
+    a.ui.right(r.right(), y, 13.0, if fault == .None { millionfold.ui.MOSS } else { millionfold.ui.BRICK }, line_state(fault))
+    y += 24.0
+    a.row(r, y, "Riders yesterday", millionfold.names.whole(riders.to_i64()))
+    y += 21.0
+    a.row(r, y, "Every", if headway > 0.0 { a.ui.sentence("{} min", ["${std.f32.max(std.f32.round(headway / 60.0), 1.0).to_u64()}"]) } else { "-" })
+    y += 21.0
+    a.row(r, y, "Fullest stretch", millionfold.names.percent(crowd))
+    y += 21.0
+    a.row(r, y, "Fares less running cost", millionfold.names.euros(income - upkeep))
+    // Vehicles.
+    y += 28.0
+    let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "Vehicles")
+    if a.small(r.x + 88.0, y, 28.0, "Fewer vehicles", "-") && vehicles > 0 { let _ = a.direct(.Fleet { line: id, vehicles: vehicles - 1 }) }
+    a.ui.middle(r.x + 134.0, y, 15.0, millionfold.ui.INK, "$vehicles")
+    if a.small(r.x + 152.0, y, 28.0, "More vehicles", "+") { let _ = a.direct(.Fleet { line: id, vehicles: vehicles + 1 }) }
+    if out < vehicles { a.ui.right(r.right(), y, 13.0, millionfold.ui.BRICK, a.ui.sentence("{} out", ["$out"])) }
+    else { a.ui.right(r.right(), y, 13.0, millionfold.ui.FADED, millionfold.names.euros(ride.vehicle_price())) }
+    // The price moves in steps of ten cents, and the order goes out when the slider is let go.
+    y += 30.0
+    let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "Price of a ride")
+    let cents = a.reins.fare ?? old_fare
+    let v = a.ui.slider(millionfold.ui.rect(r.x + 112.0, y - 12.0, r.w - 168.0, 24.0), "Line fare", cents.to_f32() / 500.0)
+    let next = std.f32.round(v * 50.0).to_u16() * 10
+    if next != cents && a.ui.hold != 0 { a.reins.fare = .Some(next) }
+    a.ui.right(r.right(), y, 14.0, millionfold.ui.INK, coins(cents.to_u64()))
+    if a.ui.released && a.reins.fare is .Some(f) {
+        a.reins.fare = .None
+        if f != old_fare { let _ = a.direct(.Fare { line: id, cents: f }) }
+    }
+    // Colours.
+    y += 30.0
+    for k in 0..COLOURS.len() {
+        let face = millionfold.ui.rect(r.x + k.to_f32() * 34.0, y - 11.0, 28.0, 22.0)
+        let h = a.ui.hit(face, "Line colour ${k + 1}")
+        if COLOURS[k] == colour { a.ui.plate(millionfold.ui.rect(face.x - 3.0, face.y - 3.0, face.w + 6.0, face.h + 6.0), 4.0, millionfold.ui.INK) }
+        else if h.hover { a.ui.plate(millionfold.ui.rect(face.x - 2.0, face.y - 2.0, face.w + 4.0, face.h + 4.0), 4.0, millionfold.ui.RULE) }
+        a.ui.plate(face, 3.0, ink_of(COLOURS[k]))
+        if h.clicked && COLOURS[k] != colour {
+            // Back to the colour it was opened with leaves nothing to remember.
+            let own = a.city.travel.plan.lines[id].colour
+            let _ = a.adorn(.Tint { kind: .Line, ids: [id.to_u64()], colour: if COLOURS[k] == own { 0 } else { COLOURS[k] + 16777216 } })
+        }
+    }
+    // Stops one by one; the first and last are reached this way too.
+    y += 34.0
+    if stops > 0 {
+        let k = std.num.min(a.reins.stop, stops - 1)
+        a.reins.stop = k
+        if a.small(r.x, y, 26.0, "Stop before", "<") { a.look_at_stop(id, (k + stops - 1) % stops) }
+        a.ui.middle(r.x + 76.0, y, 13.0, millionfold.ui.INK, a.ui.sentence("Stop {} of {}", ["${k + 1}", "$stops"]))
+        if a.small(r.x + 126.0, y, 26.0, "Stop after", ">") { a.look_at_stop(id, (k + 1) % stops) }
+        if a.small(r.x + 166.0, y, r.w - 166.0, "Take the stop away", a.ui.told("Take away")) {
+            if a.direct(.Drop { line: id, stop: k }) { a.reins.stop = if k > 0 { k - 1 } else { 0 } }
+        }
+    }
+    y += 32.0
+    let half = (r.w - 8.0) / 2.0
+    if a.small(r.x, y, half, "Line done", a.ui.told("Done")) { let _ = a.let_go() }
+    if a.small(r.x + half + 8.0, y, half, "Close the line", a.ui.told("Close the line")) { if a.direct(.Close { line: id }) { a.reins = Reins {} } }
+}
+
+/// An amount of cents as coins.
+priv fn coins(cents: u64) -> str { "\u{20AC}${cents / 100}.${cents % 100 / 10}${cents % 10}" }
+
+priv fn App.look_at_stop(mut a: App, id: u32, k: u64) {
+    a.reins.stop = k
+    let p = a.city.travel.plan.lines[id].stops[k].at
+    a.go_to(p.x, p.z)
+}
+
+/// The lines of this kind to choose from, the busiest first, and what the depots have to give.
+priv fn App.list_lines(mut a: App, r: millionfold.ui.Rect) {
+    let ride = a.ride()
+    let y = r.y + 26.0
+    let found: Vec<(u64, u32, u32, millionfold.transit.Fault)> = []
+    for id in 0..a.city.travel.plan.lines.len() {
+        let g: view millionfold.transit.Line = a.city.travel.plan.lines[id]
+        if g.alive && g.ride == ride { found.push((g.riders, id.to_u32(), a.hue(id), g.fault)) }
+    }
+    found.sort_by { x, z => if x.0 != z.0 { z.0.cmp(x.0) } else { x.1.cmp(z.1) } }
+    if ride.on_road() {
+        let (used, room) = millionfold.transit.depots(a.city)
+        a.row(r, y, "Vehicles at the depots", a.ui.sentence("{} of {}", ["$used", "$room"]))
+        y += 24.0
+    }
+    if found.is_empty() {
+        let _ = a.ui.prose(r.x, y, r.w, 13.0, millionfold.ui.FADED, "Click on the map to begin a line, and once more for each stop. A click on the first stop closes it to a ring.")
+        return
+    }
+    let _ = a.ui.text(r.x, y, 13.0, millionfold.ui.FADED, "Riders yesterday")
+    y += 22.0
+    for k in 0..std.num.min(found.len(), 9) {
+        let f = found[k]
+        let row = millionfold.ui.rect(r.x - 4.0, y - 13.0, r.w + 8.0, 25.0)
+        let h = a.ui.hit(row, "Choose line ${f.1 + 1}")
+        if h.hover { a.ui.plate(row, 4.0, millionfold.ui.CARD) }
+        a.ui.plate(millionfold.ui.rect(r.x, y - 7.0, 20.0, 14.0), 3.0, ink_of(f.2))
+        let title = line_title(mut a, f.1)
+        let _ = a.ui.name(r.x + 28.0, y, 14.0, millionfold.ui.INK, title)
+        if f.3 == .None { a.ui.right(r.right(), y, 14.0, millionfold.ui.INK, millionfold.names.whole(f.0.to_i64())) }
+        else { a.ui.right(r.right(), y, 12.0, millionfold.ui.BRICK, line_state(f.3)) }
+        if h.clicked {
+            a.reins = Reins { line: f.1, time: a.reins.time }
+            if a.city.travel.plan.lines[f.1].stops.len() > 0 { a.look_at_stop(f.1, 0) }
+        }
+        y += 26.0
+    }
+    if found.len() > 9 {
+        let more = a.ui.sentence("and {} more, to be found on the map", ["${found.len() - 9}"])
+        let _ = a.ui.name(r.x, y, 12.0, millionfold.ui.FADED, more)
+    }
+}
+
+priv fn App.taxi_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let room = millionfold.transit.taxi_room(a.city)
+    let n = a.city.travel.plan.taxis.to_u64()
+    let y = r.y + 30.0
+    let _ = a.ui.text(r.x, y, 14.0, millionfold.ui.FADED, "Taxi licences")
+    if a.small(r.x + 152.0, y, 32.0, "Fewer taxis", "-") && n > 0 { let _ = a.direct(.Taxis { count: (n - std.num.min(n, 10)).to_u16() }) }
+    a.ui.middle(r.x + 206.0, y, 15.0, millionfold.ui.INK, "$n")
+    // At the limit one more is asked for, so that the refusal says what is missing.
+    if a.small(r.x + 228.0, y, 32.0, "More taxis", "+") { let _ = a.direct(.Taxis { count: (if n < room { std.num.min(n + 10, room) } else { n + 1 }).to_u16() }) }
+    y += 28.0
+    a.row(r, y, "Room at the depots", millionfold.names.whole(room.to_i64()))
+    y += 22.0
+    a.row(r, y, "Trips yesterday", millionfold.names.whole(a.city.travel.stats.modes[millionfold.travel.Mode.Taxi.index()].to_i64()))
+    y += 22.0
+    let _ = a.ui.text(r.x, y, 12.0, millionfold.ui.FADED, "Each trip pays the city a coin")
+}
+
+// ---- Signs ----
+
+/// The roads that a drag covers, or why it covers none.
+priv fn App.dragged(a: App) -> Option<Vec<millionfold.traffic.Step>> {
+    let .Some(d) = a.drag else { return .None }
+    if millionfold.traffic.apart(d.start, a.hover_at) < 0.8 { return .None }
+    (try way_between(a.city.net, d.start, a.hover_at)).ok()
+}
+
+/// Whether the road under a place is one-way, and if so its open side.
+priv fn one_way_at(c: millionfold.city.City, at: millionfold.roads.Point) -> Option<u32> {
+    let p = c.net.nearest_road(at, NEAR)
+    if p.edge == millionfold.traffic.NONE { return .None }
+    let t = c.net.twin[p.edge]
+    if t == millionfold.traffic.NONE || c.net.edges[p.edge].barred == c.net.edges[t].barred { return .None }
+    .Some(if c.net.edges[p.edge].barred { t } else { p.edge })
+}
+
+/// Notes why a drag along roads would be refused.
+priv fn App.weigh_drag(mut a: App, t: Touch) {
+    a.look_up_roads(t)
+    if !a.asks(t) { return }
+    a.reins.why = .None
+    a.plan.cost = 0
+    if a.city.net.nearest_road(t.at, NEAR).edge == millionfold.traffic.NONE { a.reins.why = .Some(.NoRoad) }
+    else if t.held && millionfold.traffic.apart(t.from, t.at) >= 0.8 { a.reins.why = (try way_between(a.city.net, t.from, t.at)).err() }
+}
+
+priv fn App.steer_road(mut a: App, t: Touch) {
+    a.weigh_drag(t)
+    if !t.released { return }
+    if millionfold.traffic.apart(t.from, t.at) >= 0.8 {
+        let _ = a.direct(.Steer { from: t.from, to: t.at, one: true })
+    } else if one_way_at(a.city, t.at) is .Some(e) {
+        // The whole stretch between two junctions, so not only the tile under the pointer.
+        let (from, to) = (a.city.net.curves[e].at(0.1), a.city.net.curves[e].at(0.9))
+        let _ = a.direct(.Steer { from, to, one: false })
+    }
+}
+
+priv fn App.steer_label(mut a: App) -> str {
+    let why = a.objection()
+    if why.len() > 0 { return why }
+    if a.drag is .None && one_way_at(a.city, a.hover_at) is .Some(_) { return "\n${a.ui.told("Click to open it to both sides")}" }
+    "\n${a.ui.told("Drag along the road")}"
+}
+
+priv fn App.steer_marks(mut a: App, l: Lens) {
+    for e in 0..a.city.net.edges.len() {
+        let g = a.city.net.edges[e]
+        let t = a.city.net.twin[e]
+        if g.barred || t == millionfold.traffic.NONE || !a.city.net.edges[t].barred || g.under { continue }
+        let c = a.city.net.curves[e]
+        let n = std.num.clamp((g.tiles / 4.0).to_u64(), 1, 12)
+        for k in 0..n {
+            let s = (k.to_f32() + 0.5) / n.to_f32()
+            if a.in_view(c.at(s)) { a.arrow(l, c.at(s), c.heading(s), 0.6, millionfold.ui.SLATE) }
+        }
+    }
+    if a.dragged() is .Some(way) {
+        a.ribbon(l, traced(a.city.net, way), 4.0, millionfold.ui.OCHRE)
+        let last = way[way.len() - 1]
+        a.arrow(l, a.city.net.curves[last.edge].at(last.to), a.city.net.curves[last.edge].heading(last.to), 1.0, millionfold.ui.OCHRE)
+    }
+}
+
+/// The rules a junction can have, in the order of their buttons.
+priv const CONTROLS: [millionfold.roads.Control; 5] = [.Auto, .Signals, .AllStop, .GiveWay, .Roundabout]
+
+pub fn control_name(c: millionfold.roads.Control) -> str {
+    match c { .Auto => "The city decides", .Signals => "Traffic lights", .AllStop => "Everyone stops", .GiveWay => "Side roads give way", .Roundabout => "Roundabout" }
+}
+
+priv fn App.rule_junction(mut a: App, t: Touch) {
+    a.look_up_roads(t)
+    let there = junction_at(a.city.net, t.at)
+    a.reins.why = if there is .None { .Some(.NoJunction) } else { .None }
+    if t.released { let _ = a.direct(.Junction { at: t.at, control: a.reins.control }) }
+}
+
+priv fn App.junction_label(mut a: App) -> str {
+    let .Some(n) = junction_at(a.city.net, a.hover_at) else { return a.objection() }
+    let now = "\n${a.ui.sentence("Now: {}", [a.ui.told(control_name(a.city.net.control[n]))])}"
+    if a.city.net.spots[n].control == .Auto { now.push("\n${a.ui.told("Chosen by the city")}") }
+    now
+}
+
+priv fn App.junction_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let half = (r.w - 8.0) / 2.0
+    for k in 0..CONTROLS.len() {
+        let x = r.x + (k % 2).to_f32() * (half + 8.0)
+        let y = r.y + 16.0 + (k / 2).to_f32() * 34.0
+        let name = control_name(CONTROLS[k])
+        if a.ui.button(millionfold.ui.rect(x, y, half, 28.0), "Rule $name", name, a.reins.control == CONTROLS[k]) { a.reins.control = CONTROLS[k] }
+    }
+}
+
+/// The sign of a rule, drawn at a place on the screen.
+priv fn App.sign(mut a: App, x: f32, y: f32, c: millionfold.roads.Control) {
+    match c {
+        .Signals => {
+            a.ui.plate(millionfold.ui.rect(x - 5.0, y - 11.0, 10.0, 22.0), 3.0, millionfold.ui.INK)
+            a.ui.disc(x, y - 6.5, 2.8, millionfold.ui.BRICK)
+            a.ui.disc(x, y, 2.8, millionfold.ui.OCHRE)
+            a.ui.disc(x, y + 6.5, 2.8, millionfold.ui.BEST)
+        }
+        .AllStop => {
+            a.ui.disc(x, y, 9.0, millionfold.ui.BRICK)
+            a.ui.fill(millionfold.ui.rect(x - 5.5, y - 1.8, 11.0, 3.6), millionfold.ui.CARD)
+        }
+        .GiveWay => {
+            a.ui.triangle((x - 10.0, y - 7.0), (x + 10.0, y - 7.0), (x, y + 10.0), millionfold.ui.BRICK)
+            a.ui.triangle((x - 5.5, y - 4.5), (x + 5.5, y - 4.5), (x, y + 5.0), millionfold.ui.CARD)
+        }
+        .Roundabout => {
+            a.ui.disc(x, y, 10.0, millionfold.ui.SLATE)
+            a.ui.disc(x, y, 6.0, millionfold.ui.CARD)
+            a.ui.disc(x, y, 3.0, millionfold.ui.SLATE)
+        }
+        .Auto => {}
+    }
+}
+
+priv fn App.junction_marks(mut a: App, l: Lens) {
+    for n in 0..a.city.net.spots.len() {
+        if a.city.net.first[n + 1] - a.city.net.first[n] < 3 { continue }
+        let s = a.city.net.spots[n]
+        // From far away only what the player has set.
+        if !a.in_view(s.at) || (a.camera.dist > 90.0 && s.control == .Auto) { continue }
+        if a.lift(l, s.at) is .Some(p) {
+            if s.control != .Auto { a.ui.disc(p.0, p.1, 14.0, millionfold.ui.OCHRE) }
+            a.sign(p.0, p.1, a.city.net.control[n])
+        }
+    }
+    if a.hover is .Some(_) && !a.ui.over && junction_at(a.city.net, a.hover_at) is .Some(n) {
+        a.bead(l, a.city.net.spots[n].at, 16.0, millionfold.ui.OCHRE.fade(0.6), millionfold.ui.CARD.fade(0.3))
+    }
+}
+
+/// A place on the road that leaves a junction along an edge, far enough out to tell the roads apart.
+priv fn arm_spot(net: millionfold.traffic.Net, e: u32, far: f32) -> millionfold.roads.Point { net.curves[e].at(std.f32.min(far / std.f32.max(net.edges[e].tiles, 0.1), 0.45)) }
+
+/// The road at a junction that the pointer means, as the edge that leaves there.
+priv fn arm_at(net: millionfold.traffic.Net, at: millionfold.roads.Point) -> Option<(u32, u32)> {
+    let n = junction_at(net, at) ?? return .None
+    let best: Option<(u32, u32)> = .None
+    let near: f32 = 1.0e9
+    for e in net.first[n]..net.first[n + 1] {
+        let d = millionfold.traffic.apart(arm_spot(net, e, 1.6), at)
+        if d < near && !net.edges[e].under {
+            near = d
+            best = .Some((n, e))
+        }
+    }
+    best
+}
+
+/// The road whose turns are open, as an edge that ends at its junction.
+priv fn App.approach(a: App) -> Option<u32> { if a.reins.into == NOBODY { .None } else { edge_of(a.city.net, a.reins.into) } }
+
+/// Brings the index of edges up to date with the network.
+priv fn App.index_edges(mut a: App) {
+    let (rev, size) = (a.city.net_rev, a.city.net.edges.len())
+    if a.reins.index.rev == rev && a.reins.index.size == size { return }
+    let of: Map<u32, u32> = std.Map.with_capacity(size)
+    for e in 0..size { of.insert(a.city.net.edges[e].key, e.to_u32()) }
+    a.reins.index = Index { rev, size, of: move of }
+}
+
+/// The edge with a lasting key, after `index_edges`. A city just loaded may have the revision of the one before it.
+priv fn App.edge_by(a: App, key: u32) -> Option<u32> {
+    let e = a.reins.index.of.get_cloned(key) ?? return .None
+    if e.to_u64() < a.city.net.edges.len() && a.city.net.edges[e].key == key { .Some(e) } else { edge_of(a.city.net, key) }
+}
+
+priv fn App.rule_turn(mut a: App, t: Touch) {
+    a.look_up_roads(t)
+    let there = arm_at(a.city.net, t.at)
+    a.reins.why = if there is .None { .Some(.NoJunction) } else { .None }
+    if !t.released { return }
+    let .Some((n, out)) = there else {
+        a.reins.into = NOBODY
+        return
+    }
+    if a.approach() is .Some(into) {
+        if a.city.net.edges[into].to == n {
+            if a.city.net.twin[into] == out { a.reins.into = NOBODY }
+            else {
+                let open = !millionfold.turns.allowed(a.city.net, into, out)
+                let _ = a.direct(.Turn { into: a.reins.into, out: a.city.net.edges[out].key, open })
+            }
+            return
+        }
+    }
+    let come = a.city.net.twin[out]
+    if come != millionfold.traffic.NONE { a.reins.into = a.city.net.edges[come].key }
+}
+
+priv fn App.turn_label(mut a: App) -> str {
+    let why = a.objection()
+    if why.len() > 0 { return why }
+    if a.approach() is .None { return "\n${a.ui.told("Click the road that leads to the junction")}" }
+    "\n${a.ui.told("Click where it may go on, or may not")}"
+}
+
+priv fn App.turn_marks(mut a: App, l: Lens) {
+    if a.approach() is .Some(into) {
+        let n = a.city.net.edges[into].to
+        let back = a.city.net.twin[into]
+        let come: Vec<millionfold.roads.Point> = [arm_spot(a.city.net, back, 3.0), arm_spot(a.city.net, back, 0.8)]
+        a.ribbon(l, come, 6.0, millionfold.ui.OCHRE)
+        for e in a.city.net.first[n]..a.city.net.first[n + 1] {
+            if e == back || a.city.net.edges[e].barred || a.city.net.edges[e].under { continue }
+            let open = millionfold.turns.allowed(a.city.net, into, e)
+            let ink = if open { millionfold.ui.MOSS } else { millionfold.ui.BRICK }
+            let p = arm_spot(a.city.net, e, 2.4)
+            a.path(l, [a.city.net.spots[n].at, p], 4.0, ink)
+            a.arrow(l, p, a.city.net.curves[e].heading(0.2), 0.8, ink)
+            if !open { a.cross(l, arm_spot(a.city.net, e, 1.4)) }
+        }
+        return
+    }
+    // Every road to a junction with a rule of the player's.
+    a.index_edges()
+    for k in a.city.travel.plan.turns.clone() {
+        if a.edge_by(k.into) is .Some(e) {
+            let t = a.city.net.twin[e]
+            if t != millionfold.traffic.NONE && a.in_view(a.city.net.curves[t].at(0.0)) { a.bead(l, arm_spot(a.city.net, t, 1.2), 8.0, if k.lanes == 0 { millionfold.ui.BRICK } else { millionfold.ui.SLATE }, millionfold.ui.CARD) }
+        }
+    }
+    if a.hover is .Some(_) && !a.ui.over && arm_at(a.city.net, a.hover_at) is .Some((_, e)) {
+        a.path(l, [arm_spot(a.city.net, e, 3.0), arm_spot(a.city.net, e, 0.8)], 6.0, millionfold.ui.OCHRE.fade(0.7))
+    }
+}
+
+priv fn App.rule_crossing(mut a: App, t: Touch) {
+    a.look_up_roads(t)
+    let there = arm_at(a.city.net, t.at)
+    a.reins.why = if there is .None { .Some(.NoJunction) } else { .None }
+    if t.released && there is .Some((_, e)) { let _ = a.direct(.Crossing { road: a.city.net.edges[e].key, there: !millionfold.turns.has_crossing(a.city, e) }) }
+}
+
+priv fn App.crossing_label(mut a: App) -> str {
+    let .Some((_, e)) = arm_at(a.city.net, a.hover_at) else { return a.objection() }
+    "\n${a.ui.told(if millionfold.turns.has_crossing(a.city, e) { "Click to take the crossing away" } else { "Click to put the crossing back" })}"
+}
+
+priv fn App.crossing_marks(mut a: App, l: Lens) {
+    a.index_edges()
+    for key in a.city.travel.plan.closed.clone() { if a.edge_by(key) is .Some(e) && a.in_view(a.city.net.curves[e].at(0.0)) { a.cross(l, arm_spot(a.city.net, e, 0.9)) } }
+    if a.hover is .None || a.ui.over { return }
+    let .Some((n, mine)) = arm_at(a.city.net, a.hover_at) else { return }
+    for e in a.city.net.first[n]..a.city.net.first[n + 1] {
+        if !millionfold.turns.has_crossing(a.city, e) || a.city.net.edges[e].under { continue }
+        let p = arm_spot(a.city.net, e, 0.9)
+        let d = a.city.net.curves[e].heading(0.1)
+        let ink = if e == mine { millionfold.ui.OCHRE } else { millionfold.ui.CARD }
+        for k in 0u64..5 {
+            let s = (k.to_f32() - 2.0) * 0.16
+            let q = millionfold.roads.Point { x: p.x - d.z * s, z: p.z + d.x * s }
+            a.path(l, [q, millionfold.roads.Point { x: q.x + d.x * 0.25, z: q.z + d.z * 0.25 }], 3.5, ink)
+        }
+    }
+}
+
+/// Whether a drag from here paints cycle lanes, or takes away those that are there.
+priv fn App.paints(a: App, from: millionfold.roads.Point) -> bool {
+    let p = a.city.net.nearest_road(from, NEAR)
+    p.edge == millionfold.traffic.NONE || a.city.net.edges[p.edge].cycle != .Lane
+}
+
+priv fn App.lay_cycle(mut a: App, t: Touch) {
+    a.weigh_drag(t)
+    if t.held && a.reins.why is .None && !millionfold.roadcity.is_curved(a.city.w) {
+        if a.dragged() is .Some(way) {
+            match try millionfold.tiles.cycle_price(a.city, way, a.paints(t.from)) { .Ok(cost) => a.plan.cost = cost, .Err(why) => a.reins.why = .Some(why) }
+        }
+    }
+    if t.released && millionfold.traffic.apart(t.from, t.at) >= 0.8 { let _ = a.direct(.Cycle { from: t.from, to: t.at, on: a.paints(t.from) }) }
+}
+
+priv fn App.cycle_label(mut a: App) -> str {
+    let why = a.objection()
+    if why.len() > 0 { return why }
+    let from = if a.drag is .Some(d) { d.start } else { a.hover_at }
+    "\n${a.ui.told(if a.paints(from) { "Drag along the road" } else { "Drag to take the lanes away" })}"
+}
+
+priv fn App.cycle_marks(mut a: App, l: Lens) {
+    for e in 0..a.city.net.edges.len() {
+        let g = a.city.net.edges[e]
+        if g.cycle != .Lane && g.cycle != .Path || g.key % 2 != 0 || !a.in_view(a.city.net.curves[e].at(0.5)) { continue }
+        a.path(l, traced(a.city.net, [millionfold.traffic.Step { edge: e.to_u32(), from: 0.0, to: 1.0 }]), 4.0, millionfold.ui.MOSS)
+    }
+    if a.dragged() is .Some(way) {
+        let on = a.drag is .Some(d) && a.paints(d.start)
+        a.ribbon(l, traced(a.city.net, way), 4.0, if on { millionfold.ui.MOSS } else { millionfold.ui.BRICK })
+    }
+}
+
+priv fn App.dig_tunnel(mut a: App, t: Touch) {
+    a.plan.cost = 0
+    a.reins.why = .None
+    let far = millionfold.traffic.apart(t.from, t.at) >= 2.0
+    if (t.held || t.released) && far {
+        match try bore(a.city.w, t.from, t.at) {
+            .Ok(m) => {
+                let long = (if m.0.0 > m.1.0 { m.0.0 - m.1.0 } else { m.1.0 - m.0.0 }) + (if m.0.1 > m.1.1 { m.0.1 - m.1.1 } else { m.1.1 - m.0.1 }) + 1
+                a.plan.cost = a.city.w.road[millionfold.world.at(m.0.0, m.0.1)].price() * millionfold.tiles.BORE * long.to_i64()
+                if long < millionfold.tiles.SHORTEST { a.reins.why = .Some(.TooClose) } else if !a.city.w.unlimited && a.plan.cost > a.city.w.money { a.reins.why = .Some(.NoMoney) }
+            }
+            .Err(why) => a.reins.why = .Some(why)
+        }
+    }
+    if !t.released { return }
+    if far { let _ = a.direct(.Dig { from: t.from, to: t.at }) }
+    else if mouth(a.city, t.at) is .Some(_) { let _ = a.direct(.FillIn { at: t.at }) }
+}
+
+priv fn App.tunnel_label(mut a: App) -> str {
+    let why = a.objection()
+    if why.len() > 0 { return why }
+    if a.drag is .None && mouth(a.city, a.hover_at) is .Some(_) { return "\n${a.ui.told("Click to fill the tunnel in")}" }
+    "\n${a.ui.told("Drag from road to road")}"
+}
+
+priv fn App.tunnel_marks(mut a: App, l: Lens) {
+    for t in a.city.travel.plan.rules.tunnels.clone() {
+        let (p, q) = (millionfold.tiles.middle(t.a.to_u64()), millionfold.tiles.middle(t.b.to_u64()))
+        a.path(l, [p, q], 5.0, millionfold.ui.PLUM.fade(0.7))
+        a.bead(l, p, 9.0, millionfold.ui.PLUM, millionfold.ui.INK)
+        a.bead(l, q, 9.0, millionfold.ui.PLUM, millionfold.ui.INK)
+    }
+    if a.drag is .Some(d) && a.hover is .Some(_) && (try bore(a.city.w, d.start, a.hover_at)) is .Ok(m) {
+        let (p, q) = (millionfold.tiles.middle(millionfold.world.at(m.0.0, m.0.1)), millionfold.tiles.middle(millionfold.world.at(m.1.0, m.1.1)))
+        a.ribbon(l, [p, q], 4.0, if a.reins.why is .Some(_) { millionfold.ui.BRICK } else { millionfold.ui.OCHRE })
+    }
+}
+
+// ---- Where traffic comes from ----
+
+priv fn App.ask_traffic(mut a: App, t: Touch) {
+    a.look_up_roads(t)
+    if !t.released { return }
+    let i = millionfold.world.at(t.tile.0, t.tile.1)
+    let id = a.city.w.plot[i]
+    let p = a.city.net.nearest_road(t.at, NEAR)
+    a.reins.subject = if id != 0 { .Building { id: id - 1 } } else if p.edge != millionfold.traffic.NONE { .Road { key: a.city.net.edges[p.edge].key } } else { .None }
+    millionfold.trace.clear(mut a.city)
+}
+
+/// Works on the question of the traffic tool for a few milliseconds. Every day has another answer, and every
+/// picture of the city needs its own.
+pub fn App.look_into(mut a: App) needs { std.tasks.Tasks } {
+    if a.reins.subject == .None { return }
+    let t: view millionfold.trace.Trace = a.city.travel.trace
+    if t.subject != a.reins.subject || (t.done && t.day != a.city.travel.kept.day) {
+        match a.reins.subject {
+            .Road { key } => {
+                if !millionfold.travel.catch_up(mut a.city, 3_000_000) { return }
+                if edge_of(a.city.net, key) is .Some(e) { let _ = millionfold.trace.road(mut a.city, e) } else { a.reins.subject = .None }
+            }
+            .Building { id } => if id.to_u64() < a.city.w.buildings.len() && a.city.w.buildings[id].alive { let _ = millionfold.trace.building(mut a.city, id) } else { a.reins.subject = .None }
+            .None => {}
+        }
+    }
+    let _ = millionfold.trace.step(mut a.city, 3_000_000)
+}
+
+/// How a road is doing, in a word.
+pub fn flow_word(l: millionfold.traffic.Level) -> str {
+    match l { .A => "Nearly empty", .B => "Flowing freely", .C => "Busy", .D => "Very busy", .E => "At its limit", .F => "Jammed" }
+}
+
+priv fn App.traffic_label(mut a: App) -> str {
+    let i = if a.hover is .Some(p) { millionfold.world.at(p.0, p.1) } else { return "" }
+    if a.city.w.plot[i] != 0 { return "\n${a.ui.told("Click to see who comes and goes")}" }
+    let p = a.city.net.nearest_road(a.hover_at, NEAR)
+    if p.edge == millionfold.traffic.NONE { return "\n${a.ui.told("Click a road or a building")}" }
+    let e = a.city.net.edges[p.edge]
+    let t = a.city.net.twin[p.edge]
+    let back = if t == millionfold.traffic.NONE { e } else { a.city.net.edges[t] }
+    let worse = if back.full > e.full { back } else { e }
+    let cars = e.today + (if t == millionfold.traffic.NONE { 0.0 } else { back.today })
+    "\n${a.ui.told(flow_word(worse.level()))}\n${a.ui.sentence("{} cars an hour, {} km/h", [millionfold.names.whole(cars.to_i64()), "${worse.kmh().to_u64()}"])}"
+}
+
+priv fn App.traffic_marks(mut a: App, l: Lens) {
+    if a.reins.subject is .Road { key } && edge_of(a.city.net, key) is .Some(e) {
+        a.ribbon(l, traced(a.city.net, [millionfold.traffic.Step { edge: e, from: 0.0, to: 1.0 }]), 6.0, millionfold.ui.PLUM)
+        a.arrow(l, a.city.net.curves[e].at(0.5), a.city.net.curves[e].heading(0.5), 0.9, millionfold.ui.PLUM)
+    }
+    if a.reins.subject == .None || a.city.travel.trace.subject != a.reins.subject || !a.city.travel.trace.done { return }
+    let t = std.mem.replace(mut a.city.travel.trace, millionfold.trace.Trace.none())
+    let most: f32 = 1.0
+    if t.starts.len() > 0 { most = std.f32.max(most, t.starts[0].n) }
+    if t.goals.len() > 0 { most = std.f32.max(most, t.goals[0].n) }
+    // Goals are rings around the starts, so that a place that is both shows both.
+    for k in 0..std.num.min(t.goals.len(), 120) { a.blob(l, t.goals[k], most, millionfold.ui.OCHRE, true) }
+    for k in 0..std.num.min(t.starts.len(), 120) { a.blob(l, t.starts[k], most, millionfold.ui.SLATE, false) }
+    a.city.travel.trace = move t
+}
+
+/// A disc as large as the traffic that begins or ends there.
+priv fn App.blob(mut a: App, l: Lens, e: millionfold.trace.Ending, most: f32, ink: millionfold.ui.Ink, ring: bool) {
+    if !a.in_view(e.at) { return }
+    let r = 3.0 + 13.0 * std.f32.sqrt(e.n / most)
+    if a.lift(l, e.at) is .Some(p) { a.ui.disc(p.0, p.1, if ring { r + 3.0 } else { r }, ink.fade(if ring { 0.6 } else { 0.8 })) }
+}
+
+/// What trips are for, by `Purpose.index`.
+const ERRANDS: [str; 8] = ["Work", "School", "College", "Shopping", "Outings", "Moving in", "Goods", "Through traffic"]
+
+priv fn App.traffic_form(mut a: App, r: millionfold.ui.Rect) {
+    a.ui.fill(millionfold.ui.rect(r.x, r.y + 6.0, r.w, 1.0), millionfold.ui.RULE)
+    let y = r.y + 26.0
+    let subject = a.reins.subject
+    if subject == .None {
+        let _ = a.ui.prose(r.x, y, r.w, 13.0, millionfold.ui.FADED, "Click a road to see whose traffic it carries, or a building to see who comes and goes.")
+        return
+    }
+    if subject is .Road { key } {
+        let .Some(e) = edge_of(a.city.net, key) else { return }
+        let g = a.city.net.edges[e]
+        let twin = a.city.net.twin[e]
+        let _ = a.ui.bold(r.x, y, 15.0, millionfold.ui.PLUM, flow_word(g.level()))
+        if twin != millionfold.traffic.NONE && !a.city.net.edges[twin].barred && a.small(r.right() - 130.0, y, 130.0, "Other direction", a.ui.told("Other direction")) {
+            a.reins.subject = .Road { key: a.city.net.edges[twin].key }
+        }
+        y += 25.0
+        a.row(r, y, "Cars an hour", millionfold.names.whole(g.today.to_i64()))
+        y += 21.0
+        a.row(r, y, "Speed", a.ui.sentence("{} km/h", ["${g.kmh().to_u64()}"]))
+        y += 21.0
+        a.row(r, y, "Capacity used", millionfold.names.percent(g.full))
+        y += 21.0
+        a.row(r, y, "On foot and by bicycle", millionfold.names.whole((g.walkers + g.cyclists).to_i64()))
+    } else { let _ = a.ui.bold(r.x, y, 15.0, millionfold.ui.PLUM, "Who comes and goes") }
+    y += 26.0
+    if a.city.travel.trace.subject != subject || !a.city.travel.trace.done {
+        let _ = a.ui.prose(r.x, y, r.w, 13.0, millionfold.ui.FADED, if a.city.travel.trace.subject == subject { "Counting the trips ..." } else { "Known when a day has passed" })
+        return
+    }
+    let (total, buses, purposes) = (a.city.travel.trace.total, a.city.travel.trace.buses, a.city.travel.trace.purposes)
+    a.ui.disc(r.x + 6.0, y, 6.0, millionfold.ui.SLATE)
+    let x = r.x + 18.0 + a.ui.text(r.x + 18.0, y, 13.0, millionfold.ui.INK, "Begins here")
+    a.ui.disc(r.x + 140.0, y, 6.0, millionfold.ui.OCHRE)
+    let _ = a.ui.text(std.f32.max(r.x + 152.0, x - r.x), y, 13.0, millionfold.ui.INK, "Ends here")
+    // What it is for, the most frequent first.
+    let order: Vec<u64> = [k for k in 0u64..8]
+    order.sort_by { i, j => if purposes[i] > purposes[j] { .Less } else if purposes[i] < purposes[j] { .Greater } else { i.cmp(j) } }
+    for k in order {
+        if purposes[k] <= 0.0 || y > r.bottom() - 34.0 { break }
+        y += 22.0
+        a.meter(r, y, ERRANDS[k], purposes[k] / std.f32.max(total, 0.001), millionfold.names.percent(purposes[k] / std.f32.max(total, 0.001)), millionfold.ui.TEAL)
+    }
+    if buses > 0.0 && y <= r.bottom() - 34.0 {
+        y += 22.0
+        a.meter(r, y, "Buses", buses / std.f32.max(total, 0.001), millionfold.names.percent(buses / std.f32.max(total, 0.001)), millionfold.ui.TEAL)
+    }
+}
