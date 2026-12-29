@@ -537,64 +537,105 @@ pub fn junction(rule: millionfold.roads.Control, e: Edge, total: f32, along: f32
     }
 }
 
+/// The roads leaving a junction are `edges[from..to]`; so many roads meet there, so many cars an hour arrive, and so
+/// many can on the widest road.
+@derive(Copy)
+priv struct Crossroads { from: u64, to: u64, ways: u64, total: f32, widest: f32 }
+
+priv fn Net.crossroads(net: Net, n: u64) -> Crossroads {
+    let from = net.first[n].to_u64()
+    let to = net.first[n + 1].to_u64()
+    let total: f32 = 0.0
+    let widest: f32 = 0.0
+    for k in from..to {
+        let back = net.twin[k]
+        if back == NONE { continue }
+        total += net.edges[back].flow
+        widest = std.f32.max(widest, net.edges[back].capacity)
+    }
+    Crossroads { from, to, ways: meeting(net.edges, net.twin, from, to), total, widest }
+}
+
+/// Between the two marks the junction stays as it is, or it would change every day.
+priv fn city_rule(total: f32, now: millionfold.roads.Control) -> millionfold.roads.Control {
+    if total > 1300.0 { .Signals } else if total < 900.0 { .GiveWay } else { now }
+}
+
+/// For the traffic that arrives where edge `k` leaves, under a rule: (seconds lost, cars an hour that get through,
+/// share of the road's own capacity in that).
+priv fn Net.arrive(net: Net, x: Crossroads, k: u64, rule: millionfold.roads.Control) -> (f32, f32, f32) {
+    let e = net.edges[net.twin[k]]
+    let along = x.total
+    if x.ways > 2 {
+        along = 0.0
+        let my = net.curves[k]
+        for j in x.from..x.to {
+            if net.twin[j] == NONE { continue }
+            let his = net.curves[j]
+            // Two roads are one axis when they leave in the same or in opposite directions.
+            let ax = my.b.x - my.a.x
+            let az = my.b.z - my.a.z
+            let bx = his.b.x - his.a.x
+            let bz = his.b.z - his.a.z
+            let dot = ax * bx + az * bz
+            if dot * dot > 0.5 * (ax * ax + az * az) * (bx * bx + bz * bz) { along += net.edges[net.twin[j]].flow }
+        }
+    }
+    let (delay, share) = junction(rule, e, x.total, along, x.widest, x.ways)
+    let lanes = e.capacity * net.care * (if e.crash { 0.35 } else { 1.0 })
+    let gate = e.flow / (lanes * share)
+    (std.f32.min(delay + 14.0 * gate * gate * gate, 240.0), lanes, share)
+}
+
+/// Seconds lost in the queue for one turn, beyond those of the junction, where `most` cars an hour get through in all.
+priv fn queue(b: Bend, most: f32) -> f32 {
+    // Lanes set apart for one direction do not help the others.
+    let q = b.flow / std.f32.max(most * b.share, 1.0)
+    if b.share > 0.0 && b.share < 1.0 { std.f32.min(14.0 * q * q * q, 240.0) } else { 0.0 }
+}
+
 /// Works out what every edge costs under its present flow, and lets the city pick between give way
 /// and signals wherever the player has not chosen.
 pub fn Net.price(mut net: Net) {
     for n in 0..net.spots.len() {
-        let from = net.first[n].to_u64()
-        let to = net.first[n + 1].to_u64()
-        let ways = meeting(net.edges, net.twin, from, to)
-        let total: f32 = 0.0
-        let widest: f32 = 0.0
-        for k in from..to {
-            let back = net.twin[k]
-            if back == NONE { continue }
-            total += net.edges[back].flow
-            widest = std.f32.max(widest, net.edges[back].capacity)
-        }
-        if ways > 2 && net.spots[n].control == .Auto {
-            // Between the two marks the junction stays as it is, or it would change every day.
-            net.control[n] = if total > 1300.0 { .Signals } else if total < 900.0 { .GiveWay } else { net.control[n] }
-        }
-        for k in from..to {
+        let x = net.crossroads(n)
+        if x.ways > 2 && net.spots[n].control == .Auto { net.control[n] = city_rule(x.total, net.control[n]) }
+        for k in x.from..x.to {
             let back = net.twin[k]
             if back == NONE { continue }
             let e = net.edges[back]
-            let along = total
-            if ways > 2 {
-                along = 0.0
-                let my = net.curves[k]
-                for j in from..to {
-                    if net.twin[j] == NONE { continue }
-                    let his = net.curves[j]
-                    // Two roads are one axis when they leave in the same or in opposite directions.
-                    let ax = my.b.x - my.a.x
-                    let az = my.b.z - my.a.z
-                    let bx = his.b.x - his.a.x
-                    let bz = his.b.z - his.a.z
-                    let dot = ax * bx + az * bz
-                    if dot * dot > 0.5 * (ax * ax + az * az) * (bx * bx + bz * bz) { along += net.edges[net.twin[j]].flow }
-                }
-            }
-            let (delay, share) = junction(net.control[n], e, total, along, widest, ways)
-            let lanes = e.capacity * net.care * (if e.crash { 0.35 } else { 1.0 })
+            let (wait, lanes, share) = net.arrive(x, k, net.control[n])
             let road = e.flow / lanes
-            let gate = e.flow / (lanes * share)
             let slow = std.f32.min(1.0 + 0.6 * road * road * road, 12.0)
-            let wait = std.f32.min(delay + 14.0 * gate * gate * gate, 240.0)
             net.edges[back].wait = wait
             net.edges[back].cost = e.tiles / e.speed * slow + wait
-            net.edges[back].full = std.f32.max(road, gate)
+            net.edges[back].full = std.f32.max(road, e.flow / (lanes * share))
             let arm = net.arm_of[back]
             if arm == NONE { continue }
-            for b in net.arms[arm].from..net.arms[arm].to {
-                // Lanes set apart for one direction do not help the others.
-                let lane = net.bends[b].share
-                let q = net.bends[b].flow / std.f32.max(lanes * share * lane, 1.0)
-                net.bends[b].wait = if lane > 0.0 && lane < 1.0 { std.f32.min(14.0 * q * q * q, 240.0) } else { 0.0 }
-            }
+            for b in net.arms[arm].from..net.arms[arm].to { net.bends[b].wait = queue(net.bends[b], lanes * share) }
         }
     }
+}
+
+/// Seconds a car loses on average at junction `n` if `rule` held there and the traffic stayed as it is. With the rule
+/// of today this is what they do lose. `Auto` means what the city would choose.
+pub fn Net.delay_under(net: Net, n: u32, rule: millionfold.roads.Control) -> f32 {
+    let x = net.crossroads(n.to_u64())
+    let law = if rule != .Auto || x.ways < 3 { rule } else if net.spots[n].control == .Auto { net.control[n] } else { city_rule(x.total, .GiveWay) }
+    let (sum, plain, open): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for k in x.from..x.to {
+        let back = net.twin[k]
+        if back == NONE || net.edges[back].barred { continue }
+        let (wait, lanes, share) = net.arrive(x, k, law)
+        sum += wait * net.edges[back].flow
+        plain += wait
+        open += 1.0
+        let arm = net.arm_of[back]
+        if arm == NONE { continue }
+        for b in net.arms[arm].from..net.arms[arm].to { sum += queue(net.bends[b], lanes * share) * net.bends[b].flow }
+    }
+    // Without any traffic every road counts the same.
+    if x.total >= 1.0 { sum / x.total } else if open > 0.0 { plain / open } else { 0.0 }
 }
 
 /// Takes in a day of traffic, in cars an hour per edge and per turn of `bends`. Flows move a third of the way to their
