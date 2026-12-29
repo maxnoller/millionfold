@@ -32,5 +32,5 @@ It works without a manual from the first click to the first street.
 
 - The line below “Farm soil” was cut off; it is shorter now.
 - Painted ground shone through snow with hard edges; it now lies under it.
-- Resources can be painted under water, where nobody can dig for them. The map of resources shows it, but nothing says so.
+- Under water no resources are laid down. The pointer said “0% of what a tile can hold”; now it says why.
 - After “Road out of the map” has built its road, its orange line stays under the pointer for the next one.
