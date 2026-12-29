@@ -1,0 +1,280 @@
+/// The network a city begins with: thin cables, mains and sewers under its streets.
+///
+/// Every connected piece of road with a plant, a pump or treatment works beside it hands their power, water
+/// or waste water round to the buildings along it, free of charge and without a line drawn. Pieces that do not
+/// meet share nothing. A station or hub the player has joined to something takes over the streets in its reach.
+///
+/// Only `spots` knows how roads are stored; all the rest works with points and the piece they are on.
+namespace millionfold.starter
+
+const NONE: u32 = 4294967295
+/// Side of a block in tiles. The streets of a piece within a block hang on the same cabinets.
+pub const BLOCK: u64 = 64
+/// Tiles from the middle of a cell to the farthest road that still serves it.
+pub const REACH: f32 = 8.5
+
+/// A stretch of road about a tile long, and the connected piece of the network it is on.
+@derive(Copy)
+pub struct Spot { at: millionfold.roads.Point, piece: u32 }
+
+/// The roads as the traffic part sees them.
+pub fn spots(net: millionfold.traffic.Net) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let n = millionfold.world.N
+    for i in 0..net.node_of.len() {
+        let node = net.node_of[i]
+        if node == millionfold.traffic.NONE { continue }
+        out.push(Spot { at: millionfold.siting.point((i % n).to_f32() + 0.5, (i / n).to_f32() + 0.5), piece: net.piece[node] })
+    }
+    out
+}
+
+/// The streets of one piece within one block, and the place of their cabinets.
+@derive(Copy)
+pub struct Patch { at: millionfold.roads.Point, piece: u32, block: u32 }
+
+/// Worked out from the roads; a saved city leaves it out.
+pub struct Streets {
+    /// `World.road_rev` when this was drawn up.
+    seen: u64 = 0
+    patches: Vec<Patch> = []
+    /// For each cell of the map, the patch that serves it plus one, or zero.
+    cells: Vec<u32> = []
+    /// `rev` of the three networks when they were last joined to the streets.
+    power: u64 = 0
+    water: u64 = 0
+    sewer: u64 = 0
+}
+
+priv fn block_of(p: millionfold.roads.Point) -> u32 {
+    let side = (millionfold.world.N + BLOCK - 1) / BLOCK
+    (p.z.to_u64() / BLOCK * side + p.x.to_u64() / BLOCK).to_u32()
+}
+
+priv fn heart(block: u32) -> millionfold.roads.Point {
+    let side = (millionfold.world.N + BLOCK - 1) / BLOCK
+    let k = BLOCK.to_f32()
+    millionfold.siting.point(((block.to_u64() % side).to_f32() + 0.5) * k, ((block.to_u64() / side).to_f32() + 0.5) * k)
+}
+
+/// Divides the roads into patches and gives each cell to the nearest road.
+pub fn Streets.survey(mut s: Streets, spots: [Spot]) {
+    let keys = [(p.piece.to_u64() << 32) | block_of(p.at).to_u64() for p in spots]
+    let order = keys.clone()
+    order.sort_unstable()
+    order.dedup()
+    s.patches = [Patch { at: millionfold.siting.point(0.0, 0.0), piece: (k >> 32).to_u32(), block: (k & 4294967295).to_u32() } for k in order]
+    let best = Vec.filled<f32>(order.len(), 1.0e30)
+    s.cells = Vec.filled<u32>(millionfold.siting.CELLS, 0)
+    let near = Vec.filled<f32>(millionfold.siting.CELLS, REACH + 0.001)
+    let side = millionfold.siting.SIDE.to_i64()
+    let size = millionfold.siting.CELL.to_f32()
+    let last: u64 = 0
+    for i in 0..spots.len() {
+        let at = spots[i].at
+        // Neighbouring spots mostly share a patch.
+        if last >= order.len() || order[last] != keys[i] { last = find(order, keys[i]) }
+        let d = millionfold.siting.distance(at, heart(s.patches[last].block))
+        if d < best[last] {
+            best[last] = d
+            s.patches[last].at = at
+        }
+        let cx = (at.x / size).to_i64()
+        let cy = (at.z / size).to_i64()
+        for y in std.num.max(cy - 2, 0)..std.num.min(cy + 3, side) {
+            for x in std.num.max(cx - 2, 0)..std.num.min(cx + 3, side) {
+                let c = (y * side + x).to_u64()
+                let far = millionfold.siting.distance(millionfold.siting.cell_centre(c), at)
+                if far < near[c] {
+                    near[c] = far
+                    s.cells[c] = last.to_u32() + 1
+                }
+            }
+        }
+    }
+}
+
+priv fn find(sorted: [u64], key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// What one network needs: the patches with cabinets, spokes from each to the first of its piece, and the
+/// works that are joined to them.
+priv struct Plan { posts: Vec<u32>, spokes: Vec<(u32, u32)>, joins: Vec<(u32, u32)>, cells: Vec<u32> }
+
+priv fn Streets.plan(s: Streets, works: [(u32, millionfold.roads.Point)]) -> Plan {
+    let p = Plan { posts: [], spokes: [], joins: [], cells: [] }
+    let fed: Set<u32> = Set.new()
+    for w in works {
+        let c = s.cells[millionfold.siting.cell(w.1)]
+        if c != 0 { fed.insert(s.patches[c - 1].piece) }
+    }
+    let post_of = Vec.filled<u32>(s.patches.len(), NONE)
+    let hub: u32 = 0
+    for i in 0..s.patches.len() {
+        let a = s.patches[i]
+        if !fed.contains(a.piece) { continue }
+        let id = p.posts.len().to_u32()
+        if id == 0 || s.patches[p.posts[hub]].piece != a.piece { hub = id } else { p.spokes.push((id, hub)) }
+        post_of[i] = id
+        p.posts.push(i.to_u32())
+    }
+    for w in works {
+        let c = s.cells[millionfold.siting.cell(w.1)]
+        if c != 0 { p.joins.push((w.0, post_of[c - 1])) }
+    }
+    p.cells = [if c != 0 && post_of[c - 1] != NONE { post_of[c - 1] + 1 } else { 0 } for c in s.cells]
+    p
+}
+
+/// `want` places in a list: those already in use, then free ones, then new ones; all in rising order, so that
+/// laying the same streets twice changes nothing.
+priv fn places(used: Vec<u32>, free: Vec<u32>, len: u64, want: u64) -> Vec<u32> {
+    let out = [used[i] for i in 0..std.num.min(want, used.len())]
+    for f in free { if out.len() < want { out.push(f) } }
+    let next = len.to_u32()
+    while out.len() < want {
+        out.push(next)
+        next += 1
+    }
+    out.sort_unstable()
+    out
+}
+
+priv fn Streets.lay_power(s: Streets, mut g: millionfold.power.Grid, fresh: bool) {
+    let works: Vec<(u32, millionfold.roads.Point)> = []
+    let used: Vec<u32> = []
+    let free: Vec<u32> = []
+    for i in 0..g.buses.len() {
+        let b = g.buses[i]
+        if !b.alive { free.push(i.to_u32()) } else if b.role == .Street { used.push(i.to_u32()) } else if b.owner != 0 { works.push((i.to_u32(), b.at)) }
+    }
+    let plan = s.plan(works)
+    let slots = places(used, free, g.buses.len(), plan.posts.len())
+    let changed = false
+    for i in slots.len()..used.len() {
+        g.buses[used[i]].alive = false
+        changed = true
+    }
+    for k in 0..slots.len() {
+        let at = s.patches[plan.posts[k]].at
+        let bus = millionfold.power.Bus { at, role: .Street, rating: g.cap }
+        if slots[k].to_u64() >= g.buses.len() { g.buses.push(bus) } else {
+            let old = g.buses[slots[k]]
+            if old.alive && old.role == .Street && old.at.x == at.x && old.at.z == at.z && old.rating == g.cap { continue }
+            g.buses[slots[k]] = bus
+        }
+        changed = true
+    }
+    let ends = [(j.0, slots[j.1]) for j in plan.joins]
+    for e in plan.spokes { ends.push((slots[e.0], slots[e.1])) }
+    let old: Vec<u32> = []
+    let open: Vec<u32> = []
+    for i in 0..g.lines.len() {
+        let l = g.lines[i]
+        if !l.alive { open.push(i.to_u32()) } else if l.wire == .Street { old.push(i.to_u32()) }
+    }
+    let rows = places(old, open, g.lines.len(), ends.len())
+    for i in rows.len()..old.len() {
+        g.lines[old[i]].alive = false
+        changed = true
+    }
+    for k in 0..rows.len() {
+        let (a, b) = ends[k]
+        let tiles = std.f32.max(millionfold.siting.distance(g.buses[a].at, g.buses[b].at), 1.0)
+        let line = millionfold.power.Line { a, b, wire: .Street, tiles }
+        if rows[k].to_u64() >= g.lines.len() { g.lines.push(line) } else {
+            let l = g.lines[rows[k]]
+            if l.alive && l.wire == .Street && l.a == a && l.b == b && l.tiles == tiles { continue }
+            g.lines[rows[k]] = line
+        }
+        changed = true
+    }
+    g.street = [if c == 0 { 0 } else { slots[c - 1] + 1 } for c in plan.cells]
+    if changed || fresh { g.rev += 1 }
+}
+
+priv fn Streets.lay_pipes(s: Streets, w: millionfold.world.World, mut n: millionfold.pipes.Net, fresh: bool) {
+    let works: Vec<(u32, millionfold.roads.Point)> = []
+    let used: Vec<u32> = []
+    let free: Vec<u32> = []
+    for i in 0..n.knots.len() {
+        let k = n.knots[i]
+        if !k.alive { free.push(i.to_u32()) } else if k.job == .Street { used.push(i.to_u32()) } else if k.owner != 0 { works.push((i.to_u32(), k.at)) }
+    }
+    let plan = s.plan(works)
+    let slots = places(used, free, n.knots.len(), plan.posts.len())
+    let changed = false
+    for i in slots.len()..used.len() {
+        n.knots[used[i]].alive = false
+        changed = true
+    }
+    for k in 0..slots.len() {
+        let at = s.patches[plan.posts[k]].at
+        let y = millionfold.siting.ground(w, at)
+        let knot = millionfold.pipes.Knot { at, y, job: .Street }
+        if slots[k].to_u64() >= n.knots.len() { n.knots.push(knot) } else {
+            let old = n.knots[slots[k]]
+            if old.alive && old.job == .Street && old.at.x == at.x && old.at.z == at.z { continue }
+            n.knots[slots[k]] = knot
+        }
+        changed = true
+    }
+    let ends = [(j.0, slots[j.1]) for j in plan.joins]
+    for e in plan.spokes { ends.push((slots[e.0], slots[e.1])) }
+    let old: Vec<u32> = []
+    let open: Vec<u32> = []
+    for i in 0..n.pipes.len() {
+        let p = n.pipes[i]
+        if !p.alive { open.push(i.to_u32()) } else if p.bore == .Street { old.push(i.to_u32()) }
+    }
+    let rows = places(old, open, n.pipes.len(), ends.len())
+    for i in rows.len()..old.len() {
+        n.pipes[old[i]].alive = false
+        changed = true
+    }
+    for k in 0..rows.len() {
+        let (a, b) = ends[k]
+        let tiles = millionfold.siting.distance(n.knots[a].at, n.knots[b].at)
+        let pipe = millionfold.pipes.Pipe { a, b, bore: .Street, tiles }
+        if rows[k].to_u64() >= n.pipes.len() { n.pipes.push(pipe) } else {
+            let p = n.pipes[rows[k]]
+            if p.alive && p.bore == .Street && p.a == a && p.b == b && p.tiles == tiles { continue }
+            n.pipes[rows[k]] = pipe
+        }
+        changed = true
+    }
+    n.street = [if c == 0 { 0 } else { slots[c - 1] + 1 } for c in plan.cells]
+    if changed || fresh { n.rev += 1 }
+}
+
+/// Brings the street networks up to date with the roads and with what was built beside them. Costs next to
+/// nothing on a day without changes. Call it before `Grids.step`.
+pub fn lay(mut g: millionfold.grids.Grids, w: millionfold.world.World, net: millionfold.traffic.Net) {
+    g.adopt(w)
+    let s = std.mem.replace(mut g.streets, Streets {})
+    let fresh = s.seen != w.road_rev || s.cells.len() == 0
+    if fresh {
+        s.survey(spots(net))
+        s.seen = w.road_rev
+    }
+    if fresh || s.power != g.power.rev {
+        s.lay_power(mut g.power, fresh)
+        s.power = g.power.rev
+    }
+    if fresh || s.water != g.water.rev {
+        s.lay_pipes(w, mut g.water, fresh)
+        s.water = g.water.rev
+    }
+    if fresh || s.sewer != g.sewer.rev {
+        s.lay_pipes(w, mut g.sewer, fresh)
+        s.sewer = g.sewer.rev
+    }
+    g.streets = move s
+}

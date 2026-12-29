@@ -116,7 +116,7 @@ pub struct Step {
     margin: f32 = 0.2
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum State { Depot, Standing, Running, Away }
 
 pub struct Train {
@@ -237,6 +237,10 @@ pub fn tightest(c: millionfold.roads.Curve) -> f32 {
     least
 }
 
+/// Tiles a second that a curve allows: two thirds of a metre a second each second is what passengers
+/// put up with in a bend.
+priv fn pace(c: millionfold.roads.Curve) -> f32 { std.f32.clamp(std.f32.sqrt(0.06 * tightest(c)), 0.5, 5.0) }
+
 /// A smooth curve that leaves `a` along `ha` and arrives at `d` along `hd`; both are unit directions.
 pub fn ease(a: millionfold.roads.Point, ha: millionfold.roads.Point, d: millionfold.roads.Point, hd: millionfold.roads.Point) -> millionfold.roads.Curve {
     let k = millionfold.siting.distance(a, d) * 0.38
@@ -271,11 +275,9 @@ priv fn Rail.add_track(
     let length = arc[16]
     let blocks = if platform || station != NONE { 1 } else { std.num.max((length / BLOCK).to_u32(), 1) }
     let block = r.add_block(blocks)
-    let bend = tightest(curve)
     r.tracks.push(Track {
         from, to, curve, form, one_way, station, platform, length, arc, block, blocks
-        // Two thirds of a metre a second each second is what passengers put up with in a bend.
-        limit: std.f32.clamp(std.f32.sqrt(0.06 * bend), 0.5, 5.0)
+        limit: pace(curve)
     })
     r.rev += 1
     (r.tracks.len() - 1).to_u32()
@@ -1594,4 +1596,81 @@ pub fn Rail.upkeep(r: Rail) -> i64 {
     for s in r.stations { if s.alive { rest += station_price(s.freight, s.tracks.len()) / 90 } }
     for t in r.trains { if t.alive { rest += train_upkeep(r.lines[t.line].freight) } }
     sum.to_i64() + rest
+}
+
+// ---- After loading -------------------------------------------------------------------------------
+
+/// Measures the tracks again and answers whether everything fits together, for a railway that comes
+/// from a file and a region with `towns` towns.
+pub fn Rail.sound(mut r: Rail, towns: u64) -> bool {
+    let (joints, tracks, stations, blocks) = (r.joints.len(), r.tracks.len(), r.stations.len(), r.owner.len())
+    if !millionfold.siting.is_time(r.now) || r.beat > millionfold.siting.PLENTY || r.shifts > millionfold.siting.PLENTY || r.withdrawn > millionfold.siting.HEAP { return false }
+    if !millionfold.siting.all_below(r.owner, r.trains.len() + 1) { return false }
+    for j in r.joints {
+        if !millionfold.siting.is_near(j.at) || !millionfold.siting.is_height(j.y) || j.block.to_u64() >= blocks { return false }
+        if !millionfold.siting.is_one_of(j.town, towns) || !millionfold.siting.is_one_of(j.station, stations) { return false }
+    }
+    for t in mut r.tracks {
+        for q in [t.curve.a, t.curve.b, t.curve.c, t.curve.d] { if !millionfold.siting.is_near(q) { return false } }
+        if t.from.to_u64() >= joints || t.to.to_u64() >= joints || !millionfold.siting.is_one_of(t.station, stations) { return false }
+        if t.platform && t.station == NONE { return false }
+        if t.blocks == 0 || t.block.to_u64() + t.blocks.to_u64() > blocks || t.runs > 1_000_000 { return false }
+        t.arc = measure(t.curve)
+        t.length = t.arc[16]
+        t.limit = pace(t.curve)
+        if !(t.length > 0.01) { return false }
+    }
+    for s in r.stations {
+        if !millionfold.siting.is_near(s.at) || !millionfold.siting.is_near(s.along) || !millionfold.siting.is_height(s.y) || (s.alive && s.tracks.len() == 0) { return false }
+        if !millionfold.siting.all_below(s.tracks, tracks) || !millionfold.siting.all_below(s.tiles, millionfold.world.TILES) { return false }
+        if !millionfold.siting.all_below(s.ends, joints) { return false }
+    }
+    let count = Vec.filled<u32>(r.lines.len(), 0)
+    for i in 0..r.trains.len() {
+        let t = r.trains[i]
+        if t.line.to_u64() >= r.lines.len() { return false }
+        if !t.alive { continue }
+        count[t.line] += 1
+        if !r.is_sound_train(t) { return false }
+    }
+    for i in 0..r.lines.len() { if r.lines[i].alive && (r.lines[i].trains != count[i] || !r.is_sound_line(r.lines[i], towns)) { return false } }
+    true
+}
+
+priv fn Rail.is_sound_line(r: Rail, l: Line, towns: u64) -> bool {
+    let n = l.stops.len()
+    if n < 2 || n > 24 || l.due.len() != l.calls() || l.trains > 60 || !millionfold.siting.within(l.headway, 0.5, 1.0e8) || !millionfold.siting.within(l.late, -1.0e9, 1.0e9) { return false }
+    for d in l.due { if !millionfold.siting.is_time(d) { return false } }
+    let stations: u64 = 0
+    for i in 0..n {
+        let s = l.stops[i]
+        if i > 0 && s == l.stops[i - 1] { return false }
+        if s.town {
+            if (i != 0 && i + 1 != n) || s.id.to_u64() >= towns || r.gate_of(s.id) == NONE { return false }
+        } else {
+            if s.id.to_u64() >= r.stations.len() || !r.stations[s.id].alive { return false }
+            stations += 1
+        }
+    }
+    stations > 0
+}
+
+priv fn Rail.is_sound_train(r: Rail, t: Train) -> bool {
+    let l = r.lines[t.line]
+    if !l.alive || l.stops.len() < 2 || t.call.to_u64() >= l.calls() || t.told > millionfold.siting.PLENTY { return false }
+    if !millionfold.siting.within(t.length, 1.0, 100.0) || !millionfold.siting.within(t.head, 0.0, 1.0e6) || !millionfold.siting.within(t.goal, 0.0, 1.0e6) { return false }
+    if !millionfold.siting.within(t.speed, 0.0, 10.0) || !millionfold.siting.within(t.waited, 0.0, 1.0e9) || !millionfold.siting.is_time(t.ready) || !millionfold.siting.is_time(t.left) { return false }
+    if t.state == .Depot { return t.held == 0 && t.granted == 0 && t.route.len() == 0 }
+    if t.held >= t.granted || t.granted.to_u64() > t.route.len() { return false }
+    let last: f32 = 0.0
+    for s in t.route {
+        if s.track.to_u64() >= r.tracks.len() || !millionfold.siting.within(s.margin, 0.0, 1.0e5) { return false }
+        if !millionfold.siting.within(s.start, last - 1.0, 1.0e6) || !millionfold.siting.within(s.end, s.start, 1.0e6) { return false }
+        last = s.end
+        if s.block == NONE { continue }
+        if s.block.to_u64() >= r.owner.len() { return false }
+        let on = r.tracks[s.track]
+        if s.start < s.end && (s.block < on.block || s.block >= on.block + on.blocks) { return false }
+    }
+    true
 }
