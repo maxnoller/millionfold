@@ -1,10 +1,10 @@
 #!/bin/sh
-# What a change should pass, in about a minute on a quiet machine: types, lint, the tests of the files that
-# differ from `millionfold` and of what uses them, a short soak, the same city on 1, 4 and 12 threads, and a
+# What a change should pass, in about a minute on a quiet machine: types, lint, the test files of the sources
+# that differ from `millionfold`, a short soak, the same city on 1, 4 and 12 threads, and a
 # short benchmark against tools/baseline.txt.
 # Steps that do not need quiet run side by side, on at most six threads together.
 #   tools/check.sh          check
-#   tools/check.sh all      with every test, which takes several minutes
+#   tools/check.sh all      with every test, through tools/suite.sh, which queues with everybody else's
 #   tools/check.sh save     also store the measured times as the new baseline
 #   SEED=100 tools/check.sh soak other seeds
 set -u
@@ -53,14 +53,19 @@ echo "$? 0" >"$logs/check.done"
 report check 40
 [ "$failed" -eq 0 ] || exit 1
 
-# Files whose tests to run; none means all of them.
-changed=$(git diff --name-only --diff-filter=d "$(git merge-base HEAD millionfold)" -- 'src/*.blood')
-[ "${1:-}" = all ] && changed=
-[ "${1:-}" != all ] && [ -z "$changed" ] && changed=src/city.blood
+# The test files of the sources that differ.
+tests=
+for f in $(git diff --name-only --diff-filter=d "$(git merge-base HEAD millionfold)" -- 'src/*.blood'); do
+    t=${f%_tests.blood}
+    t=${t%.blood}_tests.blood
+    case " $tests " in *" $t "*) continue ;; esac
+    [ -f "$t" ] && tests="$tests $t"
+done
+[ -n "$tests" ] || tests=src/stress_tests.blood
 
 step lint lint
 # shellcheck disable=SC2086 # one word for each file
-step test env BLOOD_THREADS=4 blood test --release --timeout 300 $changed
+if [ "${1:-}" = all ]; then step test tools/suite.sh; else step test env BLOOD_THREADS=4 blood test --release --timeout 300 $tests; fi
 step build blood build millionfold.stress.main -o "$logs/stress"
 wait
 report lint 20
