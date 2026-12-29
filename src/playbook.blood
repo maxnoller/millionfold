@@ -1,0 +1,823 @@
+/// A whole city as a text: one order of the player on each line, from the first river of its map to the last bench, with
+/// days passing in between. Every line becomes a command that the player could give as well, and is refused where the
+/// player would be refused. `docs/playbook.md` describes the lines; `assets/cities` holds the city that the game shows.
+namespace millionfold.playbook
+
+pub const ENDING: str = ".play"
+
+/// One line, taken apart: plain words, numbers, and options written as `name=value`.
+struct Line { words: Vec<str>, n: Vec<f32>, options: Vec<(str, str)>, text: str }
+
+/// A city while its text is carried out.
+pub struct Work {
+    city: millionfold.city.City
+    rules: millionfold.rules.Rules
+    tape: Option<millionfold.timelapse.Tape> = .None
+    /// The line that is carried out, from 1, and what was refused, each with its line.
+    line: u64 = 0
+    log: Vec<str> = []
+    refused: u64 = 0
+    name: str = ""
+    about: str = ""
+    tour: millionfold.camera.Tour = millionfold.camera.Tour {}
+    /// Where a visitor stands at first.
+    view: millionfold.scene.Camera = millionfold.scene.Camera {}
+    /// Every order can be looked at beforehand and taken back, so it is given with a memory; nobody takes any back here.
+    past: millionfold.undo.History
+    /// Places are counted from here and turned by this much, for a quarter that lies at a slant.
+    origin: millionfold.roads.Point = millionfold.roads.Point { x: 0.0, z: 0.0 }
+    slant: f32 = 0.0
+    stroke: u64 = 0
+    parts: Map<str, millionfold.cutout.Part>
+    /// Looks every day where people go without a service, and sets one down there.
+    care: bool = false
+    /// Orders that `care` gave, so that a designer sees what the plan left out.
+    mended: Vec<str> = []
+}
+
+pub struct Unreadable { line: u64, why: str }
+
+pub fn Work.new(rules: millionfold.rules.Rules, seed: u64) -> Work {
+    let c = millionfold.app.blank(seed)
+    c.prog.everything = true
+    let _ = millionfold.roadcity.adopt(mut c)
+    Work { city: move c, rules: millionfold.rules.Rules.new(rules.cat.clone()), past: millionfold.undo.History.new(), parts: Map.new<str, millionfold.cutout.Part>() }
+}
+
+/// A colour as `RRGGBB`.
+priv fn hex(s: str) -> u32 {
+    let v: u32 = 0
+    for d in s.split("") {
+        if (try "0123456789abcdef".find(d)).ok() is .Some(i) && d.len() == 1 { v = v * 16 + i.to_u32() }
+    }
+    v
+}
+
+priv fn number(s: str) -> Option<f32> { (try std.num.parse_f32(s)).ok() }
+
+priv fn Line.read(text: str) -> Line {
+    let l = Line { words: [], n: [], options: [], text: "" }
+    let first = true
+    for w in text.split(" ") {
+        if w.len() == 0 { continue }
+        if (try w.find("=")).ok() is .Some(k) { l.options.push((w[0..k].clone(), w[k + 1..w.len()].clone())) }
+        else if number(w) is .Some(v) { l.n.push(v) }
+        else { l.words.push(w.clone()) }
+        first = false
+    }
+    if (try text.find(":")).ok() is .Some(k) { l.text = text[k + 1..text.len()].trim() }
+    l
+}
+
+priv fn Line.option(l: Line, name: str) -> Option<str> {
+    for o in l.options { if o.0 == name { return .Some(o.1.clone()) } }
+    .None
+}
+
+priv fn Line.amount(l: Line, name: str, usual: f32) -> f32 {
+    match l.option(name) { .Some(s) => number(s) ?? usual, .None => usual }
+}
+
+priv fn Line.says(l: Line, word: str) -> bool { l.words.contains(word) }
+
+priv fn named<T: std.Variants + std.Show + std.Clone>(s: str) -> Option<T> {
+    for v in std.Variants.values<T>() {
+        let full = "$v"
+        let at = (try full.rfind(".")).ok() ?? 0
+        if full == s || full[at..full.len()] == ".$s" { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn Work.at(k: Work, x: f32, z: f32) -> millionfold.roads.Point {
+    let (sn, cs) = std.f32.sin_cos(k.slant)
+    millionfold.roads.Point { x: k.origin.x + x * cs - z * sn, z: k.origin.z + x * sn + z * cs }
+}
+
+/// The places named by the numbers from the `from`th on.
+priv fn Work.places(k: Work, l: Line, from: u64) -> Vec<millionfold.roads.Point> {
+    let out: Vec<millionfold.roads.Point> = []
+    let i = from
+    while i + 1 < l.n.len() {
+        out.push(k.at(l.n[i], l.n[i + 1]))
+        i += 2
+    }
+    out
+}
+
+priv fn spell(p: millionfold.roads.Point) -> str { "${std.text.fmt_f32_fixed(p.x, 1)} ${std.text.fmt_f32_fixed(p.z, 1)}" }
+
+priv fn tile(p: millionfold.roads.Point) -> (u64, u64) {
+    let top = millionfold.world.N - 1
+    (std.num.min(std.f32.max(p.x, 0.0).to_u64(), top), std.num.min(std.f32.max(p.z, 0.0).to_u64(), top))
+}
+
+// ---- Orders ----
+
+priv fn Work.note(mut k: Work, text: str) {
+    k.refused += 1
+    k.log.push("line ${k.line}: $text")
+}
+
+/// Gives an order. False and a line in the log if it is refused.
+priv fn Work.give(mut k: Work, order: millionfold.app.Command, what: str) -> bool {
+    match order {
+        .Traffic(o) => match try millionfold.app.arranged(mut k.city, mut k.past, o) {
+            .Ok(_) => true
+            .Err(why) => { k.note("$what: ${millionfold.app.denied(why)}"); false }
+        }
+        .Rule(d) => match try millionfold.app.ruled(mut k.city, mut k.past, d) {
+            .Ok(_) => true
+            .Err(why) => { k.note("$what: ${millionfold.app.upset(why)}"); false }
+        }
+        _ => match try millionfold.app.enact(mut k.city, mut k.rules, mut k.past, order) {
+            .Ok(_) => true
+            .Err(why) => { k.note("$what: ${millionfold.names.refusal(why)}"); false }
+        }
+    }
+}
+
+/// A smooth way through places: each bend is shared by the pieces before and after it.
+pub fn smooth(p: [millionfold.roads.Point], closed: bool) -> Vec<millionfold.roads.Curve> {
+    let n = p.len()
+    let out: Vec<millionfold.roads.Curve> = []
+    if n < 2 { return out }
+    if n == 2 { return [millionfold.roads.straight(p[0], p[1])] }
+    let heading: Vec<millionfold.roads.Point> = []
+    for i in 0..n {
+        let a = if i > 0 { p[i - 1] } else if closed { p[n - 1] } else { p[0] }
+        let b = if i + 1 < n { p[i + 1] } else if closed { p[0] } else { p[n - 1] }
+        heading.push(b.minus(a).unit())
+    }
+    if !closed {
+        // An end runs on in the bend of the piece it belongs to.
+        let first = p[1].minus(p[0]).unit()
+        let last = p[n - 1].minus(p[n - 2]).unit()
+        heading[0] = first.times(2.0 * first.dot(heading[1])).minus(heading[1]).unit()
+        heading[n - 1] = last.times(2.0 * last.dot(heading[n - 2])).minus(heading[n - 2]).unit()
+    }
+    for i in 0..(if closed { n } else { n - 1 }) {
+        let j = (i + 1) % n
+        let k = p[i].gap(p[j]) * 0.36
+        out.push(millionfold.roads.Curve { a: p[i], b: p[i].beyond(heading[i], k), c: p[j].beyond(heading[j], 0.0 - k), d: p[j] })
+    }
+    out
+}
+
+priv fn Line.sides(l: Line) -> u16 {
+    let s: u16 = 0
+    if l.says("trees") { s = s | millionfold.roads.SIDE_TREES }
+    if l.says("tracks") { s = s | millionfold.roads.SIDE_TRAM }
+    if l.says("bus-lane") { s = s | millionfold.roads.SIDE_BUS_LANE }
+    if l.says("cycle") { s = s | millionfold.roads.SIDE_CYCLE }
+    if l.says("parking") { s = s | millionfold.roads.SIDE_PARKING }
+    if l.says("wide-walk") { s = s | millionfold.roads.SIDE_WIDE_WALK }
+    if l.says("walkers") { s = s | millionfold.roads.SIDE_WALKERS }
+    if l.says("walls") { s = s | millionfold.roads.SIDE_NOISE_WALL }
+    s
+}
+
+/// Lays a road along curves, all of it or none, and zones the land beside it if the line says so.
+priv fn Work.lay(mut k: Work, l: Line, curves: [millionfold.roads.Curve]) {
+    let foot = l.says("foot")
+    let kind: Option<millionfold.world.Road> = if foot { .Some(.Lane) } else { road_of(l) }
+    let .Some(road) = kind else { k.note("there is no such road"); return }
+    let paths: Vec<millionfold.roads.Path> = []
+    let lift = l.amount("lift", 0.0)
+    let (from, to) = (l.amount("from", 0.0), l.amount("to", 0.0))
+    for i in 0..curves.len() {
+        paths.push(millionfold.roads.Path { curve: curves[i], lift_a: if i == 0 { from } else { lift }, lift_b: if i + 1 == curves.len() { to } else { lift } })
+    }
+    let sides = l.sides()
+    let order = millionfold.roads.Order { paths, kind: road, one_way: l.says("one-way"), clear: l.says("clear"), foot, right: sides, left: sides }
+    let was = k.refused
+    if !k.give(.Net(.Lay { order: order.clone(), over: l.says("over") }), "road") {
+        // Where on the way it is, for whoever writes the text.
+        for p in order.paths {
+            let one = millionfold.roads.Order { paths: [p], ..order.clone() }
+            let s = millionfold.roadcity.quoted(k.city.w, move one)
+            if s.refusal is .Some(r) {
+                k.log.push("    at ${spell(r.1)}: ${millionfold.names.refusal(r.0)}; from ${spell(p.curve.a)} to ${spell(p.curve.d)}")
+                break
+            }
+        }
+        k.refused = was + 1
+        return
+    }
+    if l.option("zone") is .Some(z) {
+        let .Some(zone) = named<millionfold.world.Zone>(z) else { k.note("there is no zone $z"); return }
+        k.zone_along(curves, zone, l.amount("reach", 2.6))
+    }
+}
+
+priv fn road_of(l: Line) -> Option<millionfold.world.Road> {
+    for w in l.words { if named<millionfold.world.Road>(w) is .Some(r) { return .Some(r) } }
+    .None
+}
+
+/// The zone brush, pulled along a way.
+priv fn Work.zone_along(mut k: Work, curves: [millionfold.roads.Curve], zone: millionfold.world.Zone, reach: f32) {
+    k.stroke += 1
+    for c in curves {
+        let steps = std.num.max(std.f32.ceil(c.length() / 3.0).to_u64(), 1)
+        for i in 0..steps {
+            let s = millionfold.app.Swath {
+                zone, how: .Brush, reach, stroke: k.stroke
+                from: c.at(i.to_f32() / steps.to_f32()), to: c.at((i + 1).to_f32() / steps.to_f32())
+            }
+            // A stretch without free lots, such as a bridge, is no mistake.
+            let _ = try millionfold.app.enact(mut k.city, mut k.rules, mut k.past, .Zone(s))
+        }
+    }
+}
+
+/// The nearest place to `p` where the plan of this building shows nothing wrong, within `reach` tiles.
+priv fn Work.site(k: Work, tool: millionfold.app.Tool, p: millionfold.roads.Point, reach: u64) -> Option<(u64, u64)> {
+    let (x, y) = tile(p)
+    for r in 0..=reach {
+        let best: Option<(u64, u64)> = .None
+        let near: f32 = 1.0e9
+        for dy in 0..=r * 2 { for dx in 0..=r * 2 {
+            if dy != 0 && dy != r * 2 && dx != 0 && dx != r * 2 { continue }
+            if x + dx < r || y + dy < r { continue }
+            let q = (x + dx - r, y + dy - r)
+            if q.0 >= millionfold.world.N || q.1 >= millionfold.world.N { continue }
+            let d = std.f32.hypot(q.0.to_f32() - p.x, q.1.to_f32() - p.z)
+            if d >= near { continue }
+            let plan = millionfold.app.draw_up(k.city.w, k.rules, tool, q, q)
+            if plan.refusal is .Some(_) || !plan.caution.is_empty() { continue }
+            near = d
+            best = .Some(q)
+        } }
+        if best is .Some(_) { return best }
+    }
+    .None
+}
+
+priv fn Work.put(mut k: Work, kind: millionfold.world.Kind, p: millionfold.roads.Point, reach: u64) -> bool {
+    let .Some(q) = k.site(.Place(kind), p, reach) else {
+        k.note("$kind: no room within $reach tiles of ${spell(p)}")
+        return false
+    }
+    k.give(.Build { tool: .Place(kind), from: q, to: q }, "$kind")
+}
+
+/// The building the player placed that stands nearest to a place.
+priv fn Work.building(k: Work, p: millionfold.roads.Point) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near: f32 = 9.0
+    for i in 0..k.city.w.buildings.len() {
+        let b = k.city.w.buildings[i]
+        if !b.alive || b.zone != .None { continue }
+        let d = std.f32.hypot(b.x.to_f32() + b.size.to_f32() / 2.0 - p.x, b.y.to_f32() + b.size.to_f32() / 2.0 - p.z)
+        if d < near {
+            near = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+// ---- Lines ----
+
+/// Carries out a line. A line that cannot be read ends the work; one that is refused is only noted.
+pub fn Work.obey(mut k: Work, text: str) needs { std.tasks.Tasks } fails { Unreadable } {
+    k.line += 1
+    let end = (try text.find("#")).ok() ?? text.len()
+    let l = Line.read(text[0..end].trim())
+    if l.words.len() == 0 { return }
+    if !(k.land(l) || k.streets(l) || k.quarters(l) || k.region(l) || k.lines(l) || k.garden(l) || k.city_hall(l) || k.time(l)) {
+        fail Unreadable { line: k.line, why: "nobody knows what `${l.words[0]}` means here" }
+    }
+}
+
+/// How the map is made.
+priv fn Work.land(mut k: Work, l: Line) -> bool {
+    let n = l.n
+    match l.words[0] {
+        "raise" | "lower" => {
+            // Three numbers: where, and how far; `metres` says how high in the middle.
+            if n.len() < 3 { return false }
+            let p = k.at(n[0], n[1])
+            let (x, y) = tile(p)
+            let i = millionfold.world.at(x, y)
+            let goal = k.city.w.height[i] + l.amount("metres", 10.0) * (if l.words[0] == "raise" { 1.0f32 } else { -1.0 })
+            let brush = millionfold.terraform.Brush { tool: if l.words[0] == "raise" { .Raise } else { .Lower }, radius: n[2], strength: 1.0 }
+            k.stroke += 1
+            for _t in 0u64..200 {
+                let left = std.f32.abs(goal - k.city.w.height[i])
+                if left < 0.3 { break }
+                brush.strength = std.f32.clamp(left / 2.0, 0.1, 1.0)
+                if !k.give(.Dab { x, y, brush, stroke: k.stroke }, "brush") { break }
+            }
+        }
+        "smooth" | "level" | "plant" | "clear" => {
+            if n.len() < 3 { return false }
+            let how: millionfold.terraform.Tool = match l.words[0] { "smooth" => .Smooth, "level" => .Level, "plant" => .Plant, _ => .Clear }
+            let (x, y) = tile(k.at(n[0], n[1]))
+            let brush = millionfold.terraform.Brush { tool: how, radius: n[2], strength: l.amount("strength", 0.7), target: l.amount("height", k.city.w.height[millionfold.world.at(x, y)]) }
+            k.stroke += 1
+            for _t in 0..l.amount("times", 6.0).to_u64() { if (try millionfold.app.enact(mut k.city, mut k.rules, mut k.past, .Dab { x, y, brush, stroke: k.stroke })).is_err() { break } }
+        }
+        "rough" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Make(.Work { tool: .Rough { by: l.amount("by", 6.0), seed: l.amount("seed", 1.0).to_u32() }, at: k.at(n[0], n[1]), radius: n[2], strength: l.amount("strength", 1.0), stroke: 0 }), "rough")
+        }
+        "river" => {
+            let p = k.places(l, 0)
+            if p.len() < 2 || p.len() > 24 { return false }
+            let bends = [p[0]; 24]
+            for i in 0..p.len() { bends[i] = p[i] }
+            let _ = k.give(.Make(.River { bends, count: p.len(), width: l.amount("width", 8.0), depth: l.amount("depth", 6.0) }), "river")
+        }
+        "lake" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Make(.Lake { at: k.at(n[0], n[1]), radius: n[2], depth: l.amount("depth", 6.0), seed: l.amount("seed", 1.0).to_u32(), fed: l.says("fed") }), "lake")
+        }
+        "woods" => { let _ = k.give(.Make(.Woods { cover: l.amount("cover", 0.4), clump: l.amount("clump", 26.0), seed: l.amount("seed", 1.0).to_u32() }), "woods") }
+        "way-out" | "ships-in" => {
+            if n.len() < 2 || l.words.len() < 2 { return false }
+            let side: millionfold.mapedit.Side = match l.words[1] { "north" => .North, "east" => .East, "south" => .South, _ => .West }
+            let (at, deep) = (n[0].to_u64(), n[1].to_u64())
+            let _ = k.give(if l.words[0] == "way-out" { .Make(.WayOut { side, at, deep }) } else { .Make(.ShipsIn { side, at, deep }) }, l.words[0])
+        }
+        "bury" => {
+            if n.len() < 3 || l.words.len() < 2 { return false }
+            let stock: millionfold.mapedit.Stock = match l.words[1] { "soil" => .Soil, "ore" => .Ore, "oil" => .Oil, _ => .Stone }
+            for _t in 0..l.amount("times", 4.0).to_u64() { let _ = k.give(.Make(.Bury { stock, at: k.at(n[0], n[1]), radius: n[2], by: 0.5, stroke: 1 }), "bury") }
+        }
+        "climate" => {
+            let _ = k.give(.Make(.Clime { climate: millionfold.weather.Climate { warmth: l.amount("warmth", 10.0), swing: l.amount("swing", 11.0), wet: l.amount("wet", 0.5), windy: l.amount("windy", 0.5) } }), "climate")
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Roads, and what belongs to them.
+priv fn Work.streets(mut k: Work, l: Line) -> bool {
+    let n = l.n
+    match l.words[0] {
+        "origin" => {
+            if n.len() < 2 { return false }
+            k.origin = millionfold.roads.Point { x: n[0], z: n[1] }
+            k.slant = if n.len() > 2 { n[2] * std.f32.PI / 180.0 } else { 0.0 }
+        }
+        // Straight from place to place, or in one smooth line, or in a ring.
+        "road" | "path" => {
+            let p = k.places(l, 0)
+            if p.len() < 2 { return false }
+            k.lay(l, [millionfold.roads.straight(p[i], p[i + 1]) for i in 0..p.len() - 1])
+        }
+        "curve" | "ring" => {
+            let p = k.places(l, 0)
+            if p.len() < 2 { return false }
+            k.lay(l, smooth(p, l.words[0] == "ring"))
+        }
+        // `grid Street X Z ACROSS DOWN U V`: streets around ACROSS times DOWN blocks of U times V tiles.
+        "grid" => {
+            if n.len() < 6 { return false }
+            let (nx, nz) = (n[2].to_u64(), n[3].to_u64())
+            for i in 0..=nz {
+                let z = n[1] + i.to_f32() * n[5]
+                k.lay(l, [millionfold.roads.straight(k.at(n[0], z), k.at(n[0] + n[2] * n[4], z))])
+            }
+            for i in 0..=nx {
+                let x = n[0] + i.to_f32() * n[4]
+                k.lay(l, [millionfold.roads.straight(k.at(x, n[1]), k.at(x, n[1] + n[3] * n[5]))])
+            }
+        }
+        "stamp" => {
+            if n.len() < 4 || l.words.len() < 2 { return false }
+            let shape: millionfold.roads.Shape = match l.words[1] { "roundabout" => .Roundabout, "circle" => .TurningCircle, "diamond" => .Diamond, _ => .Cloverleaf }
+            let here = k.at(0.0, 0.0)
+            let dir = k.at(n[2], n[3]).minus(here).unit()
+            let over = if n.len() > 5 { k.at(n[4], n[5]).minus(here).unit() } else { millionfold.roads.Point { x: 0.0, z: 0.0 } }
+            let s = millionfold.roads.Stamp {
+                shape, at: k.at(n[0], n[1]), dir, radius: l.amount("radius", 2.0), spread: l.amount("spread", 0.0), whole: !l.says("ramps"), main: !l.says("onto"), clear: l.says("clear"), over
+                kind: named<millionfold.world.Road>(l.option("main") ?? "") ?? (if shape == .Diamond || shape == .Cloverleaf { .Highway } else { .Street })
+                cross: named<millionfold.world.Road>(l.option("cross") ?? "") ?? .Avenue
+            }
+            let _ = k.give(.Net(.Stamp(s)), l.words[1])
+        }
+        "control" => {
+            if n.len() < 2 || l.words.len() < 2 { return false }
+            let how: millionfold.roads.Control = match l.words[1] { "signals" => .Signals, "stop" => .AllStop, "give-way" => .GiveWay, "roundabout" => .Roundabout, _ => .Auto }
+            let _ = k.give(.Traffic(.Junction { at: k.at(n[0], n[1]), control: how }), "junction")
+        }
+        "one-way" | "cycle" | "tunnel" => {
+            let p = k.places(l, 0)
+            if p.len() < 2 { return false }
+            let (from, to) = (p[0], p[1])
+            let _ = k.give(match l.words[0] { "one-way" => .Traffic(.Steer { from, to, one: true }), "cycle" => .Traffic(.Cycle { from, to, on: true }), _ => .Traffic(.Dig { from, to }) }, l.words[0])
+        }
+        // What runs along a road that is there: trees, tracks, lanes.
+        "verges" => {
+            let p = k.places(l, 0)
+            if p.len() < 2 { return false }
+            k.city.refresh_net()
+            let ids: Vec<u32> = []
+            for i in 0..p.len() - 1 {
+                match try millionfold.app.way_between(k.city.net, p[i], p[i + 1]) {
+                    .Ok(way) => for s in millionfold.app.segments_of(k.city.net, way) { if !ids.contains(s.0) { ids.push(s.0) } }
+                    .Err(why) => k.note("no way from ${spell(p[i])} to ${spell(p[i + 1])}: ${millionfold.app.denied(why)}")
+                }
+            }
+            let sides = l.sides()
+            for id in ids {
+                // Each may be too narrow or a bridge, so each is asked for itself.
+                let g = k.city.w.roads.segments[id]
+                let _ = try millionfold.app.enact(mut k.city, mut k.rules, mut k.past, .Net(.Equip { roads: [id], right: g.right | sides, left: g.left | sides }))
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Zones, services, districts, and copies of what is there.
+priv fn Work.quarters(mut k: Work, l: Line) -> bool {
+    let n = l.n
+    match l.words[0] {
+        // `zone HomesMid X Z X Z ...` pulls the brush; `block HomesMid X Z ...` clicks into blocks.
+        "zone" | "block" => {
+            if l.words.len() < 2 { return false }
+            let .Some(zone) = named<millionfold.world.Zone>(l.words[1]) else { return false }
+            let p = k.places(l, 0)
+            if l.words[0] == "block" {
+                for q in p { let _ = k.give(.Zone(millionfold.app.Swath { zone, how: .Block, from: q, to: q }), "zone at ${spell(q)}") }
+                return true
+            }
+            if p.len() < 2 { return false }
+            k.zone_along([millionfold.roads.straight(p[i], p[i + 1]) for i in 0..p.len() - 1], zone, l.amount("reach", 4.0))
+        }
+        "place" => {
+            if l.words.len() < 2 || n.len() < 2 { return false }
+            let .Some(kind) = named<millionfold.world.Kind>(l.words[1]) else { return false }
+            for p in k.places(l, 0) { let _ = k.put(kind, p, l.amount("within", 5.0).to_u64()) }
+        }
+        "landmark" => {
+            if n.len() < 3 { return false }
+            let (x, y) = tile(k.at(n[1], n[2]))
+            let _ = k.give(.Rule(.Raise { wonder: n[0].to_u64(), x, y }), "landmark")
+        }
+        // A district out of rectangles: `district STYLE X Z X Z ... : NAME`.
+        "district" => {
+            if n.len() < 4 || l.text.is_empty() { return false }
+            if !k.give(.Rule(.Found { name: millionfold.app.Letters.new(l.text) }), "district") { return true }
+            let d: u64 = 0
+            for i in 1..millionfold.districts.MOST { if millionfold.districts.exists(k.city, i) && k.city.dist.names[i] == l.text { d = i } }
+            let p = k.places(l, 0)
+            let i: u64 = 0
+            while i + 1 < p.len() {
+                let (a, b) = (tile(p[i]), tile(p[i + 1]))
+                let _ = k.give(.Rule(.Paint { district: d, x0: std.num.min(a.0, b.0), y0: std.num.min(a.1, b.1), x1: std.num.max(a.0, b.0), y1: std.num.max(a.1, b.1) }), "district ${l.text}")
+                i += 2
+            }
+            if l.option("style") is .Some(s) { let _ = k.give(.Rule(.Dress { district: d, style: (number(s) ?? 0.0).to_u8() }), "style") }
+            if l.option("rules") is .Some(all) { for r in all.split(",") { let _ = k.give(.Rule(.Hold { district: d, policy: (number(r) ?? 0.0).to_u64(), on: true }), "rule $r of ${l.text}") } }
+        }
+        "copy" => {
+            if l.words.len() < 2 || n.len() < 4 { return false }
+            let (a, b) = (tile(k.at(n[0], n[1])), tile(k.at(n[2], n[3])))
+            k.parts.insert(l.words[1].clone(), millionfold.cutout.take(k.city, k.rules, a.0, a.1, b.0, b.1))
+        }
+        "paste" => {
+            if l.words.len() < 2 || n.len() < 2 { return false }
+            let .Some(part) = (try k.parts.get(l.words[1])).ok() else { return false }
+            let part = part.clone()
+            let spot = part.snapped(millionfold.cutout.Spot { at: k.at(n[0], n[1]), turn: if n.len() > 2 { n[2] * std.f32.PI / 180.0 } else { 0.0 } })
+            let told = millionfold.cutout.rehearse(mut k.city.w, k.rules, part, spot, millionfold.cutout.Choice {})
+            for m in told.misses { k.log.push("line ${k.line}: ${l.words[1]}: a ${m.sort} does not fit at ${spell(m.at)}: ${millionfold.names.refusal(m.why)}") }
+            let _ = k.give(.Paste { part, spot, what: millionfold.cutout.Choice {} }, "copy")
+        }
+        "fields" => {
+            if l.words.len() < 2 || n.len() < 4 { return false }
+            let craft: millionfold.economy.Craft = match l.words[1] { "farming" => .Farming, "forestry" => .Forestry, "mining" => .Mining, "drilling" => .Drilling, _ => .Quarrying }
+            let frame = millionfold.workings.Frame.between(tile(k.at(n[0], n[1])), tile(k.at(n[2], n[3])))
+            let _ = k.give(.Rule(.Work { craft, frame }), "fields")
+        }
+        "raze" => {
+            if n.len() < 4 { return false }
+            let _ = k.give(.Build { tool: .Raze, from: tile(k.at(n[0], n[1])), to: tile(k.at(n[2], n[3])) }, "raze")
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Railways, harbours, airports, wires and pipes.
+priv fn Work.region(mut k: Work, l: Line) -> bool {
+    let n = l.n
+    match l.words[0] {
+        "rail" => {
+            let p = k.places(l, 0)
+            if p.len() < 2 { return false }
+            for c in smooth(p, false) {
+                // Rails are laid in pieces as the hand would draw them.
+                let _ = k.give(.Works(.Track { curve: c, form: if l.says("bridge") { .Bridge } else if l.says("tunnel") { .Tunnel } else { .Ground }, one_way: l.says("one-way") }), "rail from ${spell(c.a)} to ${spell(c.d)}")
+            }
+        }
+        "station" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Works(.Station { at: k.at(n[0], n[1]), turn: n[2] * std.f32.PI / 180.0 + k.slant, freight: l.says("freight"), platforms: l.amount("tracks", 2.0).to_u64() }), "station")
+        }
+        "harbour" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Works(.Harbour { at: k.at(n[0], n[1]), turn: n[2] * std.f32.PI / 180.0 + k.slant, freight: l.says("freight"), berths: l.amount("berths", 2.0).to_u64() }), "harbour")
+        }
+        "airport" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Works(.Airport { at: k.at(n[0], n[1]), turn: n[2] * std.f32.PI / 180.0 + k.slant, size: match l.option("size") ?? "" { "hub" => .Hub, "field" => .Field, _ => .Strip } }), "airport")
+        }
+        // `trains COUNT X Z X Z towns=1,2`: a line that calls at stations and then at towns beyond the map.
+        "trains" => {
+            if n.len() < 1 { return false }
+            let stops = [millionfold.works.Halt { town: false, at: p } for p in k.places(l, 1)]
+            if l.option("towns") is .Some(all) { for t in all.split(",") { stops.push(millionfold.works.Halt { town: true, id: (number(t) ?? 0.0).to_u32() }) } }
+            let _ = k.give(.Works(.OpenLine { line: millionfold.works.service(stops, l.says("freight")), trains: n[0].to_u32(), headway: 0.0 }), "railway line")
+        }
+        "ships" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Works(.OpenShipping { harbour: k.at(n[1], n[2]), town: l.amount("town", 0.0).to_u32(), ships: n[0].to_u32() }), "shipping line")
+        }
+        "planes" => {
+            if n.len() < 3 { return false }
+            let _ = k.give(.Works(.OpenFlights { airport: k.at(n[1], n[2]), town: l.amount("town", 0.0).to_u32(), freight: l.says("freight"), planes: n[0].to_u32() }), "flights")
+        }
+        "transformer" => {
+            if n.len() < 2 { return false }
+            let (x, y) = tile(k.at(n[0], n[1]))
+            let _ = k.give(.Works(.Transformer { x, y, size: match l.option("size") ?? "" { "major" => .Major, "kiosk" => .Kiosk, _ => .District } }), "transformer")
+        }
+        "wire" => {
+            let p = k.places(l, 0)
+            for i in 1..p.len() { let _ = k.give(.Works(.Wire { a: p[i - 1], b: p[i], wire: if l.says("buried") { .Buried } else if l.says("trunk") { .Trunk } else { .Overhead } }), "wire from ${spell(p[i - 1])} to ${spell(p[i])}") }
+        }
+        "knot" => {
+            if n.len() < 2 { return false }
+            let (x, y) = tile(k.at(n[0], n[1]))
+            let _ = k.give(.Works(.Knot { sewer: l.says("sewer"), x, y, job: if l.says("tower") { .Tower } else if l.says("pump") { .Pump } else { .Hub } }), "water works")
+        }
+        "pipe" => {
+            let p = k.places(l, 0)
+            for i in 1..p.len() { let _ = k.give(.Works(.Pipe { sewer: l.says("sewer"), a: p[i - 1], b: p[i], bore: if l.says("tunnel") { .Tunnel } else if l.says("wide") { .Wide } else { .Narrow } }), "pipe from ${spell(p[i - 1])} to ${spell(p[i])}") }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Lines of buses, trams, underground trains and ferries: `line Tram 6 X Z X Z ... : NAME`.
+priv fn Work.lines(mut k: Work, l: Line) -> bool {
+    if l.words[0] != "line" || l.words.len() < 2 || l.n.len() < 5 { return false }
+    let .Some(ride) = named<millionfold.transit.Ride>(l.words[1]) else { return false }
+    let p = k.places(l, 1)
+    let id = k.city.travel.plan.lines.len().to_u32()
+    let colour = hex(l.option("colour") ?? "306090")
+    if !k.give(.Traffic(.Begin { line: id, ride, colour, at: p[0] }), "$ride line at ${spell(p[0])}") { return true }
+    for i in 1..p.len() { let _ = k.give(.Traffic(.Extend { line: id, at: p[i] }), "$ride stop at ${spell(p[i])}") }
+    if l.says("ring") { let _ = k.give(.Traffic(.Extend { line: id, at: p[0] }), "$ride ring") }
+    let _ = k.give(.Traffic(.Fleet { line: id, vehicles: l.n[0].to_u16() }), "$ride vehicles")
+    true
+}
+
+/// Decoration, painted ground, names.
+priv fn Work.garden(mut k: Work, l: Line) -> bool {
+    let p = k.places(l, 0)
+    match l.words[0] {
+        "thing" => {
+            if l.words.len() < 2 || p.len() < 1 { return false }
+            let .Some(kind) = named<millionfold.decor.Thing>(l.words[1]) else { return false }
+            for q in p { k.adorn(.Place { item: millionfold.decor.Item { at: q, turn: l.amount("turn", 0.0) * std.f32.PI / 180.0 + k.slant, scale: l.amount("scale", 1.0), kind, lift: l.amount("lift", 0.0) } }, "$kind") }
+        }
+        // Things in a row beside a way: spacing and `aside` in metres.
+        "row" => {
+            if l.words.len() < 2 || p.len() < 2 { return false }
+            let .Some(kind) = named<millionfold.decor.Thing>(l.words[1]) else { return false }
+            let path = if l.says("straight") { millionfold.outline.Path.through(p) } else { millionfold.outline.Path.along(smooth(p, l.says("closed"))) }
+            k.adorn(.Row { path, row: millionfold.decor.Row { kind, spacing: l.amount("every", 10.0), aside: l.amount("aside", 0.0), both: l.says("both"), vary: l.amount("vary", 0.1) } }, "row of $kind")
+        }
+        "fence" => {
+            if l.words.len() < 2 || p.len() < 2 { return false }
+            let .Some(kind) = named<millionfold.decor.Thing>(l.words[1]) else { return false }
+            k.adorn(.Fence { corners: p, closed: l.says("closed"), kind, gate: .None, colour: 0 }, "$kind")
+        }
+        "pave" => {
+            if l.words.len() < 2 { return false }
+            let surface: millionfold.decor.Surface = match l.words[1] { "slabs" => .Slabs, "cobbles" => .Cobbles, "gravel" => .Gravel, "planks" => .Planks, "lawn" => .Lawn, "soil" => .Soil, "sand" => .Sand, _ => .Water }
+            let outline = if l.says("round") && l.n.len() >= 3 { millionfold.outline.ring(p[0], l.n[2], 24) } else { p }
+            if outline.len() < 3 { return false }
+            k.adorn(.Pave { outline, surface, colour: 0 }, "paving")
+        }
+        "scatter" | "bed" => {
+            if p.len() < 3 || l.words.len() < 2 { return false }
+            let kinds: Vec<millionfold.decor.Thing> = []
+            for w in l.words[1..l.words.len()] { if named<millionfold.decor.Thing>(w) is .Some(t) { kinds.push(t) } }
+            let spacing = l.amount("every", if l.words[0] == "bed" { 1.0 } else { 9.0 })
+            k.adorn(if l.words[0] == "bed" { .Bed { outline: p, kinds, spacing } } else { .Scatter { outline: p, kinds, spacing } }, l.words[0])
+        }
+        // Painted ground, along a way or in an area.
+        "paint" => {
+            if l.words.len() < 2 || p.len() < 2 { return false }
+            let ground: millionfold.groundpaint.Ground = match l.words[1] { "grass" => .Grass, "sand" => .Sand, "rock" => .Rock, "soil" => .Soil, "gravel" => .Gravel, "paving" => .Paving, _ => .Natural }
+            k.adorn(if l.says("area") { .Fill { outline: p, ground, soft: l.amount("soft", 4.0) } } else { .Brush { brush: millionfold.groundpaint.Brush { ground, radius: l.amount("radius", 12.0) }, line: p } }, "painted ground")
+        }
+        "name" => {
+            if l.words.len() < 2 || p.len() < 1 || l.text.is_empty() { return false }
+            match l.words[1] {
+                "place" => k.adorn(.Name { kind: .Place, id: millionfold.labels.place_key(p[0]), name: l.text.clone() }, "name")
+                "building" => match k.building(p[0]) {
+                    .Some(b) => k.adorn(.Name { kind: .Building, id: b, name: l.text.clone() }, "name")
+                    .None => k.note("no building of the city at ${spell(p[0])}")
+                }
+                "street" => {
+                    millionfold.style.follow(mut k.city.w)
+                    match k.city.w.roads.nearest_segment(p[0], 3.0) {
+                        .Some(s) => k.adorn(.NameStreet { segment: s.segment, name: l.text.clone() }, "name")
+                        .None => k.note("no street at ${spell(p[0])}")
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Work.adorn(mut k: Work, move order: millionfold.style.Order, what: str) {
+    // Asked first, because the reason is told more exactly there.
+    let sight = millionfold.style.foresee(k.city.w, order)
+    let was = k.refused
+    if !k.give(.Style { order: move order, grip: millionfold.decor.Grip.none() }, what) && sight.refusal is .Some(w) {
+        k.log.push("    $w")
+        k.refused = was + 1
+    }
+}
+
+/// Money and rules.
+priv fn Work.city_hall(mut k: Work, l: Line) -> bool {
+    let n = l.n
+    match l.words[0] {
+        "taxes" => {
+            if n.len() < 4 { return false }
+            let _ = k.give(.Taxes { rates: millionfold.city.Taxes { homes: n[0] / 100.0, shops: n[1] / 100.0, works: n[2] / 100.0, offices: n[3] / 100.0 } }, "taxes")
+        }
+        "budget" => {
+            if n.len() < 2 { return false }
+            let _ = k.give(.Rule(.Budget { service: n[0].to_u64(), percent: n[1].to_u64() }), "budget")
+        }
+        "rule" => for r in n { let _ = k.give(.Rule(.Hold { district: 0, policy: r.to_u64(), on: true }), "rule") }
+        "style" => { let _ = k.give(.Rule(.Dress { district: 0, style: (if n.len() > 0 { n[0] } else { 0.0 }).to_u8() }), "style") }
+        "disasters" => { let _ = k.give(.Rule(.Disasters { on: l.says("on") }), "disasters") }
+        // The sandbox rules of the settings: `level Fair free open wide`.
+        "level" => {
+            let level: millionfold.difficulty.Level = if l.says("Gentle") { .Gentle } else if l.says("Harsh") { .Harsh } else { .Fair }
+            let _ = k.give(.Rule(.Level { level, free: l.says("free"), open: l.says("open"), wide: l.says("wide") }), "level")
+        }
+        "city" => k.name = l.text.clone()
+        "about" => k.about = l.text.clone()
+        _ => return false
+    }
+    true
+}
+
+/// The day on which the city is founded, days, and the camera.
+priv fn Work.time(mut k: Work, l: Line) -> bool needs { std.tasks.Tasks } {
+    let n = l.n
+    match l.words[0] {
+        // From here on the map is a city: the same as "New city" on this map, without its limits.
+        "found" => {
+            let (c, _) = millionfold.save.bare(k.city, k.name)
+            millionfold.difficulty.begin(mut c, millionfold.difficulty.Rules { open_land: true, open_tree: true, free_money: true, ladder: true, ..millionfold.difficulty.Rules.of(.Fair) })
+            let _ = millionfold.roadcity.adopt(mut c)
+            k.city = move c
+            k.past.clear()
+        }
+        "days" => {
+            if n.len() < 1 { return false }
+            for _d in 0..n[0].to_u64() { k.day() }
+        }
+        "care" => k.care = !l.says("off")
+        // `stop X Z TURN TILT DIST`: a stop of the flight; the first is also where a visitor stands.
+        "stop" => {
+            if n.len() < 5 { return false }
+            let p = k.at(n[0], n[1])
+            let ground = k.city.w.surface(millionfold.world.at(tile(p).0, tile(p).1)) / millionfold.roads.TILE
+            let cam = millionfold.scene.Camera { x: p.x, z: p.z, y: std.f32.max(ground, 0.0) + 0.3, turn: n[2] * std.f32.PI / 180.0, tilt: n[3] * std.f32.PI / 180.0, dist: n[4] }
+            if k.tour.stops.is_empty() { k.view = cam }
+            let _ = k.tour.add(millionfold.camera.Pose.of(cam), std.num.max(k.tour.stops.len(), 1) - 1)
+            let last = k.tour.stops.len() - 1
+            if last > 0 { k.tour.stops[last - 1].leg = l.amount("seconds", 5.0) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Lives a day.
+pub fn Work.day(mut k: Work) needs { std.tasks.Tasks } {
+    if k.care { k.look_after() }
+    k.city.pass_day()
+    k.rules.after_day(mut k.city)
+    let t = std.mem.replace(mut k.tape, .None) ?? millionfold.timelapse.Tape.new(k.city.w)
+    t.record(k.city)
+    k.tape = .Some(move t)
+}
+
+/// What to build where a layer of service is missing, from how many people on.
+priv const HELP: [(u64, millionfold.world.Kind, u64); 10] = [
+    (millionfold.city.HEALTH, .Clinic, 500), (millionfold.city.SCHOOL, .School, 500), (millionfold.city.LEISURE, .Park, 300)
+    (millionfold.city.FIRE, .FireHouse, 600), (millionfold.city.POLICE, .Police, 900), (millionfold.city.WASTE, .Recycler, 900)
+    (millionfold.city.PHONE, .PhoneMast, 1200), (millionfold.city.FAREWELL, .Cemetery, 1500), (millionfold.city.MAIL, .PostOffice, 2500)
+    (millionfold.city.COLLEGE, .College, 3000)
+]
+
+/// One look a day at what people go without: a few services where the gap is widest.
+priv fn Work.look_after(mut k: Work) {
+    let people = k.city.stats.people
+    let left = 1 + people / 20_000
+    for h in HELP {
+        if people < h.2 || left == 0 { continue }
+        let (whom, open) = millionfold.steward.gap(k.city, h.0)
+        if open < 0.12 { continue }
+        let p = millionfold.roads.Point { x: (whom % millionfold.world.N).to_f32(), z: (whom / millionfold.world.N).to_f32() }
+        let .Some(q) = k.site(.Place(h.1), p, 14) else { continue }
+        if (try millionfold.app.enact(mut k.city, mut k.rules, mut k.past, .Build { tool: .Place(h.1), from: q, to: q })).is_ok() {
+            k.mended.push("day ${k.city.w.day}: ${h.1} at ${q.0} ${q.1}")
+            left -= 1
+        }
+    }
+}
+
+// ---- The whole text ----
+
+/// Everything that a save of the finished city needs.
+pub fn Work.session(mut k: Work) -> millionfold.save.Session {
+    let s = millionfold.save.Session { title: k.name.clone(), name: k.name.clone(), about: k.about.clone(), hour: 10.0, tour: k.tour.clone(), rules: k.rules.save() }
+    s.x = k.view.x
+    s.z = k.view.z
+    s.turn = k.view.turn
+    s.tilt = k.view.tilt
+    s.dist = k.view.dist
+    if k.tape is .Some(t) { s.tape = t.to_bytes() }
+    s
+}
+
+/// The city in a few figures.
+pub fn Work.figures(k: Work) -> str {
+    let c: view millionfold.city.City = k.city
+    let s = c.stats
+    "day ${c.w.day}: people ${s.people}, jobs ${s.employed}/${s.jobs}, mood ${std.text.fmt_f32_fixed(s.mood, 1)}, money ${c.w.money} (${s.income - s.upkeep} a day), power ${s.power_made.to_i64()}/${s.power_need.to_i64()}, water ${s.water_made.to_i64()}/${s.water_need.to_i64()}, drains ${s.sewer_room.to_i64()}, lit ${std.text.fmt_f32_fixed(s.lit, 2)} watered ${std.text.fmt_f32_fixed(s.watered, 2)} drained ${std.text.fmt_f32_fixed(s.drained, 2)}, commute ${std.text.fmt_f32_fixed(s.commute, 1)}, lost ${s.stranded}, homeless ${s.homeless}, unschooled ${s.unschooled}"
+}
+
+/// How many people go without each service.
+pub fn Work.gaps(k: Work) -> str {
+    let out: str = "without:"
+    let names: [str; 12] = ["health", "fire", "police", "school", "college", "leisure", "transit", "waste", "mail", "phone", "farewell", "refuge"]
+    for i in 0u64..12 {
+        let (at, open) = millionfold.steward.gap(k.city, i)
+        if open > 0.05 { out.push(" ${names[i]} ${(open * 100.0).to_u64()}% (${at % millionfold.world.N} ${at / millionfold.world.N})") }
+    }
+    out
+}
+
+/// `playbook FILE OUTPUT [DAYS]`: carries out a text without a window, tells what was refused, lives on for some days, and
+/// saves the city.
+pub fn run(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: millionfold playbook FILE OUTPUT.city [DAYS]")
+        return 2
+    }
+    try {
+        let text = std.sys.Fs.read_text(args[1])?
+        let k = Work.new(millionfold.rules.Rules.new(millionfold.mods.data.Catalog.base()), 7)
+        let from = std.perf.now_ns()
+        let seen: u64 = 0
+        for line in text.lines() {
+            let day = k.city.w.day
+            k.obey(line)?
+            while seen < k.log.len() {
+                std.sys.Stdio.eprintln(k.log[seen])
+                seen += 1
+            }
+            if k.city.w.day != day { std.sys.Stdio.eprintln("line ${k.line}, ${(std.perf.now_ns() - from) / 1_000_000} ms, ${k.figures()}") }
+        }
+        let more: u64 = if args.len() > 3 { (number(args[3]) ?? 0.0).to_u64() } else { 0 }
+        for d in 0..more {
+            k.day()
+            if d % 5 == 4 { std.sys.Stdio.eprintln(k.figures()) }
+        }
+        for m in k.mended { std.sys.Stdio.eprintln("mended ${m}") }
+        std.sys.Stdio.eprintln("${k.gaps()}\n${k.figures()}\n${k.refused} orders refused, ${(std.perf.now_ns() - from) / 1_000_000} ms")
+        let s = k.session()
+        let size = millionfold.save.export(mut k.city, mut s, args[2])?
+        std.sys.Stdio.eprintln("saved ${size / 1024} KiB")
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+        Unreadable { line, why } => { std.sys.Stdio.eprintln("line $line: $why"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("not a text"); 1 }
+    }
+}
