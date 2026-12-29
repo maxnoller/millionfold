@@ -1,0 +1,182 @@
+/// Plays a large city as the window does and reports what every part of a frame costs:
+/// `pace [PEOPLE] [SECONDS] [WIDTH HEIGHT] [--hidden]`. Days pass at the fastest speed behind the frames, the camera
+/// wanders, and once a second something is built. Other programs on the machine make frames late but not longer: only
+/// "a day behind the frames", "graphics card" and "frame to frame" count the time spent waiting for a processor.
+namespace millionfold.app
+
+/// Times of one part of the frame in nanoseconds.
+struct Part { name: str, took: Vec<u64> }
+
+priv fn quick(ns: u64) -> str { "${ns / 1_000_000}.${ns / 10_000 % 100 / 10}${ns / 10_000 % 10}" }
+
+priv fn Part.tell(mut p: Part) -> str {
+    p.took.sort_u64()
+    let n = p.took.len()
+    if n == 0 { return "${p.name}: never" }
+    let slow: u64 = 0
+    for t in p.took { if t > 16_700_000 { slow += 1 } }
+    "${p.name}: $n times, p50 ${quick(p.took[n / 2])}, p99 ${quick(p.took[(n - 1) * 99 / 100])}, max ${quick(p.took[n - 1])} ms, over 16.7 ms: $slow"
+}
+
+/// Nanoseconds this thread was ready to run but had to wait for a processor, so far.
+priv fn waited() -> u64 needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/thread-self/schedstat")).ok() ?? ""
+    let parts = text.trim().split(" ")
+    if parts.len() > 1 { (try std.num.parse_u64(parts[1])).ok() ?? 0 } else { 0 }
+}
+
+/// How long days were away, and what each part of the frames took.
+struct Diary { parts: Vec<Part>, days: Vec<u64>, last: u64, next_order: u64, orders: u64, refused: u64 = 0, idle: u64 = 0 }
+
+const STEP: u64 = 0
+const LIFE: u64 = 1
+const DRAW: u64 = 2
+const GPU: u64 = 3
+const ORDER: u64 = 4
+const SEND: u64 = 5
+const WELCOME: u64 = 6
+const WHOLE: u64 = 7
+/// The game's own work in a frame, without what it waited for a processor.
+const WORK: u64 = 8
+const TOWN: u64 = 9
+const WINDOW: u64 = 10
+
+priv fn Diary.new() -> Diary {
+    let names: [str; 11] = ["step", "street life", "draw", "graphics card", "order", "send off", "welcome", "frame to frame", "work in a frame", "of street life: flows and ways", "of street life: a new window"]
+    Diary { parts: [Part { name: n.clone(), took: [] } for n in names], days: [], last: std.perf.now_ns(), next_order: 0, orders: 0 }
+}
+
+priv fn Diary.note(mut d: Diary, k: u64, from: u64) -> u64 {
+    let now = std.perf.now_ns()
+    d.parts[k].took.push(now - from)
+    now
+}
+
+/// Notes a part of the game's own work, without what it waited for a processor since the last note.
+priv fn Diary.work(mut d: Diary, k: u64, from: u64) -> u64 needs { std.sys.Fs } {
+    let idle = waited()
+    let now = std.perf.now_ns()
+    d.parts[k].took.push((now - from) - std.num.min(idle - d.idle, now - from))
+    d.idle = idle
+    std.perf.now_ns()
+}
+
+/// One frame at 60 a second, like `Stage.frame`.
+priv fn turn(mut d: Diary, mut a: App, mut scene: millionfold.scene.Scene, mut life: millionfold.streetlife.town.Life, width: i32, height: i32) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, millionfold.gl.G } {
+    let before = waited()
+    d.idle = before
+    let begun = std.perf.now_ns()
+    let none: Vec<millionfold.gl.Input> = []
+    // Along the streets, slowly up to the sky and down again, and around the town.
+    let k = d.parts[WHOLE].took.len().to_f32()
+    let mid = millionfold.world.middle()
+    a.aim.dist = 60.0 + 45.0 * std.f32.sin(k * 0.011)
+    a.aim.x = mid + 110.0 * std.f32.sin(k * 0.004)
+    a.aim.z = mid + 110.0 * std.f32.cos(k * 0.003)
+    a.step(mut none, 1.0 / 60.0, width, height)
+    let t = d.work(STEP, begun)
+    if begun >= d.next_order {
+        // A stretch of road at the edge of the town, then taken back, so that nothing runs out.
+        d.next_order = begun + 1_000_000_000
+        d.orders += 1
+        let at = mid + 440.0
+        let y = (400 + d.orders % 100 * 2).to_f32()
+        let went = if d.orders % 4 == 3 { a.order(.Undo) } else {
+            a.order(.Road(millionfold.roadtool.Stroke { kind: .Street, from: millionfold.roadtool.point(at, y), to: millionfold.roadtool.point(at + 8.0, y) }))
+        }
+        if !went { d.refused += 1 }
+        t = d.work(ORDER, t)
+    }
+    if a.reset { life.forget() }
+    life.town.cost = 0
+    life.street.cost.cut = 0
+    life.play(mut scene, a.city, a.view(width, height), a.pace(1.0 / 60.0))
+    t = d.work(LIFE, t)
+    d.parts[TOWN].took.push(life.town.cost)
+    if life.street.cost.cut > 0 { d.parts[WINDOW].took.push(life.street.cost.cut) }
+    a.paint(mut scene, width, height, 1.0 / 60.0)
+    t = d.work(DRAW, t)
+    d.parts[WORK].took.push((t - begun) - std.num.min(waited() - before, t - begun))
+    // Waiting for the card would keep it and the processor from working side by side, so only some frames do.
+    if d.parts[WHOLE].took.len() % 16 == 7 {
+        millionfold.gl.G.finish()
+        let _ = d.note(GPU, t)
+    }
+    let spent = std.perf.now_ns() - begun
+    if spent < 16_666_667 { std.sys.Clock.sleep(std.time.nanos(16_666_667 - spent)) }
+    d.last = d.note(WHOLE, d.last)
+}
+
+pub fn pace(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, millionfold.gl.X, millionfold.gl.G } {
+    let args = all.clone()
+    let hidden = millionfold.gl.wants_hidden(mut args)
+    try {
+        let people = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 1_000_000 }
+        let seconds = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 15 }
+        let width: i32 = if args.len() > 4 { std.num.parse_i32(args[3])? } else { 1920 }
+        let height: i32 = if args.len() > 4 { std.num.parse_i32(args[4])? } else { 1080 }
+        let window = millionfold.gl.Window.make(hidden, width, height)?
+        let scene = millionfold.scene.Scene.new(atlas()?)?
+        scene.guests.push(millionfold.regionlink.Link.new()?)
+        let a = App.new(scene.glyphs, 7)
+        a.city = millionfold.synth.build(7, people)?
+        a.city.w.unlimited = true
+        for _ in 0u64..2 { a.city.pass_day() }
+        a.settle_in()
+        // A city that is opened brings its first picture along.
+        a.spare = [picture(mut a.city)]
+        a.settings.quality = 2
+        a.settings.autosave = 0
+        a.speed = 3
+        let life = millionfold.streetlife.town.Life.new(mut scene, 7)
+        let shop = millionfold.workshop.Workshop.open()
+        let streets = millionfold.surveyor.Surveyor.open()
+        // The city appears once; that is no part of playing.
+        let warm = Diary.new()
+        for _ in 0u64..90 {
+            turn(mut warm, mut a, mut scene, mut life, width, height)
+            shop.trade(mut scene.buildings)
+            streets.trade(mut life.post)
+        }
+        a.clock = 0.0
+        let d = Diary.new()
+        let until = std.perf.now_ns() + seconds * 1_000_000_000
+        while std.perf.now_ns() < until {
+            turn(mut d, mut a, mut scene, mut life, width, height)
+            shop.trade(mut scene.buildings)
+            streets.trade(mut life.post)
+            d.idle = waited()
+            let t = std.perf.now_ns()
+            if a.next_errand() is .Some(e) {
+                let t2 = d.work(SEND, t)
+                let real = std.sync.Mutex.new(move e)
+                scope {
+                    let work = fork { real.with { mut e => e.run() } }
+                    while !work.is_finished() {
+                        turn(mut d, mut a, mut scene, mut life, width, height)
+                        shop.trade(mut scene.buildings)
+                        streets.trade(mut life.post)
+                    }
+                    std.tasks.Task.join_ok(move work)
+                }
+                d.idle = waited()
+                let t3 = std.perf.now_ns()
+                d.days.push(t3 - t2)
+                a.welcome(std.sync.Mutex.into_inner(move real))
+                let _ = d.work(WELCOME, t3)
+            }
+        }
+        let _ = millionfold.workshop.Workshop.close(move shop)
+        let _ = millionfold.surveyor.Surveyor.close(move streets)
+        std.sys.Stdio.eprintln("people ${a.city.stats.people} buildings ${a.city.w.buildings.len()} trips ${a.city.travel.stats.trips()} orders ${d.orders}, refused ${d.refused}, picture ${width}x$height quality ${scene.quality} display ${!window.hidden}")
+        let away = Part { name: "a day behind the frames", took: std.mem.take(mut d.days) }
+        std.sys.Stdio.eprintln(away.tell())
+        for p in mut d.parts { std.sys.Stdio.eprintln(p.tell()) }
+        std.sys.Stdio.eprintln("process ${(std.perf.rss_bytes() ?? 0) / 1_048_576} MB, at most ${(std.perf.peak_rss_bytes() ?? 0) / 1_048_576} MB")
+        0
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: millionfold pace [PEOPLE] [SECONDS] [WIDTH HEIGHT] [--hidden]"); 2 }
+    }
+}
