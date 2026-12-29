@@ -153,19 +153,33 @@ pub struct Stance { x: f32, z: f32, turn: f32, square: bool, width: f32, depth: 
 
 pub fn stance(w: millionfold.world.World, id: u32) -> Stance {
     let b = w.buildings[id]
-    let half = b.size.to_f32() / 2.0
-    let mid = millionfold.roads.Point { x: b.x.to_f32() + half, z: b.y.to_f32() + half }
     // A dam stands along its bank, whichever way the road runs.
     if b.kind == .RiverDam { return upright(b, millionfold.models.dam_side(w, b.x.to_u64(), b.y.to_u64(), b.size.to_u64())) }
     let lot = if w.roads.live { w.roads.home(id + 1) } else { millionfold.roads.NONE }
     if lot == millionfold.roads.NONE {
-        return upright(b, millionfold.models.facing(w.road, b.x.to_u64(), b.y.to_u64(), b.size.to_u64(), b.seed))
+        let side = millionfold.models.facing(w.road, b.x.to_u64(), b.y.to_u64(), b.size.to_u64(), b.seed)
+        if is_whole(w, id) { return upright(b, side) }
+        // Its road is gone, and others have a part of its square: it stands on what it has.
+        let .Some(p) = plinth(w, id, false) else { return upright(b, side) }
+        let (wide, deep) = (p.wide.to_f32(), p.deep.to_f32())
+        return Stance {
+            x: p.x.to_f32() + wide / 2.0, z: p.y.to_f32() + deep / 2.0, turn: side.to_f32() * QUARTER, square: false
+            width: if side % 2 == 0 { wide } else { deep }, depth: if side % 2 == 0 { deep } else { wide }
+        }
     }
     let l = w.roads.lots[lot].footprint()
-    let side = std.f32.round(l.turn / QUARTER)
+    if aligned(b, l) is .Some(side) { if is_whole(w, id) { return upright(b, side) } }
     let m = l.middle()
-    if std.f32.abs(l.turn - side * QUARTER) < 0.01 && m.gap(mid) < 0.6 && std.f32.abs(l.width - 2.0 * half) < 0.2 && std.f32.abs(l.depth - 2.0 * half) < 0.2 { return upright(b, std.f32.rem_euclid(side, 4.0).to_u64() % 4) }
     Stance { x: m.x, z: m.z, turn: l.turn, square: false, width: l.width, depth: l.depth }
+}
+
+/// The side a building looks to on a lot that is as good as its square of tiles.
+fn aligned(b: millionfold.world.Building, l: millionfold.roads.Lot) -> Option<u64> {
+    let size = b.size.to_f32()
+    let side = std.f32.round(l.turn / QUARTER)
+    let mid = millionfold.roads.Point { x: b.x.to_f32() + size / 2.0, z: b.y.to_f32() + size / 2.0 }
+    if std.f32.abs(l.turn - side * QUARTER) >= 0.01 || l.middle().gap(mid) >= 0.6 || std.f32.abs(l.width - size) >= 0.2 || std.f32.abs(l.depth - size) >= 0.2 { return .None }
+    .Some(std.f32.rem_euclid(side, 4.0).to_u64() % 4)
 }
 
 const QUARTER: f32 = 1.5707964
@@ -191,7 +205,7 @@ pub fn anchor(w: millionfold.world.World, id: u32) -> u64 {
     let corner = millionfold.world.at(b.x.to_u64(), b.y.to_u64())
     if w.plot[corner] == id + 1 { return corner }
     let lot = w.roads.home(id + 1)
-    if lot == millionfold.roads.NONE { return corner }
+    if lot == millionfold.roads.NONE { return if plinth(w, id, false) is .Some(p) { millionfold.world.at(p.x, p.y) } else { corner } }
     for i in tiles_of(w.roads.lots[lot]) { if w.plot[i] == id + 1 { return i } }
     for i in touched_by(w.roads.lots[lot].footprint()) { if w.plot[i] == id + 1 { return i } }
     corner
@@ -227,10 +241,7 @@ pub fn occupy(mut w: millionfold.world.World, lot: u32) {
         return
     }
     for i in touched {
-        let other = w.plot[i]
-        if other == 0 || stance(w, other - 1).square { continue }
-        let home = w.roads.home(other)
-        if home == millionfold.roads.NONE || [t for t in tiles_of(w.roads.lots[home].footprint()) if w.plot[t] == other].len() < 2 { continue }
+        if !can_spare(w, w.plot[i]) { continue }
         w.plot[i] = l.building
         return
     }
@@ -376,7 +387,13 @@ priv fn settle(mut w: millionfold.world.World, e: millionfold.roads.Edit) {
     }
     free.sort_unstable()
     free.dedup()
+    free.retain { id => w.buildings[id].alive }
     for id in free { house(mut w, id) }
+    // Whoever has another address, or a lot of another shape, or none at all, stands on other tiles.
+    for l in e.lots { if w.roads.lots[l].alive && w.roads.lots[l].building != 0 { free.push(w.roads.lots[l].building - 1) } }
+    free.sort_unstable()
+    free.dedup()
+    stand(mut w, free)
 }
 
 /// Lays roads.
@@ -409,6 +426,17 @@ pub fn stamp(mut w: millionfold.world.World, s: millionfold.roads.Stamp) -> mill
     ensure(mut w)
     let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
     let done = try r.stamp(ground(w), s)
+    w.roads = move r
+    let e = done?
+    settle(mut w, e)
+    e
+}
+
+/// Moves or raises a road; what hangs on it follows.
+pub fn shift(mut w: millionfold.world.World, s: millionfold.roads.Shift) -> millionfold.roads.Edit fails { millionfold.roads.Refused } {
+    ensure(mut w)
+    let r = std.mem.replace(mut w.roads, millionfold.roads.Roads.new())
+    let done = try r.shift(ground(w), s)
     w.roads = move r
     let e = done?
     settle(mut w, e)
