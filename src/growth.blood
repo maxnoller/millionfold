@@ -1,0 +1,154 @@
+/// How planted trees grow, and how much noise and smoke trees keep off the places around them.
+///
+/// A tree remembers the day it was planted, so growing needs no work of its own: its size follows from the calendar.
+/// The woods the map began with, and everything from saves made before trees grew, are full grown.
+namespace millionfold.growth
+
+/// Days until a tree is as high as it gets: eight years of twelve days.
+pub const SPAN: u64 = 96
+/// Trees grow in steps of so many days, so that pictures and maps need not be redone every day.
+const STEP: u64 = 6
+pub const STAGES: u64 = SPAN / STEP
+/// Share of its full height that a tree is planted with.
+pub const YOUNG: f32 = 0.25
+/// What dense, grown woods take out of the noise and the smoke that pass over a tile. The air moves on twice a day.
+pub const HUSH: f32 = 0.30
+pub const FILTER: f32 = 0.08
+/// Leaves of one grown tree of ten metres, where 255 are dense woods.
+const LEAVES: f32 = 40.0
+
+const TILES: u64 = millionfold.world.TILES
+/// Every tile is looked at once in so many days, to forget woods that have grown up.
+const ROUND: u64 = 32
+
+/// How a planting day is kept: never 0, which stands for a tree that has always been there.
+pub fn mark(day: u64) -> u32 { (day + 1).to_u32() }
+
+/// How far a tree planted on the day of `mark` has come, from 0 to `STAGES`.
+pub fn stage(born: u32, day: u64) -> u64 {
+    if born == 0 { return STAGES }
+    std.num.min((day + 1 - std.num.min(born.to_u64(), day + 1)) / STEP, STAGES)
+}
+
+/// Share of the full height at a stage. Young trees shoot up, old ones take their time.
+pub fn share(stage: u64) -> f32 {
+    let t = std.num.min(stage, STAGES).to_f32() / STAGES.to_f32()
+    YOUNG + (1.0 - YOUNG) * t * (2.0 - t)
+}
+
+/// Crowns grow in two directions at once.
+priv fn crown(stage: u64) -> f32 { share(stage) * share(stage) }
+
+// ---- Woods ---------------------------------------------------------------------------------
+
+/// Which part of the woods was planted, and when. Both are empty until somebody plants.
+pub struct Woods {
+    /// `mark` of the planting day of each tile, or 0.
+    sown: Vec<u32> = []
+    /// How dense the woods on the tile were before: this part of `World.trees` is full grown.
+    old: Vec<u8> = []
+    /// Whoever makes a map plants woods as they shall be found: full grown. Not saved.
+    ripe: bool = false
+}
+
+/// Notes that a tile whose woods were `before` dense gets more trees. Trees added while others are still small
+/// join them, so that nothing ever shrinks.
+pub fn Woods.plant(mut g: Woods, tile: u64, before: u8, day: u64) {
+    if g.ripe { return }
+    if g.sown.len() == 0 {
+        g.sown = Vec.filled<u32>(TILES, 0)
+        g.old = Vec.filled<u8>(TILES, 0)
+    }
+    if before != 0 && g.sown[tile] != 0 && stage(g.sown[tile], day) < STAGES { return }
+    g.sown[tile] = mark(day)
+    g.old[tile] = before
+}
+
+/// How dense the full grown part of a tile is, and how far the rest has come.
+@inline
+pub fn Woods.at(g: Woods, tile: u64, day: u64) -> (u8, u64) {
+    if g.sown.len() == 0 || g.sown[tile] == 0 { (255, STAGES) } else { (g.old[tile], stage(g.sown[tile], day)) }
+}
+
+/// Leaves on a tile whose woods are `trees` dense.
+@inline
+pub fn Woods.leaves(g: Woods, tile: u64, trees: u8, day: u64) -> u8 {
+    let (old, now) = g.at(tile, day)
+    if trees <= old || now >= STAGES { return trees }
+    (old.to_f32() + (trees - old).to_f32() * crown(now)).to_u8()
+}
+
+/// Once a day: forgets what has grown up, a part of the map at a time.
+pub fn Woods.tend(mut g: Woods, day: u64) {
+    if g.sown.len() == 0 { return }
+    let part = TILES / ROUND
+    let from = day % ROUND * part
+    for i in from..(from + part) { if g.sown[i] != 0 && stage(g.sown[i], day) >= STAGES { g.sown[i] = 0 } }
+}
+
+/// After loading: tables that do not fit the map are worth nothing.
+pub fn Woods.settle(mut g: Woods) { if g.sown.len() != TILES || g.old.len() != TILES { g = Woods {} } }
+
+// ---- Leaves over the whole map -------------------------------------------------------------
+
+/// Leaves of single trees and of trees along roads, by tile. Worked out anew when trees or roads change.
+pub struct Rows {
+    priv single: Vec<(u32, u8)> = [], priv single_rev: u64 = 0
+    priv lined: Vec<(u32, u8)> = [], priv lined_rev: u64 = 0
+}
+
+pub fn Rows.new() -> Rows { Rows {} }
+
+priv fn tile_of(p: millionfold.roads.Point) -> Option<u32> {
+    let n = millionfold.world.N.to_f32()
+    if p.x >= 0.0 && p.z >= 0.0 && p.x < n && p.z < n { .Some(millionfold.world.at(p.x.to_u64(), p.z.to_u64()).to_u32()) } else { .None }
+}
+
+/// Follows single trees and the trees of the roads.
+pub fn Rows.follow(mut r: Rows, d: millionfold.decor.Decor, roads: millionfold.roads.Roads) {
+    if r.single_rev != d.rev {
+        r.single_rev = d.rev
+        r.single.clear()
+        for i in d.items {
+            if !i.alive || !i.kind.is_tree() { continue }
+            let s = d.grown(i)
+            let much = LEAVES * i.kind.spec().size * i.scale / 10.0 * s * s
+            if tile_of(i.at) is .Some(t) { r.single.push((t, std.f32.clamp(much, 1.0, 120.0).to_u8())) }
+        }
+    }
+    if r.lined_rev != roads.rev {
+        r.lined_rev = roads.rev
+        r.lined.clear()
+        for s in roads.segments {
+            if !s.alive || s.form != .Ground { continue }
+            let sides: u8 = (if (s.right & millionfold.roads.SIDE_TREES) != 0 { 1u8 } else { 0 }) + (if (s.left & millionfold.roads.SIDE_TREES) != 0 { 1u8 } else { 0 })
+            if sides == 0 { continue }
+            // One step for each tile of the road, about three trees on both sides together.
+            let steps = std.f32.max(std.f32.ceil(s.curve.length()), 1.0)
+            for k in 0..steps.to_u64() {
+                if tile_of(s.curve.at((k.to_f32() + 0.5) / steps)) is .Some(t) { r.lined.push((t, sides * 50)) }
+            }
+        }
+    }
+}
+
+/// The leaves on every tile, from 0 to 255 for dense, grown woods.
+pub fn canopy(w: millionfold.world.World, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    out.clear()
+    out.append_copy(w.trees)
+    if w.woods.sown.len() == TILES {
+        let part = millionfold.world.N * 32
+        std.tasks.par_for_chunks_mut(mut out, part) { ci, mut row =>
+            for k in 0..row.len() {
+                let i = ci * part + k
+                if w.woods.sown[i] != 0 { row[k] = w.woods.leaves(i, row[k], w.day) }
+            }
+        }
+    }
+    add(w.style.rows.single, mut out)
+    add(w.style.rows.lined, mut out)
+}
+
+priv fn add(list: Vec<(u32, u8)>, mut out: Vec<u8>) {
+    for q in list { out[q.0] = std.num.min(out[q.0].to_u64() + q.1.to_u64(), 255).to_u8() }
+}
