@@ -73,7 +73,8 @@ pub struct Air {
     dry: f32 = 0.3
 }
 
-/// The rivers, where 1 is their usual flow. They all swell and shrink together.
+/// What the weather makes of the rivers, where 1 is their usual flow: they all swell and shrink together where they enter
+/// the map. What runs where, and what is left below a dam, is in `rivers`.
 @derive(Copy)
 pub struct River { flow: f32 = 1.0 }
 
@@ -134,8 +135,8 @@ pub struct Plant {
     /// Lorries that came today.
     lorries: u16 = 0
     state: State = .Fine
-    /// The first dam on the same river, which stands for all that share its water.
-    river: u32 = 4294967295
+    /// Water that ran through a dam's turbines today and flows on tomorrow.
+    spent: u32 = 0
 }
 
 /// Units of each fuel since the city was founded: what was bought and collected is always what was burnt and
@@ -221,7 +222,7 @@ pub fn Energy.muster(mut e: Energy, w: millionfold.world.World, fs: millionfold.
             if source == .River {
                 e.books.lost[source.index()] += p.stock.to_u64()
                 p.stock = 0
-                p.river = NO_RIVER
+                p.spent = 0
             }
         }
         if new { e.books.got[source.index()] += p.stock.to_u64() }
@@ -231,34 +232,12 @@ pub fn Energy.muster(mut e: Energy, w: millionfold.world.World, fs: millionfold.
         e.write_off(old[k])
         k += 1
     }
-    e.name_rivers(w)
 }
-
-priv const NO_RIVER: u32 = 4294967295
 
 /// Fuel for a few days: until the first order is there and a little longer. Refuse and water have to come in.
 priv fn first_fuel(s: Source) -> u32 {
     let g = s.engine()
     if g.price == 0 { 0 } else { std.num.min(g.burn * (g.wait.to_u32() + 3), g.tank) }
-}
-
-/// Finds out which dams share a river, when one was built or moved.
-priv fn Energy.name_rivers(mut e: Energy, w: millionfold.world.World) {
-    let news = false
-    let dams: Vec<u32> = []
-    for p in e.plants {
-        if p.source != .River { continue }
-        dams.push(p.building)
-        if p.river == NO_RIVER { news = true }
-    }
-    if !news { return }
-    let rivers = millionfold.rivers.shared(w, dams)
-    let k: u64 = 0
-    for p in mut e.plants {
-        if p.source != .River { continue }
-        p.river = rivers[k]
-        k += 1
-    }
 }
 
 /// The station a building is, as of this morning.
@@ -370,15 +349,16 @@ pub fn smoke_of(k: millionfold.world.Kind) -> f32 {
 /// What a station would make on a usual day on a certain plot, fully staffed.
 pub fn promise(w: millionfold.world.World, k: millionfold.world.Kind, x: u64, y: u64, size: u64) -> f32 {
     let .Some(s) = source_of(millionfold.catalogue.sort_of(k)) else { return 0.0 }
-    typical(s, site_of(w, s, x, y, size))
+    let usual = if s == .River { (millionfold.rivers.passing(w, x, y, size) ?? (millionfold.rivers.USUAL, 0)).0 } else { millionfold.rivers.USUAL }
+    typical(s, site_of(w, s, x, y, size), usual.to_f32())
 }
 
-priv fn typical(s: Source, site: f32) -> f32 {
+priv fn typical(s: Source, site: f32, water: f32 = 1000.0) -> f32 {
     let air = Air {}
     let share: f32 = match s {
         .Wind => wind_share(air.wind), .Sun => air.sun, .SeaWind => sea_share(air.wind)
         // The usual flow, through turbines under a lake that is half full.
-        .River => std.f32.min(1000.0 / s.engine().burn.to_f32(), 0.8)
+        .River => std.f32.min(water / s.engine().burn.to_f32(), 0.8)
         _ => 1.0
     }
     s.engine().rating * site * share
@@ -457,30 +437,28 @@ priv fn burn_at(p: Plant, power: f32) -> f32 {
 }
 
 /// Works out what every station could make today: the river runs, reactors are inspected and watched.
-pub fn Energy.look(mut e: Energy, w: millionfold.world.World, fs: millionfold.facilities.Facilities, air: Air, day: u64, mut purse: millionfold.purse.Purse) {
+pub fn Energy.look(mut e: Energy, mut w: millionfold.world.World, fs: millionfold.facilities.Facilities, air: Air, day: u64, mut purse: millionfold.purse.Purse) {
     e.river = e.river.next(air)
     e.events.clear()
-    // Dams that hold back water, in the order of their rivers.
-    let gates: Vec<(u32, u64)> = []
-    for i in 0..e.plants.len() {
-        let p = e.plants[i]
-        if p.source == .River && fs.items[p.building].on && (w.buildings[p.building].flags & RUINED) == 0 { gates.push((p.river, i)) }
+    let gates: Vec<millionfold.rivers.Gate> = []
+    for p in mut e.plants {
+        if p.source != .River { continue }
+        let b = w.buildings[p.building]
+        gates.push(millionfold.rivers.Gate {
+            x: b.x, y: b.y, size: b.size, working: fs.items[p.building].on && (b.flags & RUINED) == 0
+            stock: std.num.min(p.stock, 1_000_000), tank: tank_of(p, fs.items[p.building].working()), spent: std.num.min(p.spent, 1_000_000)
+        })
+        p.spent = 0
     }
-    gates.sort()
-    let water = Vec.filled<u32>(e.plants.len(), 0)
-    let from: u64 = 0
-    while from < gates.len() {
-        let to = from
-        while to < gates.len() && gates[to].0 == gates[from].0 { to += 1 }
-        // Everyone gets the same share, to the last drop.
-        let all = (e.river.flow * 1000.0).to_u64()
-        for k in from..to { water[gates[k].1] = (all * (k - from + 1) / (to - from) - all * (k - from) / (to - from)).to_u32() }
-        from = to
-    }
+    millionfold.rivers.run(mut w, (e.river.flow * 1000.0).to_u32(), mut gates)
+    let gate: u64 = 0
     for i in 0..e.plants.len() {
         let p = e.plants[i]
         let does = fs.items[p.building].working()
-        if p.source == .River { fill_lake(mut p, does, water[i], mut e.books) }
+        if p.source == .River {
+            fill_lake(mut p, does, gates[gate].got, mut e.books)
+            gate += 1
+        }
         if p.source == .Nuclear { e.watch(mut p, w.buildings[p.building], does, day, mut purse) }
         let (can, state) = outlook(p, w.buildings[p.building], does, air, e.river, e.care)
         p.can = can
@@ -531,6 +509,7 @@ pub fn Energy.settle(mut e: Energy, fs: millionfold.facilities.Facilities, air: 
         if g.tank > 0 && ran > 0.0 {
             let used = std.num.min(std.f32.ceil(burn_at(p, ran) - 0.001).to_u32(), p.stock)
             p.stock -= used
+            if p.source == .River { p.spent = used }
             e.books.burnt[p.source.index()] += used.to_u64()
             match p.source {
                 .Refuse => e.ash += used.to_u64() / 5
