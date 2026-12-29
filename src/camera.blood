@@ -1,0 +1,649 @@
+/// Ways to move the camera. Every function here is pure: state in, state or a `scene.Camera` out.
+///
+/// Lengths are in tiles (16 m) and angles in radians. `turn` 0 looks north (towards -z) and grows clockwise;
+/// a positive `tilt` looks down.
+namespace millionfold.camera
+
+/// Eye height of someone standing in the street: 1.7 m.
+pub const EYE: f32 = 0.106
+/// How close the camera may come to a wall or to the ground when flying: about 1.3 m.
+pub const CLEAR: f32 = 0.08
+priv const TAU: f32 = 6.2831855
+priv const CELL: f32 = 4.0
+
+@derive(Copy)
+pub struct Spot { x: f32, y: f32, z: f32 }
+
+/// The eye itself and what it looks at. `reach` is how far away the subject is: it sets the shadows' extent,
+/// the near plane, and where a photo focuses by default.
+@derive(Copy)
+pub struct Pose {
+    x: f32, y: f32, z: f32
+    turn: f32 = 0.0, tilt: f32 = 0.0, roll: f32 = 0.0
+    fov: f32 = 0.785375
+    reach: f32 = 20.0
+}
+
+pub fn Pose.of(c: millionfold.scene.Camera) -> Pose {
+    let e = c.eye()
+    Pose { x: e[0], y: e[1], z: e[2], turn: c.turn, tilt: c.tilt, roll: c.roll, fov: c.fov, reach: c.dist }
+}
+
+/// The camera the renderer takes: it circles the point `reach` ahead of the eye.
+pub fn Pose.camera(p: Pose) -> millionfold.scene.Camera {
+    let f = p.ahead()
+    millionfold.scene.Camera {
+        x: p.x + f.x * p.reach, y: p.y + f.y * p.reach, z: p.z + f.z * p.reach
+        turn: p.turn, tilt: p.tilt, roll: p.roll, fov: p.fov, dist: p.reach
+        front: std.f32.clamp(p.reach * 0.004, 0.012, 0.4)
+    }
+}
+
+/// The unit view direction.
+pub fn Pose.ahead(p: Pose) -> Spot {
+    let c = std.f32.cos(p.tilt)
+    Spot { x: std.f32.sin(p.turn) * c, y: - std.f32.sin(p.tilt), z: - std.f32.cos(p.turn) * c }
+}
+
+pub fn Pose.spot(p: Pose) -> Spot { Spot { x: p.x, y: p.y, z: p.z } }
+
+/// Turns the pose so that `s` is in the middle of the picture.
+pub fn Pose.facing(p: Pose, s: Spot) -> Pose {
+    let dx = s.x - p.x
+    let dy = s.y - p.y
+    let dz = s.z - p.z
+    let flat = std.f32.hypot(dx, dz)
+    Pose {
+        turn: if flat > 0.00001 { std.f32.atan2(dx, - dz) } else { p.turn }
+        tilt: std.f32.atan2(- dy, std.f32.max(flat, 0.00001))
+        reach: std.f32.max(std.f32.hypot(flat, dy), 0.05), ..p
+    }
+}
+
+pub fn between(a: Spot, b: Spot) -> f32 {
+    std.f32.hypot(std.f32.hypot(a.x - b.x, a.y - b.y), a.z - b.z)
+}
+
+/// `b` shifted by whole turns until it lies within half a turn of `a`.
+pub fn nearest_turn(a: f32, b: f32) -> f32 { b + TAU * std.f32.round((a - b) / TAU) }
+
+// ---- What the camera must not enter
+
+/// An upright box: a building or a part of one. `turn` follows the renderer's boxes.
+@derive(Copy)
+pub struct Block { x: f32, z: f32, turn: f32 = 0.0, half_w: f32, half_d: f32, base: f32, top: f32 }
+
+/// The ground and every box on it, in buckets of 4 by 4 tiles.
+pub struct Obstacles {
+    side: u64
+    /// Ground heights at tile corners, in tiles, `side + 1` along each edge: exactly what the renderer draws.
+    corner: Vec<f32>
+    blocks: Vec<Block>
+    cells: u64
+    first: Vec<u32>
+    items: Vec<u32>
+}
+
+/// `height` holds `side * side` heights in metres.
+pub fn Obstacles.new(height: [f32], side: u64, move blocks: Vec<Block>) -> Obstacles {
+    let corner = Vec.with_capacity<f32>((side + 1) * (side + 1))
+    for z in 0..=side {
+        let z0 = std.num.max(z, 1) - 1
+        let z1 = std.num.min(z, side - 1)
+        for x in 0..=side {
+            let x0 = std.num.max(x, 1) - 1
+            let x1 = std.num.min(x, side - 1)
+            corner.push((height[z0 * side + x0] + height[z0 * side + x1] + height[z1 * side + x0] + height[z1 * side + x1]) / 64.0)
+        }
+    }
+    let o = Obstacles { side, corner: move corner, blocks: [], cells: (side + 3) / 4, first: [], items: [] }
+    o.place(move blocks)
+    o
+}
+
+/// The ground and the buildings of a world as the renderer draws them; `l` is its library, `Scene.buildings.library`.
+pub fn Obstacles.of_world(w: millionfold.world.World, l: millionfold.architecture.Library) -> Obstacles {
+    let hulls: Vec<Vec<Block>> = []
+    for m in 0..l.models.len() { hulls.push(hull(l.mesh(m.to_u32(), .Far))) }
+    let o = Obstacles.new(w.height, millionfold.world.N, [])
+    let blocks: Vec<Block> = []
+    for b in w.buildings {
+        if !b.alive { continue }
+        // Like the renderer: on the highest of nine points of the plot.
+        let ground: f32 = 0.0
+        for k in 0u64..9 {
+            ground = std.f32.max(ground, o.ground(b.x.to_f32() + (k % 3).to_f32() * b.size.to_f32() / 2.0, b.y.to_f32() + (k / 3).to_f32() * b.size.to_f32() / 2.0))
+        }
+        let side = millionfold.models.facing(w.road, b.x.to_u64(), b.y.to_u64(), b.size.to_u64(), b.seed)
+        let i = l.instance(millionfold.architecture.Site.of_building(b, ground, side.to_f32() * 1.5707964))
+        let d = i.data
+        let (s, c) = std.f32.sin_cos(d[3])
+        for h in hulls[i.model] {
+            let x = h.x * d[4]
+            let z = h.z * d[6]
+            blocks.push(Block {
+                x: d[0] + c * x + s * z, z: d[2] - s * x + c * z, turn: d[3], half_w: h.half_w * d[4], half_d: h.half_d * d[6]
+                base: d[1] + h.base * d[5], top: d[1] + h.top * d[5]
+            })
+        }
+    }
+    o.place(move blocks)
+    o
+}
+
+/// Cells along each side of a building's plan when its shape is taken from its mesh.
+const PLAN: u64 = 10
+/// Lower than this, 80 cm, are paving and lawns, which stop nobody.
+const LOW: f32 = 0.05
+
+/// Coordinate `k` of a point on the triangle that begins at `a`.
+priv fn on(m: millionfold.mesh.Mesh, a: u64, k: u64, u: f32, v: f32) -> f32 {
+    let o = m.data[a + k]
+    let step = millionfold.mesh.FLOATS
+    o + (m.data[a + step + k] - o) * u + (m.data[a + step * 2 + k] - o) * v
+}
+
+priv fn alike(a: f32, b: f32) -> bool { a > 0.0 && std.f32.abs(a - b) < 0.06 + b * 0.05 }
+
+/// A few upright boxes around a mesh: the plan is cut into cells, each as high as the highest point above it, and
+/// cells of about the same height are joined.
+pub fn hull(m: millionfold.mesh.Mesh) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let count = m.vertices()
+    let step = millionfold.mesh.FLOATS
+    let x0: f32 = 1000.0
+    let z0: f32 = 1000.0
+    let x1: f32 = -1000.0
+    let z1: f32 = -1000.0
+    for i in 0..count {
+        if m.data[i * step + 1] < LOW { continue }
+        x0 = std.f32.min(x0, m.data[i * step])
+        x1 = std.f32.max(x1, m.data[i * step])
+        z0 = std.f32.min(z0, m.data[i * step + 2])
+        z1 = std.f32.max(z1, m.data[i * step + 2])
+    }
+    if x1 - x0 < 0.001 || z1 - z0 < 0.001 { return out }
+    let wide = (x1 - x0) / PLAN.to_f32()
+    let deep = (z1 - z0) / PLAN.to_f32()
+    let top: [f32; 100] = [0.0; 100]
+    for t in 0..count / 3 {
+        let a = t * 3 * step
+        let b = a + step
+        let c = b + step
+        // Points close enough together to miss no cell.
+        let span = std.f32.max(
+            std.f32.max(std.f32.abs(m.data[b] - m.data[a]), std.f32.abs(m.data[c] - m.data[a])) / wide
+            std.f32.max(std.f32.abs(m.data[b + 2] - m.data[a + 2]), std.f32.abs(m.data[c + 2] - m.data[a + 2])) / deep
+        )
+        let n = std.f32.clamp(std.f32.ceil(span * 2.0), 1.0, 40.0).to_u64()
+        for i in 0..=n {
+            for j in 0..=n - i {
+                let u = i.to_f32() / n.to_f32()
+                let v = j.to_f32() / n.to_f32()
+                let y = on(m, a, 1, u, v)
+                if y < LOW { continue }
+                // A hair inwards, so that a wall on the line between two cells counts for one.
+                let gx = std.f32.clamp((on(m, a, 0, u, v) - x0) / wide * 0.998 + 0.01, 0.0, PLAN.to_f32() - 1.0).to_u64()
+                let gz = std.f32.clamp((on(m, a, 2, u, v) - z0) / deep * 0.998 + 0.01, 0.0, PLAN.to_f32() - 1.0).to_u64()
+                top[gz * PLAN + gx] = std.f32.max(top[gz * PLAN + gx], y)
+            }
+        }
+    }
+    for z in 0..PLAN {
+        for x in 0..PLAN {
+            let h = top[z * PLAN + x]
+            if h <= 0.0 { continue }
+            let ex = x + 1
+            while ex < PLAN && alike(top[z * PLAN + ex], h) { ex += 1 }
+            let ez = z + 1
+            while ez < PLAN {
+                let fits = true
+                for k in x..ex { if !alike(top[ez * PLAN + k], h) { fits = false } }
+                if !fits { break }
+                ez += 1
+            }
+            let high = h
+            for q in z..ez {
+                for k in x..ex {
+                    high = std.f32.max(high, top[q * PLAN + k])
+                    top[q * PLAN + k] = 0.0
+                }
+            }
+            out.push(Block {
+                x: x0 + (x + ex).to_f32() / 2.0 * wide, z: z0 + (z + ez).to_f32() / 2.0 * deep
+                half_w: (ex - x).to_f32() / 2.0 * wide, half_d: (ez - z).to_f32() / 2.0 * deep, base: 0.0, top: high
+            })
+        }
+    }
+    out
+}
+
+priv fn Obstacles.cell(o: Obstacles, v: f32) -> u64 {
+    std.f32.clamp(v / CELL, 0.0, (o.cells - 1).to_f32()).to_u64()
+}
+
+/// Half the width and depth of the upright rectangle around a turned box.
+priv fn Block.bounds(b: Block) -> (f32, f32) {
+    let c = std.f32.abs(std.f32.cos(b.turn))
+    let s = std.f32.abs(std.f32.sin(b.turn))
+    (b.half_w * c + b.half_d * s, b.half_w * s + b.half_d * c)
+}
+
+/// Swaps in another set of boxes and sorts them into the buckets they touch.
+pub fn Obstacles.place(mut o: Obstacles, move blocks: Vec<Block>) {
+    let first = Vec.filled<u32>(o.cells * o.cells + 1, 0)
+    for b in blocks {
+        let (rx, rz) = b.bounds()
+        for cz in o.cell(b.z - rz)..=o.cell(b.z + rz) {
+            for cx in o.cell(b.x - rx)..=o.cell(b.x + rx) { first[cz * o.cells + cx + 1] += 1 }
+        }
+    }
+    for i in 0..o.cells * o.cells { first[i + 1] += first[i] }
+    let next = first.clone()
+    let items = Vec.filled<u32>(first[o.cells * o.cells].to_u64(), 0)
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let (rx, rz) = b.bounds()
+        for cz in o.cell(b.z - rz)..=o.cell(b.z + rz) {
+            for cx in o.cell(b.x - rx)..=o.cell(b.x + rx) {
+                let c = cz * o.cells + cx
+                items[next[c]] = i.to_u32()
+                next[c] += 1
+            }
+        }
+    }
+    o.first = move first
+    o.items = move items
+    o.blocks = move blocks
+}
+
+/// The height of the ground in tiles, on the same triangles the renderer draws; water counts as ground.
+pub fn Obstacles.ground(o: Obstacles, x: f32, z: f32) -> f32 {
+    let most = o.side.to_f32() - 0.001
+    let px = std.f32.clamp(x, 0.0, most)
+    let pz = std.f32.clamp(z, 0.0, most)
+    let fx = px - std.f32.floor(px)
+    let fz = pz - std.f32.floor(pz)
+    let i = pz.to_u64() * (o.side + 1) + px.to_u64()
+    let b = o.corner[i + 1]
+    let c = o.corner[i + o.side + 1]
+    let h = if fx + fz <= 1.0 {
+        let a = o.corner[i]
+        a + (b - a) * fx + (c - a) * fz
+    } else {
+        let d = o.corner[i + o.side + 2]
+        d + (c - d) * (1.0 - fx) + (b - d) * (1.0 - fz)
+    }
+    std.f32.max(h, 0.0)
+}
+
+/// Moves a point out of the ground and at least `radius` away from every box. With `climb` a point inside a
+/// building may leave through the roof; without it, only sideways, as someone walking would.
+pub fn Obstacles.push(o: Obstacles, s: Spot, radius: f32, climb: bool) -> Spot {
+    let p = s
+    for pass in 0u64..4 {
+        let moved = false
+        p.y = std.f32.max(p.y, o.ground(p.x, p.z) + radius)
+        for cz in o.cell(p.z - radius)..=o.cell(p.z + radius) {
+            for cx in o.cell(p.x - radius)..=o.cell(p.x + radius) {
+                let c = cz * o.cells + cx
+                for k in o.first[c]..o.first[c + 1] {
+                    let b = o.blocks[o.items[k]]
+                    if p.y >= b.top + radius || p.y <= b.base - radius { continue }
+                    let sn = std.f32.sin(b.turn)
+                    let cs = std.f32.cos(b.turn)
+                    let dx = p.x - b.x
+                    let dz = p.z - b.z
+                    let lx = cs * dx - sn * dz
+                    let lz = sn * dx + cs * dz
+                    let ox = b.half_w + radius - std.f32.abs(lx)
+                    let oz = b.half_d + radius - std.f32.abs(lz)
+                    if ox <= 0.00001 || oz <= 0.00001 { continue }
+                    let up = b.top + radius - p.y
+                    moved = true
+                    if climb && up < ox && up < oz {
+                        p.y += up
+                        continue
+                    }
+                    if ox < oz { lx += std.f32.copysign(ox, lx) } else { lz += std.f32.copysign(oz, lz) }
+                    p.x = b.x + cs * lx + sn * lz
+                    p.z = b.z - sn * lx + cs * lz
+                }
+            }
+        }
+        if !moved { break }
+    }
+    p.y = std.f32.max(p.y, o.ground(p.x, p.z) + radius)
+    p
+}
+
+/// Where a ray from `s` along the unit direction `d` meets a box, as a distance, or `most`.
+priv fn Block.hit(b: Block, s: Spot, d: Spot, most: f32) -> f32 {
+    let sn = std.f32.sin(b.turn)
+    let cs = std.f32.cos(b.turn)
+    let px = s.x - b.x
+    let pz = s.z - b.z
+    let from: [f32; 3] = [cs * px - sn * pz, s.y - (b.base + b.top) / 2.0, sn * px + cs * pz]
+    let dir: [f32; 3] = [cs * d.x - sn * d.z, d.y, sn * d.x + cs * d.z]
+    let half: [f32; 3] = [b.half_w, (b.top - b.base) / 2.0, b.half_d]
+    let near: f32 = 0.0
+    let far = most
+    for k in 0u64..3 {
+        if std.f32.abs(dir[k]) < 0.0000001 {
+            if std.f32.abs(from[k]) > half[k] { return most }
+            continue
+        }
+        let a = (- half[k] - from[k]) / dir[k]
+        let c = (half[k] - from[k]) / dir[k]
+        near = std.f32.max(near, std.f32.min(a, c))
+        far = std.f32.min(far, std.f32.max(a, c))
+        if near > far { return most }
+    }
+    near
+}
+
+/// How far one can see from `s` along the unit direction `d` before the ground or a building, at most `most`.
+pub fn Obstacles.cast(o: Obstacles, s: Spot, d: Spot, most: f32) -> f32 {
+    let best = most
+    // Walk the buckets the ray crosses, nearest first.
+    let flat = std.f32.hypot(d.x, d.z)
+    let t: f32 = 0.0
+    let edge = o.cells.to_f32() * CELL
+    while t < best {
+        let x = s.x + d.x * t
+        let z = s.z + d.z * t
+        let step: f32 = 1.0
+        if x >= 0.0 && z >= 0.0 && x < edge && z < edge {
+            let c = o.cell(z) * o.cells + o.cell(x)
+            for k in o.first[c]..o.first[c + 1] { best = std.f32.min(best, o.blocks[o.items[k]].hit(s, d, best)) }
+            if flat < 0.000001 { break }
+            // The distance to the bucket's far side, and a little over it.
+            let bx = (std.f32.floor(x / CELL) + if d.x > 0.0 { 1.0 } else { 0.0 }) * CELL
+            let bz = (std.f32.floor(z / CELL) + if d.z > 0.0 { 1.0 } else { 0.0 }) * CELL
+            let tx = if std.f32.abs(d.x) > 0.0000001 { (bx - x) / d.x } else { 1000000.0 }
+            let tz = if std.f32.abs(d.z) > 0.0000001 { (bz - z) / d.z } else { 1000000.0 }
+            step = std.f32.max(std.f32.min(tx, tz), 0.0) + 0.001
+        } else if flat < 0.000001 { break }
+        t += step
+    }
+    // Then the ground, in steps that shorten close to it, and a bisection for the last one.
+    let seen: f32 = 0.0
+    t = 0.0
+    while t < best {
+        let above = s.y + d.y * t - o.ground(s.x + d.x * t, s.z + d.z * t)
+        if above <= 0.0 {
+            let lo = seen
+            let hi = t
+            for i in 0u64..12 {
+                let mid = (lo + hi) / 2.0
+                if s.y + d.y * mid > o.ground(s.x + d.x * mid, s.z + d.z * mid) { lo = mid } else { hi = mid }
+            }
+            return hi
+        }
+        seen = t
+        t += std.f32.clamp(above * 0.4, 0.02, 4.0)
+    }
+    best
+}
+
+/// What a photo focuses on: the distance along the view axis to the point at (`u`, `v`) of the picture, 0..1
+/// from the top left.
+pub fn Obstacles.focus(o: Obstacles, p: Pose, u: f32, v: f32, aspect: f32) -> f32 {
+    let f = p.ahead()
+    let half = std.f32.tan(p.fov / 2.0)
+    let a = (u * 2.0 - 1.0) * half * aspect
+    let b = (1.0 - v * 2.0) * half
+    let cr = std.f32.cos(p.roll)
+    let sr = std.f32.sin(p.roll)
+    let side = a * cr + b * sr
+    let rise = b * cr - a * sr
+    let ct = std.f32.cos(p.turn)
+    let st = std.f32.sin(p.turn)
+    let sp = std.f32.sin(p.tilt)
+    let cp = std.f32.cos(p.tilt)
+    let dx = f.x + ct * side + st * sp * rise
+    let dy = f.y + cp * rise
+    let dz = f.z + st * side - ct * sp * rise
+    let l = std.f32.hypot(std.f32.hypot(dx, dy), dz)
+    o.cast(p.spot(), Spot { x: dx / l, y: dy / l, z: dz / l }, 1400.0) / l
+}
+
+// ---- Flying
+
+/// What the player asks for, each -1..1.
+@derive(Copy)
+pub struct Steer { ahead: f32 = 0.0, side: f32 = 0.0, rise: f32 = 0.0, turn: f32 = 0.0, tilt: f32 = 0.0, fast: bool = false }
+
+/// A camera that flies freely and keeps some momentum.
+@derive(Copy)
+pub struct Flight { pose: Pose, vx: f32 = 0.0, vy: f32 = 0.0, vz: f32 = 0.0, spin: f32 = 0.0, nod: f32 = 0.0 }
+
+/// Moves `x` at speed `v` while the speed settles towards `want`: exact, so the frame rate does not matter.
+priv fn settle(x: f32, v: f32, want: f32, rate: f32, dt: f32) -> (f32, f32) {
+    let fade = std.f32.exp(- rate * dt)
+    (x + want * dt + (v - want) * (1.0 - fade) / rate, want + (v - want) * fade)
+}
+
+/// One frame of flight. Speed grows with height, so the city passes by at the same pace on screen.
+pub fn Flight.step(f: Flight, s: Steer, dt: f32, o: Obstacles) -> Flight {
+    let p = f.pose
+    let high = std.f32.max(p.y - o.ground(p.x, p.z), 0.0)
+    let pace = (0.8 + high * 1.1) * if s.fast { 3.0 } else { 1.0 }
+    let sn = std.f32.sin(p.turn)
+    let cs = std.f32.cos(p.turn)
+    let (x, vx) = settle(p.x, f.vx, (sn * s.ahead + cs * s.side) * pace, 6.0, dt)
+    let (y, vy) = settle(p.y, f.vy, s.rise * pace * 0.7, 6.0, dt)
+    let (z, vz) = settle(p.z, f.vz, (- cs * s.ahead + sn * s.side) * pace, 6.0, dt)
+    let (turn, spin) = settle(p.turn, f.spin, s.turn * 1.6, 9.0, dt)
+    let (tilt, nod) = settle(p.tilt, f.nod, s.tilt * 1.2, 9.0, dt)
+    // A long frame must not jump through a house, so check the way as well as its end.
+    let to = Spot { x, y, z }
+    let way = between(p.spot(), to)
+    let end = to
+    if way > 0.0001 {
+        let d = Spot { x: (x - p.x) / way, y: (y - p.y) / way, z: (z - p.z) / way }
+        let free = o.cast(p.spot(), d, way)
+        if free < way { end = Spot { x: p.x + d.x * free, y: p.y + d.y * free, z: p.z + d.z * free } }
+    }
+    let most = o.side.to_f32()
+    end.x = std.f32.clamp(end.x, 0.0, most)
+    end.z = std.f32.clamp(end.z, 0.0, most)
+    let at = o.push(Spot { x: end.x, y: std.f32.min(end.y, 500.0), z: end.z }, CLEAR, true)
+    // What a wall takes from the way, it takes from the speed.
+    let keep = if way > 0.0001 { std.f32.clamp(between(p.spot(), at) / way, 0.0, 1.0) } else { 1.0 }
+    Flight {
+        pose: Pose {
+            x: at.x, y: at.y, z: at.z, turn, tilt: std.f32.clamp(tilt, -1.45, 1.55)
+            reach: std.f32.clamp(high * 1.5, 4.0, 420.0), ..p
+        }
+        vx: vx * keep, vy: vy * keep, vz: vz * keep, spin, nod
+    }
+}
+
+// ---- Circling
+
+/// A circle around a point, seen from `radius` away. `rate` is in radians a second; `sway` lets the height breathe.
+@derive(Copy)
+pub struct Orbit { x: f32, y: f32 = 0.3, z: f32, radius: f32 = 90.0, tilt: f32 = 0.6, start: f32 = 0.0, rate: f32 = 0.1, sway: f32 = 0.0 }
+
+pub fn Orbit.at(o: Orbit, seconds: f32) -> Pose {
+    Pose.of(millionfold.scene.Camera {
+        x: o.x, y: o.y, z: o.z, turn: o.start + o.rate * seconds, dist: o.radius
+        tilt: std.f32.clamp(o.tilt + o.sway * std.f32.sin(o.rate * seconds * 0.7), 0.02, 1.55)
+    })
+}
+
+// ---- Walking
+
+@derive(Copy)
+pub struct Walker { x: f32, z: f32, turn: f32 = 0.0, tilt: f32 = 0.0, stride: f32 = 0.0, pace: f32 = 0.0 }
+
+/// Puts someone on the nearest free ground.
+pub fn Walker.new(o: Obstacles, x: f32, z: f32, turn: f32) -> Walker {
+    let p = o.push(Spot { x, y: o.ground(x, z) + EYE, z }, 0.03, false)
+    Walker { x: p.x, z: p.z, turn }
+}
+
+/// One frame on foot: 1.5 m a second, or three times that in a hurry. Walls are slid along.
+pub fn Walker.step(w: Walker, s: Steer, dt: f32, o: Obstacles) -> Walker {
+    let turn = w.turn + s.turn * 1.8 * dt
+    let tilt = std.f32.clamp(w.tilt + s.tilt * 1.2 * dt, -1.2, 1.2)
+    let ask = std.f32.min(std.f32.hypot(s.ahead, s.side), 1.0) * if s.fast { 0.28 } else { 0.094 }
+    let (way, pace) = settle(0.0, w.pace, ask, 8.0, dt)
+    let sn = std.f32.sin(turn)
+    let cs = std.f32.cos(turn)
+    let l = std.f32.max(std.f32.hypot(s.ahead, s.side), 0.0001)
+    let x = w.x
+    let z = w.z
+    // Steps shorter than a wall is thick, however long the frame.
+    let parts = std.f32.ceil(std.f32.max(way, 0.0) / 0.02).to_u64() + 1
+    for i in 0..std.num.min(parts, 400) {
+        let d = way / parts.to_f32()
+        x += (sn * s.ahead + cs * s.side) / l * d
+        z += (- cs * s.ahead + sn * s.side) / l * d
+        let p = o.push(Spot { x, y: o.ground(x, z) + EYE, z }, 0.03, false)
+        x = std.f32.clamp(p.x, 0.0, o.side.to_f32())
+        z = std.f32.clamp(p.z, 0.0, o.side.to_f32())
+    }
+    Walker { x, z, turn, tilt, stride: std.f32.rem_euclid(w.stride + way / 0.094, 2.0), pace }
+}
+
+/// The view from the walker's eyes, with a slight bob while they move.
+pub fn Walker.pose(w: Walker, o: Obstacles) -> Pose {
+    let bob = std.f32.sin(w.stride * TAU / 2.0) * std.f32.min(w.pace / 0.094, 1.0) * 0.0015
+    Pose { x: w.x, y: o.ground(w.x, w.z) + EYE + bob, z: w.z, turn: w.turn, tilt: w.tilt, fov: 1.05, reach: 6.0 }
+}
+
+// ---- Following
+
+/// How a camera trails something that moves: a car by default.
+@derive(Copy)
+pub struct Rig { behind: f32 = 1.2, above: f32 = 0.45, lead: f32 = 0.6, firm: f32 = 3.0 }
+
+/// One frame behind a point moving along `heading` (a `turn`). The camera comes closer when a building is in the way.
+pub fn follow(last: Pose, at: Spot, heading: f32, rig: Rig, dt: f32, o: Obstacles) -> Pose {
+    let sn = std.f32.sin(heading)
+    let cs = std.f32.cos(heading)
+    let keep = std.f32.exp(- rig.firm * dt)
+    let want = Spot { x: at.x - sn * rig.behind, y: at.y + rig.above, z: at.z + cs * rig.behind }
+    let s = Spot {
+        x: want.x + (last.x - want.x) * keep, y: want.y + (last.y - want.y) * keep, z: want.z + (last.z - want.z) * keep
+    }
+    // See the point from just above it, so that the road itself never hides it.
+    let head = Spot { x: at.x, y: at.y + 0.1, z: at.z }
+    let l = std.f32.max(between(head, s), 0.0001)
+    let d = Spot { x: (s.x - head.x) / l, y: (s.y - head.y) / l, z: (s.z - head.z) / l }
+    let free = o.cast(head, d, l + CLEAR)
+    if free < l + CLEAR {
+        let k = std.f32.max(free - CLEAR, 0.1)
+        s = Spot { x: head.x + d.x * k, y: head.y + d.y * k, z: head.z + d.z * k }
+    }
+    let p = o.push(s, CLEAR * 0.5, true)
+    Pose { x: p.x, y: p.y, z: p.z, roll: 0.0, ..last }.facing(Spot { x: at.x + sn * rig.lead, y: at.y + 0.05, z: at.z - cs * rig.lead })
+}
+
+// ---- Keyframes
+
+/// How the camera gets from one key to the next. `Flow` passes through the keys on one smooth curve; the others
+/// go straight, and `Cut` waits and jumps.
+@derive(Copy, Eq, Show)
+pub enum Ease { Flow, Even, In, Out, InOut, Cut }
+
+pub fn Ease.at(e: Ease, t: f32) -> f32 {
+    match e {
+        .Flow | .Even => t
+        .In => t * t * t
+        .Out => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+        .InOut => t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        .Cut => 0.0
+    }
+}
+
+/// `seconds` counts from the start of the path; `ease` is the way from this key to the next.
+@derive(Copy)
+pub struct Key { pose: Pose, seconds: f32, ease: Ease = .Flow }
+
+pub struct Path { keys: Vec<Key> }
+
+/// Sorts the keys by time and takes the short way round between their directions.
+pub fn Path.new(move keys: Vec<Key>) -> Path {
+    keys.sort_by { (a: Key, b: Key) -> Ordering => if a.seconds < b.seconds { Ordering.Less } else if a.seconds > b.seconds { Ordering.Greater } else { Ordering.Equal } }
+    for i in 1..std.num.max(keys.len(), 1) {
+        keys[i].pose.turn = nearest_turn(keys[i - 1].pose.turn, keys[i].pose.turn)
+        keys[i].pose.roll = nearest_turn(keys[i - 1].pose.roll, keys[i].pose.roll)
+    }
+    Path { keys: move keys }
+}
+
+/// Spreads `seconds` over the poses by the distance between them, for a steady speed.
+pub fn Path.paced(poses: [Pose], seconds: f32) -> Path {
+    let way: Vec<f32> = [0.0]
+    for i in 1..std.num.max(poses.len(), 1) {
+        let a = poses[i - 1]
+        let b = poses[i]
+        // Turning on the spot takes time too.
+        let swing = std.f32.abs(nearest_turn(a.turn, b.turn) - a.turn) + std.f32.abs(b.tilt - a.tilt)
+        way.push(way[i - 1] + between(a.spot(), b.spot()) + swing * std.f32.min(a.reach, b.reach) * 0.5 + 0.0001)
+    }
+    let whole = std.f32.max(way[way.len() - 1], 0.0001)
+    let keys: Vec<Key> = []
+    for i in 0..poses.len() { keys.push(Key { pose: poses[i], seconds: way[i] / whole * seconds }) }
+    Path.new(move keys)
+}
+
+pub fn Path.length(p: Path) -> f32 { if p.keys.is_empty() { 0.0 } else { p.keys[p.keys.len() - 1].seconds } }
+
+priv fn Pose.list(p: Pose) -> [f32; 8] {
+    // The view angle and the reach change by ratios, so they are blended as logarithms.
+    let l: [f32; 8] = [p.x, p.y, p.z, p.turn, p.tilt, p.roll, std.f32.ln(std.f32.max(p.fov, 0.01)), std.f32.ln(std.f32.max(p.reach, 0.01))]
+    l
+}
+
+/// The slope of value `k` at key `i`; the camera starts and ends at rest, and rests beside a cut. Slopes are kept
+/// low enough that no value swings past its keys, so a path never dips below the height it was given.
+priv fn Path.slope(p: Path, i: u64, k: u64) -> f32 {
+    if i == 0 || i + 1 >= p.keys.len() { return 0.0 }
+    if p.keys[i - 1].ease != .Flow || p.keys[i].ease != .Flow { return 0.0 }
+    let a = p.keys[i - 1].pose.list()[k]
+    let b = p.keys[i].pose.list()[k]
+    let c = p.keys[i + 1].pose.list()[k]
+    let ta = std.f32.max(p.keys[i].seconds - p.keys[i - 1].seconds, 0.0001)
+    let tb = std.f32.max(p.keys[i + 1].seconds - p.keys[i].seconds, 0.0001)
+    let before = (b - a) / ta
+    let after = (c - b) / tb
+    if before * after <= 0.0 { return 0.0 }
+    let most = 2.5 * std.f32.min(std.f32.abs(before), std.f32.abs(after))
+    std.f32.clamp((before * tb + after * ta) / (ta + tb), - most, most)
+}
+
+/// The pose at a moment; before the first key and after the last the camera stands still.
+pub fn Path.at(p: Path, seconds: f32) -> Pose {
+    let n = p.keys.len()
+    if n == 0 { return Pose { x: 0.0, y: 10.0, z: 0.0 } }
+    if seconds <= p.keys[0].seconds { return p.keys[0].pose }
+    if seconds >= p.keys[n - 1].seconds { return p.keys[n - 1].pose }
+    let i: u64 = 0
+    while p.keys[i + 1].seconds <= seconds { i += 1 }
+    let k = p.keys[i]
+    let span = std.f32.max(p.keys[i + 1].seconds - k.seconds, 0.0001)
+    let t = (seconds - k.seconds) / span
+    let a = k.pose.list()
+    let b = p.keys[i + 1].pose.list()
+    let v: [f32; 8] = [0.0; 8]
+    for j in 0u64..8 {
+        v[j] = if k.ease == .Flow {
+            let t2 = t * t
+            let t3 = t2 * t
+            (2.0 * t3 - 3.0 * t2 + 1.0) * a[j] + (t3 - 2.0 * t2 + t) * span * p.slope(i, j)
+                + (3.0 * t2 - 2.0 * t3) * b[j] + (t3 - t2) * span * p.slope(i + 1, j)
+        } else { a[j] + (b[j] - a[j]) * k.ease.at(t) }
+    }
+    Pose { x: v[0], y: v[1], z: v[2], turn: v[3], tilt: v[4], roll: v[5], fov: std.f32.exp(v[6]), reach: std.f32.exp(v[7]) }
+}
+
+/// The same, kept out of the ground and out of buildings.
+pub fn Path.clear_at(p: Path, seconds: f32, o: Obstacles) -> Pose {
+    let q = p.at(seconds)
+    let s = o.push(q.spot(), CLEAR, true)
+    Pose { x: s.x, y: s.y, z: s.z, ..q }
+}

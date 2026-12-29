@@ -1,0 +1,542 @@
+/// Everything between the rendered scene and the picture on screen: ambient occlusion, haze, depth of field, bloom,
+/// tone mapping, colour grading and edge smoothing. Works on any texture of linear light with its depth, as
+/// `scene.View.raw` leaves them.
+namespace millionfold.post
+
+pub extern service P {
+    fn status(target: u32) -> u32 = "glCheckFramebufferStatus"
+    fn drop_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
+    fn drop_frames(n: i32, @ptr ids: [u32]) = "glDeleteFramebuffers"
+    fn gen_queries(n: i32, mut id: u32) = "glGenQueries"
+    fn begin_query(what: u32, id: u32) = "glBeginQuery"
+    fn end_query(what: u32) = "glEndQuery"
+    fn query(id: u32, what: u32, mut v: u64) = "glGetQueryObjectui64v"
+}
+
+/// `Off` still grades and tone maps. `Photo` is meant for pictures, not for play.
+@derive(Copy, Eq, Show)
+pub enum Quality { Off, Low, Medium, High, Photo }
+
+@derive(Copy)
+pub struct Effort {
+    /// Samples per pixel of ambient occlusion and depth of field, half-size steps of bloom, and how far an
+    /// edge is followed in pixels. Zero leaves the effect out.
+    ao: i32, blur: i32, bloom: u64, edge: i32
+}
+
+pub fn Quality.effort(q: Quality) -> Effort {
+    match q {
+        .Off => Effort { ao: 0, blur: 0, bloom: 0, edge: 0 }
+        .Low => Effort { ao: 0, blur: 0, bloom: 4, edge: 4 }
+        .Medium => Effort { ao: 8, blur: 24, bloom: 5, edge: 8 }
+        .High => Effort { ao: 14, blur: 48, bloom: 6, edge: 12 }
+        .Photo => Effort { ao: 32, blur: 160, bloom: 6, edge: 16 }
+    }
+}
+
+/// `Clip` cuts at white, `Soft` keeps the middle as it is and rolls the lights off, `Film` bends everything.
+@derive(Copy, Eq, Show)
+pub enum Tone { Clip, Soft, Film }
+
+/// How a picture is finished. The defaults change nothing but the brightest lights.
+@derive(Copy)
+pub struct Look {
+    /// In stops: 1 is twice as bright.
+    exposure: f32 = 0.0
+    /// -1..1.
+    contrast: f32 = 0.0
+    saturation: f32 = 1.0
+    /// -1 blue .. 1 orange, and -1 green .. 1 magenta.
+    warmth: f32 = 0.0, tint: f32 = 0.0
+    /// Colours mixed into the darks and the lights; grey leaves them alone.
+    darks: [f32; 3] = [0.5, 0.5, 0.5], lights: [f32; 3] = [0.5, 0.5, 0.5]
+    /// Lifts black, 0..0.3.
+    fade: f32 = 0.0
+    tone: Tone = .Soft
+    vignette: f32 = 0.0, grain: f32 = 0.0
+    bloom: f32 = 0.06
+    occlusion: f32 = 0.8
+    /// Share of light lost per tile near the ground, and the height over which the haze thins out.
+    haze: f32 = 0.0, haze_height: f32 = 6.0
+    /// Size of the blur of things infinitely far away, as a share of the picture's height, and the distance in focus.
+    aperture: f32 = 0.0, focus: f32 = 50.0
+    /// Streaks of rain and flakes of snow, 0..1, and the moment that places them.
+    rain: f32 = 0.0, snow: f32 = 0.0, moment: f32 = 0.0
+}
+
+/// Colour grades. `with` lays one over a look and leaves lens and weather settings alone.
+@derive(Copy, Eq, Show)
+pub enum Grade { Plain, Harvest, Harbour, Album, Newsprint, Arcade, Holiday, Frost }
+
+pub const GRADES: [Grade; 8] = [.Plain, .Harvest, .Harbour, .Album, .Newsprint, .Arcade, .Holiday, .Frost]
+
+pub fn Look.with(l: Look, g: Grade) -> Look {
+    match g {
+        .Plain => Look { contrast: 0.0, saturation: 1.0, warmth: 0.0, tint: 0.0, fade: 0.0, tone: .Soft, ..l }
+        .Harvest => Look {
+            contrast: 0.10, saturation: 1.15, warmth: 0.34, tint: 0.05, darks: [0.52, 0.48, 0.51], lights: [0.57, 0.51, 0.43], ..l
+        }
+        .Harbour => Look {
+            contrast: 0.18, saturation: 0.92, warmth: -0.12, darks: [0.42, 0.51, 0.57], lights: [0.56, 0.51, 0.45], ..l
+        }
+        .Album => Look {
+            contrast: -0.12, saturation: 0.72, warmth: 0.18, darks: [0.49, 0.48, 0.55], lights: [0.55, 0.52, 0.43], fade: 0.09
+            grain: 0.35, vignette: std.f32.max(l.vignette, 0.35), ..l
+        }
+        .Newsprint => Look { contrast: 0.42, saturation: 0.0, warmth: 0.0, tint: 0.0, fade: 0.02, grain: 0.6, tone: .Film, ..l }
+        .Arcade => Look {
+            contrast: 0.10, saturation: 1.25, warmth: -0.05, tint: 0.14, darks: [0.52, 0.49, 0.56], lights: [0.55, 0.49, 0.53]
+            bloom: std.f32.max(l.bloom, 0.16), ..l
+        }
+        .Holiday => Look { contrast: 0.08, saturation: 1.22, warmth: 0.12, darks: [0.50, 0.50, 0.52], lights: [0.53, 0.52, 0.47], ..l }
+        .Frost => Look { contrast: 0.08, saturation: 0.7, warmth: -0.42, tint: -0.03, darks: [0.46, 0.50, 0.57], lights: [0.49, 0.51, 0.54], ..l }
+    }
+}
+
+/// How the scene was seen: needed to turn depths back into places.
+@derive(Copy)
+pub struct Lens {
+    camera: millionfold.scene.Camera
+    /// The light it was drawn in, so that haze has the colour of the sky it stands before.
+    mood: millionfold.scene.Mood
+    /// The nearest and farthest distance the depth buffer was drawn with.
+    near: f32, far: f32
+    /// Width over height of the whole picture.
+    aspect: f32
+    /// The piece of the whole picture in these buffers, as in `scene.Camera.matrix`.
+    part: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+}
+
+// ---- Shaders
+
+priv const FULL: str = r#"#version 430 core
+out vec2 uv; void main(){ uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(uv*2.0-1.0,0.0,1.0); }"#
+
+/// `lens`: near, far, half width and half height of the view at distance 1. `part`: this piece of the picture.
+/// `whole`: the whole picture in pixels and the pixel this piece starts at.
+priv const SHARED: str = r#"#version 430 core
+in vec2 uv; out vec4 o;
+uniform vec4 lens; uniform vec4 part; uniform vec4 whole;
+float metric(float d){ return 2.0*lens.x*lens.y/(lens.y+lens.x-(d*2.0-1.0)*(lens.y-lens.x)); }
+vec2 full(vec2 at){ return part.xy+at*part.zw; }
+vec3 ray(vec2 at){ return vec3((full(at)*2.0-1.0)*lens.zw,-1.0); }
+float dice(vec2 p){ vec3 q=fract(vec3(p.xyx)*vec3(0.1031,0.1030,0.0973)); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+"#
+
+/// Darkness of corners, at half size. Samples lie on a spiral that turns from pixel to pixel.
+priv const AO: str = r#"
+layout(binding=4) uniform sampler2D depth; uniform vec4 set; // samples, radius in tiles, most pixels (share of height)
+vec3 place(vec2 at){ return ray(at)*metric(textureLod(depth,at,0.0).r); }
+void main(){ float d=textureLod(depth,uv,0.0).r; if(d>=1.0){ o=vec4(1); return; }
+ vec2 px=1.0/vec2(textureSize(depth,0)); vec3 p=ray(uv)*metric(d);
+ vec3 r=place(uv+vec2(px.x,0)),l=place(uv-vec2(px.x,0)),t=place(uv+vec2(0,px.y)),b=place(uv-vec2(0,px.y));
+ vec3 dx=abs(r.z-p.z)<abs(p.z-l.z)?r-p:p-l; vec3 dy=abs(t.z-p.z)<abs(p.z-b.z)?t-p:p-b; vec3 n=normalize(cross(dx,dy));
+ float reach=max(set.y,-p.z*0.012); float size=min(reach/(-p.z*2.0*lens.w),set.z); if(size*whole.y<1.5){ o=vec4(1); return; }
+ ivec2 c=ivec2(gl_FragCoord.xy)&3; float turn=float((c.x*5+c.y*7+c.x*c.y*3)&15)/16.0*6.2831853; float sum=0.0; int N=int(set.x);
+ for(int i=0;i<N;i++){ float k=(float(i)+0.5+float((c.x+c.y*2)&3)*0.2)/(float(N)+0.6); float a=turn+float(i)*2.3999632;
+  vec2 at=uv+vec2(cos(a)*whole.y/whole.x,sin(a))*size*k/part.zw; if(any(lessThan(at,vec2(0)))||any(greaterThan(at,vec2(1)))) continue;
+  vec3 v=place(at)-p; float vv=dot(v,v); float vn=dot(v,n)-0.0012*-p.z-0.002; float f=max(1.0-vv/(reach*reach),0.0); sum+=f*f*max(vn,0.0)/(sqrt(vv)+0.0005); }
+ float dark=clamp(sum*2.4/float(N),0.0,1.0); o=vec4(1.0-dark*(1.0-smoothstep(250.0,700.0,-p.z))); }"#
+
+/// Averages the sixteen turns of the spiral, but not across an edge.
+priv const AO_SMOOTH: str = r#"
+layout(binding=4) uniform sampler2D depth; layout(binding=5) uniform sampler2D dark;
+void main(){ vec2 px=1.0/vec2(textureSize(dark,0)); float z=metric(textureLod(depth,uv,0.0).r); float sum=0.0,w=0.0;
+ for(int y=-2;y<2;y++) for(int x=-2;x<2;x++){ vec2 at=uv+vec2(x,y)*px; float q=metric(textureLod(depth,at,0.0).r);
+  float k=max(1.0-abs(q-z)/(z*0.02+0.02),0.0)+0.0001; sum+=k*textureLod(dark,at,0.0).r; w+=k; } o=vec4(sum/w); }"#
+
+/// Darkens corners and puts haze into the scene; alpha carries the distance.
+priv const AIR: str = r#"
+layout(binding=4) uniform sampler2D depth; layout(binding=5) uniform sampler2D dark; layout(binding=6) uniform sampler2D scene;
+uniform vec4 eye; uniform vec4 east; uniform vec4 north; uniform vec4 ahead; uniform vec4 sun; uniform vec4 beam; uniform vec4 rim; uniform vec4 set;
+// set: occlusion, haze, haze height, 0
+float shade(vec2 at,float z){ vec2 n=vec2(textureSize(dark,0)); vec2 g=at*n-0.5; vec2 b=floor(g),f=g-b; float s=0.0,w=0.0;
+ for(int i=0;i<4;i++){ vec2 k=vec2(i&1,i>>1); vec2 q=(b+k+0.5)/n; float e=metric(textureLod(depth,q,0.0).r); vec2 m=mix(1.0-f,f,k);
+  float t=(m.x*m.y+0.001)*(max(1.0-abs(e-z)/(z*0.03+0.02),0.0)+0.0005); s+=t*textureLod(dark,q,0.0).r; w+=t; } return s/w; }
+void main(){ float d=textureLod(depth,uv,0.0).r; vec3 c=max(textureLod(scene,uv,0.0).rgb,0.0); vec3 v=ray(uv); vec3 w=east.xyz*v.x+north.xyz*v.y+ahead.xyz;
+ float len=length(w); vec3 dir=w/len; float z=metric(d); bool far=d>=1.0;
+ if(!far&&set.x>0.0){ float a=shade(uv,z); c*=mix(vec3(1.0),vec3(a)*mix(vec3(1.0),c/(max(max(c.r,c.g),c.b)+0.001),0.25*(1.0-a)),set.x); }
+ if(set.y>0.0){ // Haze that thins out with height, summed along the way.
+  float way=far?lens.y:z*len; float k=dir.y/set.z; float thin=exp(-max(eye.y,0.0)/set.z); float sum=abs(k*way)<0.001?way:(1.0-exp(-min(k*way,60.0)))/k; sum=clamp(sum,0.0,1e6);
+  float a=1.0-exp(-set.y*thin*sum); float s=max(dot(dir,sun.xyz),0.0); vec3 glow=rim.rgb+beam.rgb*pow(s,8.0)*0.10; c=mix(c,glow,a); }
+ o=vec4(min(c,vec3(200.0)),far?lens.y:z); }"#
+
+/// Depth of field: each sample counts where its own blur disc reaches this pixel.
+priv const BLUR: str = r#"
+layout(binding=4) uniform sampler2D air; uniform vec4 set; // samples, aperture, focus, widest disc, as shares of the height
+float disc(float z){ return clamp((z-set.z)/z*set.y,-set.w,set.w); }
+void main(){ vec4 c=textureLod(air,uv,0.0); float me=abs(disc(c.a)); vec2 fix=vec2(whole.y/whole.x,1.0)/part.zw; int N=int(set.x);
+ float turn=6.2831853*fract(52.9829189*fract(dot(gl_FragCoord.xy+whole.zw,vec2(0.06711056,0.00583715)))); vec3 sum=c.rgb; float n=1.0; float px=1.0/whole.y;
+ for(int i=0;i<N;i++){ float r=set.w*sqrt((float(i)+0.5)/float(N)); float a=turn+float(i)*2.3999632; vec2 at=uv+vec2(cos(a),sin(a))*r*fix;
+  if(any(lessThan(at,vec2(0)))||any(greaterThan(at,vec2(1)))) continue;
+  vec4 s=textureLod(air,at,0.0); float q=abs(disc(s.a)); if(s.a>c.a) q=min(q,me*2.0);
+  float in_=smoothstep(r-px,r+px,q); sum+=mix(sum/n,s.rgb,in_); n+=1.0; }
+ o=vec4(sum/n,c.a); }"#
+
+/// Fills the gaps between the samples of the blur.
+priv const BLUR_SMOOTH: str = r#"
+layout(binding=4) uniform sampler2D air; uniform vec4 set;
+float disc(float z){ return clamp((z-set.z)/z*set.y,-set.w,set.w); }
+void main(){ vec4 c=textureLod(air,uv,0.0); float me=abs(disc(c.a)); float r=min(set.w*1.8/sqrt(set.x),me); if(r*whole.y<0.7){ o=c; return; }
+ vec2 fix=vec2(whole.y/whole.x,1.0)/part.zw; vec3 sum=c.rgb; float n=1.0;
+ for(int i=0;i<8;i++){ float a=float(i)*0.7853982+0.3; vec4 s=textureLod(air,uv+vec2(cos(a),sin(a))*r*fix*(0.6+0.4*float(i&1)),0.0); float w=smoothstep(0.0,r,abs(disc(s.a))); sum+=s.rgb*w; n+=w; }
+ o=vec4(sum/n,c.a); }"#
+
+/// Lays a blur made at half size over the sharp picture, and lets blurred things in front spill over sharp ones.
+priv const BLUR_MIX: str = r#"
+layout(binding=4) uniform sampler2D air; layout(binding=5) uniform sampler2D half_; uniform vec4 set;
+float disc(float z){ return clamp((z-set.z)/z*set.y,-set.w,set.w); }
+void main(){ vec4 c=textureLod(air,uv,0.0); float me=abs(disc(c.a)); vec2 fix=vec2(whole.y/whole.x,1.0)/part.zw; vec3 sum=vec3(0); float n=0.0,spill=0.0;
+ float r=max(min(set.w*1.8/sqrt(set.x),me),1.5/whole.y); for(int i=0;i<8;i++){ float a=float(i)*0.7853982+0.3; vec4 s=textureLod(half_,uv+vec2(cos(a),sin(a))*r*fix*(0.5+0.5*float(i&1)),0.0);
+  float q=abs(disc(s.a)); float w=smoothstep(0.0,r,max(q,me))+0.001; sum+=s.rgb*w; n+=w; if(s.a<c.a*0.97) spill=max(spill,q); }
+ o=vec4(mix(c.rgb,sum/n,smoothstep(0.8,2.6,max(me,spill)*whole.y)),c.a); }"#
+
+/// What is brighter than white glows; a soft knee keeps it from flickering.
+priv const BRIGHT: str = r#"
+layout(binding=4) uniform sampler2D from; uniform vec4 set; // threshold, knee
+vec3 keep(vec3 c){ float m=max(max(c.r,c.g),c.b); float k=clamp(m-set.x+set.y,0.0,2.0*set.y); k=k*k/(4.0*set.y+0.0001); return min(c*max(k,m-set.x)/max(m,0.0001),vec3(12.0)); }
+void main(){ vec2 px=1.0/vec2(textureSize(from,0)); vec3 s=vec3(0); float w=0.0;
+ for(int i=0;i<4;i++){ vec2 k=vec2(i&1,i>>1)*2.0-1.0; vec3 c=keep(textureLod(from,uv+k*px,0.0).rgb); float a=1.0/(1.0+max(max(c.r,c.g),c.b)); s+=c*a; w+=a; } o=vec4(s/w,1); }"#
+
+priv const SHRINK: str = r#"
+layout(binding=4) uniform sampler2D from;
+void main(){ vec2 px=1.0/vec2(textureSize(from,0)); vec3 s=textureLod(from,uv,0.0).rgb*0.25;
+ for(int i=0;i<4;i++){ vec2 k=vec2(i&1,i>>1)*2.0-1.0; s+=textureLod(from,uv+k*px*1.5,0.0).rgb*0.1875; } o=vec4(s,1); }"#
+
+priv const GROW: str = r#"
+layout(binding=4) uniform sampler2D from; layout(binding=5) uniform sampler2D same;
+void main(){ vec2 px=1.0/vec2(textureSize(from,0)); vec3 s=vec3(0); for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) s+=textureLod(from,uv+vec2(x,y)*px,0.0).rgb*(x==0?2.0:1.0)*(y==0?2.0:1.0)/16.0;
+ o=vec4(textureLod(same,uv,0.0).rgb*0.5+s*0.9,1); }"#
+
+/// Exposure, tone, colour, vignette, grain and weather; alpha carries brightness for the edge pass.
+priv const FINISH: str = r#"
+layout(binding=4) uniform sampler2D from; layout(binding=5) uniform sampler2D glow;
+uniform vec4 light; uniform vec4 colour; uniform vec4 darks; uniform vec4 lights; uniform vec4 film; uniform vec4 fall;
+// light: exposure factor, bloom, tone, vignette; colour: warmth, tint, saturation, contrast; film: fade, grain, moment, day; fall: rain, snow, roll, tilt
+vec3 curve(vec3 x){ if(light.z<0.5) return min(x,1.0); if(light.z<1.5) return mix(x,0.5+0.5*(1.0-exp(-(x-0.5)*2.0)),step(0.5,x)); return 1.0-exp(-pow(x*1.55,vec3(1.18))); }
+float rain(vec2 p){ float s=0.0; for(int i=0;i<4;i++){ float k=float(i)+1.0; vec2 q=p*vec2(24.0*k,1.8*k+0.8); float col=floor(q.x); q.y+=film.z*(5.0+k)+dice(vec2(col,k*7.0))*37.0; vec2 c=vec2(fract(q.x)-0.5,fract(q.y));
+  float on=step(0.62,dice(vec2(col,floor(q.y)+k*31.0))); s+=on*smoothstep(0.10,0.0,abs(c.x+(dice(vec2(col,k))-0.5)*0.6))*smoothstep(0.0,0.35,c.y)*smoothstep(0.55,0.35,c.y)/k; } return s; }
+float snow(vec2 p){ float s=0.0; for(int i=0;i<6;i++){ float k=float(i)+1.0; vec2 q=p*(4.0+k*k*1.5)+vec2(sin(film.z*0.4+k)*0.5+k*3.1,film.z*(1.6-k*0.1)+k*5.7); vec2 c=floor(q); vec2 f=fract(q)-0.5; vec2 off=vec2(dice(c+k),dice(c+k+19.0))-0.5;
+  float r=0.05+0.09*dice(c+k*3.0); s+=step(0.45,dice(c+k*11.0))*smoothstep(r,r*0.25,length(f-off*0.7))*(1.1-k*0.12); } return min(s,1.0); }
+void main(){ vec3 c=textureLod(from,uv,0.0).rgb; vec2 q=full(uv); if(light.y>0.0) c+=textureLod(glow,q,0.0).rgb*light.y; vec2 m=(q-0.5)*vec2(whole.x/whole.y,1.0);
+ c*=light.x*exp(vec3(colour.x*0.32,-colour.y*0.22,-colour.x*0.42)); c*=mix(1.0,1.0/(1.0+dot(m,m)*2.2),light.w)*mix(1.0,1.0-smoothstep(0.45,1.15,length(m)),light.w*0.6);
+ if(fall.x+fall.y>0.0){ float cs=cos(fall.z),sn=sin(fall.z); vec2 p=mat2(cs,-sn,sn,cs)*m; vec3 pale=mix(vec3(0.10,0.12,0.16),vec3(0.62,0.68,0.74),film.w);
+  if(fall.x>0.0) c=mix(c,pale*1.15,min(rain(p+vec2(p.y*0.08,0.0))*0.30*fall.x,0.6)); if(fall.y>0.0) c=mix(c,pale*1.6,snow(p)*0.9*fall.y); }
+ c=curve(c); c=pow(c,vec3(1.0/2.2)); float l=dot(c,vec3(0.30,0.59,0.11));
+ c=mix(vec3(l),c,colour.z); c+=(darks.rgb-0.5)*0.55*(1.0-smoothstep(0.0,0.65,l))*smoothstep(0.0,0.12,l+0.03)+(lights.rgb-0.5)*0.55*smoothstep(0.3,1.0,l);
+ vec3 s=clamp(c,0.0,1.0); vec3 bent=s*s*(3.0-2.0*s); c=colour.w>=0.0?mix(s,bent,colour.w):mix(s,0.46+(s-0.46)*0.45,-colour.w);
+ c=film.x+c*(1.0-film.x); vec2 g=floor(q*whole.xy*min(1.0,1400.0/whole.y)); c+=(dice(g+floor(film.z*24.0)*7.0)-0.5)*0.09*film.y*(1.0-l*0.6);
+ c+=(dice(gl_FragCoord.xy+whole.zw+0.5)-0.5)/255.0; c=clamp(c,0.0,1.0); o=vec4(c,dot(c,vec3(0.30,0.59,0.11))); }"#
+
+/// Finds which way an edge runs, follows it to both ends, and shifts the pixel by how near the closer end is.
+priv const EDGE: str = r#"
+layout(binding=4) uniform sampler2D from; uniform vec4 set; // steps
+float l(vec2 at){ return textureLod(from,at,0.0).a; }
+void main(){ vec2 px=1.0/vec2(textureSize(from,0)); vec4 me=textureLod(from,uv,0.0); float m=me.a; float t=l(uv+vec2(0,px.y)),b=l(uv-vec2(0,px.y)),r=l(uv+vec2(px.x,0)),w=l(uv-vec2(px.x,0));
+ float hi=max(m,max(max(t,b),max(r,w))),lo=min(m,min(min(t,b),min(r,w))); if(hi-lo<max(0.035,hi*0.11)){ o=vec4(me.rgb,1); return; }
+ float tr=l(uv+px),tl=l(uv+vec2(-px.x,px.y)),br=l(uv+vec2(px.x,-px.y)),bl=l(uv-px);
+ float along=abs(tl-2.0*w+bl)+2.0*abs(t-2.0*m+b)+abs(tr-2.0*r+br), across=abs(tl-2.0*t+tr)+2.0*abs(w-2.0*m+r)+abs(bl-2.0*b+br);
+ bool flat_=along>=across; float up=flat_?t:r,down=flat_?b:w; float gu=abs(up-m),gd=abs(down-m); vec2 side=flat_?vec2(0,px.y):vec2(px.x,0); float other=up; if(gd>gu){ side=-side; other=down; }
+ float level=(m+other)*0.5, tell=max(gu,gd)*0.25; vec2 go=flat_?vec2(px.x,0):vec2(0,px.y); vec2 at=uv+side*0.5; float da=0.0,db=0.0,ea=0.0,eb=0.0; bool fa=false,fb=false; float step_=1.0; int N=int(set.x);
+ for(int i=0;i<N&&!(fa&&fb);i++){ if(i>3) step_=1.5; if(i>8) step_=2.5; if(!fa){ da+=step_; ea=l(at+go*da)-level; fa=abs(ea)>=tell; } if(!fb){ db+=step_; eb=l(at-go*db)-level; fb=abs(eb)>=tell; } }
+ float near=min(da,db); float e=da<db?ea:eb; float shift=((m-level)<0.0)!=(e<0.0)?0.5-near/(da+db):0.0;
+ float mean=(2.0*(t+b+r+w)+tr+tl+br+bl)/12.0; float speck=clamp(abs(mean-m)/(hi-lo),0.0,1.0); speck=speck*speck*(3.0-2.0*speck); shift=max(shift,speck*speck*0.6);
+ o=vec4(textureLod(from,uv+side*shift,0.0).rgb,1); }"#
+
+/// The compiled programs; one set serves pictures of every size.
+@derive(Copy)
+pub struct Kit {
+    ao: u32, ao_smooth: u32, air: u32, blur: u32, blur_smooth: u32, blur_mix: u32, bright: u32, shrink: u32, grow: u32, finish: u32, edge: u32
+    vao: u32
+}
+
+pub fn Kit.new() -> Kit needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    let vao: u32 = 0
+    millionfold.gl.G.gen_vaos(1, mut vao)
+    Kit {
+        ao: compile(AO)?, ao_smooth: compile(AO_SMOOTH)?, air: compile(AIR)?, blur: compile(BLUR)?
+        blur_smooth: compile(BLUR_SMOOTH)?, blur_mix: compile(BLUR_MIX)?, bright: compile(BRIGHT)?, shrink: compile(SHRINK)?, grow: compile(GROW)?
+        finish: compile(FINISH)?, edge: compile(EDGE)?, vao
+    }
+}
+
+priv fn compile(body: str) -> u32 needs { millionfold.gl.G } fails { millionfold.gl.Failure } {
+    millionfold.gl.program(FULL, "$SHARED$body")?
+}
+
+/// A texture that can be drawn into.
+@derive(Copy)
+pub struct Target { texture: u32, frame: u32, w: i32, h: i32 }
+
+priv fn Target.new(format: u32, w: i32, h: i32, filter: i32) -> Target needs { millionfold.gl.G } {
+    let t = millionfold.gl.texture(format, std.num.max(w, 1), std.num.max(h, 1), filter)
+    let f: u32 = 0
+    millionfold.gl.G.gen_frames(1, mut f)
+    millionfold.gl.G.bind_frame(0x8D40, f)
+    millionfold.gl.G.frame_texture(0x8D40, 0x8CE0, t, 0)
+    Target { texture: t, frame: f, w: std.num.max(w, 1), h: std.num.max(h, 1) }
+}
+
+const RGBA16F: u32 = 0x881A
+const RGBA8: u32 = 0x8058
+const R8: u32 = 0x8229
+const DEPTH32F: u32 = 0x8CAC
+const LINEAR: i32 = 0x2601
+const NEAREST: i32 = 0x2600
+
+/// The buffers for one picture size. Free them with `drop`.
+pub struct Stage {
+    w: i32, h: i32
+    quality: Quality
+    effort: Effort
+    ao: [Target; 2]
+    /// The lit scene, its blur (at half size except for photos), and both together.
+    air: [Target; 3]
+    glow: Vec<Target>
+    raised: Vec<Target>
+    flat: Target
+}
+
+/// Asks for the buffers; fails when the driver will not draw into them.
+pub fn Stage.new(w: i32, h: i32, quality: Quality) -> Stage needs { millionfold.gl.G, P } fails { millionfold.gl.Failure } {
+    let effort = quality.effort()
+    // Making textures binds them; keep off the units the scene and the interface use.
+    millionfold.gl.G.active(0x84C4)
+    let half_w = (w + 1) / 2
+    let half_h = (h + 1) / 2
+    let none = Target { texture: 0, frame: 0, w: 1, h: 1 }
+    let ao: [Target; 2] = [none, none]
+    if effort.ao > 0 { for i in 0u64..2 { ao[i] = Target.new(R8, half_w, half_h, LINEAR) } }
+    let air: [Target; 3] = [Target.new(RGBA16F, w, h, LINEAR), none, none]
+    if quality == .Photo { air[1] = Target.new(RGBA16F, w, h, LINEAR) }
+    else if effort.blur > 0 {
+        air[1] = Target.new(RGBA16F, half_w, half_h, LINEAR)
+        air[2] = Target.new(RGBA16F, w, h, LINEAR)
+    }
+    let glow: Vec<Target> = []
+    let raised: Vec<Target> = []
+    let gw = half_w
+    let gh = half_h
+    for i in 0..effort.bloom {
+        glow.push(Target.new(RGBA16F, gw, gh, LINEAR))
+        if i + 1 < effort.bloom { raised.push(Target.new(RGBA16F, gw, gh, LINEAR)) }
+        gw = std.num.max(gw / 2, 1)
+        gh = std.num.max(gh / 2, 1)
+    }
+    let flat = Target.new(RGBA8, w, h, LINEAR)
+    let ok = P.status(0x8D40)
+    millionfold.gl.G.bind_frame(0x8D40, 0)
+    if ok != 0x8CD5 { fail millionfold.gl.Failure { what: "the driver refused a ${w} by ${h} picture (status $ok)" } }
+    Stage { w, h, quality, effort, ao, air, glow: move glow, raised: move raised, flat }
+}
+
+pub fn Stage.drop(move s: Stage) needs { P } {
+    let textures: Vec<u32> = [s.ao[0].texture, s.ao[1].texture, s.air[0].texture, s.air[1].texture, s.air[2].texture, s.flat.texture]
+    let frames: Vec<u32> = [s.ao[0].frame, s.ao[1].frame, s.air[0].frame, s.air[1].frame, s.air[2].frame, s.flat.frame]
+    for t in s.glow {
+        textures.push(t.texture)
+        frames.push(t.frame)
+    }
+    for t in s.raised {
+        textures.push(t.texture)
+        frames.push(t.frame)
+    }
+    P.drop_textures(textures.len().to_i32(), textures)
+    P.drop_frames(frames.len().to_i32(), frames)
+}
+
+priv fn set4(p: u32, name: std.ffi.CStr, x: f32, y: f32, z: f32, w: f32) needs { millionfold.gl.G } {
+    millionfold.gl.G.set_v4(millionfold.gl.G.uniform(p, name), x, y, z, w)
+}
+
+priv fn bind(unit: u32, texture: u32) needs { millionfold.gl.G } {
+    millionfold.gl.G.active(0x84C0 + unit)
+    millionfold.gl.G.bind_texture(0x0DE1, texture)
+}
+
+/// Fills `frame` with one pass of `p`.
+priv fn pass(p: u32, frame: u32, w: i32, h: i32) needs { millionfold.gl.G } {
+    millionfold.gl.G.bind_frame(0x8D40, frame)
+    millionfold.gl.G.viewport(0, 0, w, h)
+    millionfold.gl.G.draw(4, 0, 3)
+}
+
+priv fn Lens.set(l: Lens, p: u32, whole_w: f32, whole_h: f32) needs { millionfold.gl.G } {
+    millionfold.gl.G.use_program(p)
+    let half = std.f32.tan(l.camera.fov / 2.0)
+    set4(p, c"lens", l.near, l.far, half * l.aspect, half)
+    set4(p, c"part", l.part[0], l.part[1], l.part[2], l.part[3])
+    set4(p, c"whole", whole_w, whole_h, l.part[0] * whole_w, l.part[1] * whole_h)
+}
+
+/// The names of the passes `Stage.apply` runs, for `Meter`.
+pub const PASSES: [str; 6] = ["occlusion", "haze", "depth of field", "bloom", "tone and grade", "edges"]
+
+/// GPU time per pass in nanoseconds; the last slot is for the caller. Asking for it waits for the card, so only measure with it.
+pub struct Meter { ns: [u64; 7], query: u32 = 0, on: bool }
+
+pub fn Meter.off() -> Meter { Meter { ns: [0; 7], on: false } }
+
+pub fn Meter.new() -> Meter needs { P } {
+    let q: u32 = 0
+    P.gen_queries(1, mut q)
+    Meter { ns: [0; 7], query: q, on: true }
+}
+
+pub fn Meter.start(m: Meter) needs { P } { if m.on { P.begin_query(0x88BF, m.query) } }
+
+/// Adds the time since `start` to slot `i`.
+pub fn Meter.stop(mut m: Meter, i: u64) needs { P } {
+    if !m.on { return }
+    P.end_query(0x88BF)
+    let v: u64 = 0
+    P.query(m.query, 0x8866, mut v)
+    m.ns[i] += v
+}
+
+/// A framebuffer of this size that is free to finish into when no window is wanted: use one from another stage
+/// than the one that finishes.
+pub fn Stage.output(s: Stage) -> u32 { s.flat.frame }
+
+/// Turns a scene into a finished picture in framebuffer `out`. `glow` is a bloom texture made elsewhere, or 0 to make
+/// it here. Uses texture units 4 to 6 and leaves blending off and the depth test on.
+pub fn Stage.apply(s: Stage, k: Kit, colour: u32, depth: u32, look: Look, lens: Lens, out: u32, glow: u32, mut m: Meter) needs { millionfold.gl.G, P } {
+    let (lit, halo) = s.gather(k, colour, depth, look, lens, glow, mut m)
+    s.develop(k, look, lens, out, lit, halo, mut m)
+    millionfold.gl.G.enable(0x0B71)
+}
+
+/// Only the bloom of a scene, for the pieces of a larger picture; 0 when there is none.
+pub fn Stage.glow_of(s: Stage, k: Kit, colour: u32, depth: u32, look: Look, lens: Lens) -> u32 needs { millionfold.gl.G, P } {
+    let m = Meter.off()
+    let (lit, halo) = s.gather(k, colour, depth, look, lens, 0, mut m)
+    let _ = lit
+    millionfold.gl.G.enable(0x0B71)
+    halo
+}
+
+/// Everything that happens in light: shade, air, lens and bloom. Answers the lit picture and the bloom.
+priv fn Stage.gather(s: Stage, k: Kit, colour: u32, depth: u32, look: Look, lens: Lens, glow: u32, mut m: Meter) -> (u32, u32) needs { millionfold.gl.G, P } {
+    let whole_w = s.w.to_f32() / lens.part[2]
+    let whole_h = s.h.to_f32() / lens.part[3]
+    millionfold.gl.G.disable(0x0B71)
+    millionfold.gl.G.disable(0x0BE2)
+    millionfold.gl.G.bind_vao(k.vao)
+    let shade = s.effort.ao > 0 && look.occlusion > 0.0
+    m.start()
+    if shade {
+        bind(4, depth)
+        lens.set(k.ao, whole_w, whole_h)
+        set4(k.ao, c"set", s.effort.ao.to_f32(), 0.28, WIDEST, 0.0)
+        pass(k.ao, s.ao[0].frame, s.ao[0].w, s.ao[0].h)
+        bind(5, s.ao[0].texture)
+        lens.set(k.ao_smooth, whole_w, whole_h)
+        pass(k.ao_smooth, s.ao[1].frame, s.ao[1].w, s.ao[1].h)
+    }
+    m.stop(0)
+    m.start()
+    let light = lens.mood
+    let eye = lens.camera.eye()
+    let f = lens.camera.forward()
+    let ct = std.f32.cos(lens.camera.turn)
+    let st = std.f32.sin(lens.camera.turn)
+    let sp = std.f32.sin(lens.camera.tilt)
+    let cp = std.f32.cos(lens.camera.tilt)
+    let cr = std.f32.cos(lens.camera.roll)
+    let sr = std.f32.sin(lens.camera.roll)
+    lens.set(k.air, whole_w, whole_h)
+    set4(k.air, c"eye", eye[0], eye[1], eye[2], 0.0)
+    // The picture's right and up, after the roll.
+    set4(k.air, c"east", ct * cr - st * sp * sr, - cp * sr, st * cr + ct * sp * sr, 0.0)
+    set4(k.air, c"north", ct * sr + st * sp * cr, cp * cr, st * sr - ct * sp * cr, 0.0)
+    set4(k.air, c"ahead", f[0], f[1], f[2], 0.0)
+    set4(k.air, c"sun", light.sun[0], light.sun[1], light.sun[2], light.day)
+    set4(k.air, c"beam", light.beam[0], light.beam[1], light.beam[2], 0.0)
+    set4(k.air, c"rim", light.rim[0], light.rim[1], light.rim[2], 0.0)
+    set4(k.air, c"set", if shade { look.occlusion } else { 0.0 }, look.haze, std.f32.max(look.haze_height, 0.1), 0.0)
+    bind(4, depth)
+    if shade { bind(5, s.ao[1].texture) }
+    bind(6, colour)
+    pass(k.air, s.air[0].frame, s.w, s.h)
+    m.stop(1)
+    m.start()
+    let lit = s.air[0].texture
+    if s.effort.blur > 0 && look.aperture > 0.0 {
+        let widest = std.f32.min(look.aperture, WIDEST)
+        // In front of the focus the blur grows without end, so the disc is capped at the background's size and a half.
+        let cap = std.f32.min(widest * 1.5, WIDEST)
+        bind(4, s.air[0].texture)
+        lens.set(k.blur, whole_w, whole_h)
+        set4(k.blur, c"set", s.effort.blur.to_f32(), widest, look.focus, cap)
+        pass(k.blur, s.air[1].frame, s.air[1].w, s.air[1].h)
+        let last = if s.air[2].frame != 0 { k.blur_mix } else { k.blur_smooth }
+        lens.set(last, whole_w, whole_h)
+        set4(last, c"set", s.effort.blur.to_f32(), widest, look.focus, cap)
+        if s.air[2].frame != 0 {
+            bind(5, s.air[1].texture)
+            pass(last, s.air[2].frame, s.w, s.h)
+            lit = s.air[2].texture
+        } else {
+            bind(4, s.air[1].texture)
+            pass(last, s.air[0].frame, s.w, s.h)
+        }
+    }
+    m.stop(2)
+    m.start()
+    let halo = glow
+    if s.effort.bloom > 0 && look.bloom > 0.0 && glow == 0 {
+        bind(4, lit)
+        lens.set(k.bright, whole_w, whole_h)
+        let bright = lens.mood.exposure * std.f32.exp2(look.exposure)
+        set4(k.bright, c"set", 0.7 / bright, 0.35 / bright, 0.0, 0.0)
+        pass(k.bright, s.glow[0].frame, s.glow[0].w, s.glow[0].h)
+        millionfold.gl.G.use_program(k.shrink)
+        for i in 1..s.glow.len() {
+            bind(4, s.glow[i - 1].texture)
+            pass(k.shrink, s.glow[i].frame, s.glow[i].w, s.glow[i].h)
+        }
+        millionfold.gl.G.use_program(k.grow)
+        let above = s.glow[s.glow.len() - 1].texture
+        let i = s.raised.len()
+        while i > 0 {
+            i -= 1
+            bind(4, above)
+            bind(5, s.glow[i].texture)
+            pass(k.grow, s.raised[i].frame, s.raised[i].w, s.raised[i].h)
+            above = s.raised[i].texture
+        }
+        halo = above
+    }
+    m.stop(3)
+    (lit, halo)
+}
+
+/// Everything that happens on film: exposure, tone, colour and edges.
+priv fn Stage.develop(s: Stage, k: Kit, look: Look, lens: Lens, out: u32, lit: u32, halo: u32, mut m: Meter) needs { millionfold.gl.G, P } {
+    let whole_w = s.w.to_f32() / lens.part[2]
+    let whole_h = s.h.to_f32() / lens.part[3]
+    m.start()
+    lens.set(k.finish, whole_w, whole_h)
+    set4(k.finish, c"light", lens.mood.exposure * std.f32.exp2(look.exposure), if halo != 0 { look.bloom } else { 0.0 }, match look.tone { .Clip => 0.0, .Soft => 1.0, .Film => 2.0 }, look.vignette)
+    set4(k.finish, c"colour", look.warmth, look.tint, look.saturation, std.f32.clamp(look.contrast, -1.0, 1.0))
+    set4(k.finish, c"darks", look.darks[0], look.darks[1], look.darks[2], 0.0)
+    set4(k.finish, c"lights", look.lights[0], look.lights[1], look.lights[2], 0.0)
+    set4(k.finish, c"film", look.fade, look.grain, look.moment, lens.mood.day)
+    set4(k.finish, c"fall", look.rain, look.snow, lens.camera.roll, lens.camera.tilt)
+    bind(4, lit)
+    if halo != 0 { bind(5, halo) }
+    let smooth = s.effort.edge > 0
+    pass(k.finish, if smooth { s.flat.frame } else { out }, s.w, s.h)
+    m.stop(4)
+    m.start()
+    if smooth {
+        bind(4, s.flat.texture)
+        lens.set(k.edge, whole_w, whole_h)
+        set4(k.edge, c"set", s.effort.edge.to_f32(), 0.0, 0.0, 0.0)
+        pass(k.edge, out, s.w, s.h)
+    }
+    m.stop(5)
+}
+
+/// The widest an effect reaches from a pixel, as a share of the picture's height: what pieces must overlap by.
+pub const WIDEST: f32 = 0.04

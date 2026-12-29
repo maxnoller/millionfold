@@ -1,0 +1,222 @@
+/// PNG files with 8 or 16 bits per channel, over `std.compress`. Pictures for photos, height maps for the editor.
+namespace millionfold.png
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { NotPng, Damaged, TooLarge, Interlaced, Unsupported }
+
+/// `data` runs left to right and top to bottom without padding; 16-bit samples have their high byte first.
+/// `channels` is 1 grey, 2 grey and alpha, 3 colour, 4 colour and alpha.
+pub struct Picture { w: u64, h: u64, channels: u64, bits: u64, data: Vec<u8>, notes: Vec<Note> = [] }
+
+/// A line of text kept in the file, such as a map's name.
+pub struct Note { key: str, text: str }
+
+const MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+/// Larger pictures than this are refused when reading: 16384 squared.
+pub const MOST: u64 = 268435456
+
+pub fn Picture.new(w: u64, h: u64, channels: u64, bits: u64) -> Picture {
+    Picture { w, h, channels, bits, data: Vec.filled<u8>(w * h * channels * bits / 8, 0) }
+}
+
+/// Sample `c` of a pixel, 0..65535 whatever the depth.
+pub fn Picture.sample(p: Picture, x: u64, y: u64, c: u64) -> u32 {
+    let i = (y * p.w + x) * p.channels + c
+    if p.bits == 16 { p.data[i * 2].to_u32() * 256 + p.data[i * 2 + 1].to_u32() } else { p.data[i].to_u32() * 257 }
+}
+
+pub fn Picture.note(p: Picture, key: str) -> Option<str> {
+    for n in p.notes { if n.key == key { return .Some(n.text.clone()) } }
+    .None
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), body))
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = (p - a.to_i32()).abs()
+    let pb = (p - b.to_i32()).abs()
+    let pc = (p - c.to_i32()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+@overflow(wrap)
+priv fn guess(kind: u64, a: u8, b: u8, c: u8) -> u8 {
+    match kind { 0 => 0, 1 => a, 2 => b, 3 => ((a.to_u32() + b.to_u32()) / 2).to_u8(), _ => paeth(a, b, c) }
+}
+
+/// Writes one row with the filter whose leftovers look smallest.
+@overflow(wrap)
+priv fn filter(row: [u8], above: [u8], step: u64, mut out: [u8]) {
+    let best: u64 = 0
+    let least: u64 = 18446744073709551615
+    for kind in 0u64..5 {
+        let sum: u64 = 0
+        // Every third byte tells enough.
+        let i: u64 = 0
+        while i < row.len() {
+            let a: u8 = if i >= step { row[i - step] } else { 0 }
+            let c: u8 = if i >= step { above[i - step] } else { 0 }
+            let d = row[i] - guess(kind, a, above[i], c)
+            sum += std.num.min(d, 0u8 - d).to_u64()
+            i += 3
+        }
+        if sum < least {
+            least = sum
+            best = kind
+        }
+    }
+    out[0] = best.to_u8()
+    for i in 0..row.len() {
+        let a: u8 = if i >= step { row[i - step] } else { 0 }
+        let c: u8 = if i >= step { above[i - step] } else { 0 }
+        out[i + 1] = row[i] - guess(best, a, above[i], c)
+    }
+}
+
+/// `level` 1 is fast, 9 is small.
+pub fn encode(p: Picture, level: u8) -> Vec<u8> needs { std.tasks.Tasks } {
+    let step = p.channels * p.bits / 8
+    let stride = p.w * step
+    let raw = Vec.filled<u8>((stride + 1) * p.h, 0)
+    let first = Vec.filled<u8>(stride, 0)
+    std.tasks.par_for_chunks_mut(mut raw, (stride + 1) * 16) { ci, mut part =>
+        for k in 0..part.len() / (stride + 1) {
+            let y = ci * 16 + k
+            let above: [u8] = if y == 0 { first.view_of() } else { p.data.view_of()[((y - 1) * stride)..(y * stride)] }
+            filter(p.data.view_of()[(y * stride)..((y + 1) * stride)], above, step, mut part[(k * (stride + 1))..((k + 1) * (stride + 1))])
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAGIC)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.w.to_u32())
+    head.push_u32_be(p.h.to_u32())
+    head.push_byte(p.bits.to_u8())
+    head.push_byte(match p.channels { 1 => 0, 2 => 4, 3 => 2, _ => 6 })
+    head.push_bytes(b"\x00\x00\x00")
+    chunk(mut out, b"IHDR", head.view_of())
+    for n in p.notes {
+        let body = std.bytes.Bytes.new()
+        body.push_str(n.key)
+        // Uncompressed UTF-8 text without a language.
+        body.push_bytes(b"\x00\x00\x00\x00\x00")
+        body.push_str(n.text)
+        chunk(mut out, b"iTXt", body.view_of())
+    }
+    let packed = std.compress.deflate.deflate_zlib_level(raw, level)
+    let at: u64 = 0
+    while at < packed.len() {
+        let end = std.num.min(at + 1048576, packed.len())
+        chunk(mut out, b"IDAT", packed.view_of()[at..end])
+        at = end
+    }
+    chunk(mut out, b"IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() << 24 | d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+}
+
+priv fn note_from(body: [u8]) -> Option<Note> {
+    let end = body.find_byte(0, body.len(), 0)
+    // Key, zero, compression flag and method, language, zero, translated key, zero, text.
+    if end + 3 > body.len() || body[end + 1] != 0 { return .None }
+    let lang = body.find_byte(end + 3, body.len(), 0)
+    if lang >= body.len() { return .None }
+    let other = body.find_byte(lang + 1, body.len(), 0)
+    if other >= body.len() { return .None }
+    .Some(Note { key: std.text.from_utf8_lossy(body[0..end]), text: std.text.from_utf8_lossy(body[(other + 1)..]) })
+}
+
+/// Reads any PNG that is not interlaced. Palettes become colours, and 1, 2 and 4 bits become 8.
+pub fn decode(d: [u8]) -> Picture fails { Refusal } {
+    if d.len() < 8 { fail Refusal.NotPng }
+    for i in 0u64..8 { if d[i] != MAGIC[i] { fail Refusal.NotPng } }
+    let w: u64 = 0
+    let h: u64 = 0
+    let bits: u64 = 0
+    let kind: u8 = 0
+    let palette: Vec<u8> = []
+    let packed: Vec<u8> = []
+    let notes: Vec<Note> = []
+    let done = false
+    let at: u64 = 8
+    while !done {
+        if at + 12 > d.len() { fail Refusal.Damaged }
+        let n = u32_at(d, at)
+        if n > d.len() - at - 12 { fail Refusal.Damaged }
+        let name = d[(at + 4)..(at + 8)]
+        let body = d[(at + 8)..(at + 8 + n)]
+        if std.hash.crc32(d[(at + 4)..(at + 8 + n)]).to_u64() != u32_at(d, at + 8 + n) { fail Refusal.Damaged }
+        if w == 0 && !std.bytes.eq(name, b"IHDR") { fail Refusal.Damaged }
+        if std.bytes.eq(name, b"IHDR") {
+            if n != 13 { fail Refusal.Damaged }
+            w = u32_at(body, 0)
+            h = u32_at(body, 4)
+            bits = body[8].to_u64()
+            kind = body[9]
+            if w == 0 || h == 0 { fail Refusal.Damaged }
+            if w > MOST || h > MOST || w * h > MOST { fail Refusal.TooLarge }
+            if body[12] != 0 { fail Refusal.Interlaced }
+            let fine = match kind {
+                0 => bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16
+                3 => bits == 1 || bits == 2 || bits == 4 || bits == 8
+                2 | 4 | 6 => bits == 8 || bits == 16
+                _ => false
+            }
+            if !fine || body[10] != 0 || body[11] != 0 { fail Refusal.Unsupported }
+        } else if std.bytes.eq(name, b"PLTE") { palette = body.to_vec() }
+        else if std.bytes.eq(name, b"IDAT") { packed.push_bytes(body) }
+        else if std.bytes.eq(name, b"iTXt") { if note_from(body) is .Some(t) { notes.push(Note { key: t.key.clone(), text: t.text.clone() }) } }
+        else if std.bytes.eq(name, b"IEND") { done = true }
+        at += n + 12
+    }
+    let channels: u64 = match kind { 0 | 3 => 1, 4 => 2, 2 => 3, _ => 4 }
+    let step = std.num.max(channels * bits / 8, 1)
+    let stride = (w * channels * bits + 7) / 8
+    let want = (stride + 1) * h
+    let options = std.compress.deflate.Options { max_out: want, size_hint: want }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(packed, options) else { fail Refusal.Damaged }
+    if raw.len() != want { fail Refusal.Damaged }
+    unfilter(mut raw, stride, h, step)?
+    let data = Vec.with_capacity<u8>(w * h * channels * std.num.max(bits, 8) / 8)
+    if bits >= 8 && kind != 3 {
+        for y in 0..h { data.push_bytes(raw.view_of()[(y * (stride + 1) + 1)..((y + 1) * (stride + 1))]) }
+        return Picture { w, h, channels, bits, data: move data, notes: move notes }
+    }
+    let top = (1u64 << bits) - 1
+    for y in 0..h {
+        for x in 0..w {
+            let byte = raw[y * (stride + 1) + 1 + x * bits / 8].to_u64()
+            let v = (byte >> (8 - bits - x * bits % 8)) & top
+            if kind == 3 {
+                if v * 3 + 2 >= palette.len() { fail Refusal.Damaged }
+                data.push_bytes(palette.view_of()[(v * 3)..(v * 3 + 3)])
+            } else { data.push((v * 255 / top).to_u8()) }
+        }
+    }
+    Picture { w, h, channels: if kind == 3 { 3 } else { 1 }, bits: 8, data: move data, notes: move notes }
+}
+
+@overflow(wrap)
+priv fn unfilter(mut raw: Vec<u8>, stride: u64, h: u64, step: u64) fails { Refusal } {
+    for y in 0..h {
+        let at = y * (stride + 1)
+        let kind = raw[at].to_u64()
+        if kind > 4 { fail Refusal.Damaged }
+        if kind == 0 { continue }
+        for i in 1..=stride {
+            let a: u8 = if i > step { raw[at + i - step] } else { 0 }
+            let b: u8 = if y > 0 { raw[at + i - stride - 1] } else { 0 }
+            let c: u8 = if y > 0 && i > step { raw[at + i - step - stride - 1] } else { 0 }
+            raw[at + i] = raw[at + i] + guess(kind, a, b, c)
+        }
+    }
+}
