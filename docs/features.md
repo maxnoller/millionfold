@@ -6,11 +6,11 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 | | Core | Important | Extra | Total |
 |---|---|---|---|---|
-| ☑ Built and proven | 8 | 21 | 9 | 38 |
-| ☐ Partly built: something is missing | 7 | 19 | 3 | 29 |
+| ☑ Built and proven | 8 | 24 | 9 | 41 |
+| ☐ Partly built: something is missing | 7 | 17 | 3 | 27 |
 | ☐ Partly built: there, but the Test is not fully shown | 22 | 22 | 3 | 47 |
 | ☐ Comes with the switch to curved roads | 7 | 5 | 0 | 12 |
-| ☐ Missing | 0 | 1 | 4 | 5 |
+| ☐ Missing | 0 | 0 | 4 | 4 |
 | All | 44 | 68 | 19 | 131 |
 
 Of the 131 abilities, 44 were gaps in the first plan (G) and 87 were in somebody's brief (F).
@@ -32,33 +32,30 @@ The order is my judgement of how much a player would miss each one, core first. 
 | 9 | F30 | important | Power and water have no map, and the overloaded line is not named. | Rail, harbours, airports, grids: colour lines by load, and a notice that leads to the line. | medium |
 | 10 | F23 | important | There is no list of all lines with load, cost and income. | Traffic and city transit: one page in the sheet Transit, summed against the budget. | medium |
 | 11 | F22 | important | Lines have no running hours. | Traffic and city transit: day, night or both for each line, in routing, cost and saves. | medium |
-| 12 | F19 | important | Emergency vehicles are never sent out. | Street life with services: hand the open cases of `dispatch` to `Street.call`. | medium |
-| 13 | F18 | important | No help is seen at an accident. | Comes with F19: the same call for an accident. | small |
-| 14 | G10 | important | Zones have no brush and no filling of a block, and the other button does not clear. | App and interface with curved roads: two shapes for the zone tool, one on `fill_block`. | medium |
-| 15 | F69 | important | The sheet of a house is silent on building work, damage and ruin. | App and interface: one line of state in the sheet, with its cause. | small |
-| 16 | F73 | important | The graphs lack the last month and the last year. | App and interface: two more spans, and a test against the budget. | small |
-| 17 | F43 | important | People and cars on the street cannot be clicked. | Street life with app and interface: use `Street.pick` in the Inspect tool. | small |
-| 18 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
-| 19 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
-| 20 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
-| 21 | G8 | important | Lanes cannot be given to directions. | Traffic and city transit: a panel on `turns.set_lanes`, after the switch. | medium |
-| 22 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
-| 23 | G15 | important | Flood water does not move within a day. | Graphics with weather: blend the drawn water between two days by the hour. | medium |
-| 24 | G6 | important | Add-ons do not change the building. | Architecture: a small body for each add-on beside the main one. | medium |
-| 25 | G29 | important | The waiting time for a taxi is not shown. | Traffic and city transit: print `taxi_wait` in the panel. | small |
-| 26 | F61 | important | Water has no flow, so a dam changes nothing below it. | Terraforming: carry an amount along each river, once a day. | large |
-| 27 | F84 | important | The map editor sets no climate and keeps unplayable maps without asking. | Map editor: a climate choice, and a refusal with its reason when playing such a map. | medium |
-| 28 | F82 | extra | No camera flight in photo mode. | Photo mode: a list of key positions on the tested `camera.Path`. | medium |
-| 29 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
-| 30 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
-| 31 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
-| 32 | F87 | extra | The slowest frames need a second command, and the game shows only its frame rate. | Scale: put frames and phases into one report. | small |
-| 33 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
-| 34 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
+| 12 | G10 | important | Zones have no brush and no filling of a block, and the other button does not clear. | App and interface with curved roads: two shapes for the zone tool, one on `fill_block`. | medium |
+| 13 | F69 | important | The sheet of a house is silent on building work, damage and ruin. | App and interface: one line of state in the sheet, with its cause. | small |
+| 14 | F73 | important | The graphs lack the last month and the last year. | App and interface: two more spans, and a test against the budget. | small |
+| 15 | G28 | important | Poisoned ground and groundwater cannot be seen. | City life, services, weather: two maps. | small |
+| 16 | F48 | important | The budget sheet does not show what a cut will do. | Economy, districts, progression: the expected reach beside the slider. | medium |
+| 17 | G21 | important | A renamed resident keeps the old name in messages. | Economy, districts, progression: ask the table of given names in `chronicle` and `lives`. | small |
+| 18 | G8 | important | Lanes cannot be given to directions. | Traffic and city transit: a panel on `turns.set_lanes`, after the switch. | medium |
+| 19 | F60 | important | Planted trees neither grow nor lower noise. | Terraforming and city life: an age for each planting, and a term in the noise map. | medium |
+| 20 | G15 | important | Flood water does not move within a day. | Graphics with weather: blend the drawn water between two days by the hour. | medium |
+| 21 | G6 | important | Add-ons do not change the building. | Architecture: a small body for each add-on beside the main one. | medium |
+| 22 | G29 | important | The waiting time for a taxi is not shown. | Traffic and city transit: print `taxi_wait` in the panel. | small |
+| 23 | F61 | important | Water has no flow, so a dam changes nothing below it. | Terraforming: carry an amount along each river, once a day. | large |
+| 24 | F84 | important | The map editor sets no climate and keeps unplayable maps without asking. | Map editor: a climate choice, and a refusal with its reason when playing such a map. | medium |
+| 25 | F82 | extra | No camera flight in photo mode. | Photo mode: a list of key positions on the tested `camera.Path`. | medium |
+| 26 | G33 | extra | The aid contract cannot be signed. | App and interface: a button on `Dispatch.agree`, with its price. | small |
+| 27 | F39 | extra | Firms gain nothing from mail and telephone. | City life: a term in the output of firms. | small |
+| 28 | G41 | extra | Only a fire lowers the music. | Sound: the alarm for storms, floods and earthquakes too. | small |
+| 29 | F87 | extra | The slowest frames need a second command, and the game shows only its frame rate. | Scale: put frames and phases into one report. | small |
+| 30 | G38 | extra | No promenade can be built. | Curved roads with graphics: a path kind with a wall on the water side. | medium |
+| 31 | G43 | extra | No driving on the left. | Traffic, street life and road meshes together: mirror lanes, turns, stops and signs. | large |
 
 ### Comes with the switch to curved roads
 
-These entries wait only for the branch `t3/curved-road-network-and-lots` (read at `c7ec79b`): G5, G9, G16, G18, G30, F1, F2, F4, F5, F6, F7, F8. So do street names (G21), rows of things along a street (G20) and the tow post (F18).
+These entries wait only for the branch `t3/curved-road-network-and-lots` (read at `c7ec79b`): G5, G9, G16, G18, G30, F1, F2, F4, F5, F6, F7, F8. So do street names (G21) and rows of things along a street (G20). The tow post (F18) works in any city whose roads are curved already.
 
 The branch does not finish all of them by itself. Its tests do not show that a bus lane shortens bus time or that a wall lowers noise (G5), that a footpath shortens trips (G9), or that drawing with snapping off never joins (F2), and they make some hundreds of random edits where F1 asks for 10,000 and F8 for 1,000. Lanes for each direction (G8) and filling a block with a zone (G10) have code but no button there either.
 
@@ -219,8 +216,8 @@ Written before the work began. For what is open now, see [What is still missing]
 | ☐ F15 | see cars keep lanes, overtake, queue, give way and park, near the camera | Cars slide through each other or jump. | In 10,000 steps with 20,000 vehicles there is no overlap, and none leaves the road. | **Partly, proof short.** `streetlife` "a town on tiles with real residents stays calm", `streetlife` "the rush hour stays calm" and `streetlife` "people keep to pavements, cross when it is their turn and are not run over" find no overlap and nobody off the road, in smaller scenes. The numbers of the Test have not been tried. | core | street life | [S2](#s2) |
 | ☐ F16 | set junctions to signals, stop signs, give way or roundabout, or leave them automatic | Junction problems cannot be solved. | Changing the control changes delay in the direction the panel predicted. | **Partly, gap.** The four rules can be set (`traffic` "junction rules differ the way they should", `traffic_panel` "signs are put up with the pointer and seen on the map"). The panel predicts nothing, so there is no direction to compare with. | core | traffic and city transit; road meshes | [S1](#s1), [S2](#s2) |
 | ☐ F17 | view flow and volume for the city and for one road | The player cannot find the bottleneck. | The five worst roads in the overlay are the five with the highest delay in the data. | **Partly, gap.** The map Traffic shows how full each road is, and Follow the traffic shows one road. Delay is not shown, and there is no list or test of the worst roads. | core | traffic and city transit; app and interface | [S2](#s2) |
-| ☐ F18 | meet accidents that block a lane until help arrives | Nothing ever goes wrong on the road. | An accident lowers capacity until cleared, and emergency vehicles reach it sooner on a clear road. | **Partly, gap.** `travel` "accidents close a lane for a few days and then clear"; `travel` "accidents happen where traffic is heavy, the same ones every time". The tow post does nothing before the switch, and no emergency vehicle is seen on its way. | important | traffic and city transit; street life | [S2](#s2) |
-| ☐ F19 | see emergency vehicles given way to | A fire engine waits in the queue like a van. | On a busy two-lane street, a fire engine gets through faster than a normal car at the same time. | **Missing.** Vehicles give way in the trial scene `streetlife` "a siren gets through and nobody is hurt", but the game never sends one out: only the trials call `Street.call`. | important | street life | [S2](#s2) |
+| ☑ F18 | meet accidents that block a lane until help arrives | Nothing ever goes wrong on the road. | An accident lowers capacity until cleared, and emergency vehicles reach it sooner on a clear road. | **Proven.** `streetlife_rescue` "an accident lowers what a road can take until help has cleared it, and a patrol of the city comes" and "help reaches an accident that blocks a lane, sooner on a clear road"; the truck of a breakdown post, on curved roads: `streetlife_rescue` "where there is a breakdown post its truck takes the wreck away". What the road can take is settled once a day, so it recovers with the day, not in the moment the wreck is gone from the picture. | important | traffic and city transit; street life | [S2](#s2) |
+| ☑ F19 | see emergency vehicles given way to | A fire engine waits in the queue like a van. | On a busy two-lane street, a fire engine gets through faster than a normal car at the same time. | **Proven.** `streetlife_rescue` "on a busy street with two lanes a fire engine is faster than a car at the same time" (80 s against 165 s for the quickest car) and "engines, ambulances and patrols of the city's own cases drive to where they are needed". At most seven are out near the camera at one time; the rest of the city's cases are only counted. | important | street life | [S2](#s2) |
 | ☑ F20 | depend on lorries that bring goods to shops, works and the map edge | Industry has no effect on traffic. | Tonnes sent equal tonnes received plus tonnes on the way, each day. | **Proven.** `economy` "goods are neither made from nothing nor lost, for every good on every day"; `travel` "goods come from works, else over the rim, else not at all"; `region_day` "what trade moves over the edge is what the region carries, to the unit". | core | traffic and city transit; economy, districts, progression | [S2](#s2), [S10](#s10) |
 
 ### City transit
@@ -269,7 +266,7 @@ Written before the work began. For what is open now, see [What is still missing]
 |---|---|---|---|---|---|---|---|
 | ☐ F41 | click a resident and see home, work, age, health, mood and today's trip | The city is empty scenery. | For 100 random residents, home, job and trip agree with the buildings' own lists. | **Partly, proof short.** `app` "a resident can be found at home and followed to work" follows one resident. The comparison for 100 is missing; the sheet names home, work, way, age, health and mood. | core | app and interface; city life, services, weather | [S12](#s12) |
 | ☐ F42 | see families, singles, students and pensioners choose homes they can afford | Everyone moves into the first free flat. | After a rent rise, low earners move to denser housing before they leave the city. | **Partly, proof short.** `city_life` "rents far above wages put people on the street, and cheap homes and support bring them back"; `city_life` "a couple in a full building finds a larger home before the child is born". That they try denser houses first is not asserted. | important | city life, services, weather | [S4](#s4), [S12](#s12) |
-| ☐ F43 | follow a visible person or car to its true destination | The person clicked disappears round the corner. | A followed commuter arrives at their own workplace, and the camera keeps up. | **Partly, gap.** A resident chosen in a list can be followed (`app` "a resident can be found at home and followed to work"), and their car drives home and to work (`streetlife` "the car of a resident is theirs and goes where they go"). A car or person seen on the street cannot be clicked: `Street.pick` is not used by the game. | important | street life; photo mode, time lapse, map editor | [S12](#s12), [S14](#s14) |
+| ☑ F43 | follow a visible person or car to its true destination | The person clicked disappears round the corner. | A followed commuter arrives at their own workplace, and the camera keeps up. | **Proven.** `streetwatch` "a click on a commuter's car opens who it is, and followed they arrive at their own workplace with the camera" and "everybody in the street can be asked who they are, whether driving or on foot". Passers-by have no trip of their own: whoever is clicked on foot becomes a resident from nearby, goes for their walk, and has no workplace to arrive at. | important | street life; photo mode, time lapse, map editor | [S12](#s12), [S14](#s14) |
 | ☐ F44 | attract tourists who sleep in hotels and visit sights | Nobody ever visits. | A landmark raises visitor numbers, hotel use and shop income. | **Partly, proof short.** `city_services` "travellers and landmarks bring tourists, beds bound them, and a disaster keeps them away"; `city_services` "only landmarks that stand draw travellers from other towns". Shop income is not asserted. | important | city life, services, weather; rail, harbours, airports, grids | [S5](#s5), [S12](#s12) |
 | ☐ F45 | read short messages from residents and firms about true events | Messages repeat, or contradict the city. | Every message in a year can be traced to a state on that day, and opens the right place. | **Partly, proof short.** `chronicle` "what residents say is true on the day they say it"; `chronicle` "no sentence comes back within thirty days". No test clicks a message to see where it leads. | important | economy, districts, progression | [S12](#s12), [S36](#s36) |
 
