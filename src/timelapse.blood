@@ -26,7 +26,7 @@ priv struct Scenery {
     trees: Vec<u8>
     road: Vec<u8>
     marks: Vec<Mark>
-    /// Rows of 5 and of 16 numbers, see `joint_row` and `segment_row`.
+    /// Rows of `JOINT` and of `SEGMENT` numbers, see `joint_row` and `segment_row`.
     joints: Vec<i64>
     segments: Vec<i64>
 }
@@ -38,25 +38,29 @@ pub struct Tape {
     zones: Vec<millionfold.world.Zone>
     start_ground: Vec<i32>
     start_trees: Vec<u8>
+    start_road: Vec<u8>
+    /// Whether water stood anywhere but at sea level by `terraform`'s rules, so that a replay lets it settle.
+    settled: bool
     events: Vec<u8>
     /// Where each day's events end.
     ends: Vec<u64>
     samples: Vec<Sample>
     now: Scenery
-    curved_rev: u64 = 0
 }
 
 priv fn height_units(h: f32) -> i32 { std.f32.round(h * 32.0).to_i32() }
 
-/// Starts a tape on the land as it is now. The first `record` takes in what already stands on it.
+/// Starts a tape on the land and streets as they are now. The first `record` takes in the buildings.
 pub fn Tape.new(w: millionfold.world.World) -> Tape {
     let ground = Vec.with_capacity<i32>(w.height.len())
     for h in w.height { ground.push(height_units(h)) }
-    let n = ground.len()
+    let road = Vec.with_capacity<u8>(ground.len())
+    for k in w.road { road.push(road_number(k)) }
     Tape {
         seed: w.seed, kinds: [], zones: [], events: [], ends: [], samples: []
-        start_ground: ground.clone(), start_trees: w.trees.clone()
-        now: Scenery { ground: move ground, trees: w.trees.clone(), road: Vec.filled<u8>(n, 0), marks: [], joints: [], segments: [] }
+        start_ground: ground.clone(), start_trees: w.trees.clone(), start_road: road.clone()
+        settled: w.water.len() > 0
+        now: Scenery { ground: move ground, trees: w.trees.clone(), road: move road, marks: [], joints: [], segments: [] }
     }
 }
 
@@ -127,12 +131,8 @@ priv fn put_gap(mut out: Vec<u8>, mut last: u64, i: u64) {
 }
 
 /// Adds today to the tape. Call it once a day, after the day has passed.
-pub fn Tape.record(mut t: Tape, c: millionfold.city.City) { t.write(c, .None) }
-
-/// The same for a city with curved roads.
-pub fn Tape.record_with(mut t: Tape, c: millionfold.city.City, r: millionfold.roads.Roads) { t.write(c, .Some(r)) }
-
-priv fn Tape.write(mut t: Tape, c: millionfold.city.City, curved: Option<view millionfold.roads.Roads>) {
+pub fn Tape.record(mut t: Tape, c: millionfold.city.City) {
+    if c.w.water.len() > 0 { t.settled = true }
     let out = std.mem.take(mut t.events)
     let last: u64 = 0
     for i in 0..c.w.height.len() {
@@ -202,18 +202,12 @@ priv fn Tape.write(mut t: Tape, c: millionfold.city.City, curved: Option<view mi
         }
     }
     out.push(0)
-    if curved is .Some(r) && r.rev != t.curved_rev {
-        t.curved_rev = r.rev
-        let rows: Vec<i64> = []
-        for j in r.joints { for v in joint_row(j) { rows.push(v) } }
-        put_rows(mut out, mut t.now.joints, rows, 5)
-        rows.clear()
-        for s in r.segments { for v in segment_row(s) { rows.push(v) } }
-        put_rows(mut out, mut t.now.segments, rows, 16)
-    } else {
-        out.push(0)
-        out.push(0)
-    }
+    let rows: Vec<i64> = []
+    for j in c.w.roads.joints { for v in joint_row(j) { rows.push(v) } }
+    put_rows(mut out, mut t.now.joints, rows, JOINT)
+    rows.clear()
+    for s in c.w.roads.segments { for v in segment_row(s) { rows.push(v) } }
+    put_rows(mut out, mut t.now.segments, rows, SEGMENT)
     t.ends.push(out.len())
     t.events = move out
     let s = c.stats
@@ -225,6 +219,9 @@ priv fn Tape.write(mut t: Tape, c: millionfold.city.City, curved: Option<view mi
 }
 
 // ---- Curved roads, as rows of whole numbers: places in 1/256 of a tile (6 cm), heights in 1/32 m
+
+const JOINT: u64 = 5
+const SEGMENT: u64 = 19
 
 priv fn fine(v: f32) -> i64 { std.f32.round(v * 256.0).to_i64() }
 
@@ -243,12 +240,14 @@ priv fn joint_from(r: [i64]) -> millionfold.roads.Joint {
     }
 }
 
-priv fn segment_row(s: millionfold.roads.Segment) -> [i64; 16] {
+priv fn segment_row(s: millionfold.roads.Segment) -> [i64; 19] {
     let form: i64 = match s.form { .Ground => 0, .Bridge => 1, .Tunnel => 2 }
-    let r: [i64; 16] = [
+    let r: [i64; 19] = [
         s.from.to_i64(), s.to.to_i64(), fine(s.curve.a.x), fine(s.curve.a.z), fine(s.curve.b.x), fine(s.curve.b.z)
         fine(s.curve.c.x), fine(s.curve.c.z), fine(s.curve.d.x), fine(s.curve.d.z), road_number(s.kind).to_i64()
         s.ahead.to_i64(), s.back.to_i64(), fine(s.width), form, if s.alive { 1 } else { 0 }
+        // Wear in eight steps: finer ones would fill the tape and nobody sees them.
+        s.right.to_i64(), s.left.to_i64(), s.condition.to_i64() / 32
     ]
     r
 }
@@ -262,6 +261,7 @@ priv fn segment_from(r: [i64]) -> millionfold.roads.Segment {
         }
         kind: ROADS[std.num.clamp(r[10], 0, 4).to_u64()], ahead: r[11].to_u8(), back: r[12].to_u8(), width: coarse(r[13])
         form: match r[14] { 1 => .Bridge, 2 => .Tunnel, _ => .Ground }, alive: r[15] == 1
+        right: r[16].to_u16(), left: r[17].to_u16(), condition: std.num.clamp(r[18] * 32 + 31, 0, 255).to_u8()
     }
 }
 
@@ -301,7 +301,6 @@ priv fn take_rows(d: [u8], mut at: u64, mut rows: Vec<i64>, width: u64) fails { 
 /// A city rebuilt from a tape. Draw `city` like any other; it has buildings and roads but no residents.
 pub struct Reel {
     city: millionfold.city.City
-    curved: millionfold.roads.Roads
     now: Scenery
     /// Days already played.
     played: u64 = 0
@@ -310,14 +309,14 @@ pub struct Reel {
 /// The land before the first recorded day.
 pub fn Tape.reel(t: Tape) -> Reel fails { Refusal } {
     if t.start_ground.len() != millionfold.world.TILES { fail Refusal.OtherMapSize }
-    let r = Reel { city: millionfold.city.City.new(t.seed), curved: millionfold.roads.Roads.new(), now: t.fresh() }
+    let r = Reel { city: millionfold.city.City.new(t.seed), now: t.fresh() }
     r.show(t)
     r
 }
 
 priv fn Tape.fresh(t: Tape) -> Scenery {
     Scenery {
-        ground: t.start_ground.clone(), trees: t.start_trees.clone(), road: Vec.filled<u8>(t.start_ground.len(), 0)
+        ground: t.start_ground.clone(), trees: t.start_trees.clone(), road: t.start_road.clone()
         marks: [], joints: [], segments: []
     }
 }
@@ -399,15 +398,23 @@ priv fn Scenery.play(mut s: Scenery, t: Tape, k: u64) fails { Refusal } {
         s.trees[i - 1] = d[at]
         at += 1
     }
-    take_rows(d, mut at, mut s.joints, 5)?
-    take_rows(d, mut at, mut s.segments, 16)?
+    take_rows(d, mut at, mut s.joints, JOINT)?
+    take_rows(d, mut at, mut s.segments, SEGMENT)?
     if at != d.len() { fail Refusal.Damaged }
 }
 
 /// Puts the scenery into the city that is drawn.
 priv fn Reel.show(mut r: Reel, t: Tape) {
     let tiles = r.now.ground.len()
-    for i in 0..tiles { r.city.w.height[i] = r.now.ground[i].to_f32() / 32.0 }
+    let still = r.city.w.water.len() > 0
+    for i in 0..tiles {
+        let h = r.now.ground[i].to_f32() / 32.0
+        if r.city.w.height[i] != h {
+            r.city.w.height[i] = h
+            still = false
+        }
+    }
+    if t.settled && !still { r.city.w.water = millionfold.terraform.settle(r.city.w.height) }
     r.city.w.trees = r.now.trees.clone()
     let same = true
     for i in 0..tiles {
@@ -438,9 +445,9 @@ priv fn Reel.show(mut r: Reel, t: Tape) {
         }
     }
     r.city.w.build_rev += 1
-    r.curved.joints = [joint_from(r.now.joints.view_of()[(i * 5)..(i * 5 + 5)]) for i in 0..r.now.joints.len() / 5]
-    r.curved.segments = [segment_from(r.now.segments.view_of()[(i * 16)..(i * 16 + 16)]) for i in 0..r.now.segments.len() / 16]
-    r.curved.rev += 1
+    r.city.w.roads.joints = [joint_from(r.now.joints.view_of()[(i * JOINT)..(i * JOINT + JOINT)]) for i in 0..r.now.joints.len() / JOINT]
+    r.city.w.roads.segments = [segment_from(r.now.segments.view_of()[(i * SEGMENT)..(i * SEGMENT + SEGMENT)]) for i in 0..r.now.segments.len() / SEGMENT]
+    r.city.w.roads.rev += 1
     if r.played > 0 {
         let s = t.samples[r.played - 1]
         r.city.w.day = s.day
@@ -546,6 +553,8 @@ pub fn Tape.to_bytes(t: Tape) -> Vec<u8> {
         last = h.to_i64()
     }
     body.push_bytes(t.start_trees)
+    body.push_bytes(t.start_road)
+    body.push(if t.settled { 1 } else { 0 })
     put(mut body, t.kinds.len())
     for k in t.kinds { put_text(mut body, "$k") }
     put(mut body, t.zones.len())
@@ -589,9 +598,12 @@ pub fn Tape.from_bytes(d: [u8]) -> Tape fails { Refusal } {
         last = last.wrapping_add(take_signed(body, mut at)?)
         ground.push(last.to_i32())
     }
-    if tiles > body.len() - at { fail Refusal.Damaged }
+    if tiles * 2 + 1 > body.len() - at { fail Refusal.Damaged }
     let trees = body.view_of()[at..(at + tiles)].to_vec()
-    at += tiles
+    let road = body.view_of()[(at + tiles)..(at + tiles * 2)].to_vec()
+    for k in road { if k > 4 { fail Refusal.Damaged } }
+    let settled = body[at + tiles * 2] == 1
+    at += tiles * 2 + 1
     let kinds: Vec<millionfold.world.Kind> = []
     for i in 0..take(body, mut at)? {
         let name = take_text(body, mut at)?
@@ -630,7 +642,7 @@ pub fn Tape.from_bytes(d: [u8]) -> Tape fails { Refusal } {
     }
     if body.len() - at != end { fail Refusal.Damaged }
     let t = Tape {
-        seed, kinds: move kinds, zones: move zones, start_ground: move ground, start_trees: move trees
+        seed, kinds: move kinds, zones: move zones, start_ground: move ground, start_trees: move trees, start_road: move road, settled
         events: body.view_of()[at..].to_vec(), ends: move ends, samples: move samples
         now: Scenery { ground: [], trees: [], road: [], marks: [], joints: [], segments: [] }
     }
