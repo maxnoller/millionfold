@@ -9,6 +9,10 @@ const EACH: u64 = 60
 /// Ways are searched for a few workplaces each frame.
 const ROUND: u64 = 8
 
+/// How many trips and legs of the demand belong to commuters.
+@derive(Copy)
+struct Folk { trips: u64 = 0, legs: u64 = 0 }
+
 pub struct Town {
     roads: millionfold.roads.Roads
     demand: millionfold.streetlife.Demand
@@ -20,6 +24,10 @@ pub struct Town {
     /// The next demand while it is put together.
     trips: Vec<millionfold.streetlife.cars.Trip>
     legs: Vec<u32>
+    /// Commuters come first in the demand, the lines of the city after them.
+    folk: Folk = Folk {}
+    /// Tells when lines, their ways or their timetables have changed.
+    plan: u64 = 0
     goals: Vec<(u32, Vec<u32>)>
     done: u64 = 0
     /// Lots are to be drawn as soon as the residents are at hand.
@@ -263,6 +271,98 @@ priv fn Town.seek(mut t: Town, c: millionfold.city.City) -> bool needs { std.tas
     t.done >= t.goals.len()
 }
 
+/// What the lines on the roads look like, in a number.
+@overflow(wrap)
+priv fn timetable(c: millionfold.city.City) -> u64 {
+    let q: u64 = c.travel.plan.rev
+    for l in c.travel.plan.lines {
+        if !l.ride.on_road() { continue }
+        for v in [if l.runs() { 1u64 } else { 0 }, l.headway.to_bits().to_u64(), l.legs.len()] { q = (q ^ v) * 1099511628211 }
+    }
+    q
+}
+
+/// The way round the next block by which a bus at the end of edge `e` comes back on the other side of the road, as
+/// edges, both ends left out. Empty at a dead end, where it turns on the spot, and when there is no way near.
+priv fn round_block(net: millionfold.traffic.Net, e: u32) -> Vec<u32> {
+    let goal = net.twin[e]
+    if goal == NONE { return [] }
+    let queue: Vec<(u32, u32)> = [(e, NONE)]
+    let seen: Set<u32> = Set.new()
+    let head: u64 = 0
+    while head < queue.len() && head < 400 {
+        let q = queue[head].0
+        let node = net.edges[q].to.to_u64()
+        for o in net.first[node]..net.first[node + 1] {
+            // Nobody turns round at a junction that leads on.
+            if o == net.twin[q] && net.first[node + 1] - net.first[node] > 1 { continue }
+            if o == goal {
+                let out: Vec<u32> = []
+                let j = head.to_u32()
+                while j != 0 {
+                    out.push(queue[j].0)
+                    j = queue[j].1
+                }
+                out.reverse()
+                return out
+            }
+            if net.edges[o].road != .Highway && seen.insert(o) { queue.push((o, head.to_u32())) }
+        }
+        head += 1
+    }
+    []
+}
+
+priv fn leads_nowhere(legs: [u32]) -> bool {
+    for k in legs { if k == NONE { return true } }
+    false
+}
+
+/// Puts the buses and trams of the city's lines on the road: a round for each line, and its stops.
+priv fn Town.run_lines(mut t: Town, c: millionfold.city.City) {
+    t.demand.trips.truncate(t.folk.trips)
+    t.demand.legs.truncate(t.folk.legs)
+    t.demand.stops.clear()
+    for id in 0..c.travel.plan.lines.len() {
+        let l: view millionfold.transit.Line = c.travel.plan.lines[id]
+        if !l.ride.on_road() || !l.runs() || l.headway <= 0.0 { continue }
+        let at = t.demand.legs.len()
+        let first = t.demand.stops.len()
+        let trip = t.demand.trips.len().to_u32()
+        let last = NONE
+        let start = NONE
+        let whole = true
+        for g in l.legs {
+            for s in g.steps {
+                if s.edge.to_u64() >= t.code.len() || t.code[s.edge] == NONE {
+                    whole = false
+                    break
+                }
+                if last != NONE && s.edge == c.net.twin[last] && l.ride == .Bus { for e in round_block(c.net, last) { t.demand.legs.push(t.code[e]) } }
+                if s.edge != last { t.demand.legs.push(t.code[s.edge]) }
+                if start == NONE { start = s.edge }
+                last = s.edge
+            }
+            if !whole || g.steps.len() == 0 { break }
+            let s = g.steps[g.steps.len() - 1]
+            let code = t.code[s.edge]
+            t.demand.stops.push(millionfold.streetlife.cars.Stop { code, along: s.to * t.roads.segments[code / 2].curve.length() * 16.0, trip })
+        }
+        // The round closes on the edge it began on, or on the other side of that road.
+        if whole && last != NONE && last == start && t.demand.legs.len() > at + 1 { t.demand.legs.truncate(t.demand.legs.len() - 1) }
+        if whole && last != NONE && start == c.net.twin[last] && l.ride == .Bus { for e in round_block(c.net, last) { t.demand.legs.push(t.code[e]) } }
+        let count = (t.demand.legs.len() - at).to_u32()
+        if !whole || count == 0 || leads_nowhere(t.demand.legs[at..]) {
+            t.demand.legs.truncate(at)
+            t.demand.stops.truncate(first)
+            continue
+        }
+        t.demand.trips.push(millionfold.streetlife.cars.Trip {
+            way: .Line, at: at.to_u32(), count, headway: l.headway, colour: l.colour, line: id.to_u32(), tram: l.ride == .Tram
+        })
+    }
+}
+
 /// Keeps up with the city. Call it every frame; it does nothing most of the time and spreads long work.
 pub fn Town.follow(mut t: Town, c: millionfold.city.City, at: millionfold.roads.Point) needs { std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
@@ -277,6 +377,8 @@ pub fn Town.follow(mut t: Town, c: millionfold.city.City, at: millionfold.roads.
         // Ways over the old network mean nothing on the new one.
         t.demand.trips = []
         t.demand.legs = []
+        t.folk = Folk {}
+        t.plan = 0
         t.goals.clear()
         t.mark = -1.0
     }
@@ -293,9 +395,19 @@ pub fn Town.follow(mut t: Town, c: millionfold.city.City, at: millionfold.roads.
     } else if t.goals.len() > 0 && t.seek(c) {
         t.demand.trips = std.mem.take(mut t.trips)
         t.demand.legs = std.mem.take(mut t.legs)
+        t.folk = Folk { trips: t.demand.trips.len(), legs: t.demand.legs.len() }
+        t.plan = 0
         t.goals.clear()
         t.demand.rev += 1
     } else if t.goals.len() == 0 && std.f32.hypot(at.x - t.around.x, at.z - t.around.z) > 60.0 { t.draw_lots(c, at) }
+    let plan = timetable(c)
+    if t.plan != plan {
+        t.plan = plan
+        let before = t.demand.trips.len()
+        t.run_lines(c)
+        // A city without lines keeps what it has.
+        if before > t.folk.trips || t.demand.trips.len() > t.folk.trips { t.demand.rev += 1 }
+    }
     t.cost = std.perf.now_ns() - t0
 }
 
