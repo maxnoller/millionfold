@@ -5,11 +5,11 @@
 #                                                  long simulations: 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000'
 #        tools/cloud.sh build ENTRY PROGRAM        builds the committed state there and brings the program here, in about a minute
 #        tools/cloud.sh base                       makes the machine image, once for each version of Blood
-#        tools/cloud.sh pool | tidy                shows the machines, or gives back those that nobody has used for ten minutes
+#        tools/cloud.sh pool | tidy                shows the machines, or gives back those that nobody has used for twenty minutes
 # Sends the committed state of this checkout, nothing else; only this address may connect to the machines. They have no
 # graphics card, and share their processors: pictures and timings stay here.
 # Only 60 machines may start in an hour and 200 in a day, so all checkouts share them: a free one is taken over with an
-# empty work folder, a new one starts when none is free. Ten minutes without work, or three hours, end a machine.
+# empty work folder, a new one starts when none is free. Twenty minutes without work, or three hours, end a machine.
 cd "$(dirname "$0")/.." || exit 1
 boat=${BOAT:-$HOME/.ascii/bin/boat}
 export BOAT_NO_UPDATE=1
@@ -31,13 +31,13 @@ tidy() {
     [ -f "$d/born" ] || continue
     id=$(basename "$d")
     owned "$id" && continue
-    if [ $(($(now) - $(cat "$d/used"))) -ge 600 ] || [ $(($(now) - $(cat "$d/born"))) -gt 9000 ]; then drop "$id"; fi
+    if [ $(($(now) - $(cat "$d/used"))) -ge 1200 ] || [ $(($(now) - $(cat "$d/born"))) -gt 9000 ]; then drop "$id"; fi
   done
   exec 8>&-
 }
 give_back() {
   for id in $mine; do now > "$pool/$id/used"; : > "$pool/$id/busy"; done
-  if [ -n "$mine" ]; then (trap '' HUP; sleep 620; tidy) > /dev/null 2>&1 < /dev/null & fi
+  if [ -n "$mine" ]; then (trap '' HUP; sleep 1220; tidy) > /dev/null 2>&1 < /dev/null & fi
 }
 trap give_back EXIT
 trap 'exit 130' INT TERM
