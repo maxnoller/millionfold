@@ -1,0 +1,165 @@
+/// Meeting people in the street: a click on somebody opens who they are, and the camera goes with them to their door.
+namespace millionfold.app
+
+const NONE: u32 = 4294967295
+/// The camera is too far up to see anyone, and the street stands still.
+const HIGH: f32 = 110.0
+/// Pixels beside a person or a car that still count as on them.
+const NEARLY: f32 = 9.0
+/// Residents asked whether they might be somebody in the street.
+const ASKED: u64 = 3000
+/// Tiles between the end of a drive and the door it leads to, at most.
+const DOORSTEP: f32 = 9.0
+/// Hours of light somebody stays where they went before their usual day goes on.
+const VISIT: f32 = 1.5
+
+/// A click into the world.
+@derive(Copy)
+pub struct Poke { lens: Lens, x: f32, y: f32 }
+
+/// Somebody in the street who was clicked. `who` is not known until the residents are at home to be asked.
+@derive(Copy)
+pub struct Guest { who: u32, id: u32, driving: bool, at: millionfold.roads.Point }
+
+@derive(Copy, Eq, Show)
+pub enum Doing { Walking, Cycling, Driving, ToWork, ToHome, AtWork, AtHome }
+
+pub fn Doing.text(a: Doing) -> view str {
+    match a {
+        .Walking => "Out for a walk", .Cycling => "Out by bicycle", .Driving => "Out by car", .ToWork => "On the way to work"
+        .ToHome => "On the way home", .AtWork => "At work", .AtHome => "At home"
+    }
+}
+
+/// Where the watched person was seen last, in tiles, or the building they went into at `hour`.
+@derive(Copy)
+pub struct Sighting { who: u32, x: f32, z: f32, act: Doing, hour: f32 = -1.0 }
+
+/// Lets those in the street answer the last click, and looks where the watched person is. Call it after the street has moved.
+pub fn App.meet(mut a: App, mut street: millionfold.streetlife.Street) {
+    let near = a.begun && !a.maker.on && a.camera.dist <= HIGH
+    if std.mem.replace(mut a.poke, .None) is .Some(p) { if near { a.greet(p, mut street) } }
+    if a.guest is .Some(g) { if !a.away { a.introduce(g, mut street) } }
+    a.keep_sight(street, near)
+}
+
+/// Who or what is under a click, unless a building stands before it.
+priv fn App.struck(a: App, p: Poke, street: millionfold.streetlife.Street) -> Option<millionfold.streetlife.Sight> {
+    let d = p.lens.ray(p.x, p.y)
+    let far = if a.wall_at(p.lens, p.x, p.y) is .Some(w) { w.1 } else { 1.0e9 }
+    let best: Option<millionfold.streetlife.Sight> = .None
+    let least: f32 = 0.0
+    for s in street.around(millionfold.roads.Point { x: a.camera.x, z: a.camera.z }, HIGH) {
+        let (x, z) = (s.pose.x / 16.0, s.pose.z / 16.0)
+        if x < 0.0 || z < 0.0 || x >= SIDE || z >= SIDE { continue }
+        let up = if street.tiles { a.city.w.surface(millionfold.world.at(x.to_u64(), z.to_u64())) } else { s.pose.y }
+        let v: [f32; 3] = [x - p.lens.e[0], (up + if s.driving { 0.8f32 } else { 0.9 }) / 16.0 - p.lens.e[1], z - p.lens.e[2]]
+        // The ray is as long as it is deep.
+        let depth = v[0] * p.lens.f[0] + v[1] * p.lens.f[1] + v[2] * p.lens.f[2]
+        if depth < 0.4 || depth > far + 0.2 { continue }
+        let gap = std.f32.hypot(std.f32.hypot(v[0] - d[0] * depth, v[1] - d[1] * depth), v[2] - d[2] * depth)
+        let wide = s.len * 0.36 / 16.0 + depth * millionfold.scene.HALF_FOV * 2.0 / p.lens.h * NEARLY
+        // The one the click is most in the middle of, with those in front before those behind.
+        let score = gap / wide + depth * 0.002
+        if gap < wide && (best is .None || score < least) {
+            least = score
+            best = .Some(s)
+        }
+    }
+    best
+}
+
+priv fn App.greet(mut a: App, p: Poke, mut street: millionfold.streetlife.Street) {
+    let .Some(s) = a.struck(p, street) else { return }
+    // Not the house behind them, and not the street they are in.
+    if a.panel == .Sign { a.ui.focus = "" }
+    if a.panel == .Sign || a.panel == .Building || a.panel == .Working || a.panel == .Districts { a.panel = .None }
+    let line: str = match s.what {
+        .Walker | .Cyclist | .Car => {
+            let who = if s.who == NONE && s.driving { street.adopt(s.id) } else { s.who }
+            a.guest = .Some(Guest { who, id: s.id, driving: s.driving, at: millionfold.roads.Point { x: s.pose.x / 16.0, z: s.pose.z / 16.0 } })
+            if a.away { a.say("Asking who that is", false) }
+            return
+        }
+        .Goods => "A lorry with goods"
+        .Line => if s.line == NONE { "A bus on its round" } else { a.ui.sentence("Line {}", ["${s.line + 1}"]) }
+        .Broken => "Broken down after an accident. Help is needed here."
+        .Call => match s.body {
+            .FireEngine => "A fire engine on a call", .Ambulance => "An ambulance on a call", .TowTruck => "A tow truck on its way to a wreck", _ => "A patrol on a call"
+        }
+    }
+    a.say(line, false)
+}
+
+/// Opens the sheet of somebody who was clicked.
+priv fn App.introduce(mut a: App, g: Guest, mut street: millionfold.streetlife.Street) {
+    a.guest = .None
+    let who = g.who
+    if who == NONE {
+        who = a.neighbour(g, street)
+        if who != NONE { street.name(g.id, g.driving, who) }
+    }
+    if who.to_u64() >= a.city.w.residents.len() || !a.city.w.residents[who].alive {
+        a.say("Someone from out of town", false)
+        return
+    }
+    a.follow = false
+    a.watch_over(who)
+    a.panel = .Person
+}
+
+/// A resident who could well be the one in the street: they live or work nearby, are old enough, and are not out elsewhere.
+priv fn App.neighbour(a: App, g: Guest, street: millionfold.streetlife.Street) -> u32 {
+    let all = a.city.w.residents.len()
+    if all == 0 { return NONE }
+    let rng = std.rand.seeded(g.id.to_u64() * 7919 + 13)
+    let best = NONE
+    let least: f32 = 1.0e9
+    for k in 0..std.num.min(all, ASKED) {
+        let i = if all <= ASKED { k } else { rng.below(all) }
+        let p = a.city.w.residents[i]
+        if !p.alive || p.home == 0 || p.ill || p.age_days < (if g.driving { 216 } else { 84 }) { continue }
+        let h = middle(a.city.w.buildings[p.home - 1])
+        let far = std.f32.hypot(h.0 - g.at.x, h.1 - g.at.z)
+        if p.work != 0 {
+            let w = middle(a.city.w.buildings[p.work - 1])
+            far = std.f32.min(far, std.f32.hypot(w.0 - g.at.x, w.1 - g.at.z) + 2.0)
+        }
+        if far < least && street.find(i.to_u32()).is_none() {
+            least = far
+            best = i.to_u32()
+        }
+    }
+    best
+}
+
+/// Where the watched person is in the street, or which door they went through.
+priv fn App.keep_sight(mut a: App, street: millionfold.streetlife.Street, near: bool) {
+    let .Some(w) = a.watch else {
+        a.seen = .None
+        return
+    }
+    if !a.follow && a.panel != .Person {
+        a.seen = .None
+        return
+    }
+    let (id, home, work) = (w.id, w.p.home, w.p.work)
+    let was: Option<Sighting> = .None
+    if a.seen is .Some(s) { if s.who == id { was = .Some(s) } }
+    if near { if street.find(id) is .Some(s) {
+        let act: Doing = match s.bound { .Work => .ToWork, .Home => .ToHome, .Anywhere => match s.what { .Walker => .Walking, .Cyclist => .Cycling, _ => .Driving } }
+        a.seen = .Some(Sighting { who: id, x: s.pose.x / 16.0, z: s.pose.z / 16.0, act })
+        return
+    } }
+    a.seen = .None
+    let .Some(s) = was else { return }
+    if s.hour >= 0.0 {
+        if (a.hour - s.hour + 24.0) % 24.0 < VISIT { a.seen = was }
+        return
+    }
+    let door = match s.act { .ToWork => work, .ToHome => home, _ => 0 }
+    if door == 0 || door.to_u64() > a.city.w.buildings.len() { return }
+    let at = middle(a.city.w.buildings[door - 1])
+    if std.f32.hypot(at.0 - s.x, at.1 - s.z) > DOORSTEP { return }
+    a.seen = .Some(Sighting { who: id, x: at.0, z: at.1, act: if s.act == .ToWork { .AtWork } else { .AtHome }, hour: a.hour })
+}
