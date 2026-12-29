@@ -583,30 +583,85 @@ pub fn station_size(freight: bool, platforms: u64) -> (f32, f32) {
     (platform_length(freight) + LEAD * 2.0, platforms.to_f32() * PITCH + 1.0)
 }
 
+/// The ground a station would stand on and what it would cost, whether the city can pay or not.
+pub fn Rail.survey_station(
+    r: Rail, w: millionfold.world.World, at: millionfold.roads.Point, turn: f32, freight: bool, platforms: u64
+) -> millionfold.earthwork.Site fails { millionfold.siting.Refusal } {
+    if platforms == 0 || platforms > 8 { fail millionfold.siting.Refusal.Full }
+    let (length, width) = station_size(freight, platforms)
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let along = millionfold.siting.point(cos, sin)
+    let spare: Vec<u32> = []
+    for side in [-0.5f32, 0.5] { spare.append_move(r.end_tiles(w, millionfold.siting.beside(at, along, length * side, 0.0), along)) }
+    millionfold.earthwork.plan_site(w, at, turn, length, width, 8.0, station_price(freight, platforms), spare)?
+}
+
+/// The open end of a track at `p` that a station lying along `h` can take over as its own, or `NONE`.
+priv fn Rail.open_end(r: Rail, p: millionfold.roads.Point, h: millionfold.roads.Point) -> u32 {
+    let j = r.joint_near(p, SNAP)
+    if j == NONE || r.joints[j].station != NONE || r.joints[j].town != NONE || !r.fits(j, h, 1.0) { return NONE }
+    if millionfold.siting.distance(r.joints[j].at, p) > 0.05 { NONE } else { j }
+}
+
+/// The tiles that the last bit of the tracks to an open end lies on.
+priv fn Rail.end_tiles(r: Rail, w: millionfold.world.World, p: millionfold.roads.Point, h: millionfold.roads.Point) -> Vec<u32> {
+    let j = r.open_end(p, h)
+    let out: Vec<u32> = []
+    if j == NONE { return move out }
+    for t in r.tracks {
+        if !t.alive || t.form != .Ground || (t.from != j && t.to != j) { continue }
+        for k in 0u64..9 {
+            let s = std.f32.min(k.to_f32() * 0.25, t.length)
+            let .Some(i) = millionfold.siting.tile(t.curve.at(t.param(if t.from == j { s } else { t.length - s }))) else { continue }
+            if w.land.claim[i] == .Rail && w.plot[i] == 0 && w.road[i] == .None { out.push(i.to_u32()) }
+        }
+    }
+    out
+}
+
+/// The way on from a track that ends or lies at `p`, turned towards `goal`; nothing where no track is.
+pub fn Rail.onward(r: Rail, p: millionfold.roads.Point, goal: millionfold.roads.Point) -> Option<millionfold.roads.Point> {
+    let best: Option<millionfold.roads.Point> = .None
+    let ahead: f32 = -1.0
+    let j = r.joint_near(p, SNAP)
+    let headings: Vec<millionfold.roads.Point> = []
+    if j != NONE {
+        for t in r.tracks { if t.alive && (t.from == j || t.to == j) { headings.push(t.curve.heading(if t.from == j { 0.0 } else { 1.0 })) } }
+    } else {
+        let (t, s) = r.track_near(p, SNAP)
+        if t != NONE { headings.push(r.tracks[t].curve.heading(r.tracks[t].param(s))) }
+    }
+    for h in headings {
+        let d = h.x * (goal.x - p.x) + h.z * (goal.z - p.z)
+        let sign: f32 = if d < 0.0 { -1.0 } else { 1.0 }
+        if d * sign > ahead {
+            ahead = d * sign
+            best = .Some(millionfold.siting.point(h.x * sign, h.z * sign))
+        }
+    }
+    best
+}
+
 /// Builds a station or freight yard of parallel tracks that come together in one joint at each end,
 /// `(ends[0], ends[1])`, where the player's tracks connect.
 pub fn Rail.build_station(
     mut r: Rail, mut w: millionfold.world.World
     at: millionfold.roads.Point, turn: f32, freight: bool, platforms: u64
 ) -> u32 fails { millionfold.siting.Refusal } {
-    if platforms == 0 || platforms > 8 { fail millionfold.siting.Refusal.Full }
     let (sin, cos) = std.f32.sin_cos(turn)
     let along = millionfold.siting.point(cos, sin)
-    let (length, width) = station_size(freight, platforms)
-    let tiles = millionfold.siting.rectangle(at, along, length, width)?
-    millionfold.siting.clear_site(w, tiles, 8.0)?
-    let (y, _) = millionfold.siting.survey(w, tiles)
-    let site = millionfold.earthwork.site(at, along, length, width, y)
-    let ground = millionfold.earthwork.survey(w, [site], tiles, millionfold.earthwork.WHOLE)
-    let price = station_price(freight, platforms) + ground.price()
+    let (length, _) = station_size(freight, platforms)
+    let millionfold.earthwork.Site { tiles, y, ground, price } = r.survey_station(w, at, turn, freight, platforms)?
     millionfold.siting.afford(w, price)?
     millionfold.earthwork.dig(mut w, move ground)?
     millionfold.siting.pay(mut w, price)?
+    // What a track that ends here had of the ground is the station's now.
+    for i in tiles { w.land.uses[i] = 0 }
     millionfold.siting.take(mut w, tiles, .Station)
     let id = r.stations.len().to_u32()
     let half = platform_length(freight) / 2.0
-    let west = r.add_joint(millionfold.siting.beside(at, along, 0.0 - length / 2.0, 0.0), y, NONE, id)
-    let east = r.add_joint(millionfold.siting.beside(at, along, length / 2.0, 0.0), y, NONE, id)
+    let west = r.station_end(millionfold.siting.beside(at, along, 0.0 - length / 2.0, 0.0), along, y, id)
+    let east = r.station_end(millionfold.siting.beside(at, along, length / 2.0, 0.0), along, y, id)
     let tracks: Vec<u32> = []
     for k in 0..platforms {
         let q = (k.to_f32() - (platforms - 1).to_f32() / 2.0) * PITCH
@@ -620,6 +675,16 @@ pub fn Rail.build_station(
     }
     r.stations.push(Station { at, along, y, freight, tracks: move tracks, ends: [west, east], tiles: move tiles, alive: true })
     id
+}
+
+/// The joint at the end of a new station: that of a track which ends there, or one of its own.
+priv fn Rail.station_end(mut r: Rail, p: millionfold.roads.Point, h: millionfold.roads.Point, y: f32, id: u32) -> u32 {
+    let j = r.open_end(p, h)
+    if j == NONE { return r.add_joint(p, y, NONE, id) }
+    r.joints[j].station = id
+    r.joints[j].y = y
+    r.rev += 1
+    j
 }
 
 pub fn Rail.remove_station(mut r: Rail, mut w: millionfold.world.World, station: u32) fails { millionfold.siting.Refusal } {
