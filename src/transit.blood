@@ -16,7 +16,7 @@ pub fn Ride.dwell(r: Ride) -> f32 { match r { .Bus => 14.0, .Tram => 18.0, .Metr
 pub fn Ride.vehicle_price(r: Ride) -> i64 { match r { .Bus => 1_500, .Tram => 5_000, .Metro => 22_000, .Train => 30_000, .Ferry => 12_000 } }
 
 /// What one vehicle costs a day, crew included.
-pub fn Ride.vehicle_upkeep(r: Ride) -> i64 { match r { .Bus => 18, .Tram => 32, .Metro => 110, .Train => 160, .Ferry => 60 } }
+pub fn Ride.vehicle_upkeep(r: Ride) -> i64 { match r { .Bus => 60, .Tram => 110, .Metro => 380, .Train => 520, .Ferry => 190 } }
 
 /// Track, wires or tunnel per tile. Buses use the road as it is.
 pub fn Ride.track_price(r: Ride) -> i64 { match r { .Bus => 0, .Tram => 90, .Metro => 700, .Train => 260, .Ferry => 0 } }
@@ -36,13 +36,17 @@ pub fn Ride.on_road(r: Ride) -> bool { r == .Bus || r == .Tram }
 
 pub const MAX_STOPS: u64 = 64
 
-/// Buses and trams that fit on the street without any depot, and in each depot.
+/// Buses and trams that fit on the street without any depot, driven by the town's own people, and in each depot.
 pub const FREE_PARKING: u64 = 8
 pub const DEPOT_PARKING: u64 = 40
 
 /// Why a line is not running.
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Fault { None, New, TooShort, StopLost, NoWay, NoVehicles }
+pub enum Fault {
+    None, New, TooShort, StopLost, NoWay, NoVehicles
+    /// The vehicles are there, but nobody to drive them.
+    NoCrew
+}
 
 /// A stop: a point on a road for buses and trams, a station for the others.
 @derive(Copy)
@@ -76,6 +80,8 @@ pub struct Line {
     /// The last stop leads back to the first, and vehicles run one way round. Otherwise they turn at both ends.
     ring: bool = false
     vehicles: u16 = 0
+    /// Vehicles with a driver today.
+    out: u16 = 0
     /// Hundredths of the city's currency per ride.
     fare: u16 = 150
     alive: bool = true
@@ -313,7 +319,7 @@ priv fn is_station(w: millionfold.world.World, at: millionfold.roads.Point) -> b
 }
 
 /// Plans the rounds of line `id` anew after roads, stops or buildings have changed.
-pub fn plan_line(mut p: Plan, w: millionfold.world.World, net: millionfold.traffic.Net, mut s: millionfold.traffic.Seeker, id: u64) {
+pub fn plan_line(mut p: Plan, w: millionfold.world.World, net: millionfold.traffic.Net, mut s: millionfold.traffic.Seeker, id: u64, service: Service) {
     let fault: Fault = if p.lines[id].stops.len() < 2 { .TooShort } else { .None }
     for s in p.lines[id].stops {
         if s.place.edge == NONE || (!p.lines[id].ride.on_road() && !is_station(w, s.at)) { fault = .StopLost }
@@ -336,11 +342,11 @@ pub fn plan_line(mut p: Plan, w: millionfold.world.World, net: millionfold.traff
     if fault != .None { legs.clear() }
     p.lines[id].legs = move legs
     p.lines[id].fault = fault
-    time_line(mut p.lines[id], net)
+    time_line(mut p.lines[id], net, service)
 }
 
 /// Works out the round time and headway at the traffic of the last few days.
-pub fn time_line(mut l: Line, net: millionfold.traffic.Net) {
+pub fn time_line(mut l: Line, net: millionfold.traffic.Net, service: Service) {
     let round: f32 = 0.0
     let ride = l.ride
     for g in mut l.legs {
@@ -349,15 +355,20 @@ pub fn time_line(mut l: Line, net: millionfold.traffic.Net) {
         g.seconds = if g.seconds > 0.0 { g.seconds + (today - g.seconds) / 4.0 } else { today }
         round += g.seconds
     }
-    if l.fault == .None || l.fault == .NoVehicles {
-        l.fault = if l.vehicles == 0 { .NoVehicles } else { .None }
+    let share = if l.ride.on_road() { service.road } else { service.rail }
+    let going = l.vehicles.to_f32() * share
+    l.out = if going <= 0.0 { 0 } else { std.f32.clamp(going + 0.5, 1.0, l.vehicles.to_f32()).to_u16() }
+    if l.fault is .None | .NoVehicles | .NoCrew {
+        l.fault = if l.vehicles == 0 { .NoVehicles } else if l.out == 0 { .NoCrew } else { .None }
     }
-    l.headway = if l.vehicles > 0 { round / l.vehicles.to_f32() } else { 0.0 }
+    l.headway = if going > 0.0 { round / going } else { 0.0 }
     let track: f32 = 0.0
     for g in l.legs { track += g.tiles }
     if !l.ring { track /= 2.0 }
     let keep: f32 = match l.ride { .Bus => 0.0, .Tram => 0.8, .Metro => 5.0, .Train => 2.0, .Ferry => 0.0 }
-    l.upkeep = l.vehicles.to_i64() * l.ride.vehicle_upkeep() + (track * keep).to_i64() + l.stops.len().to_i64() * 2
+    // A vehicle without a driver costs a quarter: it stands there and rusts.
+    let paid = l.out.to_i64() * 4 + (l.vehicles - l.out).to_i64()
+    l.upkeep = paid * l.ride.vehicle_upkeep() / 4 + (track * keep).to_i64() + l.stops.len().to_i64() * 2
 }
 
 /// Whether people can use the line today.
@@ -526,14 +537,50 @@ pub fn set_fare(mut c: millionfold.city.City, id: u32, fare: u16) fails { millio
     c.travel.plan.lines[id].fare = std.num.min(fare, 2000)
 }
 
+/// Places for vehicles at depot `id`, with its add-ons, and how many of them have a driver today.
+priv fn depot(c: millionfold.city.City, id: u64) -> (u64, f32) {
+    let b = c.w.buildings[id]
+    // A depot built today has no record before the morning.
+    let f = c.bureau.facilities.find(c.w, id.to_u32()) catch { _ => return (DEPOT_PARKING, std.num.min(b.used.to_u64(), DEPOT_PARKING).to_f32()) }
+    let open = millionfold.facilities.Facility { on: true, ..f }
+    (open.working().vehicles.to_u64(), f.crews(b).to_f32() * std.f32.min(f.working().share, 1.0))
+}
+
 /// Buses and trams there is room for: (in use, room).
 pub fn depots(c: millionfold.city.City) -> (u64, u64) {
     let room = FREE_PARKING
-    for b in c.w.buildings { if b.alive && b.kind == .BusDepot { room += DEPOT_PARKING } }
+    for i in 0..c.w.buildings.len() { if c.w.buildings[i].alive && c.w.buildings[i].kind == .BusDepot { room += depot(c, i).0 } }
     let used: u64 = 0
     for l in c.travel.plan.lines { if l.alive && l.ride.on_road() { used += l.vehicles.to_u64() } }
     (used, room)
 }
+
+/// What the transit budget and the staff of the depots allow today.
+@derive(Copy)
+pub struct Service {
+    /// Share of the timetable that runs: buses and trams need a driver from a depot, trains and boats bring their own.
+    /// A larger budget puts on extra runs, a smaller one cuts some.
+    road: f32 = 1.0
+    rail: f32 = 1.0
+    /// Buses of the depots, with drivers, that no line uses. They run on call.
+    spare: f32 = 0.0
+}
+
+pub fn service(c: millionfold.city.City) -> Service {
+    let q = millionfold.ledger.quality(c, millionfold.city.TRANSIT)
+    let crews: f32 = 0.0
+    for i in 0..c.w.buildings.len() { if c.w.buildings[i].alive && c.w.buildings[i].kind == .BusDepot { crews += depot(c, i).1 } }
+    let used: f32 = 0.0
+    for l in c.travel.plan.lines { if l.alive && l.ride.on_road() { used += l.vehicles.to_f32() } }
+    let all = crews + FREE_PARKING.to_f32()
+    Service { road: q * std.f32.min(all / std.f32.max(used, 1.0), 1.0), rail: q, spare: std.f32.min(std.f32.max(all - used, 0.0), crews) * std.f32.min(q, 1.0) }
+}
+
+/// People one bus on call takes out and home again in a day.
+pub const CALL_TRIPS: f32 = 40.0
+
+/// What a bus on call costs a day it goes out: it is small, and stands still between two calls.
+pub const CALL_UPKEEP: f32 = 30.0
 
 /// Buys or sells vehicles until a line has `n`.
 pub fn set_fleet(mut c: millionfold.city.City, id: u32, n: u16) fails { millionfold.traffic.Denied } {
@@ -551,7 +598,8 @@ pub fn set_fleet(mut c: millionfold.city.City, id: u32, n: u16) fails { millionf
         c.w.money += (have - n).to_i64() * ride.vehicle_price() / 2
     }
     c.travel.plan.lines[id].vehicles = n
-    time_line(mut c.travel.plan.lines[id], c.net)
+    let today = service(c)
+    time_line(mut c.travel.plan.lines[id], c.net, today)
 }
 
 /// Taxis one depot can keep, and trips each makes a day.
@@ -571,9 +619,8 @@ pub fn taxi_room(c: millionfold.city.City) -> u64 {
     room
 }
 
-/// Marks how well each tile is served, 0..1, for land value. Replaces `layer`.
+/// Adds how well the lines serve each tile, 0..1, to what the buses on call do already.
 pub fn cover(p: Plan, mut layer: [f32]) {
-    std.slice.fill(mut layer, 0.0)
     for l in p.lines {
         if !l.alive || l.vehicles == 0 { continue }
         let radius: i64 = match l.ride { .Bus => 16, .Tram => 20, .Metro => 30, .Train => 36, .Ferry => 20 }
@@ -617,8 +664,8 @@ pub fn vehicles(p: Plan, net: millionfold.traffic.Net, seconds: f64, mut out: Ve
         let round: f64 = 0.0
         for g in l.legs { round += g.seconds.to_f64() }
         if round <= 0.0 { continue }
-        for v in 0..l.vehicles.to_u64() {
-            let t = seconds + v.to_f64() * round / l.vehicles.to_f64()
+        for v in 0..l.out.to_u64() {
+            let t = seconds + v.to_f64() * round / l.out.to_f64()
             t -= std.f64.floor(t / round) * round
             let j: u64 = 0
             while j + 1 < l.legs.len() && t >= l.legs[j].seconds.to_f64() {

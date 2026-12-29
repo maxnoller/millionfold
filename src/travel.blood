@@ -23,6 +23,9 @@ priv const WAYS: u64 = 3
 priv const WALK: f32 = 0.0875
 priv const CYCLE: f32 = 0.27
 
+/// Tiles a second in car-free streets, where drivers creep among people on foot.
+priv const CREEP: f32 = 0.17
+
 @derive(Copy, Eq, Show)
 pub enum Purpose { Work, School, College, Shop, Leisure, MoveIn, Freight, Through }
 
@@ -43,14 +46,14 @@ priv fn Purpose.rush(p: Purpose) -> i32 {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Car, Cycle, Walk, Transit, Truck, None, Taxi }
+pub enum Mode { Car, Cycle, Walk, Transit, Truck, None, Taxi, Call }
 
-pub const MODES: u64 = 7
+pub const MODES: u64 = 8
 
-pub fn Mode.index(m: Mode) -> u64 { match m { .Car => 0, .Cycle => 1, .Walk => 2, .Transit => 3, .Truck => 4, .None => 5, .Taxi => 6 } }
+pub fn Mode.index(m: Mode) -> u64 { match m { .Car => 0, .Cycle => 1, .Walk => 2, .Transit => 3, .Truck => 4, .None => 5, .Taxi => 6, .Call => 7 } }
 
 pub fn mode_at(i: u32) -> Mode {
-    match i { 0 => .Car, 1 => .Cycle, 2 => .Walk, 3 => .Transit, 4 => .Truck, 6 => .Taxi, _ => .None }
+    match i { 0 => .Car, 1 => .Cycle, 2 => .Walk, 3 => .Transit, 4 => .Truck, 6 => .Taxi, 7 => .Call, _ => .None }
 }
 
 /// Sixteenths of a car one trip puts on the road in the busiest hour. Taxis also drive empty.
@@ -58,19 +61,22 @@ pub fn weight(m: Mode, why: Purpose) -> i32 {
     match m {
         .Car | .Truck => why.rush()
         .Taxi => why.rush() * 3 / 2
+        // Four people share a bus on call, more or less.
+        .Call => std.num.max(why.rush() / 4, 1)
         _ => 0
     }
 }
 
 /// A trip bound for a goal kept elsewhere. The top three bits of `who` say why. The low 24 bits of
 /// `start` are the rank it starts from, the next four how it was made, and then one is set for those
-/// a taxi was free for.
+/// a taxi was free for, and one for those a bus on call has a seat for.
 @derive(Copy)
 pub struct Trip { start: u32, who: u32 }
 
 priv const WHO: u32 = 536870911
 pub const RANK: u32 = 16777215
 priv const TICKET: u32 = 268435456
+priv const SEAT: u32 = 536870912
 
 /// A trip on its way into a `Chunk`: the rank of its goal, and the buildings at both ends, if any.
 @derive(Copy)
@@ -118,7 +124,7 @@ pub struct Stats {
     /// Trips by `Purpose.index`, and trips by `Mode.index`; both add up to every trip there was.
     made: [u64; 8]
     lost: [u64; 8]
-    modes: [u64; 7]
+    modes: [u64; 8]
     /// Trips that reached their goal. Always `made` less `lost`.
     arrived: u64 = 0
     mean_commute: f32 = 0.0
@@ -128,7 +134,7 @@ pub struct Stats {
     short: u64 = 0
     /// Loads shops received.
     delivered: u64 = 0
-    /// Boardings of buses, trams, metros and trains, there and back.
+    /// Boardings of buses, trams, metros, trains and ferries, there and back, and of buses on call.
     riders: u64 = 0
     fares: i64 = 0
     /// Running costs of lines.
@@ -137,6 +143,12 @@ pub struct Stats {
     parking: f32 = 0.0
     /// Seconds until a taxi came.
     taxi_wait: f32 = 0.0
+    /// Cars left at a meter.
+    metered: u64 = 0
+    /// People who took a bus on call, over those they have room for, and the share of those asked who said yes. Both
+    /// settle over days.
+    calls: f32 = 0.0
+    called: f32 = 0.25
     /// Vehicles crossing the map from rim to rim, and those that went round it instead.
     passed: u64 = 0
     skirted: u64 = 0
@@ -146,7 +158,7 @@ pub struct Stats {
 }
 
 pub fn Stats.none() -> Stats {
-    Stats { made: [0, 0, 0, 0, 0, 0, 0, 0], lost: [0, 0, 0, 0, 0, 0, 0, 0], modes: [0, 0, 0, 0, 0, 0, 0] }
+    Stats { made: [0, 0, 0, 0, 0, 0, 0, 0], lost: [0, 0, 0, 0, 0, 0, 0, 0], modes: [0, 0, 0, 0, 0, 0, 0, 0] }
 }
 
 pub fn Stats.trips(s: Stats) -> u64 {
@@ -183,11 +195,13 @@ priv struct Worker {
     sweeps: Vec<millionfold.paths.Sweep>
     loads: Vec<millionfold.paths.Loads>
     parked: Vec<u32>
-    modes: [u64; 7]
+    modes: [u64; 8]
     lost: [u64; 8]
     minutes: u64
     /// Units put on the networks. Those that arrive are counted by the sweeps.
     boarded: u64
+    /// Fares paid on buses on call.
+    paid: u64 = 0
     done: Vec<Batch>
     /// The batch in hand, how far it has come, and its goals.
     batch: u64 = 0
@@ -203,6 +217,9 @@ priv struct Batch { index: u64, first: Vec<u32>, minutes: Vec<u8>, modes: Vec<u8
 pub enum Stage { Idle, Lines, Shape, Fares, Places, Schools, People, Through, Goods, Taxis, Route, Tally, Cars, Roads, Prices, Riders, Cyclists, Homecoming, Record }
 
 /// The state of a day's work between two steps.
+priv const NEAR: u8 = 1
+priv const FREE: u8 = 2
+
 priv struct Job {
     stage: Stage = .Idle
     /// Which network it was begun on.
@@ -227,12 +244,17 @@ priv struct Job {
     /// By rank: seconds times 100 to find a space, and how many spaces there are.
     park: Vec<i32>
     spaces: Vec<f32>
-    /// By rank: the share of spaces that are in garages. And the rank each garage is at.
-    paid: Vec<f32>
+    /// By rank: the share of drivers who park at a meter. And the rank each garage is at.
+    meters: Vec<f32>
     garages: Vec<u32>
-    /// People without a car in each chunk, and taxi trips to be had.
-    keen: Vec<u32>
+    /// By rank: `NEAR` where buses on call go, and `FREE` where nobody pays a fare.
+    marks: Vec<u8>
+    /// In each chunk, people without a car and those a bus on call could take, and how many trips of each sort are to be had.
+    keen: Vec<(u32, u32)>
     taxis: u64 = 0
+    seats: u64 = 0
+    /// People the buses on call have room for. More are asked, as not everybody wants to come.
+    room: f32 = 0.0
     seekers: Vec<millionfold.paths.Sweep>
     chunks: Vec<Chunk>
     /// Goods, newcomers and through traffic, before they are sorted.
@@ -302,7 +324,7 @@ pub fn Kept.none() -> Kept {
 priv fn Job.new() -> Job {
     Job {
         doors: [], shops: [], parks: [], works: [], homes: [], gates: [], school: [], college: [], schools: [], colleges: [], school_ids: [], college_ids: []
-        park: [], spaces: [], paid: [], garages: [], keen: [], seekers: [], buses: []
+        park: [], spaces: [], meters: [], garages: [], marks: [], keen: [], seekers: [], buses: []
         chunks: [], extra: [], extra_made: [0, 0, 0, 0, 0, 0, 0, 0], extra_lost: [0, 0, 0, 0, 0, 0, 0, 0]
         stock: [], goals: [], batches: [], builder: [], opening: [], parked: [], stats: Stats.none()
     }
@@ -497,17 +519,18 @@ priv fn advance(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.T
 /// Plans the rounds of all lines and lists every way there is, by road and on foot.
 priv fn lay_lines(mut c: millionfold.city.City, deadline: u64) {
     let fresh = c.travel.shape != c.net_rev
+    let service = millionfold.transit.service(c)
     if c.travel.planned != c.net_rev {
         let s = millionfold.traffic.Seeker.new()
         while c.travel.job.at < c.travel.plan.lines.len() {
             let id = c.travel.job.at
             c.travel.job.at += 1
             if !c.travel.plan.lines[id].alive { continue }
-            millionfold.transit.plan_line(mut c.travel.plan, c.w, c.net, mut s, id)
+            millionfold.transit.plan_line(mut c.travel.plan, c.w, c.net, mut s, id, service)
             if std.perf.now_ns() > deadline { return }
         }
     } else {
-        for l in mut c.travel.plan.lines { if l.alive { millionfold.transit.time_line(mut l, c.net) } }
+        for l in mut c.travel.plan.lines { if l.alive { millionfold.transit.time_line(mut l, c.net, service) } }
     }
     c.travel.planned = c.net_rev
     c.travel.job.at = 0
@@ -622,6 +645,8 @@ priv fn set_fares(mut c: millionfold.city.City, deadline: u64) needs { std.tasks
         let car: Vec<i32> = []
         let foot: Vec<i32> = []
         let bike: Vec<i32> = []
+        let calm = c.dist.fx.any { x => x.car_free }
+        let paying = fares_at(c)
         for t in c.travel.ties {
             let id: u32 = 0
             match t {
@@ -634,7 +659,7 @@ priv fn set_fares(mut c: millionfold.city.City, deadline: u64) needs { std.tasks
                 .Road { edge, bend } => {
                     let e = c.net.edges[edge]
                     let turn = if bend == NONE { millionfold.traffic.Bend { out: edge, share: 1.0, walk: true } } else { c.net.bends[bend] }
-                    car.push(if e.barred || turn.share == 0.0 { far } else { std.num.max(((e.cost + turn.wait) * 100.0).to_i32(), 1) })
+                    car.push(if e.barred || turn.share == 0.0 { far } else { std.num.max(((drive(c, edge, calm) + turn.wait) * 100.0).to_i32(), 1) })
                     foot.push(if !e.walk || !turn.walk { far } else { fine(e.tiles / WALK + 3.0) })
                     let own = e.cycle is .Lane | .Path
                     let open = e.cycle != .None && (own || !e.barred) && turn.share > 0.0
@@ -653,9 +678,10 @@ priv fn set_fares(mut c: millionfold.city.City, deadline: u64) needs { std.tasks
                 continue
             }
             let cost = match t {
-                // A coin is worth a minute. The one at the end counts the boarding.
-                .Board { stop, far, .. } => fine(l.wait() + to_stop(c, l, stop, far) + l.fare.to_f32() * 0.6 * tariff) + 1
-                .Alight { stop, far, .. } => fine(to_stop(c, l, stop, far))
+                // A coin is worth a minute. The way back is paid where people get off now, so each end counts for half.
+                // The one at the end counts the boarding.
+                .Board { stop, far, .. } => fine(l.wait() + to_stop(c, l, stop, far) + l.fare.to_f32() * 0.3 * tariff * paying[id][stop]) + 1
+                .Alight { stop, far, .. } => fine(to_stop(c, l, stop, far) + l.fare.to_f32() * 0.3 * tariff * paying[id][stop])
                 .Leg { leg, .. } => {
                     let full = l.legs[leg].load / std.f32.max(l.places(), 1.0)
                     // Standing in a crush feels longer.
@@ -679,6 +705,37 @@ priv fn set_fares(mut c: millionfold.city.City, deadline: u64) needs { std.tasks
     c.travel.job.at = 0
     c.travel.job.stage = .Places
 }
+
+/// Whether nobody pays a fare at this place, by the policy of its district.
+pub fn rides_free(c: millionfold.city.City, at: millionfold.roads.Point) -> bool { c.dist.fx[district(c, at)].free_fares }
+
+priv fn district(c: millionfold.city.City, at: millionfold.roads.Point) -> u8 {
+    let last = millionfold.world.N - 1
+    c.dist.of[millionfold.world.at(std.num.min(std.f32.max(at.x, 0.0).to_u64(), last), std.num.min(std.f32.max(at.z, 0.0).to_u64(), last))]
+}
+
+/// For each stop of each line, 1 where people pay and 0 where they ride free.
+priv fn fares_at(c: millionfold.city.City) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for l in c.travel.plan.lines { out.push([if rides_free(c, s.at) { 0.0 } else { 1.0 } for s in l.stops]) }
+    out
+}
+
+/// Whether an edge is a street that a car-free district has given to people on foot. Main roads stay open.
+pub fn car_free(c: millionfold.city.City, edge: u32) -> bool {
+    (c.net.edges[edge].road is .Lane | .Street) && !c.net.edges[edge].under && c.dist.fx[district(c, c.net.curves[edge].at(0.5))].car_free
+}
+
+/// Seconds a road takes by car. Whoever has to may still drive to a door in a car-free street, at walking pace, so nobody
+/// is cut off and nobody takes the short cut. Buses and trams keep their speed.
+priv fn drive(c: millionfold.city.City, edge: u32, calm: bool) -> f32 {
+    let e = c.net.edges[edge]
+    if calm && car_free(c, edge) { std.f32.max(e.cost, e.tiles / CREEP + e.wait) } else { e.cost }
+}
+
+/// The share of the spaces along a street that have a meter. The city puts them where spaces are short: none while four in
+/// five stand empty, everywhere once nearly all are taken.
+pub fn metered(pressure: f32) -> f32 { std.f32.clamp((pressure - 0.2) * 1.5, 0.0, 1.0) }
 
 /// Seconds a road feels like by bicycle. Fast and busy traffic close by puts people off; a lane of
 /// their own helps a great deal, and a path takes the cars away altogether.
@@ -709,13 +766,17 @@ priv fn places(mut c: millionfold.city.City, deadline: u64) {
         place(mut c, i)
     }
     // Every edge has a twin, so each side of the street is counted once.
-    for e in c.net.edges {
-        if e.under { continue }
+    let calm = c.dist.fx.any { x => x.car_free }
+    let kerb = Vec.filled<f32>(c.travel.ladder.n, 0.0)
+    for i in 0..c.net.edges.len() {
+        let e = c.net.edges[i]
+        // Nobody may leave a car in a car-free street.
+        if e.under || (calm && car_free(c, i.to_u32())) { continue }
         let side: f32 = match e.road { .Lane => 2.0, .Street => 3.0, .Avenue => 2.0, _ => 0.0 }
-        c.travel.job.spaces[c.travel.ladder.rank[e.from]] += side * e.tiles / 2.0
+        kerb[c.travel.ladder.rank[e.from]] += side * e.tiles / 2.0
     }
+    for r in 0..kerb.len() { c.travel.job.spaces[r] += kerb[r] }
     // Garages add spaces, and those who park there pay.
-    let room = Vec.filled<f32>(c.travel.ladder.n, 0.0)
     let dues = Vec.filled<f32>(c.travel.ladder.n, 0.0)
     for g in c.travel.garages {
         let p = c.net.nearest_road(g.at, 8.0)
@@ -723,23 +784,26 @@ priv fn places(mut c: millionfold.city.City, deadline: u64) {
         c.travel.job.garages.push(r)
         if r == NONE { continue }
         c.travel.job.spaces[r] += g.spaces.to_f32()
-        room[r] += g.spaces.to_f32()
         dues[r] += g.spaces.to_f32() * g.price.to_f32()
     }
     let park: Vec<i32> = []
+    let fee = c.books.fee(millionfold.ledger.FEE_PARKING)
     for r in 0..c.travel.ladder.n {
         let id = c.travel.owner[c.travel.ladder.node[r]]
         if id == NONE {
             park.push(0)
-            c.travel.job.paid.push(0.0)
+            c.travel.job.meters.push(0.0)
             continue
         }
         let at = c.travel.ladder.rank[id]
         let all = std.f32.max(c.travel.job.spaces[at], 1.0)
-        c.travel.job.paid.push(room[at] / all)
+        let share = metered(c.travel.pressure[id]) * kerb[at] / all
+        c.travel.job.meters.push(share)
         let guess = search_time(c.travel.pressure[id]) + (dues[at] / all * 60.0).to_i32()
+        // A meter is paid once for the way there and the way back.
+        let meter = (fee * 30.0 * share).to_i32()
         // An hour is as good as no space at all.
-        park.push(if c.travel.burden.len() == c.net.spots.len() { std.num.clamp(c.travel.burden[id], 0, 360000) } else { guess })
+        park.push((if c.travel.burden.len() == c.net.spots.len() { std.num.clamp(c.travel.burden[id], 0, 360000) } else { guess }) + meter)
     }
     for g in c.net.gates() { c.travel.job.gates.push(c.travel.ladder.rank[g]) }
     c.travel.job.park = move park
@@ -1037,38 +1101,89 @@ priv fn cross(mut c: millionfold.city.City, a: u32, b: u32, n: u64, cost: i32) {
     for k in 0..come { ship(mut c.travel.job, .Through, from, to, (NONE, NONE)) }
 }
 
-/// Hands the free taxis out among those without a car, evenly: to exactly as many as there are.
+/// Finds out which places the buses on call go to, and where people ride free.
+priv fn mark(mut c: millionfold.city.City) {
+    let service = millionfold.transit.service(c)
+    c.travel.job.room = service.spare * millionfold.transit.CALL_TRIPS
+    let yards: Vec<(u64, millionfold.roads.Point)> = []
+    if service.spare > 0.0 {
+        for i in 0..c.w.buildings.len() { if c.w.buildings[i].alive && c.w.buildings[i].kind == .BusDepot { yards.push((i, millionfold.depots.middle(c.w.buildings[i]))) } }
+    }
+    let reach = millionfold.city.reach(.BusDepot).1.to_f32()
+    let free = c.dist.fx.any { x => x.free_fares }
+    let marks = Vec.filled<u8>(c.travel.ladder.n, 0)
+    if yards.len() > 0 {
+        for r in 0..marks.len() {
+            let id = c.travel.owner[c.travel.ladder.node[r]]
+            if id == NONE { continue }
+            let at = c.net.spots[id].at
+            for y in yards {
+                if millionfold.traffic.apart(at, y.1) <= reach && c.bureau.facilities.covers(y.0, district(c, at)) { marks[r] = NEAR }
+            }
+            if free && rides_free(c, at) { marks[r] |= FREE }
+        }
+    }
+    c.travel.job.marks = move marks
+}
+
+/// Hands the free taxis out among those without a car, and the seats of the buses on call among those who live and go
+/// near a depot, evenly: to exactly as many as there are.
 priv fn hail(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Tasks } {
-    let room = std.num.min(c.travel.plan.taxis.to_u64(), millionfold.transit.taxi_room(c))
-    c.travel.job.taxis = room * millionfold.transit.TAXI_TRIPS
+    if c.travel.job.marks.len() == 0 { mark(mut c) }
+    let cabs = std.num.min(c.travel.plan.taxis.to_u64(), millionfold.transit.taxi_room(c)) * millionfold.transit.TAXI_TRIPS
+    let seats = (c.travel.job.room / std.f32.clamp(c.travel.stats.called, 0.05, 1.0)).to_u64()
+    c.travel.job.taxis = cabs
+    c.travel.job.seats = seats
+    let some_go = cabs + seats > 0
     let n = c.travel.job.chunks.len()
     let width = std.num.max(std.tasks.Tasks.width(), 1)
     let t = std.perf.now_ns()
-    while room > 0 && c.travel.job.at < n * 2 {
+    while some_go && c.travel.job.at < n * 2 {
         let at = c.travel.job.at
         if at < n {
             let some: Vec<u64> = [i for i in at..std.num.min(at + width, n)]
-            let more: Vec<u32> = std.tasks.par_map_dynamic(some, 1) { i =>
-                let sum: u32 = 0
-                for k in c.travel.job.chunks[i].trips { if hails(k) { sum += 1 } }
+            let more: Vec<(u32, u32)> = std.tasks.par_map_dynamic(some, 1) { i =>
+                let sum: (u32, u32) = (0, 0)
+                let k: view Chunk = c.travel.job.chunks[i]
+                for g in 0..c.travel.job.marks.len() {
+                    let near = (c.travel.job.marks[g] & NEAR) != 0
+                    for j in k.first[g]..k.first[g + 1] {
+                        if hails(k.trips[j]) { sum.0 += 1 }
+                        if near && calls(k.trips[j], c.travel.job.marks) { sum.1 += 1 }
+                    }
+                }
                 sum
             }
             c.travel.job.at += some.len()
             for k in more { c.travel.job.keen.push(k) }
         } else {
-            let all: u64 = 0
-            for k in c.travel.job.keen { all += k.to_u64() }
-            let taxis = c.travel.job.taxis
+            let all: (u64, u64) = (0, 0)
+            for k in c.travel.job.keen {
+                all.0 += k.0.to_u64()
+                all.1 += k.1.to_u64()
+            }
             let chunks = std.mem.take(mut c.travel.job.chunks)
             let from = at - n
             let to = std.num.min(from + width, n)
             std.tasks.par_for_chunks_mut(mut chunks.slice_mut(from, to), 1) { i, mut part =>
-                let nth: u64 = 0
-                for k in 0..from + i { nth += c.travel.job.keen[k].to_u64() }
-                for k in 0..part[0].trips.len() {
-                    if !hails(part[0].trips[k]) { continue }
-                    if taxis >= all || (nth + 1) * taxis / all > nth * taxis / all { part[0].trips[k].start |= TICKET }
-                    nth += 1
+                let nth: (u64, u64) = (0, 0)
+                for k in 0..from + i {
+                    nth.0 += c.travel.job.keen[k].0.to_u64()
+                    nth.1 += c.travel.job.keen[k].1.to_u64()
+                }
+                for g in 0..c.travel.job.marks.len() {
+                    let near = (c.travel.job.marks[g] & NEAR) != 0
+                    for k in part[0].first[g]..part[0].first[g + 1] {
+                        let trip = part[0].trips[k]
+                        if hails(trip) {
+                            if lucky(nth.0, cabs, all.0) { part[0].trips[k].start |= TICKET }
+                            nth.0 += 1
+                        }
+                        if near && calls(trip, c.travel.job.marks) {
+                            if lucky(nth.1, seats, all.1) { part[0].trips[k].start |= SEAT }
+                            nth.1 += 1
+                        }
+                    }
                 }
             }
             c.travel.job.chunks = move chunks
@@ -1078,14 +1193,23 @@ priv fn hail(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Task
         if now + (now - t) > deadline { break }
         t = now
     }
-    if room > 0 && c.travel.job.at < n * 2 { return }
+    if some_go && c.travel.job.at < n * 2 { return }
     c.travel.job.at = 0
     c.travel.job.stage = .Route
 }
 
+/// Whether the `nth` of `all` is among the `some` who are spread evenly over them.
+@inline
+priv fn lucky(nth: u64, some: u64, all: u64) -> bool { some >= all || (nth + 1) * some / all > nth * some / all }
+
 priv fn hails(t: Trip) -> bool {
     let why = purpose_at(t.who >> 29)
     (why is .Work | .College | .Shop | .Leisure) && !owns(taste_of(t.who & WHO), why)
+}
+
+/// Whether a bus on call could take someone bound for a place it goes to.
+priv fn calls(t: Trip, marks: [u8]) -> bool {
+    (marks[t.start & RANK] & NEAR) != 0 && (purpose_at(t.who >> 29) is .Work | .School | .College | .Shop | .Leisure)
 }
 
 priv fn ship(mut j: Job, why: Purpose, from: u32, to: u32, ends: (u32, u32)) {
@@ -1191,6 +1315,9 @@ pub struct Offer {
     park: i32 = 0
     /// Waiting and paying for a taxi, in hundredths of a second, or -1 where none is free.
     taxi: i32 = -1
+    /// Waiting for a bus on call, or -1 without a seat on one, and what the ride is worth in time.
+    call: i32 = -1
+    call_fare: i32 = 0
 }
 
 priv fn taste_of(who: u32) -> u32 { millionfold.world.mix(who.wrapping_mul(2654435761).wrapping_add(77)) }
@@ -1224,6 +1351,16 @@ pub fn choose(taste: [i32], who: u32, why: Purpose, o: Offer) -> (Mode, i32) {
                 felt = f
             }
         }
+        if o.call >= 0 {
+            // It picks others up on the way.
+            let t = o.drive + o.drive / 2 + o.call
+            let f = t + o.call_fare - taste[(more >> 16) & 255]
+            if f < felt {
+                best = .Call
+                time = t
+                felt = f
+            }
+        }
     }
     if o.foot < far {
         let t = o.foot / 16
@@ -1253,7 +1390,7 @@ priv fn route(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Tas
     let workers = std.mem.take(mut c.travel.workers)
     while workers.len() < width {
         workers.push(Worker {
-            sweeps: [], loads: [], parked: [], modes: [0, 0, 0, 0, 0, 0, 0], lost: [0, 0, 0, 0, 0, 0, 0, 0], minutes: 0
+            sweeps: [], loads: [], parked: [], modes: [0, 0, 0, 0, 0, 0, 0, 0], lost: [0, 0, 0, 0, 0, 0, 0, 0], minutes: 0
             boarded: 0, done: [], goals: []
         })
     }
@@ -1341,6 +1478,9 @@ priv fn embark(mut w: Worker, c: millionfold.city.City) {
     let modes = Vec.filled<u8>(sum.to_u64(), 5)
     // A taxi takes a while to come, the longer the busier they are, and costs a few coins.
     let hail = ((150.0 + c.travel.stats.taxi_wait + 240.0) * 100.0).to_i32()
+    let call = (call_wait(c.travel.stats.calls) * 100.0).to_i32()
+    // Half the fare for each end that is not free, in hundredths of a second for a cent.
+    let half = (c.books.fee(millionfold.ledger.FEE_FARE) * 30.0).to_i32()
     let at = first.clone()
     for lane in 0..goals.len() {
         let g = goals[lane]
@@ -1352,9 +1492,11 @@ priv fn embark(mut w: Worker, c: millionfold.city.City) {
                 let why = purpose_at(kind)
                 let who = t.who & WHO
                 let start = t.start & RANK
+                let seat = (t.start & SEAT) != 0
+                let ends: i32 = if seat { (if (j.marks[g] & FREE) == 0 { 1 } else { 0 }) + (if (j.marks[start] & FREE) == 0 { 1 } else { 0 }) } else { 0 }
                 let (mode, time) = choose(c.travel.taste, who, why, Offer {
                     drive: w.sweeps[CAR].cost(start, lane), foot: w.sweeps[FOOT].cost(start, lane), cycle: w.sweeps[BIKE].cost(start, lane)
-                    park: j.park[g], taxi: if (t.start & TICKET) == 0 { -1 } else { hail }
+                    park: j.park[g], taxi: if (t.start & TICKET) == 0 { -1 } else { hail }, call: if seat { call } else { -1 }, call_fare: ends * half
                 })
                 w.modes[mode.index()] += 1
                 let m = at[b]
@@ -1365,11 +1507,12 @@ priv fn embark(mut w: Worker, c: millionfold.city.City) {
                         w.lost[kind] += 1
                         continue
                     }
-                    .Car | .Truck | .Taxi => {
+                    .Car | .Truck | .Taxi | .Call => {
                         let n = weight(mode, why)
                         w.sweeps[CAR].board(start, lane, n)
                         w.boarded += n.to_u64()
                         if mode == .Car && why != .MoveIn && why != .Through { w.parked[g] += 1 }
+                        if mode == .Call { w.paid += ends.to_u64() }
                     }
                     .Walk | .Transit => {
                         w.sweeps[FOOT].board(start, lane, 1)
@@ -1388,6 +1531,9 @@ priv fn embark(mut w: Worker, c: millionfold.city.City) {
     }
     w.done.push(Batch { index: w.batch, first: move first, minutes: move minutes, modes: move modes })
 }
+
+/// Seconds until a bus on call has come and gone round to the door. Longer when more want one than there are.
+priv fn call_wait(load: f32) -> f32 { 360.0 * (1.0 + 2.0 * std.f32.max(load - 1.0, 0.0)) }
 
 /// Adds up what the threads counted, each array split over all of them.
 priv fn total(workers: [Worker], size: u64, which: u64) -> Vec<u32> needs { std.tasks.Tasks } {
@@ -1430,18 +1576,21 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
     let boarded: u64 = 0
     let landed: u64 = 0
     let minutes: u64 = 0
+    let paid: u64 = 0
     for w in workers {
         for i in 0..PURPOSES { c.travel.job.stats.lost[i] += w.lost[i] }
         for i in 0..MODES { c.travel.job.stats.modes[i] += w.modes[i] }
         boarded += w.boarded
         for k in w.sweeps { landed += k.landed }
         minutes += w.minutes
+        paid += w.paid
     }
     std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut w =>
         std.slice.fill(mut w[0].parked, 0)
         w[0].lost = [0, 0, 0, 0, 0, 0, 0, 0]
-        w[0].modes = [0, 0, 0, 0, 0, 0, 0]
+        w[0].modes = [0, 0, 0, 0, 0, 0, 0, 0]
         w[0].boarded = 0
+        w[0].paid = 0
         for k in 0..WAYS { w[0].sweeps[k].landed = 0 }
         w[0].minutes = 0
     }
@@ -1454,6 +1603,18 @@ priv fn tally(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
     if c.travel.job.taxis > 0 {
         c.travel.job.stats.taxi_wait = 300.0 * c.travel.job.stats.modes[6].to_f32() / c.travel.job.taxis.to_f32()
     }
+    let taken = c.travel.job.stats.modes[7]
+    let asked: u64 = 0
+    for k in c.travel.job.keen { asked += k.1.to_u64() }
+    asked = std.num.min(asked, c.travel.job.seats)
+    let was = c.travel.stats
+    c.travel.job.stats.called = if asked > 0 { std.f32.clamp((was.called + taken.to_f32() / asked.to_f32()) / 2.0, 0.05, 1.0) } else { was.called }
+    c.travel.job.stats.calls = if c.travel.job.room > 0.0 { (was.calls + taken.to_f32() / c.travel.job.room) / 2.0 } else { 0.0 }
+    c.travel.job.stats.riders += taken * 2
+    c.travel.job.stats.fares += (paid.to_f64() * c.books.fee(millionfold.ledger.FEE_FARE).to_f64() / 100.0).to_i64()
+    // Only the buses that go out cost anything here; the depot has a bill of its own.
+    let out = std.f32.min(taken.to_f32() / millionfold.transit.CALL_TRIPS, c.travel.job.room / millionfold.transit.CALL_TRIPS)
+    c.travel.job.stats.upkeep += (std.f32.ceil(out) * millionfold.transit.CALL_UPKEEP).to_i64()
     c.travel.job.stats.arrived = c.travel.job.stats.trips() - c.travel.job.stats.stranded()
     c.travel.job.stage = .Cars
 }
@@ -1514,14 +1675,18 @@ priv fn settle_roads(mut c: millionfold.city.City) {
 
 /// Puts the new flows, closed lanes and parked cars into tomorrow's costs.
 priv fn settle_prices(mut c: millionfold.city.City) {
+    c.net.care = std.f32.clamp(millionfold.ledger.quality(c, millionfold.ledger.ROADS), 0.5, 1.2)
     c.net.price()
     let looking: f32 = 0.0
     let all: f32 = 0.0
+    let paid: f32 = 0.0
     c.travel.arrivals.clear()
     for id in 0..c.net.spots.len() {
         let r = c.travel.ladder.rank[id]
         c.travel.arrivals.push(c.travel.job.parked[c.travel.goal_at[r]])
         let n = c.travel.job.parked[c.travel.goal_at[r]].to_f32()
+        // Those who came by the prices of this morning pay by them.
+        paid += n * c.travel.job.meters[r]
         let p = (c.travel.pressure[id] + n / std.f32.max(c.travel.job.spaces[r], 4.0)) / 2.0
         c.travel.pressure[id] = p
         looking += p * n
@@ -1535,12 +1700,14 @@ priv fn settle_prices(mut c: millionfold.city.City) {
         let n = c.travel.job.parked[c.travel.goal_at[r]].to_f32() * c.travel.garages[i].spaces.to_f32() / all
         c.travel.garages[i].used = std.num.min(n.to_u32(), c.travel.garages[i].spaces)
     }
+    c.travel.job.stats.metered = (paid + 0.5).to_u64()
     c.travel.job.stats.parking = if all > 0.0 { looking / all } else { 0.0 }
     c.travel.job.stage = .Riders
 }
 
 /// Adds up who rode which line, and what that earned.
 priv fn settle_lines(mut c: millionfold.city.City) {
+    let paid = Vec.filled<u64>(c.travel.plan.lines.len(), 0)
     if c.travel.ties.len() > 0 {
         for l in mut c.travel.plan.lines {
             l.riders = 0
@@ -1550,6 +1717,7 @@ priv fn settle_lines(mut c: millionfold.city.City) {
             e.walkers = 0.0
             e.cyclists = 0.0
         }
+        let paying = fares_at(c)
         for i in 0..c.travel.ties.len() {
             let n = c.travel.job.opening[FOOT].links[i]
             match c.travel.ties[i] {
@@ -1559,9 +1727,11 @@ priv fn settle_lines(mut c: millionfold.city.City) {
                     c.net.edges[edge].cyclists += c.travel.job.opening[BIKE].links[i].to_f32() * 0.25
                 }
                 .Reach => {}
-                // Everyone goes home again the same way.
-                .Board { line, .. } => c.travel.plan.lines[line].riders += n.to_u64() * 2
-                .Alight { .. } => {}
+                // Everyone goes home again the same way, boarding where they got off.
+                .Board { line, stop, .. } | .Alight { line, stop, .. } => {
+                    c.travel.plan.lines[line].riders += n.to_u64()
+                    if paying[line][stop] > 0.0 { paid[line] += n.to_u64() }
+                }
                 .Leg { line, leg } => {
                     let places = c.travel.plan.lines[line].places()
                     let load = (c.travel.plan.lines[line].legs[leg].load + n.to_f32() * 0.25) / 2.0
@@ -1574,9 +1744,11 @@ priv fn settle_lines(mut c: millionfold.city.City) {
         }
     }
     let tariff = millionfold.ledger.fare_share(c)
+    let id: u64 = 0
     for l in mut c.travel.plan.lines {
+        id += 1
         if !l.alive { continue }
-        l.income = (l.riders.to_f64() * l.fare.to_f64() * tariff.to_f64() / 100.0).to_i64()
+        l.income = (paid[id - 1].to_f64() * l.fare.to_f64() * tariff.to_f64() / 100.0).to_i64()
         c.travel.job.stats.riders += l.riders
         c.travel.job.stats.fares += l.income
         c.travel.job.stats.upkeep += l.upkeep
