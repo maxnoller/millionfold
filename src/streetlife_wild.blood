@@ -1,0 +1,143 @@
+/// Birds and boats. Birds only need a place to circle; boats feel their way over the water.
+namespace millionfold.streetlife.wild
+
+/// A handful of birds around one spot. The rest is worked out by the graphics card.
+@derive(Copy)
+pub struct Flock { x: f32, y: f32, z: f32, wide: f32, many: u32, seed: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Hull { Rowing, Sail, Motor, Barge }
+
+@derive(Copy)
+pub struct Boat {
+    /// Tiles.
+    x: f32, z: f32
+    yaw: f32
+    /// Tiles per second.
+    v: f32
+    top: f32
+    turn: f32 = 0.0
+    hull: Hull
+    age: f32 = 0.0
+    seed: u32
+}
+
+/// Length of a hull in metres.
+pub fn Hull.len(h: Hull) -> f32 { match h { .Rowing => 4.2, .Sail => 8.5, .Motor => 7.0, .Barge => 26.0 } }
+
+pub fn Hull.id(h: Hull) -> u64 { match h { .Rowing => 0, .Sail => 1, .Motor => 2, .Barge => 3 } }
+
+pub struct Wild { flocks: Vec<Flock>, boats: Vec<Boat>, time: f32 = 0.0, seed: u32, serial: u32 = 0 }
+
+pub fn Wild.new(seed: u32) -> Wild { Wild { flocks: [], boats: [], seed } }
+
+@inline
+priv fn dice(a: u32, b: u32) -> f32 {
+    (millionfold.world.mix(a ^ b.wrapping_mul(2654435761)) >> 8).to_f32() / 16777216.0
+}
+
+/// Flocks live over parks, and over some junctions in between.
+pub fn Wild.attach(mut q: Wild, w: millionfold.streetlife.ways.Ways, patches: [millionfold.streetlife.walkers.Patch]) {
+    q.flocks.clear()
+    for i in 0..patches.len() {
+        let p = patches[i]
+        let s = millionfold.world.mix(i.to_u32() ^ q.seed)
+        q.flocks.push(Flock { x: p.at.x, y: p.y / 16.0, z: p.at.z, wide: std.f32.max(p.radius * 1.4, 1.5), many: 6 + s % 14, seed: s })
+    }
+    for n in w.nodes {
+        let s = millionfold.world.mix(n.joint.wrapping_mul(193) ^ q.seed)
+        if s % 11 != 0 || n.end == n.lanes { continue }
+        let p = w.on(n.lanes, 0.0)
+        q.flocks.push(Flock { x: p.x / 16.0, y: p.y / 16.0, z: p.z / 16.0, wide: 2.0 + (s >> 8 & 3).to_f32(), many: 3 + (s >> 12) % 9, seed: s })
+    }
+}
+
+pub fn Wild.step(mut q: Wild, dt: f32) { q.time += dt }
+
+/// Metres of water under a point in tiles, or below zero on land. `height` holds `n` by `n` tiles in metres.
+priv fn depth(height: [f32], n: u64, x: f32, z: f32) -> f32 {
+    if x < 1.0 || z < 1.0 || x >= n.to_f32() - 1.0 || z >= n.to_f32() - 1.0 { return -1.0 }
+    millionfold.world.SEA - height[z.to_u64() * n + x.to_u64()]
+}
+
+/// Keeps `many` boats on water within `reach` tiles of a point and sails them on by `dt` seconds.
+pub fn Wild.sail(mut q: Wild, height: [f32], n: u64, at: millionfold.roads.Point, reach: f32, many: u64, dt: f32) {
+    let i: u64 = 0
+    while i < q.boats.len() {
+        let b = q.boats[i]
+        if std.f32.hypot(b.x - at.x, b.z - at.z) > reach * 1.25 {
+            let last = q.boats.len() - 1
+            q.boats[i] = q.boats[last]
+            q.boats.truncate(last)
+        } else { i += 1 }
+    }
+    for tries in 0u32..24 {
+        if q.boats.len() >= many { break }
+        q.serial += 1
+        let s = millionfold.world.mix(q.serial.wrapping_mul(7177) ^ q.seed)
+        let far = std.f32.sqrt(dice(s, 1)) * reach
+        let ang = dice(s, 2) * std.f32.TAU
+        let x = at.x + std.f32.cos(ang) * far
+        let z = at.z + std.f32.sin(ang) * far
+        let hull: Hull = match s % 8 { 0 | 1 => .Sail, 2 | 3 | 4 => .Rowing, 5 | 6 => .Motor, _ => .Barge }
+        let need: f32 = if hull == .Barge { 3.0 } else { 1.2 }
+        let l = hull.len() / 16.0
+        let fits = true
+        for k in 0u32..8 {
+            let a = k.to_f32() * 0.785
+            if depth(height, n, x + std.f32.cos(a) * l, z + std.f32.sin(a) * l) < need { fits = false }
+        }
+        for o in q.boats { if std.f32.hypot(o.x - x, o.z - z) < (o.hull.len() + hull.len()) / 16.0 + 0.6 { fits = false } }
+        if !fits { continue }
+        let top: f32 = match hull { .Rowing => 0.07, .Sail => 0.16, .Motor => 0.36, .Barge => 0.17 }
+        q.boats.push(Boat { x, z, yaw: dice(s, 3) * std.f32.TAU, v: 0.0, top, hull, seed: s })
+    }
+    let old = q.boats.clone()
+    for i in 0..q.boats.len() {
+        let b = old[i]
+        b.age += dt
+        let l = b.hull.len() / 16.0
+        let need: f32 = if b.hull == .Barge { 3.0 } else { 1.2 }
+        // Seven feelers fan out ahead; the freest one that turns least wins.
+        let best: f32 = -1000.0
+        let pick: f32 = 0.0
+        let room: f32 = 0.0
+        for k in 0u32..7 {
+            let off = (k.to_f32() - 3.0) * 0.42
+            let a = b.yaw + off
+            let free: f32 = 0.0
+            let step = l * 0.6 + 0.3
+            for j in 1u32..7 {
+                let d = j.to_f32() * step
+                let px = b.x + std.f32.sin(a) * d
+                let pz = b.z + std.f32.cos(a) * d
+                if depth(height, n, px, pz) < need { break }
+                let hit = false
+                for m in 0..old.len() {
+                    if m != i && std.f32.hypot(old[m].x - px, old[m].z - pz) < (old[m].hull.len() + b.hull.len()) / 32.0 + 0.35 { hit = true }
+                }
+                if hit { break }
+                free = j.to_f32()
+            }
+            let score = free * 1.5 - std.f32.abs(off) * 1.2 + 0.4 * std.f32.sin(b.age * 0.07 + b.seed.to_f32() * 0.001 + off * 2.0)
+            if score > best {
+                best = score
+                pick = off
+                room = free
+            }
+        }
+        let most: f32 = 0.9 / std.f32.max(l * 2.0, 0.8)
+        if room < 0.5 { pick = 1.2 }
+        b.turn += (std.f32.clamp(pick, - most, most) - b.turn) * std.f32.min(dt * 0.8, 1.0)
+        b.yaw = millionfold.streetlife.ways.wrap(b.yaw + b.turn * dt)
+        let want = b.top * std.f32.clamp(room / 5.0, 0.0, 1.0)
+        b.v += std.f32.clamp(want - b.v, - 0.25 * dt, 0.05 * dt)
+        let nx = b.x + std.f32.sin(b.yaw) * b.v * dt
+        let nz = b.z + std.f32.cos(b.yaw) * b.v * dt
+        if depth(height, n, nx + std.f32.sin(b.yaw) * l * 0.5, nz + std.f32.cos(b.yaw) * l * 0.5) > 0.6 {
+            b.x = nx
+            b.z = nz
+        } else { b.v = 0.0 }
+        q.boats[i] = b
+    }
+}
