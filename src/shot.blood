@@ -3,7 +3,7 @@
 /// CITY is a number of days to grow the big city, or `town` or `mega` for places built from a script at once,
 /// or `board` for one of each material and way into the renderer's store.
 /// VIEW is `x,z,turn,tilt,dist,hour` and optionally `,key=value` for season, rain, snow, cover, cloud, wind,
-/// overlay and zones, and `flag` to look at the first building with these flags; without any, a standard set is taken. `time` instead of views measures frames.
+/// overlay, zones and quality (0 to 3), and `flag` to look at the first building with these flags; without any, a standard set is taken. `time` instead of views measures frames.
 namespace millionfold.shot
 
 const WIDE: i32 = 1600
@@ -94,6 +94,10 @@ pub fn town(mut c: millionfold.city.City, spread: u64) {
     for i in 0..c.f.value.len() { c.f.value[i] = millionfold.world.noise(3, (i % n).to_f32() / 20.0, (i / n).to_f32() / 20.0) }
 }
 
+priv fn level(k: f32) -> millionfold.scene.Quality {
+    if k < 0.5 { .Low } else if k < 1.5 { .Middle } else if k < 2.5 { .High } else { .Best }
+}
+
 priv fn view_of(text: str, w: millionfold.world.World) -> millionfold.scene.View fails { std.Malformed } {
     let v = millionfold.scene.View {
         camera: millionfold.scene.Camera {}, hour: 12.0, overlay: .None, zones: false, cursor: .None, width: WIDE, height: HIGH, fresh: true
@@ -159,7 +163,7 @@ priv fn block(what: millionfold.mesh.Material, w: f32, h: f32, glow: f32) -> mil
 /// Tries every way into the store: a chunk's own mesh, library copies with levels, copies and lamps of one frame.
 struct Board { x: f32, z: f32, y: f32, mover: u32 }
 
-priv fn Board.lay(mut scene: millionfold.scene.Scene, c: millionfold.city.City) -> Board needs { millionfold.gl.G } {
+priv fn Board.lay(mut scene: millionfold.scene.Scene, mut c: millionfold.city.City) -> Board needs { millionfold.gl.G } {
     let all: [millionfold.mesh.Material; 18] = [
         .Plaster, .Brick, .Concrete, .Timber, .Metal, .Glass, .RoofTile, .RoofFlat, .Asphalt, .Paving, .Marking
         .Grass, .Leaf, .Bark, .Soil, .Paint, .Lamp, .Water
@@ -169,6 +173,7 @@ priv fn Board.lay(mut scene: millionfold.scene.Scene, c: millionfold.city.City) 
     let x = mid.to_f32() - 40.0
     let z = mid.to_f32() + 2.0
     let y: f32 = 0.0
+    for j in 0u64..24 { for i in 0u64..24 { c.w.trees[millionfold.world.at(mid - 48 + i, mid - 6 + j)] = 0 } }
     for j in 0u64..12 { for i in 0u64..12 { y = std.f32.max(y, c.w.height[millionfold.world.at(mid - 42 + i, mid + j)] / 16.0) } }
     let layer = scene.stock.layer([60.0, 400.0], true)
     let chunk = millionfold.render.chunk_at(x + 4.0, z + 4.0)
@@ -206,33 +211,62 @@ priv fn Board.move_on(b: Board, mut scene: millionfold.scene.Scene) {
     }
 }
 
+/// Nanoseconds this thread was ready to run but had to wait for a processor, so far.
+priv fn waited() -> u64 needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/thread-self/schedstat")).ok() ?? ""
+    let parts = std.text.split(text.trim(), " ")
+    if parts.len() > 1 { (try std.num.parse_u64(parts[1])).ok() ?? 0 } else { 0 }
+}
+
 /// Flies over the city for a while and reports what frames cost.
-priv fn measure(mut scene: millionfold.scene.Scene, c: millionfold.city.City) needs { millionfold.gl.G, std.sys.Stdio } {
+priv fn measure(mut scene: millionfold.scene.Scene, mut c: millionfold.city.City) needs { millionfold.gl.G, std.sys.Stdio, std.sys.Fs } {
     let places: [(str, f32, f32, f32); 5] = [("street", 14.0, 0.5, 15.0), ("quarter", 45.0, 0.6, 15.0), ("district", 120.0, 0.7, 15.0), ("whole", 420.0, 1.0, 12.0), ("night", 90.0, 0.55, 22.0)]
     let mid = millionfold.world.N.to_f32() / 2.0
-    let slow = scene.quality == .Fast
+    let slow = millionfold.scene.in_software()
     let warm: u64 = if slow { 1 } else { 8 }
     scene.lap_on = slow
     for p in places {
         let sum = millionfold.scene.Cost {}
         let worst: u64 = 0
-        let gpu: u64 = 0
+        let peak = millionfold.scene.Cost {}
+        let peak_at: u64 = 0
+        let peak_held: u64 = 0
+        let queued: u64 = 0
+        let calm: u64 = 0
+        let took: Vec<u64> = []
+        let rebuilt: u64 = 0
         let frames: u64 = if slow { 3 } else { 60 }
         for k in 0..frames + warm {
             let view = millionfold.scene.View {
                 camera: millionfold.scene.Camera { x: mid + k.to_f32() * 0.3, z: mid + 6.0, turn: 0.7 + k.to_f32() * 0.004, tilt: p.2, dist: p.1 }
                 hour: p.3, overlay: .None, zones: false, cursor: .None, width: WIDE, height: HIGH, fresh: k % 20 == 8
             }
+            // A day passes: 150 buildings all over the city change their level.
+            if view.fresh && c.w.buildings.len() > 0 {
+                for j in 0u64..150 {
+                    let b = (k * 7919 + j * 104729) % c.w.buildings.len()
+                    if c.w.buildings[b].alive { c.w.buildings[b].level = c.w.buildings[b].level % 5 + 1 }
+                }
+            }
+            let before = waited()
             let t = std.perf.now_ns()
             scene.draw(c, view, 0.016)
+            let held = waited() - before
             millionfold.gl.G.finish()
             let t2 = std.perf.now_ns()
             if scene.lap_on && k == warm { for l in scene.laps { std.sys.Stdio.eprintln("  ${l.0} ${l.1 / 1000} us") } }
             if k < warm { continue }
             let o = scene.cost
-            gpu += t2 - t
+            took.push(t2 - t)
+            rebuilt += o.rebuilt
             let mine = o.sweep + o.cars + o.plan
-            worst = std.num.max(worst, mine)
+            if mine > worst {
+                worst = mine
+                peak = o
+                peak_at = k
+                peak_held = held
+            }
+            if held > 200_000 { queued += 1 } else { calm = std.num.max(calm, mine) }
             sum.sweep += o.sweep
             sum.cars += o.cars
             sum.plan += o.plan
@@ -240,7 +274,8 @@ priv fn measure(mut scene: millionfold.scene.Scene, c: millionfold.city.City) ne
             if k == frames + warm - 1 { sum = millionfold.scene.Cost { sweep: sum.sweep, cars: sum.cars, plan: sum.plan, calls: sum.calls, ..o } }
         }
         let us = frames * 1000
-        std.sys.Stdio.eprintln("${p.0}: Blood ${(sum.sweep + sum.cars + sum.plan) / us} us a frame (sweep ${sum.sweep / us}, cars ${sum.cars / us}, plan ${sum.plan / us}), worst ${worst / 1000} us; GL calls ${sum.calls / us} us; frame to finish ${gpu / us} us; chunks ${sum.chunks}, parts ${sum.parts}, triangles ${sum.triangles}, shadows ${sum.shadow_parts} parts ${sum.shadow_triangles} triangles")
+        took.sort()
+        std.sys.Stdio.eprintln("${p.0}: Blood ${(sum.sweep + sum.cars + sum.plan) / us} us a frame (sweep ${sum.sweep / us}, cars ${sum.cars / us}, plan ${sum.plan / us}), worst ${worst / 1000} us (sweep ${peak.sweep / 1000}, cars ${peak.cars / 1000}, plan ${peak.plan / 1000}, rebuilt ${peak.rebuilt}; frame $peak_at, of which ${peak_held / 1000} us waiting for a processor); $queued frames had to wait, worst of the others ${calm / 1000} us; GL calls ${sum.calls / us} us; frame to finish ${took[took.len() / 2] / 1000} us (median, longest ${took[took.len() - 1] / 1000}); $rebuilt chunks rebuilt; chunks ${sum.chunks}, parts ${sum.parts}, triangles ${sum.triangles}, shadows ${sum.shadow_parts} parts ${sum.shadow_triangles} triangles")
     }
 }
 
@@ -258,14 +293,22 @@ pub fn run(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs,
         }
         let t1 = std.perf.now_ns()
         let scene = millionfold.scene.Scene.new(std.sys.Fs.read(millionfold.glyphs.FILE)?)?
-        let board: Option<Board> = if args[1] == "board" { .Some(Board.lay(mut scene, c)) } else { .None }
+        let board: Option<Board> = if args[1] == "board" { .Some(Board.lay(mut scene, mut c)) } else { .None }
         let t2 = std.perf.now_ns()
         let views: Vec<str> = [a.clone() for a in args.view_of()[3..]]
-        if views.len() == 1 && views[0] == "time" { measure(mut scene, c) } else {
+        if views.len() > 0 && views[0] == "time" {
+            // `time` alone measures the level that suits the machine, `time 0` to `time 3` a given one.
+            if views.len() > 1 { scene.quality = level(std.num.parse_f64(views[1])?.to_f32()) }
+            std.sys.Stdio.eprintln("quality ${scene.quality}")
+            measure(mut scene, mut c)
+        } else {
             if views.len() == 0 { views = ["230,230,0.7,0.62,120,10", "262,250,0.4,0.42,26,15.5", "262,250,2.2,0.35,45,21.5", "256,256,0,1,420,12"] }
             for i in 0..views.len() {
                 let v = view_of(views[i], c.w)?
-                for warm in 0u64..if scene.quality == .Fast { 1 } else { 3 } {
+                for word in std.text.split(views[i], ",") {
+                    if word.starts_with("quality=") { scene.quality = level(std.num.parse_f64(word[8..])?.to_f32()) }
+                }
+                for warm in 0u64..if scene.quality == .Low { 1 } else { 3 } {
                     v.fresh = warm == 0
                     v.whole = warm == 0
                     if board is .Some(b) { b.move_on(mut scene) }
