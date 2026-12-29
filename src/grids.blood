@@ -1,0 +1,212 @@
+/// Power, fresh water and sewers of one city together: who asks for how much, and what the three
+/// networks make of it.
+///
+/// Call `Grids.step` once a day after building work, then ask `Grids.service` for each building.
+namespace millionfold.grids
+
+/// What one building draws in a day. Power in kW, water and waste in units of one resident's use.
+@derive(Copy)
+pub struct Load { at: millionfold.roads.Point, power: u32, water: u32, waste: u32, first: bool = false }
+
+/// The weather, as shares of what wind and sun plants can make, and a factor on all power use.
+@derive(Copy)
+pub struct Sky { wind: f32 = 0.6, sun: f32 = 0.6, use: f32 = 1.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Source { Power, Water, Sewer }
+
+pub struct Grids {
+    power: millionfold.power.Grid
+    water: millionfold.pipes.Net
+    sewer: millionfold.pipes.Net
+    adopted: u64 = 0
+}
+
+pub fn Grids.new() -> Grids {
+    Grids {
+        power: millionfold.power.Grid.new()
+        water: millionfold.pipes.Net.new(false)
+        sewer: millionfold.pipes.Net.new(true)
+    }
+}
+
+/// Which network a kind of building feeds, how much it can do in a day, and cents for a thousand kW.
+pub fn source(k: millionfold.world.Kind) -> Option<(Source, u32, u32)> {
+    match k {
+        .WindFarm => .Some((Source.Power, 1_500, 0))
+        .SolarField => .Some((Source.Power, 20_000, 0))
+        .GasPlant => .Some((Source.Power, 30_000, 900))
+        .Pump => .Some((Source.Water, 26_000, 0))
+        .Treatment => .Some((Source.Sewer, 45_000, 0))
+        _ => .None
+    }
+}
+
+pub fn middle(b: millionfold.world.Building) -> millionfold.roads.Point {
+    let half = b.size.to_f32() / 2.0
+    millionfold.siting.point(b.x.to_f32() + half, b.y.to_f32() + half)
+}
+
+pub fn load_of(b: millionfold.world.Building, use: f32) -> Load {
+    let used = b.used.to_u32()
+    let first = b.zone == .None
+    // Works draw more power than desks and homes, and public buildings always draw a little.
+    let watts = used * (if b.kind == .Works { 2u32 } else { 1 }) + (if first { 20u32 } else { 0 })
+    Load { at: middle(b), power: (watts.to_f32() * use).to_u32(), water: used, waste: used, first }
+}
+
+/// Links new plants, pumps and treatment works of `World` to the networks and drops demolished ones.
+pub fn Grids.adopt(mut g: Grids, w: millionfold.world.World) {
+    if g.adopted == w.build_rev { return }
+    g.adopted = w.build_rev
+    let known = Vec.filled<bool>(w.buildings.len(), false)
+    for b in mut g.power.buses {
+        if !b.alive || b.owner == 0 { continue }
+        if stands(w, b.owner, b.at, .Power) { known[b.owner - 1] = true } else {
+            b.alive = false
+            g.power.rev += 1
+        }
+    }
+    let power = g.power.buses.view_of()
+    for l in mut g.power.lines { if !power[l.a].alive || !power[l.b].alive { l.alive = false } }
+    keep(mut g.water, w, mut known, .Water)
+    keep(mut g.sewer, w, mut known, .Sewer)
+    for i in 0..w.buildings.len() {
+        let b = w.buildings[i]
+        if !b.alive || known[i] { continue }
+        let .Some(s) = source(b.kind) else { continue }
+        let owner = i.to_u32() + 1
+        match s.0 {
+            .Power => { let _ = g.power.add_plant(middle(b), s.1, s.2, owner) }
+            .Water => { let _ = g.water.add_works(w, middle(b), s.1, owner) }
+            .Sewer => { let _ = g.sewer.add_works(w, middle(b), s.1, owner) }
+        }
+    }
+}
+
+priv fn stands(w: millionfold.world.World, owner: u32, at: millionfold.roads.Point, what: Source) -> bool {
+    if owner.to_u64() > w.buildings.len() { return false }
+    let b = w.buildings[owner - 1]
+    let here = middle(b)
+    if !b.alive || here.x != at.x || here.z != at.z { return false }
+    if source(b.kind) is .Some(s) { s.0 == what } else { false }
+}
+
+priv fn keep(mut n: millionfold.pipes.Net, w: millionfold.world.World, mut known: Vec<bool>, what: Source) {
+    for k in mut n.knots {
+        if !k.alive || k.owner == 0 { continue }
+        if stands(w, k.owner, k.at, what) { known[k.owner - 1] = true } else {
+            k.alive = false
+            n.rev += 1
+        }
+    }
+    let knots = n.knots.view_of()
+    for p in mut n.pipes { if !knots[p.a].alive || !knots[p.b].alive { p.alive = false } }
+}
+
+struct Sum { need: Vec<u32>, vital: Vec<u32>, water: Vec<u32>, waste: Vec<u32>, dim: u64 = 0, dry: u64 = 0, foul: u64 = 0 }
+
+/// Buildings in one task. A hundred thousand take under two milliseconds on one core, and waking
+/// others for less costs more than it saves.
+const PART: u64 = 131072
+
+/// Adds up what every building draws from the works that serve it, over all cores. The sums are
+/// whole numbers, so they do not depend on how the work was split.
+pub fn Grids.gather(mut g: Grids, buildings: [millionfold.world.Building], use: f32) needs { std.tasks.Tasks } {
+    g.power.refresh()
+    g.water.refresh()
+    g.sewer.refresh()
+    let feeders = g.power.buses.len() * millionfold.power.FEEDERS
+    let starts = [i * PART for i in 0..(buildings.len() + PART - 1) / PART]
+    let parts: Vec<Sum> = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let s = Sum {
+            need: Vec.filled<u32>(feeders, 0), vital: Vec.filled<u32>(feeders, 0)
+            water: Vec.filled<u32>(g.water.knots.len(), 0), waste: Vec.filled<u32>(g.sewer.knots.len(), 0)
+        }
+        for i in from..std.num.min(from + PART, buildings.len()) {
+            if !buildings[i].alive { continue }
+            let l = load_of(buildings[i], use)
+            let c = millionfold.siting.cell(l.at)
+            let p = g.power.area[c]
+            if p == 0 { s.dim += l.power.to_u64() } else {
+                s.need[p - 1] += l.power
+                if l.first { s.vital[p - 1] += l.power }
+            }
+            let h = g.water.area[c]
+            if h == 0 { s.dry += l.water.to_u64() } else { s.water[h - 1] += l.water }
+            let d = g.sewer.area[c]
+            if d == 0 { s.foul += l.waste.to_u64() } else { s.waste[d - 1] += l.waste }
+        }
+        move s
+    }
+    g.power.need = Vec.filled<u32>(feeders, 0)
+    g.power.vital = Vec.filled<u32>(feeders, 0)
+    g.water.need = Vec.filled<u32>(g.water.knots.len(), 0)
+    g.sewer.need = Vec.filled<u32>(g.sewer.knots.len(), 0)
+    g.power.unreached = 0
+    g.water.unreached = 0
+    g.sewer.unreached = 0
+    for s in parts {
+        for i in 0..feeders {
+            g.power.need[i] += s.need[i]
+            g.power.vital[i] += s.vital[i]
+        }
+        for i in 0..s.water.len() { g.water.need[i] += s.water[i] }
+        for i in 0..s.waste.len() { g.sewer.need[i] += s.waste[i] }
+        g.power.unreached += s.dim
+        g.water.unreached += s.dry
+        g.sewer.unreached += s.foul
+    }
+}
+
+/// How foul the river is at an intake: raw waste water from outfalls nearby, thinned by distance.
+priv fn Grids.taint_at(g: Grids, p: millionfold.roads.Point) -> f32 {
+    let sum: f32 = 0.0
+    for k in g.sewer.knots {
+        if !k.alive || k.job != .Outfall || k.made >= 0 { continue }
+        let d = millionfold.siting.distance(k.at, p)
+        if d < 120.0 { sum += (0.0 - k.made.to_f32()) / 26000.0 * (1.0 - d / 120.0) }
+    }
+    std.f32.min(sum, 1.0)
+}
+
+/// A day of all three networks. Pumps and works run only where the grid has power.
+pub fn Grids.step(mut g: Grids, w: millionfold.world.World, sky: Sky) needs { std.tasks.Tasks } {
+    g.adopt(w)
+    for b in mut g.power.buses {
+        if !b.alive || b.owner == 0 { continue }
+        let kind = w.buildings[b.owner - 1].kind
+        let share = match kind { .WindFarm => sky.wind, .SolarField => sky.sun, _ => 1.0 }
+        if source(kind) is .Some(s) { b.make = (s.1.to_f32() * share).to_u32() }
+    }
+    g.gather(w.buildings, sky.use)
+    g.power.step()
+    for i in 0..g.water.knots.len() {
+        let k = g.water.knots[i]
+        if !k.alive { continue }
+        let runs = (k.job != .Works && k.job != .Pump) || g.power.lit_first(k.at)
+        let foul = if k.job == .Works { g.taint_at(k.at) } else { 0.0 }
+        g.water.set_state(i, runs, foul)
+    }
+    for i in 0..g.sewer.knots.len() {
+        let k = g.sewer.knots[i]
+        if !k.alive { continue }
+        g.sewer.set_state(i, (k.job != .Works && k.job != .Pump) || g.power.lit_first(k.at), 0.0)
+    }
+    g.water.step()
+    g.sewer.step()
+}
+
+/// What an address gets today, as the bits of `Building.flags`: 1 power, 2 water, 32 sewer.
+pub fn Grids.service(g: Grids, b: millionfold.world.Building) -> u8 {
+    let p = middle(b)
+    let on = if b.zone == .None { g.power.lit_first(p) } else { g.power.lit(p) }
+    let bits: u8 = if on { 1 } else { 0 }
+    if g.water.flows(p) {
+        bits |= 2
+        if g.sewer.flows(p) { bits |= 32 }
+    }
+    bits
+}
+
+pub fn Grids.upkeep(g: Grids) -> i64 { g.power.upkeep() + g.water.upkeep() + g.sewer.upkeep() }

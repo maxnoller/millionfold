@@ -1,0 +1,278 @@
+/// Buildings described as a list of simple solids, turned into a `Mesh`. No binary files are needed.
+///
+/// Files speak in metres: x runs east, y up, z south, and the origin is the middle of the plot on the ground.
+namespace millionfold.mods.shape
+
+@derive(Copy, Eq, Show)
+pub enum Solid { Box, Gable, Hip, Cylinder, Dome }
+
+pub const SOLIDS: [str; 5] = ["box", "gable", "hip", "cylinder", "dome"]
+priv const SOLID: [Solid; 5] = [.Box, .Gable, .Hip, .Cylinder, .Dome]
+
+pub const MATERIALS: [str; 18] = [
+    "plaster", "brick", "concrete", "timber", "metal", "glass", "roof_tile", "roof_flat", "asphalt", "paving"
+    "marking", "grass", "leaf", "bark", "soil", "paint", "lamp", "water"
+]
+priv const MATERIAL: [millionfold.mesh.Material; 18] = [
+    .Plaster, .Brick, .Concrete, .Timber, .Metal, .Glass, .RoofTile, .RoofFlat, .Asphalt, .Paving
+    .Marking, .Grass, .Leaf, .Bark, .Soil, .Paint, .Lamp, .Water
+]
+
+/// Metres along one side of a tile.
+pub const TILE: f32 = 16.0
+pub const MOST_PARTS: u64 = 200
+pub const MOST_TRIANGLES: u64 = 20000
+
+@derive(Copy)
+pub struct Vec3 { x: f32, y: f32, z: f32 }
+
+@derive(Copy)
+pub struct Part {
+    solid: Solid
+    /// The middle of the underside.
+    at: Vec3
+    size: Vec3
+    /// Degrees clockwise, seen from above.
+    turn: f32 = 0.0
+    material: millionfold.mesh.Material = .Plaster
+    tint: f32 = 0.5
+    glow: f32 = 0.0
+    /// Corners of a cylinder or dome.
+    sides: u64 = 12
+    /// Width of a cylinder's top as a share of its foot; zero makes a cone.
+    top: f32 = 1.0
+    /// How often the part is repeated along each axis, and how far apart.
+    count: [u64; 3] = [1, 1, 1]
+    step: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    line: u64 = 0
+}
+
+priv fn sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+priv fn unit(a: Vec3) -> Vec3 {
+    let l = std.f32.sqrt(dot(a, a))
+    if l < 0.000001 { return Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    Vec3 { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+priv fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+/// Where one copy of a part stands.
+@derive(Copy)
+priv struct Stand { at: Vec3, sin: f32, cos: f32, material: millionfold.mesh.Material, tint: f32, glow: f32 }
+
+priv fn Stand.spin(s: Stand, p: Vec3) -> Vec3 { v3(p.x * s.cos - p.z * s.sin, p.y, p.x * s.sin + p.z * s.cos) }
+
+priv fn Stand.vertex(s: Stand, p: Vec3, n: Vec3, u: f32, v: f32) -> millionfold.mesh.Vertex {
+    let q = s.spin(p)
+    let m = s.spin(n)
+    millionfold.mesh.Vertex {
+        x: (q.x + s.at.x) / TILE, y: (q.y + s.at.y) / TILE, z: (q.z + s.at.z) / TILE
+        nx: m.x, ny: m.y, nz: m.z, u, v
+    }
+}
+
+/// A flat face with three or four corners, turned to look away from `inside`.
+priv fn face(mut m: millionfold.mesh.Mesh, s: Stand, p: [Vec3; 4], corners: u64, inside: Vec3) {
+    let n = cross(sub(p[1], p[0]), sub(p[2], p[0]))
+    let flip = dot(n, sub(p[0], inside)) < 0.0
+    n = unit(if flip { v3(-n.x, -n.y, -n.z) } else { n })
+    let across = if std.f32.abs(n.y) > 0.99 { v3(1.0, 0.0, 0.0) } else { unit(cross(v3(0.0, 1.0, 0.0), n)) }
+    let along = cross(n, across)
+    let at: [millionfold.mesh.Vertex; 4] = [millionfold.mesh.Vertex { x: 0.0, y: 0.0, z: 0.0 }; 4]
+    for i in 0..corners {
+        let q = p[if flip { corners - 1 - i } else { i }]
+        at[i] = s.vertex(q, n, dot(q, across), dot(q, along))
+    }
+    m.triangle(at[0], at[1], at[2], s.material, s.tint, s.glow)
+    if corners == 4 { m.triangle(at[0], at[2], at[3], s.material, s.tint, s.glow) }
+}
+
+priv fn quad(mut m: millionfold.mesh.Mesh, s: Stand, a: Vec3, b: Vec3, c: Vec3, d: Vec3, inside: Vec3) {
+    face(mut m, s, [a, b, c, d], 4, inside)
+}
+
+priv fn tri(mut m: millionfold.mesh.Mesh, s: Stand, a: Vec3, b: Vec3, c: Vec3, inside: Vec3) {
+    face(mut m, s, [a, b, c, c], 3, inside)
+}
+
+/// A solid with a rectangular foot whose top is a smaller rectangle, a ridge or a point.
+priv fn block(mut m: millionfold.mesh.Mesh, s: Stand, size: Vec3, top_x: f32, top_z: f32) {
+    let x = size.x / 2.0
+    let z = size.z / 2.0
+    let y = size.y
+    let tx = top_x / 2.0
+    let tz = top_z / 2.0
+    let inside = v3(0.0, y * 0.3, 0.0)
+    let a = [v3(-x, 0.0, -z), v3(x, 0.0, -z), v3(x, 0.0, z), v3(-x, 0.0, z)]
+    let b = [v3(-tx, y, -tz), v3(tx, y, -tz), v3(tx, y, tz), v3(-tx, y, tz)]
+    for i in 0u64..4 {
+        let j = (i + 1) % 4
+        let wide = if i % 2 == 0 { tx } else { tz }
+        if wide > 0.0 { quad(mut m, s, a[i], a[j], b[j], b[i], inside) } else { tri(mut m, s, a[i], a[j], b[i], inside) }
+    }
+    if tx > 0.0 && tz > 0.0 { quad(mut m, s, b[0], b[1], b[2], b[3], inside) }
+    if s.at.y > 0.05 { quad(mut m, s, a[0], a[1], a[2], a[3], inside) }
+}
+
+/// A ring of smooth quads between two heights; `lean` is the upward share of the surface normal at each.
+priv fn band(
+    mut m: millionfold.mesh.Mesh, s: Stand, size: Vec3, sides: u64
+    y0: f32, w0: f32, lean0: f32, y1: f32, w1: f32, lean1: f32
+) {
+    let rx = size.x / 2.0
+    let rz = size.z / 2.0
+    let girth = 3.14159 * (rx + rz)
+    for i in 0..sides {
+        let at: [millionfold.mesh.Vertex; 4] = [millionfold.mesh.Vertex { x: 0.0, y: 0.0, z: 0.0 }; 4]
+        for k in 0u64..4 {
+            let step = if k == 0 || k == 3 { i } else { i + 1 }
+            let turn = step.to_f32() / sides.to_f32()
+            // Corners run against the clock seen from above, so that the outside faces out.
+            let sin = std.f32.sin(-turn * 6.2831853)
+            let cos = std.f32.cos(-turn * 6.2831853)
+            let (y, w, lean) = if k < 2 { (y0, w0, lean0) } else { (y1, w1, lean1) }
+            let out = unit(v3(cos / rx, 0.0, sin / rz))
+            let flat = std.f32.sqrt(std.f32.max(1.0 - lean * lean, 0.0))
+            at[k] = s.vertex(v3(cos * rx * w, y, sin * rz * w), v3(out.x * flat, lean, out.z * flat), turn * girth, y)
+        }
+        if w0 > 0.0 { m.triangle(at[0], at[1], at[2], s.material, s.tint, s.glow) }
+        if w1 > 0.0 { m.triangle(at[0], at[2], at[3], s.material, s.tint, s.glow) }
+    }
+}
+
+priv fn disc(mut m: millionfold.mesh.Mesh, s: Stand, size: Vec3, sides: u64, y: f32, w: f32, up: bool) {
+    let inside = v3(0.0, if up { y - 1.0 } else { y + 1.0 }, 0.0)
+    for i in 0..sides {
+        let a = i.to_f32() / sides.to_f32() * 6.2831853
+        let b = (i + 1).to_f32() / sides.to_f32() * 6.2831853
+        let rx = size.x / 2.0 * w
+        let rz = size.z / 2.0 * w
+        tri(mut m, s, v3(0.0, y, 0.0), v3(std.f32.cos(a) * rx, y, std.f32.sin(a) * rz), v3(std.f32.cos(b) * rx, y, std.f32.sin(b) * rz), inside)
+    }
+}
+
+priv const RINGS: u64 = 5
+
+/// Triangles in all copies of a part.
+pub fn Part.triangles(p: Part) -> u64 {
+    let one = match p.solid { .Box => 12, .Gable | .Hip => 8, .Cylinder => p.sides * 4, .Dome => p.sides * (RINGS * 2 + 1) }
+    one * p.count[0] * p.count[1] * p.count[2]
+}
+
+pub fn Part.build(p: Part, mut m: millionfold.mesh.Mesh) {
+    let angle = p.turn * 0.017453293
+    for i in 0..p.count[0] {
+        for j in 0..p.count[1] {
+            for k in 0..p.count[2] {
+                let s = Stand {
+                    at: v3(
+                        p.at.x + p.step.x * i.to_f32(), p.at.y + p.step.y * j.to_f32(), p.at.z + p.step.z * k.to_f32()
+                    )
+                    sin: std.f32.sin(angle), cos: std.f32.cos(angle), material: p.material, tint: p.tint, glow: p.glow
+                }
+                solid(mut m, s, p)
+            }
+        }
+    }
+}
+
+priv fn solid(mut m: millionfold.mesh.Mesh, s: Stand, p: Part) {
+    let size = p.size
+    match p.solid {
+        .Box => block(mut m, s, size, size.x, size.z)
+        .Gable => block(mut m, s, size, size.x, 0.0)
+        .Hip => block(mut m, s, size, std.f32.max(size.x - size.z, 0.0), std.f32.max(size.z - size.x, 0.0))
+        .Cylinder => {
+            // The mean radius decides how far a cone's side leans.
+            let run = (size.x + size.z) / 4.0 * (1.0 - p.top)
+            let lean = run / std.f32.sqrt(run * run + size.y * size.y)
+            band(mut m, s, size, p.sides, 0.0, 1.0, lean, size.y, p.top, lean)
+            if p.top > 0.0 { disc(mut m, s, size, p.sides, size.y, p.top, true) }
+            if s.at.y > 0.05 { disc(mut m, s, size, p.sides, 0.0, 1.0, false) }
+        }
+        .Dome => {
+            for r in 0..RINGS {
+                let a = r.to_f32() / RINGS.to_f32() * 1.5707963
+                let b = (r + 1).to_f32() / RINGS.to_f32() * 1.5707963
+                let last = r + 1 == RINGS
+                band(
+                    mut m, s, size, p.sides, std.f32.sin(a) * size.y, std.f32.cos(a), std.f32.sin(a)
+                    std.f32.sin(b) * size.y, if last { 0.0 } else { std.f32.cos(b) }, std.f32.sin(b)
+                )
+            }
+            if s.at.y > 0.05 { disc(mut m, s, size, p.sides, 0.0, 1.0, false) }
+        }
+    }
+}
+
+pub fn mesh(parts: [Part]) -> millionfold.mesh.Mesh {
+    let m = millionfold.mesh.Mesh.new()
+    for p in parts { p.build(mut m) }
+    m
+}
+
+priv fn point(v: Vec<f64>) -> Vec3 { v3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()) }
+
+/// Reads the `part` tables of `n`. The parts must stay on a plot of `plot` by `plot` tiles.
+pub fn read(mut f: millionfold.mods.form.Form, n: millionfold.mods.form.Node, plot: u64) -> Option<Vec<Part>> {
+    let .Some(list) = f.take(n, "part") else { return .None }
+    if !(list.data is .List) {
+        f.wrong(list.line, "write each part under its own [[...part]] heading")
+        return .None
+    }
+    if list.items.len() > MOST_PARTS {
+        f.wrong(list.line, "${list.items.len()} parts are too many; at most $MOST_PARTS are allowed")
+        return .None
+    }
+    let out: Vec<Part> = []
+    let triangles: u64 = 0
+    for item in list.items {
+        let g = millionfold.mods.form.Form.new(f.file, "a part", item)
+        g.require(item, "shape")
+        g.require(item, "size")
+        let which = g.choice(item, "shape", SOLIDS)
+        let size = g.numbers(item, "size", 3, 0.05, 400.0)
+        let at = g.numbers(item, "at", 3, -200.0, 400.0)
+        let count = g.numbers(item, "count", 3, 1.0, 100.0)
+        let step = g.numbers(item, "step", 3, -200.0, 200.0)
+        let material = g.choice(item, "material", MATERIALS)
+        let p = Part {
+            solid: SOLID[which ?? 0], line: item.line
+            at: match at { .Some(v) => point(v), .None => v3(0.0, 0.0, 0.0) }
+            size: match size { .Some(v) => point(v), .None => v3(1.0, 1.0, 1.0) }
+            step: match step { .Some(v) => point(v), .None => v3(0.0, 0.0, 0.0) }
+            turn: (g.number(item, "turn", -360.0, 360.0) ?? 0.0).to_f32()
+            material: MATERIAL[material ?? 0]
+            tint: (g.number(item, "tint", 0.0, 1.0) ?? 0.5).to_f32()
+            glow: (g.number(item, "glow", 0.0, 1.0) ?? 0.0).to_f32()
+            sides: (g.whole(item, "sides", 3, 48) ?? 12).to_u64()
+            top: (g.number(item, "top", 0.0, 1.0) ?? 1.0).to_f32()
+            count: match count { .Some(v) => [v[0].to_u64(), v[1].to_u64(), v[2].to_u64()], .None => [1, 1, 1] }
+        }
+        if p.at.y < -5.0 { g.wrong(item.line, "a part must not start more than 5 m below the ground") }
+        triangles += p.triangles()
+        if triangles > MOST_TRIANGLES {
+            g.wrong(item.line, "the model grows past $MOST_TRIANGLES triangles here; use fewer copies or sides")
+        } else if g.problems.is_empty() {
+            let half = plot.to_f32() / 2.0 + 0.002
+            let m = millionfold.mesh.Mesh.new()
+            p.build(mut m)
+            for i in 0..m.vertices() {
+                let x = m.data[i * millionfold.mesh.FLOATS]
+                let z = m.data[i * millionfold.mesh.FLOATS + 2]
+                if std.f32.abs(x) > half || std.f32.abs(z) > half {
+                    let side = plot * 16
+                    g.wrong(item.line, "the part reaches outside its plot of $side by $side metres")
+                    break
+                }
+            }
+        }
+        let _ = g.finish(item, mut f.problems)
+        if triangles > MOST_TRIANGLES { break }
+        out.push(p)
+    }
+    .Some(move out)
+}

@@ -1,0 +1,329 @@
+/// TOML that remembers where everything was written, and a reader that reports each mistake with its line.
+namespace millionfold.mods.form
+
+/// Something wrong in a mod. A grave problem switches the mod off; the others are advice.
+pub struct Problem { file: str, line: u64 = 0, grave: bool = true, text: str }
+
+pub fn Problem.show(p: Problem) -> str {
+    let kind = if p.grave { "error" } else { "warning" }
+    if p.line == 0 { "${p.file}: $kind: ${p.text}" } else { "${p.file}:${p.line}: $kind: ${p.text}" }
+}
+
+pub enum Data {
+    Text { v: str }, Whole { v: i64 }, Real { v: f64 }, Flag { v: bool }, Date, List, Table
+}
+
+/// A value, the name it was given and the line that names it. Lists and tables have `items`.
+pub struct Node { key: str, line: u64, data: Data, items: Vec<Node> }
+
+pub fn Data.kind(d: Data) -> str {
+    match d {
+        .Text { .. } => "text", .Whole { .. } => "a whole number", .Real { .. } => "a number", .Flag { .. } => "true or false"
+        .Date => "a date", .List => "a list", .Table => "a table"
+    }
+}
+
+pub fn Node.find(n: Node, key: str) -> Option<view Node> {
+    if !(n.data is .Table) { return .None }
+    for item in n.items { if item.key == key { return .Some(item) } }
+    .None
+}
+
+// Line numbers come from the syntax tree, values from the parser: both are the package's own reading of the file.
+
+priv fn line_at(starts: [u64], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+priv fn note(mut lines: Map<str, u64>, path: str, line: u64) {
+    if !lines.contains_str(path) { lines.insert(path.clone(), line) }
+}
+
+priv fn note_keys(mut lines: Map<str, u64>, base: str, keys: [toml.KeySegment], line: u64) -> str {
+    let path = base.clone()
+    for k in keys {
+        path = "$path/${k.name}"
+        note(mut lines, path, line)
+    }
+    path
+}
+
+priv fn note_value(mut lines: Map<str, u64>, path: str, v: toml.CstValue, starts: [u64]) {
+    match v {
+        .Scalar { .. } => {}
+        .Array { arr } => {
+            for i in 0..arr.items.len() {
+                let here = "$path/$i"
+                note(mut lines, here, line_at(starts, arr.items[i].value_span.start))
+                note_value(mut lines, here, arr.items[i].value, starts)
+            }
+        }
+        .InlineTable { table } => {
+            for e in table.entries {
+                let here = note_keys(mut lines, path, e.keys, line_at(starts, e.key_span.start))
+                note_value(mut lines, here, e.value, starts)
+            }
+        }
+    }
+}
+
+priv fn map_lines(doc: toml.CstDoc, starts: [u64]) -> Map<str, u64> {
+    let lines: Map<str, u64> = Map.new()
+    for s in doc.sections {
+        let base = ""
+        let head = line_at(starts, s.header_line_span.start)
+        for a in s.addr {
+            base = "$base/${a.key}"
+            note(mut lines, base, head)
+            if a.aot_index is .Some(i) {
+                base = "$base/$i"
+                note(mut lines, base, head)
+            }
+        }
+        for item in s.items {
+            if item is .Entry { entry } {
+                let here = note_keys(mut lines, base, entry.keys, line_at(starts, entry.key_span.start))
+                note_value(mut lines, here, entry.value, starts)
+            }
+        }
+    }
+    lines
+}
+
+priv fn build(value: toml.Value, key: str, path: str, above: u64, lines: Map<str, u64>) -> Node {
+    let line = lines.lookup_str(path) ?? above
+    let inside: Vec<Node> = []
+    let data: Data = match value {
+        .Str { v } => .Text { v: v.clone() }
+        .Int { v } => .Whole { v }
+        .Float { v } => .Real { v }
+        .Bool { v } => .Flag { v }
+        .DateTime { .. } => .Date
+        .Array { items } => {
+            for i in 0..items.len() { inside.push(build(items[i], "$i", "$path/$i", line, lines)) }
+            .List
+        }
+        .Table { entries } => {
+            for e in entries { inside.push(build(e.value, e.key, "$path/${e.key}", line, lines)) }
+            .Table
+        }
+    }
+    Node { key: key.clone(), line, data: move data, items: move inside }
+}
+
+/// Reads a whole file. A syntax error is one problem with its line, and the answer is `.None`.
+pub fn parse(file: str, bytes: [u8], mut problems: Vec<Problem>) -> Option<Node> {
+    let mark = bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    let body: [u8] = if mark { bytes[3..bytes.len()] } else { bytes }
+    try {
+        let value = toml.parse_bytes(body)?
+        let doc = toml.parse_cst_bytes_with(body, .V1_1)?
+        let starts: Vec<u64> = [0]
+        for i in 0..body.len() { if body[i] == '\n' { starts.push(i + 1) } }
+        let lines = map_lines(doc, starts)
+        .Some(build(value, "", "", 1, lines))
+    } catch {
+        toml.Error { line, msg, .. } => {
+            problems.push(Problem { file: file.clone(), line, text: move msg })
+            .None
+        }
+    }
+}
+
+/// Reads one table field by field. Whatever nobody asked for is a mistake, most likely a misspelling.
+pub struct Form { file: str, what: str, line: u64, asked: Vec<str>, problems: Vec<Problem> }
+
+pub fn Form.new(file: str, what: str, n: Node) -> Form {
+    let f = Form { file: file.clone(), what: what.clone(), line: n.line, asked: [], problems: [] }
+    if !(n.data is .Table) { f.wrong(n.line, "$what must be a table, not ${n.data.kind()}") }
+    f
+}
+
+pub fn Form.wrong(mut f: Form, line: u64, text: str) {
+    f.problems.push(Problem { file: f.file.clone(), line, text: text.clone() })
+}
+
+pub fn Form.advise(mut f: Form, line: u64, text: str) {
+    f.problems.push(Problem { file: f.file.clone(), line, grave: false, text: text.clone() })
+}
+
+/// Marks a field as known and answers it.
+pub fn Form.take(mut f: Form, n: Node, key: str) -> Option<view Node> from { n } {
+    f.asked.push(key.clone())
+    n.find(key)
+}
+
+pub fn Form.require(mut f: Form, n: Node, key: str) {
+    if n.data is .Table { if n.find(key) is .None { f.wrong(f.line, "${f.what} needs '$key'") } }
+}
+
+pub fn Form.text(mut f: Form, n: Node, key: str, most: u64) -> Option<str> {
+    let .Some(x) = f.take(n, key) else { return .None }
+    let .Text { v } = x.data else {
+        f.wrong(x.line, "'$key' must be text in quotes, not ${x.data.kind()}")
+        return .None
+    }
+    let letters: u64 = 0
+    for c in v.chars() {
+        letters += 1
+        if c < 32 || c == 127 {
+            f.wrong(x.line, "'$key' must not hold line breaks or control characters")
+            return .None
+        }
+    }
+    if letters > most {
+        f.wrong(x.line, "'$key' has $letters characters, and at most $most are allowed")
+        return .None
+    }
+    .Some(v.clone())
+}
+
+priv fn real_of(n: Node) -> Option<f64> {
+    match n.data { .Whole { v } => .Some(v.to_f64()), .Real { v } => .Some(v), _ => .None }
+}
+
+pub fn Form.number(mut f: Form, n: Node, key: str, lo: f64, hi: f64) -> Option<f64> {
+    let .Some(x) = f.take(n, key) else { return .None }
+    f.number_of(x, "'$key'", lo, hi)
+}
+
+priv fn Form.number_of(mut f: Form, x: Node, name: str, lo: f64, hi: f64) -> Option<f64> {
+    let .Some(v) = real_of(x) else {
+        f.wrong(x.line, "$name must be a number, not ${x.data.kind()}")
+        return .None
+    }
+    if !(v >= lo && v <= hi) {
+        f.wrong(x.line, "$name is ${short(v)}, and must lie between ${short(lo)} and ${short(hi)}")
+        return .None
+    }
+    .Some(v)
+}
+
+pub fn Form.whole(mut f: Form, n: Node, key: str, lo: i64, hi: i64) -> Option<i64> {
+    let .Some(x) = f.take(n, key) else { return .None }
+    let .Whole { v } = x.data else {
+        f.wrong(x.line, "'$key' must be a whole number, not ${x.data.kind()}")
+        return .None
+    }
+    if v < lo || v > hi {
+        f.wrong(x.line, "'$key' is $v, and must lie between $lo and $hi")
+        return .None
+    }
+    .Some(v)
+}
+
+/// A list of exactly `count` numbers.
+pub fn Form.numbers(mut f: Form, n: Node, key: str, count: u64, lo: f64, hi: f64) -> Option<Vec<f64>> {
+    let .Some(x) = f.take(n, key) else { return .None }
+    if !(x.data is .List) || x.items.len() != count {
+        f.wrong(x.line, "'$key' must be a list of $count numbers")
+        return .None
+    }
+    let out: Vec<f64> = []
+    for item in x.items {
+        let .Some(v) = f.number_of(item, "'$key'", lo, hi) else { return .None }
+        out.push(v)
+    }
+    .Some(move out)
+}
+
+pub fn Form.texts(mut f: Form, n: Node, key: str, most: u64) -> Vec<str> {
+    let .Some(x) = f.take(n, key) else { return [] }
+    if !(x.data is .List) {
+        f.wrong(x.line, "'$key' must be a list of texts, not ${x.data.kind()}")
+        return []
+    }
+    if x.items.len() > most {
+        f.wrong(x.line, "'$key' has ${x.items.len()} items, and at most $most are allowed")
+        return []
+    }
+    let out: Vec<str> = []
+    for item in x.items {
+        if item.data is .Text { v } { out.push(v.clone()) } else {
+            f.wrong(item.line, "'$key' must hold only texts in quotes, not ${item.data.kind()}")
+        }
+    }
+    out
+}
+
+/// One word out of a fixed set; answers its place in the set.
+pub fn Form.choice(mut f: Form, n: Node, key: str, names: [str]) -> Option<u64> {
+    let .Some(x) = f.take(n, key) else { return .None }
+    let .Text { v } = x.data else {
+        f.wrong(x.line, "'$key' must be text in quotes, not ${x.data.kind()}")
+        return .None
+    }
+    for i in 0..names.len() { if names[i] == v { return .Some(i) } }
+    let line = x.line
+    let said = v.clone()
+    f.wrong(line, "'$key' does not know '${clip(said)}'${nearest(said, names)}")
+    .None
+}
+
+/// A name for something new: lower-case letters, digits and underscores.
+pub fn Form.id(mut f: Form, n: Node, key: str) -> Option<str> {
+    let .Some(v) = f.text(n, key, 40) else { return .None }
+    if is_id(v) { return .Some(move v) }
+    if n.find(key) is .Some(x) { f.wrong(x.line, "'$key' must start with a letter and hold only a-z, 0-9 and _") }
+    .None
+}
+
+pub fn is_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 || !std.text.is_ascii_lower(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '_' { return false }
+    }
+    true
+}
+
+/// Ends the reading: complains about unknown fields and hands all problems over.
+pub fn Form.finish(move f: Form, n: Node, mut problems: Vec<Problem>) -> bool {
+    if n.data is .Table {
+        for item in n.items {
+            if !f.asked.contains(item.key) {
+                let hint = nearest(item.key, f.asked)
+                f.wrong(item.line, "${f.what} has no field '${clip(item.key)}'$hint")
+            }
+        }
+    }
+    let good = true
+    for p in f.problems { if p.grave { good = false } }
+    let Form { problems: found, .. } = move f
+    for p in move found { problems.push(move p) }
+    good
+}
+
+/// Text from a file, cut short so that a message stays readable.
+pub fn clip(s: str) -> str {
+    if s.len() <= 60 { s.clone() } else { "${s[0..s.floor_char_boundary(60)]}..." }
+}
+
+pub fn nearest(word: str, names: [str]) -> str {
+    let best: u64 = 3
+    let found = ""
+    for name in names {
+        if std.text.damerau_levenshtein(word, name, 2) is .Some(d) {
+            if d < best {
+                best = d
+                found = name.clone()
+            }
+        }
+    }
+    if !found.is_empty() { return "; did you mean '$found'?" }
+    if names.len() == 0 || names.len() > 30 { return "" }
+    let list = std.text.join(names.to_vec(), ", ")
+    "; it knows $list"
+}
+
+pub fn short(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, 3)
+    s
+}
