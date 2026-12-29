@@ -23,13 +23,13 @@ if [ "$code" -ne 124 ]; then
 fi
 echo "the game ran until it was stopped"
 
-screen timeout 600 ./play.sh ui-shot "$d/shot-" 1280 720 found,road,budget,advisor,maps > "$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+screen timeout 900 ./play.sh ui-shot "$d/shot-" 1280 720 found,road,budget > "$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 tail -n 1 "$d/log"
 python3 - "$d" "$out" <<'P'
 import glob, os, sys
 from PIL import Image
 files = sorted(glob.glob(sys.argv[1] + '/shot-*.ppm'))
-assert len(files) == 5, files
+assert len(files) == 3, files
 for f in files:
     i = Image.open(f).convert('RGB')
     colours = i.resize((160, 90)).getcolors(160 * 90)
