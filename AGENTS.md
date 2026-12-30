@@ -3,7 +3,8 @@
 An original city-builder written entirely in Blood 0.0.26 (anomalyco/blood) with GLSL shaders. No C, no engine. The goal
 is a full-featured game of the genre with cities of 1,000,000 residents and more, on a map of about 16 km.
 
-**Original work only.** Own name, art, buildings, maps, texts, sounds, music and numbers. Never copy names, assets, text,
+**Original work only.** Own name, art, buildings, maps, texts, sounds, music and numbers. Only scans of surfaces may come from
+CC0 libraries, listed in `assets/SOURCES.md`: see `docs/realism.md`, the plan for how the game should look. Never copy names, assets, text,
 interface or data from Cities: Skylines or any other game, and no real brands.
 
 ## Blood
