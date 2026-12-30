@@ -56,4 +56,5 @@ prog('photo',const('post','FULL'),const('post','SHARED')+sh('FILM')+const('post'
 prog('nearby',full('',0,sh('FULL_V')),full('',0,const('nearby','NEARBY_F')))
 prog('smooth',full('',0,sh('FULL_V')),full('',0,const('nearby','SMOOTH_F')))
 prog('widen',full('',0,sh('FULL_V')),full('',0,const('nearby','WIDEN_F')))
+prog('steady',full('',0,sh('FULL_V')),full('',0,const('steady','STEADY_F')))
 print('errors',bad); sys.exit(bad>0)
