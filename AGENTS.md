@@ -91,6 +91,9 @@ is green. Nobody pushes to `main`.
 - `.github/workflows/ci.yml` runs check, lint, the packed game without a screen and the tests that a pull request can reach.
   `hourly.yml` runs all tests on the newest `main`, a tag does so too, and `soak.yml` the long runs twice a week. Try a workflow with
   `actionlint`.
+- A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:
+  `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
+  before it goes in. Nothing else belongs into that pull request.
 
 For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), `tools/notes.sh join 0.4.0` before a release, tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
