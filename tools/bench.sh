@@ -2,7 +2,8 @@
 # usage: tools/bench.sh COMMAND…   Runs a measurement of the processors when it is its turn, in the order of asking, and passes on its exit code.
 #        LIMIT=120 tools/bench.sh COMMAND…   lets it run for two minutes (1 if not said, 5 at most); then it is ended with exit code 124
 # While it runs it gets most of the processors, whatever the compilers of the others do: it has a group of its own with a hundred
-# times the share of any other agent. Programs still share memory and caches, so compare two versions in turn, A B A B, and take the fastest.
+# times the share of any other agent. That halves the disturbance and does not end it, for all still share cores, caches and memory: compare
+# two versions in turn, A B A B, and take the fastest of each. Times from another hour, tools/baseline.txt too, say nothing beside others.
 # Not for frames: whatever draws needs only `tools/card.sh measure`, which gives it the same share. Never use both for one command.
 set -u
 [ $# -gt 0 ] || { sed -n 2,6p "$0"; exit 2; }
