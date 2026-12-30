@@ -51,6 +51,7 @@ prog('mesh_melt',full(M,0,st),full(M,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
 prog('flora',full(M,0,sh('FLORA_V')),full(M,1,sh('FLORA_F')))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
+prog('rain',full('',0,sh('FULL_V')),full('',1,const('raindrops','FALL_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
 HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define AIR_HIGH 8.0\n#define DUST_HIGH 1.2\n#define DUST_KEEPS 0.9\n#define DUST_G 0.7\n'
 for n in ('AROUND_F','BETWEEN_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
