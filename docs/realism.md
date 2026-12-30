@@ -71,7 +71,8 @@ free: ask the lead.
 Uniforms for all programs go into `Frame`, at its end.
 
 **6. A frame** runs in this order: shadows, depth with normals and movement, occlusion and indirect light, opaque surfaces, sky and clouds, water and glass, air,
-reflections, smoothing over time, glow, exposure and tone, interface. Everything that moves says where it was in the frame before.
+reflections, smoothing over time, glow, exposure and tone, interface. Whatever moves by itself draws with stencil 1, so that smoothing does not
+mix it with what was there before (see `src/steady.blood`).
 
 **7. Levels of detail** stay the business of whoever owns the model, and each step is measured. A thing that is smaller than a pixel must
 have the average colour, roughness and brightness of the thing near by.
