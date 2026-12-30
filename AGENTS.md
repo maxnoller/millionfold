@@ -29,15 +29,17 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   smaller with `tools/prune.sh`; `blood cache prune` beside a running build breaks that build.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
-- Whoever needs both locks takes the bench lock first, then the card, never the other way round:
-  `flock /tmp/millionfold-bench.lock flock /tmp/millionfold-gpu.lock ...`. Otherwise two runs wait for each other for good.
+- The graphics card: `tools/card.sh picture ./program … --hidden` lets three take pictures at once, `tools/card.sh measure …` has the
+  card alone, for times. With the bench lock as well, that comes first, or two runs wait for each other for good:
+  `flock /tmp/millionfold-bench.lock tools/card.sh measure ./program … --hidden`.
 - Never open a window on the user's display and never play sound on the user's speakers. Unset `DISPLAY` and
   `WAYLAND_DISPLAY` in your shell. Software rendering takes every core it finds, so always limit it, one run at a time:
   `flock /tmp/millionfold-render.lock env LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
   Take few and small pictures while you work.
-- For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
-  a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
-  millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
+- For pictures prefer the graphics card without any window: `tools/shots.py sheet.jpg ./program ui-shot @ 1280 720 found,road` puts
+  them on one sheet, and `before,after` as programs side by side. A few seconds at a time, because the card also draws the user's
+  desktop. In your own viewer: `let hidden = millionfold.gl.wants_hidden(mut args)`,
+  `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
   without a graphics card does. Whatever is drawn fills a `Surface` (from `surface(...)` in `src/surfaces.blood`, or by itself) and ends
   in `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
