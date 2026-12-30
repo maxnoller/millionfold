@@ -141,4 +141,36 @@ Taking a day back comes once a day and takes 48 ms (longest 55), sending it off 
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
-100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps. The run over 10,000 steps: RUNNING.
+100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
+
+**10,000 steps**, twice (state of 29 December, 15:00):
+
+| Seed | Vehicles at first / at the end | Overlaps | Off the road | Through a red light | Longest wait |
+|---|---|---|---|---|---|
+| 9 | 24,576 / 35,470 | 11 | 0 | 0 | 992 s |
+| 4 | 24,209 / 32,335 | 11 | 0 | 0 | 971 s |
+
+**Not reached yet:** the aim is no overlap at all. Three things cause those that remain: a lorry just round a corner touches a bicycle beside it by 4 to
+12 cm (most of them), a car still changing lanes at the stop line meets a turning lorry, up to 32 cm, and single cases with a bicycle. The long waits
+are cars that want to the kerb and stand beside a cycle lane in which bicycles stand as well.
+
+## Random orders for hours
+`millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
+their stops, land, rules, undo and redo), flies from place to place at street level, and half the time also presses keys and clicks at random. After every order
+and every day it checks that plots, buildings, roads, lots and residents agree. A run ends early when they do not, or when the orders have driven out
+four people in five.
+
+    blood build millionfold.roam.main -o roam --release
+    ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
+    ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
+
+| Run | Cities | Frames at most | Crashes of the game | Contradictions |
+|---|---|---|---|---|
+| first, 12,000 people | 500 | 3,000 | 0 | 71 |
+| first, 60,000 people | 40 | 6,000 | 0 | 19 |
+| second, 12,000 people | 500 | 3,000 | 0 | 7 |
+| second, 60,000 people | 40 | 6,000 | 0 | 2, and one end that was the program's own fault |
+
+There were up to 624 vehicles and 10,214 people on foot near the camera at once. Nearly all contradictions of the first run came right after an undo: roads that came
+back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. Seven of the nine left come from
+laying an interchange or a roundabout, where lots at the edge of its surroundings may overlap others.

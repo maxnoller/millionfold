@@ -1,0 +1,181 @@
+/// Speed limits: what they do to the time on the way, the choice of way, noise and accidents, and that signs, vehicles,
+/// undo and saving agree on them. Uses the towns of `travel_tests` and `street_proof_tests`.
+namespace millionfold.travel
+
+test "a limit sets the pace, and no road is driven faster than it is built for" {
+    for kind in [millionfold.world.Road.Lane, .Street, .Avenue, .Highway] {
+        assert millionfold.limits.pace(kind, 0) == kind.speed()
+        assert millionfold.limits.pace(kind, millionfold.limits.usual(kind)) == kind.speed()
+        let last: f32 = 0.0
+        for v in millionfold.limits.SIGNS {
+            let now = millionfold.limits.pace(kind, v)
+            assert now >= last && now <= millionfold.limits.most(kind).to_f32() / millionfold.limits.TILE + 0.02
+            assert std.f32.abs(millionfold.limits.danger(kind, v) - (now / kind.speed()) * (now / kind.speed())) < 0.0001
+            assert (millionfold.limits.hum(kind, v) < 1.0) == (now < kind.speed())
+            last = now
+        }
+    }
+    assert std.f32.abs(millionfold.limits.pace(.Street, 30) * 57.6 - 30.0) < 0.01
+}
+
+/// Homes in the west and work in the east, with an avenue straight through and another one twelve tiles beside it.
+priv fn two_ways() -> millionfold.city.City {
+    let c = millionfold.city.City.new(1)
+    std.slice.fill(mut c.w.height, 3.0)
+    c.w.unlimited = true
+    let _ = try c.w.lay_line(40, 60, 160, 60, .Avenue)
+    let _ = try c.w.lay_line(60, 48, 140, 48, .Avenue)
+    let _ = try c.w.lay_line(60, 48, 60, 60, .Avenue)
+    let _ = try c.w.lay_line(140, 48, 140, 60, .Avenue)
+    let homes: Vec<u32> = []
+    let jobs: Vec<u32> = []
+    for k in 0u64..4 {
+        homes.push(put(mut c, 42 + k * 4, 61, .Homes, 6000, 100))
+        jobs.push(put(mut c, 144 + k * 4, 61, .Offices, 6000, 40))
+    }
+    for i in 0u64..3000 { c.w.residents.push(person(homes[i % 4], jobs[(i / 4) % 4] + 1, 400)) }
+    let _ = millionfold.roadcity.adopt(mut c)
+    c.refresh_net()
+    c
+}
+
+/// Cars an hour past a place, both ways together.
+priv fn passing(c: millionfold.city.City, x: u64, y: u64) -> f32 {
+    let e = c.net.nearest(at(x, y), 1.0).edge
+    c.net.edges[e].today + c.net.edges[c.net.twin[e]].today
+}
+
+test "a limit on the straight way sends traffic round, and it gets quieter and safer there" {
+    provide { std.tasks.PoolTasks } {
+        let plain = two_ways()
+        let slow = plain.clone()
+        let through: Vec<u32> = []
+        for e in slow.net.edges {
+            let (a, b) = (slow.net.spots[e.from].at, slow.net.spots[e.to].at)
+            if e.key % 2 == 0 && std.f32.abs(a.z - 60.5) < 1.0 && std.f32.abs(b.z - 60.5) < 1.0 && std.f32.min(a.x, b.x) > 59.0 && std.f32.max(a.x, b.x) < 142.0 { through.push(e.key / 2) }
+        }
+        let _ = millionfold.roadcity.post(mut slow.w, through, 20)?
+        for day in 0u64..8 {
+            plain.commute()
+            slow.commute()
+        }
+        let e = slow.net.edges[slow.net.nearest(at(100, 60), 1.0).edge]
+        assert e.limit == 20 && std.f32.abs(e.speed * 57.6 - 20.0) < 0.5
+        assert passing(plain, 100, 60) > passing(plain, 100, 48) * 2.0
+        assert passing(slow, 100, 48) > passing(slow, 100, 60) * 2.0
+        assert slow.travel.stats.mean_commute > plain.travel.stats.mean_commute
+        for day in 0u64..12 {
+            plain.pollute()
+            plain.disperse()
+            slow.pollute()
+            slow.disperse()
+        }
+        assert slow.f.noise[millionfold.world.at(100, 62)] < plain.f.noise[millionfold.world.at(100, 62)] * 0.5
+        assert slow.f.noise[millionfold.world.at(100, 50)] > plain.f.noise[millionfold.world.at(100, 50)]
+    }
+}
+
+test "with the same traffic a slower road is quieter and has fewer accidents" {
+    provide { std.tasks.PoolTasks } {
+        // One road only: nobody can go another way.
+        let crashes: [u64; 2] = [0, 0]
+        let noise: [f32; 2] = [0.0, 0.0]
+        for k in 0u64..2 {
+            let c = corridor(7000, 0)?
+            let _ = millionfold.roadcity.post(mut c.w, avenue(c), if k == 0 { 80 } else { 30 })?
+            for day in 0u64..200 {
+                c.w.day += 1
+                c.commute()
+                crashes[k] += c.travel.stats.crashes
+            }
+            for day in 0u64..12 {
+                c.pollute()
+                c.disperse()
+            }
+            noise[k] = c.f.noise[millionfold.world.at(100, 62)]
+        }
+        assert crashes[0] > crashes[1] * 2 && crashes[0] >= 5
+        assert noise[1] < noise[0] * 0.5
+    }
+}
+
+/// The limit that holds at a place.
+priv fn signed(c: millionfold.city.City, x: u64, y: u64) -> u8 { c.net.edges[c.net.nearest(at(x, y), 1.0).edge].limit }
+
+test "a district slows its streets, a sign counts for more, and highways stay as they are" {
+    provide { std.tasks.PoolTasks } {
+        let c = two_ways()
+        let d = millionfold.districts.create(mut c, "Calm")?
+        let _ = millionfold.districts.paint(mut c, 40, 40, 100, 54, d)?
+        millionfold.districts.set_limit(mut c, d, 30)?
+        assert (try millionfold.districts.set_limit(mut c, d, 33)).is_err()
+        c.refresh_net()
+        assert signed(c, 60, 52) == 30 && signed(c, 100, 60) == 0 && signed(c, 140, 52) == 0
+        // A new road in the district has its limit from the first day.
+        let _ = try c.w.lay_line(70, 40, 70, 48, .Street)
+        let _ = try c.w.lay_line(74, 44, 90, 44, .Highway)
+        c.refresh_net()
+        assert signed(c, 70, 44) == 30 && signed(c, 82, 44) == 0
+        let id = c.net.edges[c.net.nearest(at(70, 44), 1.0).edge].key / 2
+        let _ = millionfold.roadcity.post(mut c.w, [id], 60)?
+        c.refresh_net()
+        assert c.net.edges[c.net.nearest(at(70, 44), 1.0).edge].limit == 60
+        millionfold.districts.dissolve(mut c, d)?
+        c.refresh_net()
+        assert c.w.roads.told.len() == 0 || !c.w.roads.told.any({ l => l != 0 })
+        assert c.net.edges[c.net.nearest(at(60, 52), 1.0).edge].limit == 0
+        assert c.net.edges[c.net.nearest(at(70, 44), 1.0).edge].limit == 60
+    }
+}
+
+test "limits are taken back and given again, and a saved city keeps them" {
+    provide { std.tasks.PoolTasks } {
+        let c = two_ways()
+        let h = millionfold.undo.History.new()
+        let d = millionfold.districts.create(mut c, "Calm")?
+        let _ = millionfold.districts.paint(mut c, 40, 40, 100, 54, d)?
+        millionfold.app.arranged(mut c, mut h, .Limit { from: at(80, 60), to: at(80, 60), limit: 40 }) catch { _ => assert false }
+        millionfold.app.ruled(mut c, mut h, .Slow { district: d, limit: 30 }) catch { _ => assert false }
+        c.refresh_net()
+        let sign = c.net.edges[c.net.nearest(at(100, 60), 1.0).edge].key / 2
+        let calm = c.net.edges[c.net.nearest(at(60, 52), 1.0).edge].key / 2
+        assert c.w.roads.limit(sign.to_u64()) == 40 && c.w.roads.limit(calm.to_u64()) == 30
+        // The click meant the whole avenue.
+        assert c.w.roads.limit((c.net.edges[c.net.nearest(at(50, 60), 1.0).edge].key / 2).to_u64()) == 40
+        let s = millionfold.save.Session { title: "T", map: "", phase: 0, hour: 8.0 }
+        let data = millionfold.save.encode(mut c, mut s, std.time.Timestamp { ns: 1000 })
+        let (e, _) = millionfold.save.decode(data)?
+        assert e.w.roads.told == c.w.roads.told && e.dist.limits == c.dist.limits
+        for k in 0..c.net.edges.len() { assert e.net.edges[k].limit == c.net.edges[k].limit && e.net.edges[k].speed == c.net.edges[k].speed }
+        let _ = h.undo_city(mut c)?
+        c.refresh_net()
+        assert c.w.roads.limit(calm.to_u64()) == 0 && c.net.edges[c.net.nearest(at(60, 52), 1.0).edge].limit == 0
+        let _ = h.undo_city(mut c)?
+        c.refresh_net()
+        assert c.w.roads.limit(sign.to_u64()) == 0 && c.net.edges[c.net.nearest(at(100, 60), 1.0).edge].limit == 0
+        for _ in 0u64..2 { let _ = h.redo_city(mut c)? }
+        c.refresh_net()
+        assert c.w.roads.limit(sign.to_u64()) == 40 && c.net.edges[c.net.nearest(at(60, 52), 1.0).edge].limit == 30
+    }
+}
+
+test "the cars in the picture keep to the limit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let top: [f32; 2] = [0.0, 0.0]
+        for k in 0u64..2 {
+            let r = millionfold.streetlife.samples.town(5, 9, 4.0)
+            if k == 1 { for s in mut r.segments { s.limit = 30 } }
+            let d = millionfold.streetlife.samples.demand(r, 1500, 9000.0, 10.0, 3)
+            let s = millionfold.streetlife.Street.new(7, .{ radius: 700.0 })
+            let _ = s.look(r, d, millionfold.streetlife.samples.point(14.0, 14.0), 8.0)
+            for step in 0u64..600 {
+                s.step(8.0, 0.1)
+                // Whoever is new here may still be braking.
+                for q in s.fleet.cars { if q.age > 5.0 && s.ways.lanes[q.lane].sort == .Car { top[k] = std.f32.max(top[k], q.v) } }
+            }
+        }
+        // Metres a second; some drive a little faster than the sign says.
+        assert top[0] > 12.0 && top[1] > 6.0
+        assert top[1] < 30.0 / 3.6 * 1.1
+    }
+}
