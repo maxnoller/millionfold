@@ -36,7 +36,7 @@ a new city set to "Build freely": all land, everything unlocked, unlimited money
 | `climate warmth= swing= wet= windy=` | the weather of the years |
 | `way-out` or `ships-in SIDE AT DEEP` | a motorway to the edge, a way in for ships |
 
-`found` makes a city of the map, `city : NAME` and `about : TEXT` name it.
+`found` makes a city of the map (`found left`: one where traffic keeps left), `city : NAME` and `about : TEXT` name it.
 
 ## Roads
 
@@ -49,9 +49,11 @@ a new city set to "Build freely": all land, everything unlocked, unlimited money
 | `arc KIND X Z RADIUS FROM TO` | part of a circle |
 | `spokes KIND X Z INNER OUTER FIRST STEP COUNT` | from ring to ring |
 | `comb KIND X Z LENGTH ANGLE STEP COUNT` | side by side, each `STEP` to the right of the one before |
+| `promenade X Z X Z` | a walk along the water, from the shore nearest to one place to that nearest to the other |
 | `stamp roundabout\|circle\|diamond\|cloverleaf X Z DX DZ [OX OZ] radius= spread= main= cross= ramps onto` | a ready junction |
 | `control signals\|stop\|give-way\|roundabout\|auto X Z` | who waits at a crossing |
 | `one-way`, `cycle`, `tunnel X Z X Z` | along what is there |
+| `limit SPEED X Z X Z ...` | a speed limit along what is there, in km/h: 20, 30, 40, 50, 60, 80, 100 or 120; with one place on the whole street; 0 takes the signs away |
 | `verges X Z X Z ... trees` | sides of roads that are there |
 
 Options: `one-way clear foot over free`, `lift=` metres of the places in between and `from= to=` of the ends for a bridge,
@@ -68,7 +70,7 @@ Options: `one-way clear foot over free`, `lift=` metres of the places in between
 | `band ZONE X Z RADIUS FROM TO reach=` | along part of a circle |
 | `place KIND X Z ... within=` | a service, on the nearest good ground |
 | `landmark N X Z` | one of the landmarks |
-| `district X Z X Z ... style= rules=1,2 : NAME` | frames that make a quarter; before the zones if its style is to count |
+| `district X Z X Z ... style= rules=1,2 limit= : NAME` | frames that make a quarter; before the zones if its style is to count |
 | `fields farming\|forestry\|mining\|drilling\|quarrying X Z X Z` | raw materials |
 | `copy NAME X Z X Z`, `paste NAME X Z ANGLE` | the copy tool |
 | `raze X Z X Z` | takes away |
