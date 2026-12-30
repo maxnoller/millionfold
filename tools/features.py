@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Counts the entries of docs/features.md: the totals at the top, the list of short proofs, and the ranked gaps, from which
-proven entries drop out. Run it after changing the State of an entry, and after every merge; never edit those parts by hand.
-With conflicts in these parts, take either side and run it."""
+"""Checks docs/features.md and counts its entries: the totals, the entries with short proofs, and the ranked gaps. Nothing of
+this is kept in the file, so that two branches which change different entries do not collide."""
 import re
 
 path = "docs/features.md"
@@ -19,29 +18,13 @@ for box, name, state, _ in entries:
     assert state in [k[1] for k in kinds], f"{name}: unknown state {state}"
     assert (box == "☑") == (state == "Proven."), f"{name}: the box and the state differ"
 assert len({e[1] for e in entries}) == len(entries), "an entry stands twice"
+print(f"{'':56}{'core':>6}{'important':>11}{'extra':>7}{'all':>5}")
 for label, state in kinds + [("All", None)]:
     row = [sum(1 for e in entries if e[3] == r and state in (None, e[2])) for r in ranks]
-    line = "| " + " | ".join([label, *map(str, row), str(sum(row))]) + " |"
-    text, n = re.subn(r"^\| " + re.escape(label) + r" \| \d+ .*$", line, text, flags=re.M)
-    assert n == 1, f"{n} lines for {label}"
-short = {r: ", ".join(e[1] for e in entries if e[2] == "Partly, proof short." and e[3] == r) for r in ranks}
-count = sum(1 for e in entries if e[2] == "Partly, proof short.")
-text, n = re.subn(
-    r"^\d+ entries work as far as I can read.*$",
-    f"{count} entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. "
-    f"Core: {short['core']}. Important: {short['important']}. Extra: {short['extra']}.",
-    text, flags=re.M)
-assert n == 1
+    print(f"{label:56}{row[0]:6}{row[1]:11}{row[2]:7}{sum(row):5}")
+print("proof short:", ", ".join(e[1] for e in entries if e[2] == "Partly, proof short."))
 proven = {e[1] for e in entries if e[2] == "Proven."}
-rank = 0
-lines = []
-for line in text.split("\n"):
-    gap = re.match(r"\| \d+ \| ([FG]\d+) (\|.*)", line)
-    if gap:
-        if gap[1] in proven:
-            continue
-        rank += 1
-        line = f"| {rank} | {gap[1]} {gap[2]}"
-    lines.append(line)
-open(path, "w", encoding="utf-8").write("\n".join(lines))
-print(f"{len(entries)} entries, {len(proven)} proven, {rank} ranked gaps")
+gaps = re.findall(r"^\| ([FG]\d+) \| (?:core|important|extra) \|", text, re.M)
+print("ranked gaps:", ", ".join(gaps) or "none")
+for name in gaps:
+    assert name not in proven, f"{name} is proven, so take it out of the ranked gaps"

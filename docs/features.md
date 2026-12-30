@@ -4,23 +4,16 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 ## What is still missing
 
-| | Core | Important | Extra | Total |
-|---|---|---|---|---|
-| ☑ Built and proven | 42 | 74 | 20 | 136 |
-| ☐ Partly built: something is missing | 0 | 0 | 0 | 0 |
-| ☐ Partly built: there, but the Test is not fully shown | 2 | 2 | 1 | 5 |
-| ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
-| ☐ Missing | 0 | 0 | 0 | 0 |
-| All | 44 | 76 | 21 | 141 |
+`python3 tools/features.py` counts the entries by state and priority, and names those whose Test is not fully shown. Nothing here is counted by hand.
 
 Of the 141 abilities, 44 were gaps in the first plan (G1 to G44), 10 were found missing in this list itself (G45 to G54), and 87 were in somebody's brief (F).
 
 ### Ranked gaps
 
-The order is my judgement of how much a player would miss each one, core first. Sizes: *small* is a sheet, a button or a term; *medium* is one new panel, map or rule with its tests; *large* touches the simulation, the picture and saves together. "Who" names the area whose code it belongs to. An entry that is built leaves the table, and the others keep their numbers.
+The order is my judgement of how much a player would miss each one, core first. Sizes: *small* is a sheet, a button or a term; *medium* is one new panel, map or rule with its tests; *large* touches the simulation, the picture and saves together. "Who" names the area whose code it belongs to. Whoever builds an entry takes its line out.
 
-| | Entry | Priority | What a player misses | Who could build it, and how | Size |
-|---|---|---|---|---|---|
+| Entry | Priority | What a player misses | Who could build it, and how | Size |
+|---|---|---|---|---|
 
 ### Waits for a branch
 
@@ -28,7 +21,7 @@ The switch to curved roads has landed, and of the entries that waited for it onl
 
 ### Built, but the Test is not fully shown
 
-5 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F15, F66. Important: G26, F67. Extra: G34.
+The entries with "Partly, proof short": they work as far as I can read, but no test asserts their whole Test, and the column State says which sentence is open.
 
 ### What nobody has measured
 
@@ -340,7 +333,7 @@ Written before the work began. For what is open now, see [What is still missing]
 | ☑ P3 | Performance | Game time crawls in large cities: players report slowing from about 150,000 to 200,000 residents and near standstill close to a million. | players ([S39](#s39), [S38](#s38)) | A day at top speed at 1,000,000 residents takes at most 1.25 times as long as at 10,000. | Shown before this check, in [scale.md](scale.md). | scale; traffic and city transit; city life, services, weather |
 | ☐ P4 | Performance | Too much detail is drawn for things too small to see. | developers ([S27](#s27)) | At full zoom-out, triangles per frame stay under 5 million in the mean over whole rounds of the shadows, and under 6 million in the highest frame, at quality 3, with which the game begins, whatever the size of the city. Both numbers are proposals of graphics. | Met up to a million people, not at three. `millionfold flicker triangles` with `millionfold` 00c1a15, 12,288 m up, quality 3, mean of 63 frames and highest frame: 2.2 and 3.0 million with 220,490 people, 3.6 and 5.2 million with 1,054,335, 6.8 and 10.0 million with 3,059,257. Before the merge of graphics it was 10.1 and 15.3 million with 1,054,335. | graphics; architecture; road meshes |
 | ☐ P5 | Performance | Long waits when starting and loading. | players ([S38](#s38)) | From start to a running city of 1,000,000 in under 10 seconds. | Not quite: 4 to 5 s. The first start of a new version reaches the city in 6 to 10 s (median of five 6.1 s, load 13 to 18) and says meanwhile what is going on, but with 90 frames drawn two of the five took 11 and 12 s ([scale.md](scale.md)). | saves, terraforming, maps, undo, sound |
-| ☐ P6 | Stability | Crashes destroy hours of play. | reviews, players ([S37](#s37), [S38](#s38)) | A soak test of 1,000 days with random commands has no trap. After a forced kill, at most one autosave interval is lost. | Nearly. No trap in 32 soak runs of 2,600 random acts, up to 1,701 days each, and on the two latest merges (71d9c57 and 55e6d4d) all eight seeds keep every rule. On an earlier merge one of eight broke one: a building lot no longer lay at its place along the road (commit 16c5674, `stress one 1 743 12000`). I do not know the cause or whether it is gone, so the box stays open. The runs lay roads, zone, build, demolish and change taxes; they draw nothing and run no lines. A forced kill: `save` "power that fails at any moment of saving leaves the old city or the new one, whole". | scale; saves, terraforming, maps, undo, sound |
+| ☐ P6 | Stability | Crashes destroy hours of play. | reviews, players ([S37](#s37), [S38](#s38)) | A soak test of 1,000 days with random commands has no trap. After a forced kill, at most one autosave interval is lost. | Nearly. `roam` plays the whole game but for the drawing, with random orders, saves and loads, and compares each city that comes back with the one that was saved: 160 towns lived 28,024 days without a trap (4de435d), and in a run before that one town lived 1,000 days on end. What keeps the box open: 11 of the 160 ended early with building lots that overlap after an interchange, and one save held a city that differed from the one in the game. The cause of that is being looked for. Forced kills at random moments of play (`roam_kill`, 8766dc3): seven towns killed 70 times each lost 301 seconds at most and 92 on average, with a save every 300, and no file was half written; an eighth ended at its 49th kill with a save that differed, as above. While saving: `save` "power that fails at any moment of saving leaves the old city or the new one, whole". | scale; saves, terraforming, maps, undo, sound |
 | ☑ P7 | Stability | Cities crash on loading when an add-on or a piece of content is missing. | patch notes ([S21](#s21), [S23](#s23)) | Saves of every released version load in the newest one. A save with a missing mod loads with placeholders and names it. | Shown, as far as it can be before a first release: `old_saves` "towns written by five older versions open with their people, money, houses and roads", "towns written by five older versions live on: after a day nearly everybody is still there, and what is saved then opens the same", "a town whose mod is missing opens, names it, keeps a plain house in the place of the mod's, and remembers whose it was", `rules` "rules survive a save, and a missing mod is named", `undo_app` "a building from a mod stays when the mod is switched off, and the choice is kept", `save` "unknown fields and sections are skipped and missing ones keep their value". | saves, terraforming, maps, undo, sound; mods |
 | ☑ P8 | Traffic | Drivers crowd into one route or change lanes at the last moment, and turn round in odd places. | developers, players ([S26](#s26), [S38](#s38), [S31](#s31)) | On a road with two equal lanes, the busier one carries at most 60 percent. Lane changes end before the stop line. No U-turns except at dead ends. | Shown: `audit_cars` "cars share two equal lanes, are through with a change before the stop line, turn round nowhere and never vanish in sight", two towns, 400 s each. | street life; traffic and city transit |
 | ☑ P9 | Traffic | Jams cannot be solved, because the player has no means or no information. | players, developers ([S38](#s38), [S33](#s33)) | In five prepared jams, one player action found through the overlays lowers delay by at least 30 percent. | Shown: `audit_jams` "jams are found at the top of the list of lost time, and any of six single actions takes a third of the delay away". The six share three jammed towns. A lane of its own for a turn was tried as well and changed the total by less than one percent. | traffic and city transit; app and interface |
