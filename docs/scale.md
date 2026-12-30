@@ -180,6 +180,7 @@ places near streets. Before, undo copied the city and compared all of it; now wh
 | ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
 
 The worst of nine is an order at a shore, where the water of the whole map is worked out anew: lower 60 ms (78 before), ramp 64 (70), level 29 (34).
+Together with the quicker search for drowned houses and roads (measured later, load 19): lower 39, ramp 36, smooth 23, level 21.
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
