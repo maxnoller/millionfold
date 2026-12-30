@@ -5,6 +5,8 @@ older saved cities keep loading.
 
 ## 0.2.0
 
+- **Visit a city**: Velmouth, 200,000 people on a river bay, with a harbour, railways, trams and garden suburbs, and a tour of it.
+  It is built on your computer from its text, by orders a player could give
 - **Speed limits** for single roads and whole districts, with signs, and drivers who keep to them. Slow streets are quieter and safer
 - **Buildings**: towers end in ten kinds of tops, neighbours never share a design, and gardens, hedges, yards and car parks fill
   the lots

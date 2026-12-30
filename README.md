@@ -43,13 +43,18 @@ It is playable and still in development.
 <td><img src="docs/pictures/waterfront.jpg" alt="Houses on the shore of a wide river"><br><sub>Rivers that flow, flood and carry ships</sub></td>
 </tr>
 <tr>
+<td><img src="docs/pictures/harbour.jpg" alt="A container ship under blue cranes at a freight harbour, industry behind it"><br><sub>Freight comes by lorry, rail and ship</sub></td>
+<td><img src="docs/pictures/garden-suburb.jpg" alt="Rings of small houses among autumn woods around a monument"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
+</tr>
+<tr>
 <td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines drawn on the town, with their riders"><br><sub>Draw lines stop by stop, and see who rides</sub></td>
 <td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>Twenty-seven maps show what helps and what hurts</sub></td>
 </tr>
 </table>
 
-<sub>All pictures come straight from the game. The city by the river was laid out by a generator for these pictures; the town
-with the interface was built and played by a script.</sub>
+<sub>All pictures come straight from the game. The city by the river was laid out by a generator for these pictures. The harbour
+and the garden suburb belong to Velmouth, a city of 200,000 that a script built with a player's own orders: "Visit a city" on
+the start screen takes you there. The town with the interface was played by a script, too.</sub>
 
 ## What you can do
 
