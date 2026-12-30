@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Runs one part of the tests, so that several machines can share them.
-usage: tools/shard.py PART PARTS [BASE]
-Without BASE: all tests. With BASE, a commit: those which the changes since then can reach, as the compiler sees it, and
-those that read the sources as text. Whatever else has changed (assets, mods, tools, the package) brings all of them.
+"""Shares the tests among several machines.
+usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2,3], and files
+       tools/shard.py PART PARTS [FILE...]     runs one part of these test files, or of all
+With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
+read the sources as text. Whatever else has changed (assets, mods, tools, the package) brings all tests, and so does no BASE.
 The files are dealt out by the seconds in tools/test-times.txt, which may be old: they only decide who runs what. New ones:
     gh run view RUN --log | grep -oE 'took [0-9]+ s src/.*' | sort -k4 | awk '{print $2, $4}' > tools/test-times.txt"""
 import json, os, re, subprocess, sys, tempfile, time
@@ -45,25 +46,31 @@ def reached(base, every):
     for state, path in changes:
         if TEXT.search(path):
             continue
-        if not re.fullmatch(r"src/[^/]+\.blood", path) or state == "D":
-            print(f"all tests, because of {path}")
+        if not re.fullmatch(r"src/\w+\.blood", path) or state == "D":
+            print(f"all tests, because of {path}", file=sys.stderr)
             return every
         sources.append(path)
     if not sources:
         return []
     readers = [f for f in every if '"src/' in Path(f).read_text(encoding="utf-8")]
     found = set(listed(sources).values()) | set(readers)
-    print(f"{len(sources)} changed sources reach {len(found)} of {len(every)} test files")
+    print(f"{len(sources)} changed sources reach {len(found)} of {len(every)} test files", file=sys.stderr)
     return [f for f in every if f in found]
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
+    if len(sys.argv) < 2 or sys.argv[1] != "plan" and len(sys.argv) < 3:
         sys.exit(__doc__)
-    part, parts = int(sys.argv[1]), int(sys.argv[2])
     every = sorted(str(p) for p in Path("src").glob("*.blood") if re.search(r"^\s*test ", p.read_text(encoding="utf-8"), re.M))
-    files = reached(sys.argv[3], every) if len(sys.argv) == 4 else every
     seconds = {path: int(s) for s, path in (line.split() for line in open("tools/test-times.txt"))}
+    if sys.argv[1] == "plan":
+        files = reached(sys.argv[2], every) if len(sys.argv) == 3 else every
+        # A machine works through about 300 of these seconds in two minutes, for it runs several tests at a time.
+        parts = min(8, -(-sum(seconds.get(f, 1) for f in files) // 300))
+        print(f"parts={json.dumps(list(range(1, parts + 1)))}")
+        print(f"files={' '.join(files) if len(files) < len(every) else ''}")
+        return 0
+    part, parts, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:] or every
     piles = [[1, []] for _ in range(parts)]
     # The longest first, each to whoever has least. One second for a file that is short or new, for it must be built.
     for f in sorted(files, key=lambda f: (-seconds.get(f, 1), f)):
