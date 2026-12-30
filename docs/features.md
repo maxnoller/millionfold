@@ -4,18 +4,7 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 ## What is still missing
 
-<<<<<<< HEAD
-| | Core | Important | Extra | Total |
-|---|---|---|---|---|
-| ☑ Built and proven | 42 | 74 | 21 | 137 |
-| ☐ Partly built: something is missing | 0 | 0 | 0 | 0 |
-| ☐ Partly built: there, but the Test is not fully shown | 2 | 2 | 0 | 4 |
-| ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
-| ☐ Missing | 0 | 0 | 0 | 0 |
-| All | 44 | 76 | 21 | 141 |
-=======
 `python3 tools/features.py` counts the entries by state and priority, and names those whose Test is not fully shown. Nothing here is counted by hand.
->>>>>>> origin/light/surface
 
 Of the 141 abilities, 44 were gaps in the first plan (G1 to G44), 10 were found missing in this list itself (G45 to G54), and 87 were in somebody's brief (F).
 
@@ -32,11 +21,7 @@ The switch to curved roads has landed, and of the entries that waited for it onl
 
 ### Built, but the Test is not fully shown
 
-<<<<<<< HEAD
-4 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F15, F66. Important: G26, F67. Extra: .
-=======
 The entries with "Partly, proof short": they work as far as I can read, but no test asserts their whole Test, and the column State says which sentence is open.
->>>>>>> origin/light/surface
 
 ### What nobody has measured
 
