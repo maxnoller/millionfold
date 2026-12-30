@@ -38,7 +38,7 @@ The switch to curved roads has landed, and of the entries that waited for it onl
 
 ### What nobody has measured
 
-- Known: the fastest measured day of a generated city, all phases together, takes 163 ms with 4 threads and 129 ms with 12 at 1,000,000 residents, 255 ms at 2,000,000 and 459 ms at 3,000,000 (12 threads, `tools/baseline.txt`).
+- Known: the fastest measured day of a generated city, all phases together, takes 239 ms with 4 threads and 184 ms with 12 at 1,000,000 residents, 395 ms at 2,000,000 and 611 ms at 3,000,000 (12 threads, `tools/baseline.txt`, load 14 to 26; the city has water, power and work for all since 29 December, and more trips).
 - Measured since, in [scale.md](scale.md): frames at 1,000,000 residents by view, light and quality, a year with everything counted at 1,000,000 and 3,000,000, 1,000 days of money, saving and loading.
 - Measured, but the Test is not met: P1 (a grown city of a million has 0.2 percent of frames over 16.7 ms, but single frames above 200 ms; a generated one has more than 5 percent on a crowded machine), G26 (a lower quality always spares the card, but not always the whole frame), P5 (4 to 5 s, but 11 s at the first start of a new version).
 - Measured since for the complaints: triangles of a frame (P4, not met), flicker at junctions (F7, none), a hundred years of deaths (P21, met), rents (P23, not met) and monthly results (P14, not met so far).
