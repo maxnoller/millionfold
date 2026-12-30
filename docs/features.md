@@ -4,23 +4,16 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 ## What is still missing
 
-| | Core | Important | Extra | Total |
-|---|---|---|---|---|
-| ☑ Built and proven | 42 | 74 | 20 | 136 |
-| ☐ Partly built: something is missing | 0 | 0 | 0 | 0 |
-| ☐ Partly built: there, but the Test is not fully shown | 2 | 2 | 1 | 5 |
-| ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
-| ☐ Missing | 0 | 0 | 0 | 0 |
-| All | 44 | 76 | 21 | 141 |
+`python3 tools/features.py` counts the entries by state and priority, and names those whose Test is not fully shown. Nothing here is counted by hand.
 
 Of the 141 abilities, 44 were gaps in the first plan (G1 to G44), 10 were found missing in this list itself (G45 to G54), and 87 were in somebody's brief (F).
 
 ### Ranked gaps
 
-The order is my judgement of how much a player would miss each one, core first. Sizes: *small* is a sheet, a button or a term; *medium* is one new panel, map or rule with its tests; *large* touches the simulation, the picture and saves together. "Who" names the area whose code it belongs to. An entry that is built leaves the table, and the others keep their numbers.
+The order is my judgement of how much a player would miss each one, core first. Sizes: *small* is a sheet, a button or a term; *medium* is one new panel, map or rule with its tests; *large* touches the simulation, the picture and saves together. "Who" names the area whose code it belongs to. Whoever builds an entry takes its line out.
 
-| | Entry | Priority | What a player misses | Who could build it, and how | Size |
-|---|---|---|---|---|---|
+| Entry | Priority | What a player misses | Who could build it, and how | Size |
+|---|---|---|---|---|
 
 ### Waits for a branch
 
@@ -28,7 +21,7 @@ The switch to curved roads has landed, and of the entries that waited for it onl
 
 ### Built, but the Test is not fully shown
 
-5 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F15, F66. Important: G26, F67. Extra: G34.
+The entries with "Partly, proof short": they work as far as I can read, but no test asserts their whole Test, and the column State says which sentence is open.
 
 ### What nobody has measured
 
