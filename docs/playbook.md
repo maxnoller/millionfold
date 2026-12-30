@@ -36,7 +36,7 @@ a new city set to "Build freely": all land, everything unlocked, unlimited money
 | `climate warmth= swing= wet= windy=` | the weather of the years |
 | `way-out` or `ships-in SIDE AT DEEP` | a motorway to the edge, a way in for ships |
 
-`found` makes a city of the map, `city : NAME` and `about : TEXT` name it.
+`found` makes a city of the map (`found left`: one where traffic keeps left), `city : NAME` and `about : TEXT` name it.
 
 ## Roads
 
@@ -49,6 +49,7 @@ a new city set to "Build freely": all land, everything unlocked, unlimited money
 | `arc KIND X Z RADIUS FROM TO` | part of a circle |
 | `spokes KIND X Z INNER OUTER FIRST STEP COUNT` | from ring to ring |
 | `comb KIND X Z LENGTH ANGLE STEP COUNT` | side by side, each `STEP` to the right of the one before |
+| `promenade X Z X Z` | a walk along the water, from the shore nearest to one place to that nearest to the other |
 | `stamp roundabout\|circle\|diamond\|cloverleaf X Z DX DZ [OX OZ] radius= spread= main= cross= ramps onto` | a ready junction |
 | `control signals\|stop\|give-way\|roundabout\|auto X Z` | who waits at a crossing |
 | `one-way`, `cycle`, `tunnel X Z X Z` | along what is there |
