@@ -61,7 +61,8 @@ is green. Nobody pushes to `main`.
    characters that a player or a reader of the code understands ("Windows show rooms behind the glass"). `--draft` while it is
    not finished: drafts cost no machine time.
 4. **Pictures**: whatever changes how the game looks shows the same views before and after, at the same hour, with the time per
-   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text.
+   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text. The reference
+   views and what they cost, before and after: `tools/views.sh BEFORE AFTER DIR [VIEW...]`, see `docs/views.md`.
 5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
