@@ -148,7 +148,7 @@ test "an interchange moves in from the end of a motorway, and says why it cannot
     let q = Roads.sized(SIDE)
     let _ = q.build(g, line(20.0, 64.0, 100.0, 64.0, .Highway))?
     q.refresh()
-    assert (try q.plan_stamp(g, Stamp { at: point(60.0, 64.0), whole: false, ..s })) is .Err(w) && w.why == .NothingThere
+    assert (try q.plan_stamp(g, Stamp { at: point(60.0, 64.0), whole: false, ..s })) is .Err(w) && w.why == .NoCrossing
     // And a motorway that is long enough.
     let t = Roads.sized(SIDE)
     let _ = t.build(g, line(50.0, 64.0, 64.0, 64.0, .Highway))?
@@ -187,24 +187,105 @@ test "an interchange on a street alone lays the motorway across it" {
 }
 
 /// How many of the ends of the network a car can leave by when it comes in at joint `start`,
-/// that one included.
+/// that one included. Nobody turns round on the way, nor back across a road where ramps merge.
 fn goals(a: Graph, start: u32, ends: [u32]) -> u64 {
     let seen = Vec.filled<bool>(a.nodes.len(), false)
-    let todo: Vec<u32> = [a.node_of[start]]
     seen[a.node_of[start]] = true
+    let on = Vec.filled<bool>(a.ways.len(), false)
+    let todo: Vec<u64> = [i for i in 0..a.ways.len() if a.ways[i].from == a.node_of[start] && !a.ways[i].barred]
+    for i in todo { on[i] = true }
     let k: u64 = 0
     while k < todo.len() {
-        let n = todo[k]
+        let v = a.ways[todo[k]]
         k += 1
-        for w in a.ways {
-            if w.from != n || w.barred || seen[w.to] { continue }
-            seen[w.to] = true
-            todo.push(w.to)
+        seen[v.to] = true
+        for i in 0..a.ways.len() {
+            let w = a.ways[i]
+            if w.from != v.to || w.barred || on[i] || w.key / 2 == v.key / 2 { continue }
+            if a.nodes[v.to].merge && v.curve.heading(1.0).dot(w.curve.heading(0.0)) < 0.0 { continue }
+            on[i] = true
+            todo.push(i)
         }
     }
     let n: u64 = 0
     for q in ends { if seen[a.node_of[q]] { n += 1 } }
     n
+}
+
+/// Two roads that cross at the middle of the map, one 8 metres above the other: with one road for both directions, or with
+/// a carriageway each way. `turn` is the angle between them.
+fn cross(mut r: Roads, g: Land, main: millionfold.world.Road, twin: bool, over: millionfold.world.Road, pair: bool, turn: f32) fails { Refused } {
+    let mid = point(64.0, 64.0)
+    let e = point(std.f32.cos(0.3), std.f32.sin(0.3))
+    let f = e.spun(turn)
+    let half = if twin { 1.4 } else { 0.0 }
+    let paths: Vec<Path> = [ruler(mid.beyond(e, -40.0).beyond(e.right(), half), mid.beyond(e, 40.0).beyond(e.right(), half))]
+    if twin { paths.push(ruler(mid.beyond(e, 40.0).beyond(e.right(), 0.0 - half), mid.beyond(e, -40.0).beyond(e.right(), 0.0 - half))) }
+    let _ = r.build(g, Order { paths: move paths, kind: main, one_way: twin })?
+    let aside = if pair { 1.4 } else { 0.0 }
+    let all: Vec<Path> = []
+    let sides: Vec<f32> = if pair { [1.0, -1.0] } else { [1.0] }
+    for side in sides {
+        let h = f.times(side)
+        let v: [(f32, f32); 6] = [(-40.0, 0.0), (-16.0, 0.0), (-5.0, 8.0), (5.0, 8.0), (16.0, 0.0), (40.0, 0.0)]
+        for i in 0u64..5 { all.push(ruler(mid.beyond(h, v[i].0).beyond(h.right(), aside), mid.beyond(h, v[i + 1].0).beyond(h.right(), aside)).lifted(v[i].1, v[i + 1].1)) }
+    }
+    let _ = r.build(g, Order { paths: move all, kind: over, one_way: pair })?
+}
+
+test "ramps join two roads that cross already, whatever they are" {
+    let h = flat()
+    let g = land(h)
+    for shape in [Shape.Diamond, .Cloverleaf] {
+        for way in [(true, true), (true, false), (false, true), (false, false)] {
+            for turn in [1.5707964f32, 1.15, 1.95] {
+                let r = Roads.sized(SIDE)
+                if (try cross(mut r, g, .Highway, way.0, .Highway, way.1, turn)) is .Err(e) { std.r#test.fail_msg("${way.0} ${way.1} $turn: ${e.why} at ${e.at.x} ${e.at.z}") }
+                let before = r.graph()
+                let ends: Vec<u32> = [n.key for n in before.nodes if r.arms(n.key).len() == 1]
+                // Before, the two roads have nothing to do with each other.
+                assert before.pieces(true).1 == (if way.0 { 2u64 } else { 1 }) + (if way.1 { 2 } else { 1 })
+                let s = Stamp { shape, at: point(65.0, 63.5), radius: 4.0, whole: false }
+                if (try r.plan_stamp(g, s)) is .Err(e) { std.r#test.fail_msg("$shape ${way.0} ${way.1} $turn: ${e.why} at ${e.at.x} ${e.at.z}") }
+                let e = lay(mut r, g, s)?
+                assert e.cost > 0
+                let a = r.graph()
+                assert [n for n in a.nodes if r.arms(n.key).len() == 1].len() == ends.len()
+                // Whoever comes in on any road can leave on every road, but not where all lanes come in.
+                let outs: Vec<u32> = [q for q in ends if [w for w in a.ways if a.nodes[w.to].key == q && !w.barred].len() > 0]
+                for q in ends {
+                    if [w for w in a.ways if a.nodes[w.from].key == q && !w.barred].len() == 0 { continue }
+                    assert goals(a, q, outs) == outs.len()
+                }
+            }
+        }
+    }
+}
+
+test "ramps are refused where they would lead nowhere" {
+    let h = flat()
+    let g = land(h)
+    let r = Roads.sized(SIDE)
+    let s = Stamp { shape: .Cloverleaf, at: point(64.0, 64.0), radius: 4.0, whole: false }
+    assert (try r.plan_stamp(g, s)) is .Err(e) && e.why == .NoCrossing
+    let _ = r.build(g, line(24.0, 64.0, 104.0, 64.0, .Highway))?
+    assert (try r.plan_stamp(g, s)) is .Err(e) && e.why == .NoCrossing
+    // A road that ends right behind the crossing has no room for a loop.
+    let _ = r.build(g, line(64.0, 40.0, 64.0, 68.0, .Highway))?
+    for shape in [Shape.Diamond, .Cloverleaf] { assert (try r.plan_stamp(g, Stamp { shape, ..s })) is .Err(_) }
+}
+
+test "two motorways are laid with all their ramps at once" {
+    let h = flat()
+    let g = land(h)
+    for shape in [Shape.Diamond, .Cloverleaf] {
+        let r = Roads.sized(SIDE)
+        let _ = lay(mut r, g, Stamp { shape, at: point(64.0, 64.0), radius: 5.0, kind: .Highway, cross: .Highway })?
+        let a = r.graph()
+        let ends: Vec<u32> = [n.key for n in a.nodes if r.arms(n.key).len() == 1]
+        assert ends.len() == 8
+        for q in ends { if [w for w in a.ways if a.nodes[w.from].key == q && !w.barred].len() > 0 { assert goals(a, q, ends) == 5 } }
+    }
 }
 
 test "a cloverleaf fits every motorway with every crossing road, from its smallest radius to its largest" {
@@ -228,4 +309,89 @@ test "a cloverleaf fits every motorway with every crossing road, from its smalle
         }
     }
     if bad.len() > 0 { std.r#test.fail_msg(std.text.join(bad, "\n")) }
+}
+
+test "ramps bend into the roads they join, and nobody has to stop where they do" {
+    let h = flat()
+    let g = land(h)
+    for shape in [Shape.Diamond, .Cloverleaf] {
+        for cross in [millionfold.world.Road.Street, .Avenue, .Highway] {
+            let r = Roads.sized(SIDE)
+            let _ = lay(mut r, g, Stamp { shape, at: point(64.0, 64.0), radius: 5.0, kind: .Highway, cross })?
+            let a = r.graph()
+            let (merges, others): (u64, u64) = (0, 0)
+            for n in a.nodes {
+                if r.arms(n.key).len() < 3 { continue }
+                if n.merge { merges += 1 } else { others += 1 }
+                if !n.merge { continue }
+                // Whatever hangs on the road there runs into it at 40 degrees at most, a ramp round a loop at 20.
+                let least: f32 = 9.0
+                for one in r.arms(n.key) { for two in r.arms(n.key) { if one < two { least = std.f32.min(least, angle(r.segments[one].leaving(n.key), r.segments[two].leaving(n.key))) } } }
+                assert least < 0.6
+            }
+            // The eight ramps of a cloverleaf have sixteen ends, which lie opposite each other on a road for both directions; at a
+            // plain interchange people turn where ramps meet the crossing road.
+            if shape == .Cloverleaf { assert merges == (if cross == .Highway { 16u64 } else { 12 }) && others == 0 } else { assert merges == 4 && others == (if cross == .Highway { 4u64 } else { 2 }) }
+        }
+    }
+    // A street that joins another at a right angle stays a junction, and so does a slanted one with traffic both ways.
+    let r = Roads.sized(SIDE)
+    let _ = r.build(g, line(20.0, 60.0, 80.0, 60.0, .Avenue))?
+    let _ = r.build(g, Order { one_way: true, ..line(50.0, 60.0, 50.0, 80.0, .Lane) })?
+    let _ = r.build(g, line(30.0, 60.0, 45.0, 72.0, .Lane))?
+    let _ = r.build(g, Order { one_way: true, ..line(70.0, 60.0, 76.0, 55.0, .Lane) })?
+    for n in r.graph().nodes { assert !n.merge }
+}
+
+test "what a rehearsal divided anew far outside leaves the land there to whoever has it" {
+    let h = flat()
+    let g = land(h)
+    let r = Roads.sized(SIDE)
+    // The street that was there first has the land on both of its sides, also where the second one ends before it.
+    let _ = r.build(g, line(28.0, 50.0, 28.0, 78.0, .Street))?
+    let _ = r.build(g, line(10.0, 64.0, 26.0, 64.0, .Street))?
+    r.refresh()
+    let was = r.excerpt(Bounds.around(point(12.0, 64.0), 1.0))
+    assert was.segments.len() == 1
+    let x = Roads { joints: was.roads.joints.clone(), segments: was.roads.segments.clone(), lots: was.roads.lots.clone(), index: Index { side: r.side() } }
+    let e = x.build(g, line(14.0, 54.0, 14.0, 74.0, .Street))?
+    e.settle()
+    let claimed: u64 = 0
+    for l in x.lots { if l.alive { for o in r.lots { if o.alive && !was.segments.contains(o.segment) && o.overlaps(l) { claimed += 1 } } } }
+    assert claimed > 0
+    let _ = r.adopt(g, Rehearsal { roads: move x, edit: move e, was: move was })
+    r.refresh()
+    let _ = sound_net(r, g)
+}
+
+test "interchanges in random towns leave every road and lot sound" {
+    let h = flat()
+    let g = land(h)
+    let laid: u64 = 0
+    // The town of number 547 once kept a piece of road seven hundredths of a tile long.
+    for seed in 540u64..620 {
+        let rng = std.rand.seeded(seed)
+        let r = Roads.sized(SIDE)
+        for k in 0..6 + rng.below(8) {
+            let a = point(6.0 + rng.unit_f32() * 116.0, 6.0 + rng.unit_f32() * 116.0)
+            let turn = if rng.below(2) == 0 { (rng.below(8)).to_f32() * 0.7853982 } else { rng.unit_f32() * 6.2831855 }
+            let long = 15.0 + rng.unit_f32() * 80.0
+            let b = point(std.f32.clamp(a.x + std.f32.cos(turn) * long, 4.0, 124.0), std.f32.clamp(a.z + std.f32.sin(turn) * long, 4.0, 124.0))
+            let kind = if k == 0 { millionfold.world.Road.Highway } else if rng.below(4) == 0 { millionfold.world.Road.Avenue } else if rng.below(3) == 0 { millionfold.world.Road.Lane } else { millionfold.world.Road.Street }
+            let _ = try r.build(g, line(a.x, a.z, b.x, b.z, kind))
+        }
+        for _ in 0u64..6 {
+            let at = point(20.0 + rng.unit_f32() * 88.0, 20.0 + rng.unit_f32() * 88.0)
+            let s = Stamp {
+                shape: if rng.below(3) == 0 { Shape.Cloverleaf } else if rng.below(3) == 0 { Shape.Roundabout } else { Shape.Diamond }, at, radius: 1.5 + rng.unit_f32() * 6.0, kind: .Highway
+                cross: if rng.below(2) == 0 { millionfold.world.Road.Street } else { millionfold.world.Road.Avenue }
+            }
+            if (try r.stamp(g, s)) is .Err(_) { continue }
+            laid += 1
+            r.refresh()
+            let bad = r.audit(g)
+            if bad.len() > 0 { std.r#test.fail_msg("town $seed, ${s.shape} at ${at.x} ${at.z}: ${bad[0]}, ${bad.len()} in all") }
+        }
+    }
+    assert laid > 100
 }

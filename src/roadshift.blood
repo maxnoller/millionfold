@@ -1,0 +1,238 @@
+/// Moving and raising a finished road: a joint, or any place along a road, goes somewhere else, and the roads that hang on
+/// it follow. Their pieces are laid anew, so everything that holds for a new road holds for them; lanes, options, zones and
+/// the rules for turning stay.
+namespace millionfold.roads
+
+/// What the player holds.
+@derive(Copy, Eq)
+pub enum Grip { Joint(u32), Road { segment: u32, along: f32 } }
+
+@derive(Copy, Eq)
+pub struct Shift {
+    grip: Grip
+    to: Point
+    /// Metres up, or down when negative.
+    rise: f32 = 0.0
+    /// Pull down houses that are in the way.
+    clear: bool = false
+}
+
+/// This close to the end of a road the player means its joint.
+priv const HANDLE: f32 = 1.6
+
+/// What a player who points at `p` would take hold of.
+pub fn Roads.grip(r: Roads, p: Point, reach: f32) -> Option<Grip> {
+    if r.nearest_joint(p, reach) is .Some(j) { return .Some(.Joint(j)) }
+    let .Some(n) = r.nearest_segment(p, reach) else { return .None }
+    let s = r.segments[n.segment]
+    let rest = r.length(n.segment) - n.along
+    if n.along < HANDLE && n.along <= rest { return .Some(.Joint(s.from)) }
+    if rest < HANDLE { return .Some(.Joint(s.to)) }
+    .Some(.Road { segment: n.segment, along: n.along })
+}
+
+/// Where a grip lies now, as long as its road is there.
+pub fn Roads.held_at(r: Roads, g: Grip) -> Option<Point> {
+    match g {
+        .Joint(j) => if j.to_u64() < r.joints.len() && r.joints[j].alive { .Some(r.joints[j].at) } else { .None }
+        .Road { segment, along } => {
+            if segment.to_u64() >= r.segments.len() || !r.segments[segment].alive { return .None }
+            .Some(r.segments[segment].curve.at(r.index.tracks[segment].t_at(along)))
+        }
+    }
+}
+
+/// The road that carries on from segment `id` at a joint, if one does.
+priv fn Roads.partner(r: Roads, id: u32, joint: u32) -> u32 {
+    let best = NONE
+    let least: f32 = 0.5
+    let on = r.segments[id].leaving(joint).times(-1.0)
+    for o in r.index.links[joint] {
+        if o == id { continue }
+        let turn = angle(on, r.segments[o].leaving(joint))
+        if turn < least {
+            least = turn
+            best = o
+        }
+    }
+    best
+}
+
+/// A curve from `a` to `d`. Where a direction is given it leaves or arrives in it, elsewhere it bends as little as it can.
+priv fn through(a: Point, leaves: Option<Point>, d: Point, arrives: Option<Point>) -> Curve {
+    match (leaves, arrives) {
+        (.None, .None) => straight(a, d)
+        (.Some(u), .None) => match arc(a, u.unit(), d) { .Some(c) => c, .None => straight(a, d) }
+        (.None, .Some(v)) => match arc(d, v.unit().times(-1.0), a) { .Some(c) => c.flipped(), .None => straight(a, d) }
+        (.Some(u), .Some(v)) => {
+            let k = a.gap(d) * 0.36
+            let c = Curve { a, b: a.beyond(u.unit(), k), c: d.beyond(v.unit(), 0.0 - k), d }
+            if c.is_straight() { straight(a, d) } else { c }
+        }
+    }
+}
+
+/// One of the roads that hang on the joint: what it was, its other end, whether it leads away from the joint, and its new
+/// course in the same direction as before.
+@derive(Copy)
+struct Limb { id: u32, was: Segment, far: u32, away: bool, curve: Curve }
+
+/// Tries out what happens when a road is moved, without changing anything. The index must be fresh.
+pub fn Roads.plan_shift(r: Roads, g: Land, s: Shift) -> Rehearsal fails { Refused } {
+    let .Some(from) = r.held_at(s.grip) else { fail Refused { why: .NothingThere, at: s.to } }
+    if !g.holds(s.to) { fail Refused { why: .OffMap, at: s.to } }
+    if s.to.gap(from) < 0.02 && std.f32.abs(s.rise) < 0.05 { fail Refused { why: .TooShort, at: s.to } }
+    let box = Bounds.around(from, 1.0).with(s.to)
+    match s.grip {
+        .Joint(j) => {
+            if r.exit(j) is .Some(_) { fail Refused { why: .OffMap, at: from } }
+            for id in r.index.links[j] { box = box.joined(r.index.segments.boxes[id]) }
+        }
+        .Road { segment, .. } => box = box.joined(r.index.segments.boxes[segment])
+    }
+    let was = r.excerpt(box.grown(LONGEST))
+    let x = Roads { joints: was.roads.joints.clone(), segments: was.roads.segments.clone(), lots: was.roads.lots.clone(), left_hand: r.left_hand, index: Index { side: r.side() } }
+    x.refresh()
+    let sum = Edit { joints: [], segments: [], lots: [], displaced: [] }
+    let joint = match s.grip {
+        .Joint(j) => rank_of(was.joints, j)
+        .Road { segment, along } => {
+            let halves: Vec<u32> = []
+            let made = x.sever(rank_of(was.segments, segment), [along], mut halves)
+            made[0]
+        }
+    }
+    let moved = s.to.gap(from) >= 0.02
+    // Joints a little off the ground lie on it again elsewhere; bridges and dams keep their height.
+    let lift = x.joints[joint].y - g.at(from)
+    if moved && std.f32.abs(lift) < 1.5 { lift = 0.0 }
+    lift += s.rise
+    let limbs = x.limbs(joint, s.to, moved)?
+    // The old pieces go, with their land; the houses stay where they are.
+    let control = x.joints[joint].control
+    let faded: Vec<Lot> = []
+    let near: Vec<Bounds> = []
+    let first = x.index.gone.len()
+    for l in limbs {
+        let lone = x.homeless([l.id])
+        for b in lone { sum.stranded.push(b) }
+        near.push(x.index.tracks[l.id].bounds().grown(l.was.half() + DEEP))
+        x.fell(x.index.fronts[l.id].clone(), mut faded)
+        x.drop_segment(l.id)
+        for b in lone { x.stand_free(b + 1) }
+    }
+    x.drop_joint(joint)
+    // Numbers are not given twice, so that every old piece can be followed to its new one.
+    x.index.spare_segments = []
+    sum.gather(x.finish([], 0))
+    let fresh: Vec<u32> = []
+    for i in 0..limbs.len() {
+        let l = limbs[i]
+        let q = x.joints[l.far]
+        let other = q.y - g.at(q.at)
+        let path = Path { curve: l.curve, lift_a: if l.away { lift } else { other }, lift_b: if l.away { other } else { lift } }
+        let o = Order { paths: [path], kind: l.was.kind, foot: l.was.is_foot(), clear: s.clear }
+        let e = x.build(Land { purse: g.purse - sum.cost, ..g }, o)?
+        let line = Track.new(l.curve)
+        let (head, tail): (u32, u32) = (NONE, NONE)
+        let long: f32 = 0.0
+        for id in e.segments {
+            let p = x.segments[id]
+            if !p.alive || p.kind != l.was.kind || p.is_foot() != l.was.is_foot() { continue }
+            if [0.1f32, 0.5, 0.9].any({ t => line.near(p.curve.at(t)).1 > 0.05 }) { continue }
+            // What the player chose for the road before.
+            let along = p.curve.heading(0.5).dot(l.curve.heading(line.near(p.curve.at(0.5)).0)) > 0.0
+            let old = if along { l.was } else { l.was.reversed() }
+            x.change_segment(id, Segment { ahead: old.ahead, back: old.back, right: old.right, left: old.left, width: old.width, limit: old.limit, ..p })
+            fresh.push(id)
+            long += x.length(id)
+            if x.joints[if along { p.from } else { p.to }].at.gap(l.curve.a) < WELD { head = id * 2 + if along { 0u32 } else { 1u32 } }
+            if x.joints[if along { p.to } else { p.from }].at.gap(l.curve.d) < WELD { tail = id * 2 + if along { 0u32 } else { 1u32 } }
+        }
+        x.index.gone[first + i].head = head
+        x.index.gone[first + i].tail = tail
+        e.cost += (long * (option_price(l.was.right) + option_price(l.was.left)).to_f32() + 0.5).to_i64()
+        sum.gather(move e)
+        if sum.cost > g.purse { fail Refused { why: .NoMoney, at: s.to } }
+    }
+    // The land beside the pieces is divided once they all lie, and keeps its zones as far as they reach.
+    fresh.retain { id => x.segments[id].alive }
+    for id in fresh { x.fell(x.index.fronts[id].clone(), mut faded) }
+    x.regrow(g, fresh.clone(), near, faded)
+    x.rezone(fresh, limbs, was.roads)
+    if x.nearest_joint(s.to, WELD) is .Some(j) && x.joints[j].control == .Auto && control != .Auto {
+        x.joints[j].control = control
+        x.index.touched_joints.push(j)
+    }
+    for l in limbs { if x.joints[l.far].alive && x.index.links[l.far].len() == 0 { x.drop_joint(l.far) } }
+    sum.gather(x.finish([], 0))
+    sum.settle()
+    Rehearsal { roads: move x, edit: move sum, was: move was }
+}
+
+/// The roads that hang on a joint, with the course they take once it lies at `to`. Each begins at its far end.
+priv fn Roads.limbs(x: Roads, joint: u32, to: Point, moved: bool) -> Vec<Limb> fails { Refused } {
+    let out: Vec<Limb> = []
+    for id in x.index.links[joint] {
+        let was = x.segments[id]
+        if was.from == was.to { fail Refused { why: .TooSharp, at: to } }
+        let away = was.from == joint
+        let far = if away { was.to } else { was.from }
+        if !moved {
+            out.push(Limb { id, was, far, away, curve: was.curve })
+            continue
+        }
+        let a = x.joints[far].at
+        if a.gap(to) < SHORTEST { fail Refused { why: .TooShort, at: to } }
+        let leaves: Option<Point> = if x.partner(id, far) == NONE { .None } else { .Some(was.leaving(far)) }
+        // Two pieces of one road share their direction at the joint, the nearer end counting for more.
+        let arrives: Option<Point> = .None
+        let on = x.partner(id, joint)
+        if on != NONE && x.partner(on, joint) == id {
+            let q = x.segments[on]
+            let b = x.joints[if q.from == joint { q.to } else { q.from }].at
+            let (d1, d2) = (a.gap(to), b.gap(to))
+            if d1 > 0.1 && d2 > 0.1 {
+                let v = to.minus(a).times(d2 / (d1 * (d1 + d2))).plus(b.minus(to).times(d1 / (d2 * (d1 + d2))))
+                if v.size() > 0.05 { arrives = .Some(v) }
+            }
+        }
+        let c = through(a, leaves, to, arrives)
+        out.push(Limb { id, was, far, away, curve: if away { c.flipped() } else { c } })
+    }
+    if out.len() == 0 { fail Refused { why: .NothingThere, at: to } }
+    out
+}
+
+/// Free land beside the pieces takes the zone that the same side of the same part of the road had before.
+priv fn Roads.rezone(mut x: Roads, fresh: Vec<u32>, limbs: Vec<Limb>, old: Roads) {
+    for id in fresh {
+        for k in x.index.fronts[id].clone() {
+            let l = x.lots[k]
+            if l.building != 0 { continue }
+            for q in limbs {
+                let line = Track.new(q.curve)
+                let (t, gap) = line.near(x.segments[id].curve.at(0.5))
+                if gap > 0.05 || q.id.to_u64() >= old.segments.len() { continue }
+                let forth = x.segments[id].curve.heading(0.5).dot(q.curve.heading(t)) > 0.0
+                let at = line.along_at(line.near(l.at).0) / std.f32.max(line.length(), 0.01) * old.length(q.id)
+                let side = if forth { l.side } else { 0 - l.side }
+                let best: f32 = 0.6
+                for o in old.index.fronts[q.id] {
+                    let was = old.lots[o]
+                    let off = std.f32.abs(was.along - at) - was.width / 2.0
+                    if was.side != side || off >= best { continue }
+                    best = off
+                    x.lots[k].zone = was.zone
+                }
+            }
+        }
+    }
+}
+
+/// Moves or raises a road, exactly as it was tried out.
+pub fn Roads.shift(mut r: Roads, g: Land, s: Shift) -> Edit fails { Refused } {
+    r.refresh()
+    let h = r.plan_shift(g, s)?
+    r.adopt(g, move h)
+}
