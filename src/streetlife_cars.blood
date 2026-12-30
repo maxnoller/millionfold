@@ -10,6 +10,10 @@ pub const NONE: u32 = 4294967295
 
 /// Vehicles handled by one task.
 const SHARE: u64 = 384
+/// The same for vehicles that are only put in order, and for crossings: so little work each that waking another
+/// thread for it costs a picture more than it saves.
+const COPIED: u64 = 8192
+const TENDED: u64 = 4096
 
 @derive(Copy, Eq, Show)
 pub enum Body {
@@ -802,7 +806,8 @@ priv fn plan(f: Fleet, w: millionfold.streetlife.ways.Ways, mut c: Car) {
         c.trip = NONE
     }
     let r = dice(c.id, c.leg.wrapping_mul(7919) + 17)
-    if d.inside && d.ends > 0.0 && r < d.ends && !helper(c.body) && l.len - c.s > 32.0 + LAST && l.sort != .Siren {
+    // Nobody drives about for good: after some forty streets without a destination, the next that has room will do.
+    if d.inside && (d.ends > 0.0 && r < d.ends || c.leg % 1000 > 40) && !helper(c.body) && l.len - c.s > 32.0 + LAST && l.sort != .Siren {
         c.goal = c.s + 30.0 + dice(c.id, c.leg + 991) * (l.len - c.s - 30.0 - LAST)
         return
     }
@@ -964,14 +969,16 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
                 let x = f.cars[k]
                 // On its arc the rear swings through behind its place on the lane.
                 let gap = (x.s - if x.mode == .TurnOn || x.mode == .TurnOff { std.f32.max(x.len, 6.0) + 1.5 } else { x.len }) * scale - c.s
-                let cuts = x.side > 0.12 || x.mode == .Park || x.mode == .Dwell || x.mode == .TurnOff || x.mode == .TurnOn || x.mode == .Unpark
+                // Beside somebody who only means to park they ride on, and are let past.
+                let cuts = x.side > CUTS || (x.mode == .Park || x.mode == .Dwell) && gap > 0.1 || x.mode == .TurnOff || x.mode == .TurnOn || x.mode == .Unpark
                 if cuts && gap < look { follow(mut p, c.v, b.pull, std.f32.max(gap, 0.1), x.v, 1.0) }
             }
         } else if c.goal >= 0.0 && c.goal - c.s < 16.0 || c.mode == .Unpark {
             let k = seek(f, l.verge, (c.s - c.len - 1.0) / scale)
             if k > f.first[l.verge] {
                 let x = f.cars[k - 1]
-                if c.s - c.len - x.s * scale < 1.5 + x.v * 1.2 { verge_busy = true }
+                // One that has stopped behind them lets them in, and would wait for ever if they waited too.
+                if c.s - c.len - x.s * scale < (if x.v < 0.2 { 0.05 } else { 1.5 }) + x.v * 1.2 { verge_busy = true }
             }
             let far = if c.mode == .Unpark { 3.0 } else if c.mode == .Drive { 8.0 } else { std.f32.max(c.goal - c.s, 0.0) + 1.5 }
             if k < f.first[l.verge.to_u64() + 1] && (f.cars[k].s - f.cars[k].len) * scale < c.s + far { verge_busy = true }
@@ -983,7 +990,7 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
     // A siren that comes round the corner leaves room for whoever waits on the other side.
     let shift = if l.sort == .Siren && l.dir != NONE && c.s < c.len + 4.0 && facing(w, l.dir) != NONE { 0.3 } else if l.sort != .Car { 0.0 } else if !tight {
         // Wide ones keep away from the lane beside them.
-        if b.wide < 2.3 || (l.left == NONE) == (l.right == NONE) { 0.0 } else if l.left != NONE { 0.14 } else { -0.14 }
+        if b.wide < 2.3 || (l.left == NONE) == (l.right == NONE) { 0.0 } else if l.left != NONE { ASIDE } else { - ASIDE }
     } else if b.wide > 2.1 { if bike_beside(f, w, c, l) { if l.from != NONE && w.lanes[l.from].tight { -0.5 } else { -0.3 } } else { -0.1 } } else { -0.2 }
     // Nobody swings back while a siren may stand beside their rear.
     if f.sirens > 0 && l.from != NONE && c.s < c.len + 1.5 && std.f32.abs(c.side) > 0.25 { shift = c.side }
@@ -1102,9 +1109,9 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
         if k == 0.0 { c.old = NONE }
     }
 
-    // Arriving.
+    // Arriving, or nobody lets them over to the side where it is.
     let there = c.goal >= 0.0 && helps && queued(f, c, i, last)
-    if c.goal >= 0.0 && (c.goal - c.s < 0.45 || there) {
+    if c.goal >= 0.0 && (c.goal - c.s < 0.45 || there || !helps && c.lean != 0 && c.wait > 40.0) {
         let bus = c.trip != NONE && f.book.trips[c.trip].way != .Car && f.book.trips[c.trip].way != .Cycle
         if !helps && (c.lean != 0 || c.goal - c.s < -2.0) {
             // Never got to the kerb. Lines skip the stop, others look for a place further on.
@@ -1126,7 +1133,8 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
             }
         } else if c.mode == .Park {
             if v < 0.3 { c.mode = .Gone }
-        } else if !verge_busy && p.room > 6.5 {
+        } else if !verge_busy && p.room > 6.5 && (f.sirens == 0 || l.shy == 0.0 || !siren_near(f, w, c, l)) {
+            // Not while it stands aside for a siren, for the turn begins in the middle of the lane.
             c.mode = .TurnOff
             c.side = 0.0
             c.clock = 0.0
@@ -1250,7 +1258,8 @@ priv fn scan(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millionfo
             let to = w.lanes[cur.to]
             ease(mut p, c.v, d, to.speed)
             if to.sort == .Bike && to.verge != NONE {
-                // Somebody who has moved to the kerb stands in the way there.
+                // Somebody who has moved to the kerb stands in the way there, and so does a wide one that is not yet all
+                // the way round the corner.
                 let j = f.first[to.verge]
                 if j < f.first[to.verge.to_u64() + 1] && f.cars[j].side > 0.12 && f.cars[j].s < 14.0 { follow(mut p, c.v, pull, std.f32.max(d + f.cars[j].back() - 0.5, 0.05), f.cars[j].v, 1.0) }
             }
@@ -1520,6 +1529,11 @@ const STUCK: f32 = 4.0
 const BEFORE: f32 = 5.5
 /// How much closer than wished a siren passes those who cannot move further.
 const SQUEEZE: f32 = 0.12
+/// How far wide vehicles keep away from the lane beside them.
+pub const ASIDE: f32 = 0.14
+/// How far to the side somebody drives who is on the way to the kerb. Wide ones keep a little to that side anyway, and
+/// a bicycle that stopped behind them for it would keep them from ever turning off.
+const CUTS: f32 = 0.3
 
 /// How far a siren that hardly moves goes to its own side for a wide one coming the other way that cannot move over,
 /// because of parked cars. Zero if nobody does, or while there is somebody on that side.
@@ -1785,8 +1799,8 @@ priv fn Fleet.arrange(mut f: Fleet, w: millionfold.streetlife.ways.Ways, move ne
     }
     let cars = std.mem.take(mut f.cars)
     fit(mut cars, live)
-    std.tasks.par_for_chunks_mut(mut cars, SHARE * 2) { ci, mut out =>
-        for k in 0..out.len() { out[k] = next[f.order[ci * SHARE * 2 + k]] }
+    std.tasks.par_for_chunks_mut(mut cars, COPIED) { ci, mut out =>
+        for k in 0..out.len() { out[k] = next[f.order[ci * COPIED + k]] }
     }
     f.cars = move cars
     f.spare = move next
@@ -1807,10 +1821,10 @@ pub fn Fleet.step(mut f: Fleet, w: millionfold.streetlife.ways.Ways, asking: [st
     let gates = std.mem.take(mut f.gates)
     let old = gates.clone()
     f.gates = move old
-    std.tasks.par_for_chunks_mut(mut gates, 256) { ci, mut out =>
+    std.tasks.par_for_chunks_mut(mut gates, TENDED) { ci, mut out =>
         let held: Vec<Holder> = []
         for k in 0..out.len() {
-            let z = ci * 256 + k
+            let z = ci * TENDED + k
             let ask = asking[z].load(.Relaxed)
             let there = on[z].load(.Relaxed)
             if ask == 0 && there == 0 && !out[k].open && !out[k].hold && out[k].rest <= 0.0 { continue }
