@@ -1,6 +1,6 @@
 # Millionfold: notes for agents
 
-An original city-builder written entirely in Blood 0.0.26 (anomalyco/blood) with GLSL shaders. No C, no engine. The goal
+An original city-builder written entirely in Blood (anomalyco/blood) with GLSL shaders. No C, no engine. The goal
 is a full-featured game of the genre with cities of 1,000,000 residents and more, on a map of about 16 km.
 
 **Original work only.** Own name, art, buildings, maps, texts, sounds, music and numbers. Only scans of surfaces may come from
@@ -8,10 +8,14 @@ CC0 libraries, listed in `assets/SOURCES.md`: see `docs/realism.md`, the plan fo
 interface or data from Cities: Skylines or any other game, and no real brands.
 
 ## Blood
-- `export PATH=$HOME/.blood/bin:$PATH`. Guides: `~/.blood/toolchains/v0.0.26/share/guide/*.md` (read language, ownership and
-  traps first); signatures: `~/.blood/toolchains/v0.0.26/share/skill/std.sig` and `pkg.sig`.
+- `export PATH=$HOME/.blood/bin:$PATH`. `package.blood` names the version, and `blood` runs that one in each checkout, whatever
+  the default is. Guides of that version: `blood guide language`, `ownership` and `traps` first, then `blood guide list`;
+  signatures: `blood map --sig std.Vec.push`, or `std.sig` and `pkg.sig` in `~/.blood/toolchains/vVERSION/share/skill`.
 - Only the entry `millionfold.main` may provide `std.Unsafe`; everything else asks for it with `needs`.
 - A closure cannot read a struct while one of its fields is written: take the field out with `std.mem.take`, then put it back.
+- A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:
+  `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
+  before it goes in. Nothing else belongs into that pull request.
 
 ## Shared contracts
 - `src/roads.blood` (types `Point`, `Curve`, `Joint`, `Segment`, `Lot`, `Roads`) and `src/mesh.blood` (`Mesh`, `Vertex`,
@@ -29,15 +33,17 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   smaller with `tools/prune.sh`; `blood cache prune` beside a running build breaks that build.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
-- Whoever needs both locks takes the bench lock first, then the card, never the other way round:
-  `flock /tmp/millionfold-bench.lock flock /tmp/millionfold-gpu.lock ...`. Otherwise two runs wait for each other for good.
+- The graphics card: `tools/card.sh picture ./program … --hidden` lets three take pictures at once, `tools/card.sh measure …` has the
+  card alone, for times. With the bench lock as well, that comes first, or two runs wait for each other for good:
+  `flock /tmp/millionfold-bench.lock tools/card.sh measure ./program … --hidden`.
 - Never open a window on the user's display and never play sound on the user's speakers. Unset `DISPLAY` and
   `WAYLAND_DISPLAY` in your shell. Software rendering takes every core it finds, so always limit it, one run at a time:
   `flock /tmp/millionfold-render.lock env LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
   Take few and small pictures while you work.
-- For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
-  a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
-  millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
+- For pictures prefer the graphics card without any window: `tools/shots.py sheet.jpg ./program ui-shot @ 1280 720 found,road` puts
+  them on one sheet, and `before,after` as programs side by side. A few seconds at a time, because the card also draws the user's
+  desktop. In your own viewer: `let hidden = millionfold.gl.wants_hidden(mut args)`,
+  `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
   without a graphics card does. Whatever is drawn fills a `Surface` (from `surface(...)` in `src/surfaces.blood`, or by itself) and ends
   in `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
@@ -66,7 +72,8 @@ is green. Nobody pushes to `main`.
    characters that a player or a reader of the code understands ("Windows show rooms behind the glass"). `--draft` while it is
    not finished: drafts cost no machine time.
 4. **Pictures**: whatever changes how the game looks shows the same views before and after, at the same hour, with the time per
-   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text.
+   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text. The reference
+   views and what they cost, before and after: `tools/views.sh BEFORE AFTER DIR [VIEW...]`, see `docs/views.md`.
 5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
