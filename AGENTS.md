@@ -20,10 +20,10 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine |
 
 ## Reading the code
-Ask the compiler before you read a file: it answers in under a second, and a whole file or long ranges of one fill your memory.
+Ask the compiler before you read a file: it answers in seconds, and a whole file or long ranges of one fill your memory.
 - `blood map src/scene.blood`: every type and function with its signature and first comment, an eighth of the file
 - `blood show millionfold.scene.Scene.draw`: the source of one function; `--callers` who uses it, `--sig` how it is called
-- `blood test --all-reaching src/land.blood --list`: the tests that a change of this file can reach
+- `blood test --all-reaching src/land.blood --list`: the tests that a change of this file can reach (a minute; GitHub does it for you)
 - [docs/blood.md](docs/blood.md): what everybody got wrong in Blood at first, and what works. `blood guide list` has the rest
 - `src/app.blood` is the game with its window, `scene` the picture, `city` a day of the simulation, `world` the map, `save` the files,
   `words` all texts in both languages. What is measured stands in [docs/scale.md](docs/scale.md)
@@ -36,7 +36,8 @@ Ask the compiler before you read a file: it answers in under a second, and a who
 - The same seed gives the same city, whatever the number of threads.
 - Only the entry `millionfold.main` may provide `std.Unsafe`; everything else asks for it with `needs`.
 - New state in `City` or `World` must be saved: extend `src/save.blood` and its tests, and keep older saves loading.
-- Every release gets a town written by its own program in `assets/old_saves` (`src/oldtown.blood`, see the README there), and it must always open.
+- Every release gets a town written by its own program in `assets/old_saves` (`src/oldtown.blood`, see the README there), and it
+  must always open.
 - A module name belongs to whoever is on `main` first. Settled: `land` draws the ground, `rules` runs mods. The economy
   uses `estate` (owned land), `difficulty` and `money_causes`; `causes` is city life's. `roadplan` and `roadview` belong to the
   curved road network; the road meshes use `roadlayout` and `roadmeshview`.
@@ -76,14 +77,14 @@ is green. Nobody pushes to `main`.
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
    check fails, repair it in the same branch: `gh pr checks`, `gh run view --log-failed`.
-7. **Do not wait** for the review or the checks: start the next topic from `origin/main`. After the merge the branch is gone. If you went on from an unmerged branch:
-   `git rebase --onto origin/main OLD_HEAD`, where `OLD_HEAD` is the last commit that was merged.
+7. **Do not wait** for the review or the checks: start the next topic from `origin/main`. After the merge the branch is gone. If
+   you went on from an unmerged branch: `git rebase --onto origin/main OLD_HEAD`, where `OLD_HEAD` is the last commit that was merged.
 
 - The repository is public, and so is every commit of a pull request, for good: no names of people, addresses, paths of this
   computer or keys in files, messages, branch names and pull requests. `tools/private.sh` checks every push and every pull request.
 - Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there), never a line in `CHANGELOG.md`.
-- `.github/workflows/ci.yml` runs check, lint, all tests in eight parts, and the packed game without a screen; `soak.yml` the long runs,
-  twice a week. Try a workflow with `actionlint`.
+- `.github/workflows/ci.yml` runs check, lint, the tests, and the packed game without a screen; `soak.yml` the long runs, twice
+  a week. Try a workflow with `actionlint`.
 
 For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), `tools/notes.sh join 0.4.0` before a release, tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
