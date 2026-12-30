@@ -1,7 +1,8 @@
 #!/bin/sh
-# usage: tools/smoke.sh ARCHIVE
+# usage: tools/smoke.sh ARCHIVE [town]
 # Unpacks a packed game, lets it run for half a minute without a real screen, a graphics card or sound, and draws a few
-# pictures of the interface into pictures/.
+# pictures of the interface into pictures/. With `town` also one of a town, which takes the software drawing of Ubuntu 22.04 many
+# minutes and that of 24.04 seconds.
 set -eu
 archive=$(readlink -f "$1")
 cd "$(dirname "$0")/.."
@@ -23,18 +24,18 @@ if [ "$code" -ne 124 ]; then
 fi
 echo "the game ran until it was stopped"
 
-# Two pictures of the interface on empty land and one of a town. A town that has grown for weeks takes software drawing minutes.
-for what in 'ui-shot shot- 1280 720 found,road' 'shot coast shot-town- 512,512,0.7,0.35,60,16'; do
-    # shellcheck disable=SC2086
-    screen timeout 300 ./play.sh $what > "$d/log" 2>&1 || { cat "$d/log"; echo "failed or took too long: $what"; exit 1; }
+draw() {
+    screen timeout 300 ./play.sh "$@" > "$d/log" 2>&1 || { cat "$d/log"; echo "failed or took too long: $*"; exit 1; }
     grep 'gl error 0' "$d/log"
-done
+}
+draw ui-shot shot- 1280 720 found,road
+if [ "${2:-}" = town ]; then draw shot coast shot-town- 512,512,0.7,0.35,60,16; fi
 mv shot-*.ppm "$d/"
 python3 - "$d" "$out" <<'P'
 import glob, os, sys
 from PIL import Image
 files = sorted(glob.glob(sys.argv[1] + '/shot-*.ppm'))
-assert len(files) == 3, files
+assert len(files) >= 2, files
 for f in files:
     i = Image.open(f).convert('RGB')
     colours = i.resize((160, 90)).getcolors(160 * 90)
