@@ -13,6 +13,9 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   signatures: `blood map --sig std.Vec.push`, or `std.sig` and `pkg.sig` in `~/.blood/toolchains/vVERSION/share/skill`.
 - Only the entry `millionfold.main` may provide `std.Unsafe`; everything else asks for it with `needs`.
 - A closure cannot read a struct while one of its fields is written: take the field out with `std.mem.take`, then put it back.
+- A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:
+  `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
+  before it goes in. Nothing else belongs into that pull request.
 
 ## Shared contracts
 - `src/roads.blood` (types `Point`, `Curve`, `Joint`, `Segment`, `Lot`, `Roads`) and `src/mesh.blood` (`Mesh`, `Vertex`,
@@ -69,7 +72,8 @@ is green. Nobody pushes to `main`.
    characters that a player or a reader of the code understands ("Windows show rooms behind the glass"). `--draft` while it is
    not finished: drafts cost no machine time.
 4. **Pictures**: whatever changes how the game looks shows the same views before and after, at the same hour, with the time per
-   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text.
+   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text. The reference
+   views and what they cost, before and after: `tools/views.sh BEFORE AFTER DIR [VIEW...]`, see `docs/views.md`.
 5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
