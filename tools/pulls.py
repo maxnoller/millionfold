@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The open pull requests at one glance, for whoever merges.
-usage: tools/pulls.py                    lists them: size, checks, conflicts with main, and with which others they collide
+usage: tools/pulls.py                    lists them: size, checks, conflicts with main or whatever they go onto, and with which others they collide
        tools/pulls.py merge [NUMBER...]  lets GitHub squash the ready ones as soon as their checks are green: small ones with
                                          few collisions first, and of those that collide only one; --dry only says so
        tools/pulls.py again NUMBER...    stops the checks of these and starts them anew, on today's main with today's workflow
@@ -31,14 +31,16 @@ def checks(pull):
         if c.get("workflowName") == "CI":
             runs[int(c["detailsUrl"].split("/runs/")[1].split("/")[0])][c["name"]] = c.get("conclusion") or ""
     last = runs[max(runs)] if runs else {}
+    if not set(last.values()) - {"SKIPPED"}:
+        return "running", "not checked yet"
     if "CANCELLED" in last.values() and "FAILURE" not in {c for n, c in last.items() if n != "CI passed"}:
         return "failed", "stopped, start it with again"
     bad = [n for n, c in last.items() if c in ("FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED")]
     if bad:
         return "failed", "failed: " + ", ".join(bad[:2]) + (f" and {len(bad) - 2} more" if len(bad) > 2 else "")
     left = sum(not c for c in last.values())
-    if left or not last:
-        return "running", f"{left} checks left" if last else "no checks yet"
+    if left:
+        return "running", f"{left} checks left"
     return "green", "green"
 
 
@@ -90,7 +92,7 @@ def main():
     for p in pulls:
         p["size"] = p["additions"] + p["deletions"]
         p["state"], p["say"] = checks(p)
-        p["main"] = collide("origin/main", p["headRefOid"])
+        p["main"] = collide(f"origin/{p['baseRefName']}", p["headRefOid"])
         p["with"] = {}
     for i, p in enumerate(pulls):
         for q in pulls[:i]:
@@ -104,8 +106,8 @@ def main():
             marks = ["draft"] * p["isDraft"] + ["merges by itself"] * bool(p["autoMergeRequest"]) + [f"onto {p['baseRefName']}"] * (p["baseRefName"] != "main")
             print(f"#{p['number']} {p['title']}  ({', '.join([p['headRefName'], str(p['size']) + ' lines', p['say'], *marks])})")
             if p["main"]:
-                print(f"    conflicts with main: {', '.join(p['main'])}")
-            # Whoever conflicts with main must merge it first, and is no news for the others until then.
+                print(f"    conflicts with {p['baseRefName']}: {', '.join(p['main'])}")
+            # Whoever conflicts with its base must merge that first, and is no news for the others until then.
             stuck = {q["number"] for q in pulls if q["main"]}
             others = [f"#{n}: {', '.join(f)}" for n, f in sorted(p["with"].items()) if n not in stuck]
             if others and not p["main"]:
