@@ -51,9 +51,12 @@ Surface surface(int material, vec2 metres, vec3 n, vec3 p, float tint, float var
 vec3 lit(Surface s, vec3 p);                                                            // sun, sky, lamps, reflections, air
 ```
 `finish(…)` of today stays as a thin cover over `lit` until nobody calls it. Nobody else computes sun, sky, shadow or haze.
+`surface` measures the size of a pixel, so it only works in fragment shaders; a program that wants it adds `millionfold.surfaces.SURFACES`
+after `shaders.LIGHT`. `python3 tools/shaders.py` translates all shaders in seconds, without a build.
 
 **3. Vertices stay twelve floats** (`mesh.blood`): place and material, normal and glow, `u` and `v` in metres, tint, and the twelfth, which was 0:
-**variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. For
+**variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. In the
+meshes of houses and decoration it already holds the pattern of windows and covers; there variety comes from the copy, `fract(plan.y)`. For
 `LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. Tangents are derived in the shader.
 
 **4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
