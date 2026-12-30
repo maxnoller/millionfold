@@ -116,8 +116,18 @@ the orders to the card stood still. Whether the driver, a shader used for the fi
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26).
 
-**Starting.** From the start of the program to the city of a million on the screen, with 90 frames drawn: 4 to 5 s. The first start of a new version, when the card's
-driver has to translate all shaders, took 11 s (load 10).
+**Starting.** From the start of the program to the saved city of a million on the screen (`pace from=FILE programs=DIR`), with 90 frames drawn: 4 to 5 s. When a
+version starts for the first time, the card's driver has to translate all shaders:
+
+| First start | Load | The city runs after | With 90 frames |
+|---|---|---|---|
+| one after the other, as before | 14 to 19 | 8.9, 9.5 s | 11.5, 12.3 s |
+| with five copies of the game that translate side by side | 13 to 18 | 5.7, 6.0, 6.1, 8.2, 9.6 s | 7.9, 8.2, 8.6, 11.1, 12.3 s |
+| the same | 24 | 11.0 s | 14.2 s |
+
+What the copies made is kept in `~/.cache/millionfold/programs`. That saves only half of the work: the driver finishes each program itself when it is first drawn with,
+one at a time, so the game does that while the window says that the graphics card is getting ready (`opening.blood`). To be faster still, the shaders would have to
+become cheaper to translate: land, solids and the three kinds of meshes take three quarters of the time. Forbidding the driver to unroll loops did not help reliably.
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
