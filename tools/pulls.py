@@ -44,26 +44,54 @@ def checks(pull):
     return "green", "green"
 
 
+def newest(number, seconds):
+    """Whether GitHub has the merge of this pull request with the newest state of its base, on which the checks run."""
+    api = "repos/{owner}/{repo}"
+    for left in range(seconds // 3, -1, -1):
+        pull = json.loads(out("gh", "api", f"{api}/pulls/{number}"))
+        if pull["mergeable"] is False:
+            print(f"#{number} conflicts with {pull['base']['ref']}: its author merges that first")
+        if pull["mergeable"]:
+            tip = out("gh", "api", f"{api}/commits/{pull['base']['ref']}", "--jq", ".sha").strip()
+            if out("gh", "api", f"{api}/commits/{pull['merge_commit_sha']}", "--jq", ".parents[0].sha").strip() == tip:
+                return True
+        if left:
+            time.sleep(3)
+    return False
+
+
+def stop(branch):
+    """Ends the checks of a branch at once. An ordinary stop still waits for a machine, for the job "CI passed" always runs.
+    Stopped like this it counts as cancelled, so nothing can merge on it."""
+    for run in json.loads(out("gh", "run", "list", "--branch", branch, "--limit", "10", "--json", "databaseId,status,event")):
+        if run["status"] != "completed" and run["event"] == "pull_request":
+            # It may have ended by itself in the meantime.
+            for way in ("cancel", "force-cancel"):
+                subprocess.run(["gh", "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/actions/runs/{run['databaseId']}/{way}"], capture_output=True)
+
+
 def again(number):
-    """Closing and opening is the way to a new merge with main without a commit; the branch stays."""
+    """Closing and opening starts the checks anew without a commit; the branch stays. They run on the merge that GitHub has at
+    that moment, and it only makes a new one after opening: if that was old, a second time brings the newest state."""
     pull = json.loads(out("gh", "pr", "view", number, "--json", "state,headRefName,autoMergeRequest"))
     if pull["state"] != "OPEN":
         return print(f"#{number} is {pull['state'].lower()}")
-    for run in json.loads(out("gh", "run", "list", "--branch", pull["headRefName"], "--limit", "10", "--json", "databaseId,status,event")):
-        if run["status"] != "completed" and run["event"] == "pull_request":
-            # It may have ended by itself in the meantime.
-            subprocess.run(["gh", "run", "cancel", str(run["databaseId"])], capture_output=True)
-    out("gh", "pr", "close", number)
-    for _ in range(4):
-        if subprocess.run(["gh", "pr", "reopen", number], capture_output=True).returncode == 0:
+    for last in (False, True):
+        good = newest(number, 0)
+        stop(pull["headRefName"])
+        out("gh", "pr", "close", number)
+        for _ in range(4):
+            if subprocess.run(["gh", "pr", "reopen", number], capture_output=True).returncode == 0:
+                break
+            time.sleep(3)
+        else:
+            sys.exit(f"#{number} IS CLOSED and does not open again: gh pr reopen {number}")
+        if good or last or not newest(number, 30):
             break
-        time.sleep(3)
-    else:
-        sys.exit(f"#{number} IS CLOSED and does not open again: gh pr reopen {number}")
     # GitHub forgets this when a pull request is closed.
     if pull["autoMergeRequest"]:
         out("gh", "pr", "merge", number, "--squash", "--auto")
-    print(f"#{number} starts anew" + (", and merges by itself as before" if pull["autoMergeRequest"] else ""))
+    print(f"#{number} starts anew{'' if good else ', perhaps not on the newest state'}" + (", and merges by itself as before" if pull["autoMergeRequest"] else ""))
 
 
 def all_tests():
