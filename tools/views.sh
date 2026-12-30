@@ -1,9 +1,10 @@
 #!/bin/sh
 # views.sh BEFORE AFTER DIR [VIEW...]   Takes the reference views of docs/views.md with two programs and puts them side by side:
 # DIR/VIEW.jpg for each, small enough for tools/pictures.sh, and DIR/table.md with what they cost, for the text of a pull request.
-# BEFORE and AFTER are programs, or folders with pictures that `millionfold views` took earlier. LEVEL=best and FILM=1 are passed on.
+# BEFORE and AFTER are programs, or folders with pictures that `millionfold views` took earlier. LEVEL=high takes another level,
+# FILM=1 counts what flickers, PICTURES=1 measures nothing and lets others use the card at the same time.
 set -eu
-[ $# -ge 3 ] || { sed -n 2,4p "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n 2,5p "$0"; exit 2; }
 cd "$(dirname "$0")/.."
 before=$1; after=$2; dir=$3; shift 3
 unset DISPLAY WAYLAND_DISPLAY
@@ -11,6 +12,11 @@ mkdir -p "$dir"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 program=""
+kind=measure; [ -z "${PICTURES:-}" ] || kind=picture
+queue=${QUEUE:-tools/card.sh}
+turn() { # turn picture|measure COMMAND...
+    if [ -x "$queue" ]; then "$queue" "$@"; else shift; flock /tmp/millionfold-gpu.lock "$@"; fi
+}
 take() { # take WHICH SOURCE VIEW...
     which=$1; from=$2; shift 2
     if [ -d "$from" ]; then ln -s "$(realpath "$from")" "$work/$which"; return; fi
@@ -22,7 +28,7 @@ take() { # take WHICH SOURCE VIEW...
         some=""
         for _ in 1 2 3 4; do [ $# -eq 0 ] || { some="$some $1"; shift; }; done
         # shellcheck disable=SC2086
-        flock /tmp/millionfold-gpu.lock "$program" views "$work/$which" $some --level "${LEVEL:-best}" ${FILM:+--film} --hidden
+        turn "$kind" "$program" views "$work/$which" $some --level "${LEVEL:-best}" ${PICTURES:+--pictures} ${FILM:+--film} --hidden
     done
 }
 take before "$before" "$@"

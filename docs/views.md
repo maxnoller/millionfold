@@ -7,12 +7,12 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 ## Taking them
 
-    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--film] [--hidden]
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--pictures] [--film] [--hidden]
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
 restless. Both towns are grown once, in about ten seconds each, and kept in `~/.cache/millionfold/views`; from then on a view takes
-two or three seconds. The pictures are what the player sees, without names and panels: no photo mode, no filter.
+about two seconds. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
 
