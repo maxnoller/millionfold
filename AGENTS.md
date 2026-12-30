@@ -83,8 +83,9 @@ is green. Nobody pushes to `main`.
 - The repository is public, and so is every commit of a pull request, for good: no names of people, addresses, paths of this
   computer or keys in files, messages, branch names and pull requests. `tools/private.sh` checks every push and every pull request.
 - Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there), never a line in `CHANGELOG.md`.
-- `.github/workflows/ci.yml` runs check, lint, the tests, and the packed game without a screen; `soak.yml` the long runs, twice
-  a week. Try a workflow with `actionlint`.
+- `.github/workflows/ci.yml` runs check, lint, the packed game without a screen and the tests that a pull request can reach.
+  `hourly.yml` runs all tests on the newest `main`, a tag does so too, and `soak.yml` the long runs twice a week. Try a workflow with
+  `actionlint`.
 
 For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), `tools/notes.sh join 0.4.0` before a release, tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
