@@ -10,6 +10,53 @@ pub struct Node {
     control: Control
     /// The road goes on beyond the map here.
     outside: bool
+    /// Ramps only join or leave a road here, see `Roads.is_merge`.
+    merge: bool = false
+}
+
+/// Up to this angle, in radians, a ramp runs into a road or out of it without a junction.
+pub const MERGE: f32 = 0.75
+
+/// Whether a joint is a place where ramps join a road or leave it at a slant, with its traffic: nobody crosses anybody, so
+/// it has neither lights nor stop lines, and nobody crosses on foot. Not where the player has chosen a rule.
+pub fn Roads.is_merge(r: Roads, joint: u32) -> bool {
+    if joint.to_u64() < r.index.links.len() { return r.merges(joint, r.index.links[joint]) }
+    // Nobody has made an index yet.
+    r.merges(joint, [i.to_u32() for i in 0..r.segments.len() if r.segments[i].alive && (r.segments[i].from == joint || r.segments[i].to == joint)])
+}
+
+/// The same for roads without an index: `arms` are the segments at the joint.
+pub fn Roads.merges(r: Roads, joint: u32, arms: [u32]) -> bool {
+    if arms.len() < 3 || arms.len() > 4 || r.joints[joint].control != .Auto { return false }
+    // The road that runs through: the straightest pair.
+    let best: f32 = 2.75
+    let (one, two): (u32, u32) = (NONE, NONE)
+    for i in 0..arms.len() {
+        for k in i + 1..arms.len() {
+            let (a, b) = (r.segments[arms[i]], r.segments[arms[k]])
+            let turn = angle(a.leaving(joint), b.leaving(joint))
+            // Among equals it is the wider one.
+            if a.kind != b.kind || a.is_foot() || turn <= best { continue }
+            best = turn
+            one = arms[i]
+            two = arms[k]
+        }
+    }
+    if one == NONE { return false }
+    for id in arms {
+        if id == one || id == two { continue }
+        let s = r.segments[id]
+        if s.is_foot() || (s.ahead > 0 && s.back > 0) { return false }
+        let off = (s.from == joint) == (s.ahead > 0)
+        // The way its traffic goes here, and the arm of the road that goes the same way.
+        let way = if off { s.leaving(joint) } else { s.leaving(joint).times(-1.0) }
+        let on = r.segments[if way.dot(r.segments[one].leaving(joint)) > 0.0 { one } else { two }]
+        let u = on.leaving(joint)
+        if angle(way, u) > MERGE || !on.carries(on.from == joint) { return false }
+        // Beside a road with both directions it has to lie on the side of those who go its way.
+        if on.ahead > 0 && on.back > 0 && u.right().dot(s.leaving(joint)) * r.hand() < 0.0 { return false }
+    }
+    true
 }
 
 /// One direction of a segment. Both directions are always listed, also where nobody may drive.
@@ -51,13 +98,13 @@ pub struct Graph {
     way_of: Vec<u32>
 }
 
-/// Cars an hour that fit in each direction of a segment, given its lanes and what its sides carry.
-pub fn Segment.capacity(s: Segment) -> (f32, f32) {
+/// Cars an hour that fit in each direction of a segment, given its lanes and what its sides carry, for traffic on the right
+/// or on the left.
+pub fn Segment.capacity(s: Segment, keeps_left: bool = false) -> (f32, f32) {
     if s.is_walkers() { return (0.0, 0.0) }
     let each = s.kind.capacity() / spec(s.kind).lanes.to_f32()
-    let (ahead, back) = s.car_lanes()
-    let right = held(s.right)
-    let left = held(s.left)
+    let (ahead, back) = s.car_lanes(keeps_left)
+    let (right, left) = if keeps_left { (held(s.left), held(s.right)) } else { (held(s.right), held(s.left)) }
     if s.back == 0 || s.ahead == 0 {
         // One-way traffic has both sides at its edges.
         return (ahead.to_f32() * each * (right + left) / 2.0, back.to_f32() * each * (right + left) / 2.0)
@@ -76,22 +123,23 @@ pub fn Roads.graph(r: Roads) -> Graph {
         let j = r.joints[i]
         if !j.alive { continue }
         g.node_of[i] = g.nodes.len().to_u32()
-        g.nodes.push(Node { at: j.at, key: i.to_u32(), control: j.control, outside: r.exit(i.to_u32()) is .Some(_) })
+        g.nodes.push(Node { at: j.at, key: i.to_u32(), control: j.control, outside: r.exit(i.to_u32()) is .Some(_), merge: r.is_merge(i.to_u32()) })
     }
     for i in 0..r.segments.len() {
         let s = r.segments[i]
         if !s.alive { continue }
         g.way_of[i] = g.ways.len().to_u32()
-        let (ahead, back) = s.capacity()
-        let (there, home) = s.car_lanes()
+        let (ahead, back) = s.capacity(r.left_hand)
+        let (there, home) = s.car_lanes(r.left_hand)
+        let (near, far) = (r.kerb(s, true), r.kerb(s, false))
         let one = Way {
             from: g.node_of[s.from], to: g.node_of[s.to], key: i.to_u32() * 2, curve: s.curve, tiles: r.length(i.to_u32()), road: s.kind
             // A worn road is a slow road.
             speed: millionfold.limits.pace(s.kind, r.limit(i)) * (0.65 + 0.35 * s.condition.to_f32() / 255.0), capacity: ahead, barred: ahead == 0.0
-            under: s.form == .Tunnel, side: s.right, foot: s.is_foot(), lanes: std.num.max(there, 1), bus: there < s.ahead || (s.right & SIDE_BUS_LANE) != 0, limit: r.limit(i)
+            under: s.form == .Tunnel, side: near, foot: s.is_foot(), lanes: std.num.max(there, 1), bus: there < s.ahead || (near & SIDE_BUS_LANE) != 0, limit: r.limit(i)
         }
         g.ways.push(one)
-        g.ways.push(Way { from: one.to, to: one.from, key: one.key + 1, curve: s.curve.flipped(), capacity: back, barred: back == 0.0, side: s.left, lanes: std.num.max(home, 1), bus: home < s.back || (s.left & SIDE_BUS_LANE) != 0, ..one })
+        g.ways.push(Way { from: one.to, to: one.from, key: one.key + 1, curve: s.curve.flipped(), capacity: back, barred: back == 0.0, side: far, lanes: std.num.max(home, 1), bus: home < s.back || (far & SIDE_BUS_LANE) != 0, ..one })
     }
     g
 }
