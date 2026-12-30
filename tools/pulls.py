@@ -95,11 +95,14 @@ def again(number):
 
 
 def all_tests():
-    """The last complete run of all tests on main, for the list."""
-    runs = json.loads(out("gh", "run", "list", "--workflow", "hourly.yml", "--limit", "10", "--json", "status,conclusion,headSha,url,createdAt"))
-    bad = next((r for r in runs if r["status"] == "completed"), None)
-    if bad and bad["conclusion"] not in ("success", "cancelled"):
-        print(f"ALL TESTS ON MAIN: {bad['conclusion']} at {bad['headSha'][:8]}, {bad['url']}")
+    """Says so if the last complete run of all tests on main has failed. Most runs of hourly.yml only looked whether one was due."""
+    for run in json.loads(out("gh", "run", "list", "--workflow", "hourly.yml", "--status", "completed", "--limit", "30", "--json", "databaseId,headSha,url")):
+        jobs = json.loads(out("gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs/{run['databaseId']}/jobs?per_page=100"))["jobs"]
+        end = next((j["conclusion"] for j in jobs if j["name"] == "all / CI passed"), None)
+        if end == "failure":
+            print(f"ALL TESTS ON MAIN FAILED at {run['headSha'][:8]}: {run['url']}")
+        if end in ("success", "failure"):
+            return
 
 
 def main():
@@ -110,7 +113,11 @@ def main():
     words = [w for w in words if w != "--dry"]
     if words and words[0] != "merge" or not all(w.isdigit() for w in words[1:]):
         sys.exit(__doc__)
-    out("git", "fetch", "-q", "origin")
+    # All worktrees share one store, so somebody else may be fetching at the same moment.
+    for left in (3, 2, 1, 0):
+        if subprocess.run(["git", "fetch", "-q", "origin"], capture_output=left > 0).returncode == 0:
+            break
+        time.sleep(2)
     pulls = json.loads(out("gh", "pr", "list", "--limit", "100", "--json", FIELDS))
     known = out("git", "for-each-ref", "--format=%(objectname)", "refs/remotes/origin").split()
     missing = [str(p["number"]) for p in pulls if p["headRefOid"] not in known]
