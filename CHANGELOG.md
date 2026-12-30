@@ -5,7 +5,8 @@ older saved cities keep loading.
 
 ## Next
 
-Nothing a player would notice yet.
+- At motorway ramps nobody who waits stands in the way of those who pass, sirens get through where ramps join, and nobody parks
+  on a ramp
 
 ## 0.3.0
 
