@@ -5,6 +5,8 @@ older saved cities keep loading.
 
 ## Next
 
+- **Piers for walkers**: planks on posts, pulled from the shore or from a promenade out over the water. People stroll on them and
+  boats go round
 - Roads and their markings no longer sparkle when one looks at them from far away and moves
 
 ## 0.3.0
