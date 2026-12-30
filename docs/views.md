@@ -32,8 +32,18 @@ Each sheet has before on the left and after on the right: above the whole pictur
 - **Memory** is what the driver had free before the game started, less what is free afterwards; other programs count, too.
 - **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
-  `DIR/VIEW-unrest.png` shows them in red. "At rest" are points that change although nothing moves at all; there should be none.
+  `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
   `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other.
+
+## What flickers, and whose it is
+
+    FILM=1 tools/views.sh BEFORE AFTER /tmp/sheets quarter snow country
+
+prints a second table: the restless points of each view before and after, split by whose they are. Trees, ground and water, moving things and
+rails are known from the pass that drew the point. Houses and streets are told apart by the place: on a road with its pavements it is
+`streets`; on the plot of a home, a shop or an office with all that stands in its garden `buildings`; on any other plot `civic`. A pull request
+that draws something shows this table for the views it touches. It may not add restless points without saying why. The same program counts the same
+points to within a few in a hundred.
 
 ## Judging
 
