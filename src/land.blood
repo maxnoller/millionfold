@@ -24,6 +24,10 @@ const PATCH: u64 = 8
 @derive(Copy, Eq)
 priv enum Wet { No, Open, Stream }
 
+/// A tile under or in front of a quay: the most its ground may reach and the level of the water there, in metres.
+@derive(Copy, Eq)
+struct Pit { tile: u32, most: f32, level: f32 }
+
 pub struct Land {
     /// Ground height at the corners of tiles, in tiles.
     corner: Vec<f32>
@@ -40,6 +44,9 @@ pub struct Land {
     taken: Vec<f32>, drunk: Vec<f32>
     /// Metres the rivers stand below their full level on every tile, and the number `Rivers.rev` had then.
     ebb: Vec<f32> = [], tide: u64 = 0
+    /// The land that the quays have dug away, which only the picture knows, and for each tile which of these it is plus
+    /// one; empty without a harbour.
+    pits: Vec<Pit> = [], pit: Vec<u16> = []
     /// 255 on tiles where a stream runs.
     runs: Vec<u8>
     /// Steps from each corner to the water whose level it took.
@@ -157,6 +164,9 @@ priv fn between(v: Vec<f32>, x: f32, z: f32) -> f32 {
 /// What `drunk` says of a tile where only the level of the river has changed.
 const TIDE: f32 = -10000.0
 
+/// What `taken` says of a tile that has to be looked at again.
+const MOVED: f32 = -10000.0
+
 /// Metres the water of a tile stands below its full level.
 priv fn Land.sunk(l: Land, i: u64) -> f32 { if l.ebb.len() == 0 { 0.0 } else { l.ebb[i] } }
 
@@ -170,8 +180,68 @@ priv fn Land.tides(mut l: Land, w: millionfold.world.World) {
     l.ebb = move new
 }
 
+/// How far the water in front of a quay is deep, and the depth, in tiles and metres.
+const BASIN: f32 = 2.2
+const DRAUGHT: f32 = 6.0
+
+/// What the harbours leave of the land: deep water in front of the wall and under its edge, and under the deck nothing that
+/// could show through it. Beyond that the bed rises to what nature left. The map itself stays as it is.
+fn dug(w: millionfold.world.World, sea: millionfold.sea.Sea) -> Vec<Pit> {
+    let list: Vec<Pit> = []
+    for h in sea.harbours {
+        if !h.alive { continue }
+        let (long, deep) = millionfold.sea.quay_size(h.freight, h.berths.len())
+        let half = long / 2.0
+        let wall = deep / 2.0 + h.pier
+        let berth = millionfold.siting.tile(h.berths[0])
+        let level = if berth is .Some(i) && w.water.len() > 0 && w.wet(i) { w.water[i] } else { millionfold.world.SEA }
+        let reach = std.f32.hypot(half, wall + 8.0) + 4.0
+        let (x0, x1) = (std.f32.clamp(h.at.x - reach, 0.0, EDGE).to_u64(), std.f32.clamp(h.at.x + reach, 0.0, EDGE - 1.0).to_u64())
+        let (z0, z1) = (std.f32.clamp(h.at.z - reach, 0.0, EDGE).to_u64(), std.f32.clamp(h.at.z + reach, 0.0, EDGE - 1.0).to_u64())
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let dx = x.to_f32() + 0.5 - h.at.x
+                let dz = z.to_f32() + 0.5 - h.at.z
+                let beyond = std.f32.max(std.f32.abs(dx * h.along.x + dz * h.along.z) - half, 0.0)
+                let out = dx * h.out.x + dz * h.out.z - wall
+                // Metres above the quay, or below it.
+                let most = if out > 0.0 - BASIN {
+                    // Beside the wall the shore is nature's own.
+                    if beyond > 0.8 && out < 0.0 { continue }
+                    level - DRAUGHT + std.f32.max(out - 1.0, 0.0) * 1.5 + beyond * 3.0
+                } else if beyond > 0.8 { continue } else {
+                    let inland = 0.0 - deep / 2.0 - (out + wall)
+                    if inland > 1.4 { continue }
+                    h.y + if inland < -1.0 { -0.9 } else if inland < 0.0 { -0.35 } else { 0.05 }
+                }
+                let i = millionfold.world.at(x, z)
+                if w.height[i] > most { list.push(Pit { tile: i.to_u32(), most, level }) }
+            }
+        }
+    }
+    list
+}
+
+/// Digs out the harbours again where they or their water have changed.
+fn Land.dig(mut l: Land, w: millionfold.world.World, sea: millionfold.sea.Sea) {
+    let new = dug(w, sea)
+    if new.len() == 0 && l.pits.len() == 0 || new == l.pits { return }
+    let changed: Vec<u32> = [p.tile for p in l.pits]
+    for p in new { changed.push(p.tile) }
+    l.pit = if new.len() == 0 { [] } else { Vec.filled<u16>(millionfold.world.TILES, 0) }
+    for k in 0..std.num.min(new.len(), 65535) { l.pit[new[k].tile] = (k + 1).to_u16() }
+    l.pits = move new
+    // The next look at the ground finds these tiles changed.
+    if l.taken.len() > 0 { for i in changed { l.taken[i] = MOVED } }
+}
+
+priv fn Land.pit_at(l: Land, i: u64) -> Option<Pit> {
+    if l.pit.len() == 0 || l.pit[i] == 0 { .None } else { .Some(l.pits[l.pit[i].to_u64() - 1]) }
+}
+
 /// How the picture shows the water of tile `i`.
 priv fn Land.wetness(l: Land, w: millionfold.world.World, i: u64) -> Wet {
+    if l.pit_at(i) is .Some(p) && p.most < p.level - 0.3 { return .Open }
     if !w.wet(i) || l.sunk(i) > 0.0 && w.water[i] - l.ebb[i] < w.height[i] + millionfold.rivers.FILM { .No }
     else if w.water.len() > 0 && w.water[i] > millionfold.world.SEA && std.f32.abs(w.water[i] - w.height[i] - millionfold.terraform.STREAM) < 0.002 { .Stream }
     else { .Open }
@@ -298,13 +368,15 @@ priv fn Land.bound(mut l: Land, row: u64) {
 priv struct Column { ground: f32, level: f32 = 0.0, open: f32 = 0.0, runs: bool = false }
 
 priv fn Land.column(l: Land, w: millionfold.world.World, a: u64, b: u64) -> Column {
-    let c = Column { ground: l.graded.height[a] + l.graded.height[b] }
+    let c = Column { ground: 0.0 }
     for i in [a, b] {
+        let pit = l.pit_at(i)
+        c.ground += if pit is .Some(p) { std.f32.min(l.graded.height[i], p.most) } else { l.graded.height[i] }
         match l.wetness(w, i) {
             .No => {}
             .Open => {
                 c.open += 1.0
-                if w.water.len() > 0 { c.level += w.water[i] - l.sunk(i) } else { c.level += millionfold.world.SEA }
+                if pit is .Some(p) && !w.wet(i) { c.level += p.level } else if w.water.len() > 0 { c.level += w.water[i] - l.sunk(i) } else { c.level += millionfold.world.SEA }
             }
             .Stream => c.runs = true
         }
@@ -965,6 +1037,7 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
         l.carved = false
         l.carve(c.w, whole)
         l.tides(c.w)
+        l.dig(c.w, c.province.sea)
         // In a large city that is work enough for a frame; a later one looks at what has become of the ground. Under a brush, which cuts
         // in every frame, only two of three stop here.
         l.rested = if l.carved && !whole && l.rested < 2 { l.rested + 1 } else { 0 }
