@@ -43,7 +43,7 @@ It is playable and still in development.
 <td><img src="docs/pictures/velmouth-garden-suburb.jpg" alt="Houses with gardens and fences along a bending street"><br><sub>A garden suburb from near</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/harbour.jpg" alt="A container ship under blue cranes at a freight harbour, industry behind it"><br><sub>Freight comes by lorry, rail and ship</sub></td>
+<td><img src="docs/pictures/velmouth-harbour.jpg" alt="A container ship at the quay under blue cranes, mirrored in the water"><br><sub>Freight comes by lorry, rail and ship</sub></td>
 <td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night over the big city</sub></td>
 </tr>
 <tr>
@@ -104,7 +104,7 @@ blood build -o build/millionfold --release
 build/millionfold
 ```
 
-- `blood check` and `blood test --release` must pass. `tools/shard.sh 1 8` runs an eighth of the tests, of which there are
+- `blood check` and `blood test --release` must pass. `tools/shard.py 1 8` runs an eighth of the tests, of which there are
   more than 1,300. CI runs them all, and starts the packed game on a machine without a screen.
 - [docs/features.md](docs/features.md) names every ability, the tests that prove it, and the gaps that are left.
 - [AGENTS.md](AGENTS.md) has the rules for working on the code. Most of the game was written by AI agents that follow them.
