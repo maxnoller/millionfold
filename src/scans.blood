@@ -1,0 +1,468 @@
+/// The library of scanned surfaces: photographs of real asphalt, brick and so on, with their relief, on everything near
+/// the camera.
+///
+/// `assets/surfaces` holds two JPEG pictures for each scan, made by `tools/surface.sh`. `bake` turns them into what the
+/// graphics card reads, which takes a few tenths of a second, so the result is kept in the player's cache folder. That
+/// happens on a thread of its own (`Press`), and the pieces reach the card over several frames (`Library.step`). Until a
+/// scan has arrived, without a graphics card, and on the lowest level of quality, surfaces look as they did without one.
+///
+/// A scan is split into its average and what differs from it. The game's own colours take the place of the average, so
+/// that one scan of brick serves red, yellow and grey houses; from afar, only the game's colour is left.
+namespace millionfold.scans
+
+/// Pixels along the side of a scan, and how often that can be halved, the picture itself included.
+pub const SIDE: u64 = 1024
+const LEVELS: u64 = 11
+/// Bytes of one packed picture with all its smaller copies.
+const PACKED: u64 = 1398128
+/// So many scans fit into the table of the shader.
+const MOST: u64 = 64
+const FOLDER: str = "assets/surfaces"
+/// The first bytes of a baked file. Another way of baking needs another number here.
+const MARK: str = "MFSURF01"
+/// Bytes that go to the card in one frame.
+const PIECE: u64 = 1_500_000
+/// Seconds a scan takes to appear.
+const APPEAR: f32 = 0.6
+/// Colours up to this many times brighter than the average are kept.
+const RANGE: f32 = 4.0
+
+/// The scans, in the order of `scans`.
+pub const ASPHALT: u64 = 0
+pub const BRICK: u64 = 1
+
+pub struct Scan {
+    /// Its files in `FOLDER`.
+    name: str
+    /// Metres that the pictures cover.
+    wide: f32, high: f32
+    /// For masonry: into how many equal strips the picture can be cut along its joints, and how many equal steps to the
+    /// side bring joints over joints again. Each strip of a wall shows another strip of the scan. 0 for surfaces without
+    /// a pattern, where two places of the scan melt into each other instead.
+    strips: u64 = 0, steps: u64 = 1
+    /// How much of the slow changes of brightness is taken out, 0..1, for they would show how the scan repeats.
+    level: f32 = 0.0
+}
+
+pub fn scans() -> Vec<Scan> {
+    [
+        Scan { name: "asphalt", wide: 2.5, high: 2.5, level: 0.9 }
+        Scan { name: "brick", wide: 2.4, high: 1.2, strips: 7, steps: 9 }
+    ]
+}
+
+// ---- Baking ----
+
+pub struct Refusal { what: str }
+
+/// A scan as the card takes it: its average colour, then the colours, the slopes, and roughness with openness, each
+/// from the largest copy to the smallest.
+pub struct Baked { which: u64, average: [f32; 3], data: Vec<u8> }
+
+priv fn linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+priv fn curved(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 } }
+
+/// Brightness as the eye sees it.
+priv fn luma(r: f32, g: f32, b: f32) -> f32 { r * 0.2126 + g * 0.7152 + b * 0.0722 }
+
+/// Reads a file of `bytes`, which must be `w` by `h` pixels.
+priv fn decoded(bytes: [u8], w: u64, h: u64) -> Vec<u8> fails { Refusal } {
+    let i = image.jpeg_decode(bytes, image.Caps { max_pixels: 8_000_000 }, 8) catch { _ => { fail Refusal { what: "a picture is damaged" } } }
+    if i.w.to_u64() != w || i.h.to_u64() != h { fail Refusal { what: "a picture is ${i.w} by ${i.h} pixels, not $w by $h" } }
+    i.pixels
+}
+
+/// A picture of half the size; `n` numbers for each pixel.
+priv fn halved(px: [f32], side: u64, n: u64) -> Vec<f32> {
+    let half = side / 2
+    let out = Vec.with_capacity<f32>(half * half * n)
+    for y in 0..half {
+        for x in 0..half {
+            let at = (y * 2 * side + x * 2) * n
+            for k in 0..n { out.push((px[at + k] + px[at + n + k] + px[at + side * n + k] + px[at + side * n + n + k]) * 0.25) }
+        }
+    }
+    out
+}
+
+/// How bright the parts of a scan are, on a grid of so many cells, which meets itself at the edges.
+const CELLS: u64 = 8
+priv fn slow(light: [f32], x: u64, y: u64) -> f32 {
+    let cell = SIDE / CELLS
+    let u = x + SIDE - cell / 2
+    let v = y + SIDE - cell / 2
+    let fx = (u % cell).to_f32() / cell.to_f32()
+    let fy = (v % cell).to_f32() / cell.to_f32()
+    let i = u / cell % CELLS
+    let j = v / cell % CELLS
+    let a = std.f32.lerp(light[j * CELLS + i], light[j * CELLS + (i + 1) % CELLS], fx)
+    let b = std.f32.lerp(light[(j + 1) % CELLS * CELLS + i], light[(j + 1) % CELLS * CELLS + (i + 1) % CELLS], fx)
+    std.f32.lerp(a, b, fy)
+}
+
+/// Makes a scan ready for the card from its two files. The first row is the lowest of the surface.
+pub fn bake(which: u64, level: f32, colour: [u8], relief: [u8]) -> Baked fails { Refusal } {
+    let c = decoded(colour, SIDE, SIDE)?
+    let r = decoded(relief, SIDE, SIDE * 3)?
+    let light: [f32; 256] = [0.0; 256]
+    for i in 0u64..256 { light[i] = linear(i.to_f32() / 255.0) }
+
+    // The average, and how bright each part is.
+    let sum: [f64; 3] = [0.0; 3]
+    let parts = Vec.filled<f32>(CELLS * CELLS, 0.0)
+    let each = (SIDE / CELLS * (SIDE / CELLS)).to_f32()
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let at = ((SIDE - 1 - y) * SIDE + x) * 4
+            let p: [f32; 3] = [light[c[at].to_u64()], light[c[at + 1].to_u64()], light[c[at + 2].to_u64()]]
+            for k in 0u64..3 { sum[k] += p[k].to_f64() }
+            parts[y / (SIDE / CELLS) * CELLS + x / (SIDE / CELLS)] += luma(p[0], p[1], p[2]) / each
+        }
+    }
+    let average: [f32; 3] = [0.0; 3]
+    for k in 0u64..3 { average[k] = std.f32.max((sum[k] / (SIDE * SIDE).to_f64()).to_f32(), 0.001) }
+    let whole = luma(average[0], average[1], average[2])
+
+    // What differs from it, and the height of the relief, which is kept at half the size.
+    let vary = Vec.with_capacity<f32>(SIDE * SIDE * 4)
+    let mean: [f64; 3] = [0.0; 3]
+    let half = SIDE / 2
+    for y in 0..SIDE {
+        let row = SIDE - 1 - y
+        for x in 0..SIDE {
+            let at = (row * SIDE + x) * 4
+            let gain = if level > 0.0 { whole / std.f32.max(std.f32.lerp(whole, slow(parts, x, y), level), 0.0001) } else { 1.0 }
+            for k in 0u64..3 {
+                let v = std.f32.min(light[c[at + k].to_u64()] * gain / average[k], RANGE)
+                mean[k] += v.to_f64()
+                vary.push(v)
+            }
+            vary.push(r[((SIDE * 2 + half + row / 2) * SIDE + x / 2) * 4].to_f32())
+        }
+    }
+    // Levelling and the limit move the average a little; it has to be one again.
+    for k in 0u64..3 {
+        let g = ((SIDE * SIDE).to_f64() / mean[k]).to_f32()
+        for i in 0..SIDE * SIDE { vary[i * 4 + k] = vary[i * 4 + k] * g }
+    }
+    let data = Vec.with_capacity<u8>(PACKED * 3)
+    let curve: Vec<f32> = [curved(i.to_f32() / 4096.0) * 255.0 for i in 0u64..4097]
+    let side = SIDE
+    while true {
+        let px = Vec.with_capacity<f32>(side * side * 4)
+        for i in 0..side * side * 4 { px.push(if i % 4 == 3 { vary[i] } else { curve[(std.f32.min(vary[i] / RANGE, 1.0) * 4096.0 + 0.5).to_u64()] }) }
+        millionfold.bcn.colours(px, side, side, mut data)
+        if side == 1 { break }
+        vary = halved(vary, side, 4)
+        side /= 2
+    }
+
+    // The relief: the direction a point faces, then how rough and how open it is.
+    let faces = Vec.with_capacity<f32>(SIDE * SIDE * 3)
+    let feel = Vec.with_capacity<f32>(SIDE * SIDE * 2)
+    for y in 0..SIDE {
+        let row = SIDE - 1 - y
+        for x in 0..SIDE {
+            let nx = r[(row * SIDE + x) * 4].to_f32() / 127.5 - 1.0
+            let ny = r[((SIDE + row) * SIDE + x) * 4].to_f32() / 127.5 - 1.0
+            let long = std.f32.max(std.f32.sqrt(nx * nx + ny * ny), 1.0)
+            faces.push(nx / long)
+            faces.push(ny / long)
+            faces.push(std.f32.sqrt(std.f32.max(1.0 - (nx * nx + ny * ny) / (long * long), 0.0)))
+            let at = (SIDE * 2 + row / 2) * SIDE + x / 2
+            feel.push(r[at * 4].to_f32() / 255.0)
+            feel.push(r[(at + half) * 4].to_f32() / 255.0)
+        }
+    }
+    let rest: Vec<u8> = []
+    side = SIDE
+    while true {
+        let slopes = Vec.with_capacity<f32>(side * side * 2)
+        let felt = Vec.with_capacity<f32>(side * side * 2)
+        for i in 0..side * side {
+            let (x, y, z) = (faces[i * 3], faces[i * 3 + 1], faces[i * 3 + 2])
+            slopes.push(x * 127.5 + 127.5)
+            slopes.push(y * 127.5 + 127.5)
+            // What a smaller copy no longer shows of the relief makes it rougher instead.
+            let sharp = std.f32.clamp(std.f32.sqrt(x * x + y * y + z * z), 0.05, 1.0)
+            let own = feel[i * 2]
+            let lost = std.f32.min(2.0 * (1.0 - sharp) / sharp, 0.18)
+            felt.push(std.f32.min(std.f32.sqrt(std.f32.sqrt(own * own * own * own + lost)), 1.0) * 255.0)
+            felt.push(feel[i * 2 + 1] * 255.0)
+        }
+        millionfold.bcn.pairs(slopes, side, side, mut data)
+        millionfold.bcn.pairs(felt, side, side, mut rest)
+        if side == 1 { break }
+        faces = halved(faces, side, 3)
+        feel = halved(feel, side, 2)
+        side /= 2
+    }
+    data.push_bytes(rest)
+    Baked { which, average, data: move data }
+}
+
+/// A baked scan as a file: a mark, the average, the pictures, and a sum over it all.
+pub fn wrap(b: Baked) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(b.data.len() + 32)
+    out.push_bytes(std.bytes.of_str(MARK))
+    for x in b.average { out.push_u32_le(std.f32.to_bits(x)) }
+    out.push_bytes(b.data)
+    out.push_u64_le(std.hash.xxh64(out, 0))
+    out
+}
+
+/// What is in such a file, unless it is damaged or of another version.
+pub fn unwrap(which: u64, file: [u8]) -> Option<Baked> {
+    if file.len != PACKED * 3 + 28 || !std.bytes.eq(file[..8], std.bytes.of_str(MARK)) { return .None }
+    let r = std.bytes.Reader.new(file[(file.len - 8)..])
+    if (r.u64_le() ?? 0) != std.hash.xxh64(file[..(file.len - 8)], 0) { return .None }
+    let h = std.bytes.Reader.new(file[8..20])
+    let average: [f32; 3] = [0.0; 3]
+    for k in 0u64..3 { average[k] = std.f32.from_bits(h.u32_le() ?? 0) }
+    .Some(Baked { which, average, data: file[20..(file.len - 8)].to_vec() })
+}
+
+/// Where baked scans are kept, or nothing if nobody knows a place.
+pub fn folder() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if set.starts_with("/") { return std.path.join(set, "millionfold/surfaces") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { std.path.join(home, ".cache/millionfold/surfaces") } else { "" }
+}
+
+/// Fetches a baked scan from the folder, or bakes it and leaves it there. A disk that refuses does not matter.
+pub fn fetch(which: u64, dir: str) -> Baked needs { std.sys.Fs } fails { Refusal } {
+    let all = scans()
+    let name = all[which].name.clone()
+    let at = millionfold.app.beside(FOLDER) ?? FOLDER
+    let colour = std.sys.Fs.read("$at/$name.jpg") catch { _ => { fail Refusal { what: "there is no $name.jpg" } } }
+    let relief = std.sys.Fs.read("$at/$name-relief.jpg") catch { _ => { fail Refusal { what: "there is no $name-relief.jpg" } } }
+    // Other pictures, or the same ones treated otherwise, have another name.
+    let key = std.hash.xxh64(relief, std.hash.xxh64(colour, std.f32.to_bits(all[which].level).to_u64()))
+    let kept = std.path.join(dir, "$name-$key.surface")
+    if dir != "" { if (try std.sys.Fs.read(kept)).ok() is .Some(file) { if unwrap(which, file) is .Some(b) { return b } } }
+    let b = bake(which, all[which].level, colour, relief)?
+    if dir != "" {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        for f in (try std.sys.Fs.list(dir)).ok() ?? [] {
+            if f.name.starts_with("$name-") && f.name.ends_with(".surface") { let _ = try std.sys.Fs.remove(std.path.join(dir, f.name)) }
+        }
+        let _ = try std.sys.Fs.write_atomic(kept, wrap(b))
+    }
+    b
+}
+
+// ---- On the card ----
+
+/// The scans on the card.
+pub struct Library {
+    /// Variation of colour with the height; and for each scan two layers, slopes, and roughness with openness.
+    colour: u32 = 0, relief: u32 = 0
+    table: u32
+    average: Vec<[f32; 3]>
+    /// How far each has appeared, 0..1.
+    shown: Vec<f32>
+    /// On their way, and how many pictures of the first have been sent.
+    coming: Vec<Baked>, sent: u64 = 0
+}
+
+pub fn Library.new() -> Library needs { millionfold.gl.G } {
+    let n = scans().len()
+    let l = Library { table: 0, average: [[0.2; 3] for _ in 0..n], shown: Vec.filled<f32>(n, 0.0), coming: [] }
+    millionfold.gl.G.gen_buffers(1, mut l.table)
+    l.tell()
+    l
+}
+
+/// Bytes on the card.
+pub fn Library.bytes(l: Library) -> u64 { if l.colour == 0 { 0 } else { l.shown.len() * PACKED * 3 } }
+
+/// The table of the shader, as `Scans` in `GLSL`.
+priv fn Library.tell(l: Library) needs { millionfold.gl.G } {
+    let all = scans()
+    let data: Vec<f32> = []
+    for i in 0..MOST {
+        if i < all.len() { data.append_copy([all[i].wide, all[i].high, all[i].strips.to_f32(), all[i].steps.to_f32()]) }
+        else { data.append_copy([1.0f32, 1.0, 0.0, 1.0]) }
+    }
+    for i in 0..MOST {
+        if i < all.len() { data.append_copy([l.average[i][0], l.average[i][1], l.average[i][2], l.shown[i]]) }
+        else { data.append_copy([0.2f32, 0.2, 0.2, 0.0]) }
+    }
+    millionfold.gl.G.bind_buffer(0x8A11, l.table)
+    millionfold.gl.G.buffer_data(0x8A11, (data.len() * 4).to_i64(), data, 0x88E8)
+}
+
+priv fn shelf(unit: u32, format: u32, layers: u64) -> u32 needs { millionfold.gl.G } {
+    let t: u32 = 0
+    millionfold.gl.G.active(unit)
+    millionfold.gl.G.gen_textures(1, mut t)
+    millionfold.gl.G.bind_texture(0x8C1A, t)
+    millionfold.gl.G.storage_3d(0x8C1A, LEVELS.to_i32(), format, SIDE.to_i32(), SIDE.to_i32(), layers.to_i32())
+    millionfold.gl.G.tex_i(0x8C1A, 0x2801, 0x2703)
+    millionfold.gl.G.tex_i(0x8C1A, 0x2800, 0x2601)
+    millionfold.gl.G.tex_i(0x8C1A, 0x84FE, 8)
+    t
+}
+
+/// Where a picture lies in `Baked.data`, and its side: `k` counts through all levels of the colours, the slopes and the rest.
+pub fn piece(k: u64) -> (u64, u64, u64) {
+    let at = k / LEVELS * PACKED
+    let side = SIDE
+    for i in 0..k % LEVELS {
+        at += millionfold.bcn.packed(side, side)
+        side /= 2
+    }
+    (at, millionfold.bcn.packed(side, side), side)
+}
+
+/// Sends the next picture of the first scan that waits. Answers its bytes, 0 when none does.
+priv fn Library.send(mut l: Library) -> u64 needs { millionfold.gl.G } {
+    if l.coming.len() == 0 { return 0 }
+    if l.colour == 0 {
+        // sRGB, so that the card blends light and not numbers.
+        l.colour = shelf(0x84CE, 0x8E8D, l.shown.len())
+        l.relief = shelf(0x84CF, 0x8DBD, l.shown.len() * 2)
+    }
+    let which = l.coming[0].which
+    let (at, bytes, side) = piece(l.sent)
+    let level = (l.sent % LEVELS).to_i32()
+    let kind = l.sent / LEVELS
+    let data = l.coming[0].data[at..(at + bytes)]
+    let (unit, texture, layer, format): (u32, u32, u64, u32) = if kind == 0 { (0x84CE, l.colour, which, 0x8E8D) } else { (0x84CF, l.relief, which * 2 + kind - 1, 0x8DBD) }
+    millionfold.gl.G.active(unit)
+    millionfold.gl.G.bind_texture(0x8C1A, texture)
+    millionfold.gl.G.tex_packed(0x8C1A, level, 0, 0, layer.to_i32(), side.to_i32(), side.to_i32(), 1, format, bytes.to_i32(), data)
+    l.sent += 1
+    if l.sent == LEVELS * 3 {
+        l.average[which] = l.coming[0].average
+        // From now on it appears.
+        l.shown[which] = 0.001
+        let _ = try l.coming.remove(0)
+        l.sent = 0
+    }
+    bytes
+}
+
+/// Call this once a frame: sends a piece of what has arrived, and lets it appear. Binds everything for the shaders.
+pub fn Library.step(mut l: Library, dt: f32) needs { millionfold.gl.G } {
+    let gone: u64 = 0
+    while gone < PIECE {
+        let n = l.send()
+        if n == 0 { break }
+        gone += n
+    }
+    let news = false
+    for i in 0..l.shown.len() {
+        if l.shown[i] <= 0.0 || l.shown[i] >= 1.0 { continue }
+        l.shown[i] = std.f32.min(l.shown[i] + std.f32.max(dt, 0.001) / APPEAR, 1.0)
+        news = true
+    }
+    if news { l.tell() }
+    millionfold.gl.G.bind_base(0x8A11, 2, l.table)
+    if l.colour == 0 { return }
+    millionfold.gl.G.active(0x84CE)
+    millionfold.gl.G.bind_texture(0x8C1A, l.colour)
+    millionfold.gl.G.active(0x84CF)
+    millionfold.gl.G.bind_texture(0x8C1A, l.relief)
+}
+
+/// Brings every scan at once, for pictures that are kept.
+pub fn Library.furnish(mut l: Library, dir: str) needs { millionfold.gl.G, std.sys.Fs } fails { Refusal } {
+    for i in 0..l.shown.len() {
+        l.coming.push(fetch(i, dir)?)
+        while l.send() > 0 {}
+        l.shown[i] = 1.0
+    }
+    l.tell()
+}
+
+// ---- The thread ----
+
+/// Bakes or fetches the scans one after the other, on a thread of its own.
+pub linear struct Press { ready: std.sync.Channel<Baked>, thread: Option<std.sys.Thread<u64>> }
+
+struct Order { dir: str, ready: std.sync.Sink<Baked> }
+
+/// Starts at once. With `idle` nothing ever comes, for machines without a graphics card.
+pub fn Press.open(dir: str, idle: bool) -> Press needs { std.sys.Threads, std.sys.Fs } {
+    // Few wait at a time, for each takes four megabytes.
+    let ready = std.sync.Channel.new<Baked>(2)
+    if idle { return Press { ready: move ready, thread: .None } }
+    let out = ready.sink()
+    match std.sys.Thread.spawn(Order { dir: dir.clone(), ready: move out }, std.sys.Thread.Options { name: .Some("surfaces") }, { move o => work(move o) }) {
+        .Ok(t) => Press { ready: move ready, thread: .Some(move t) }
+        .Err(f) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move f
+            let Order { dir: _, ready: unsaid } = move arg
+            std.sync.Sink.release(move unsaid)
+            Press { ready: move ready, thread: .None }
+        }
+    }
+}
+
+/// Hands over what is finished. Never waits.
+pub fn Press.trade(mut p: Press, mut l: Library) {
+    if l.coming.len() > 1 { return }
+    if p.ready.try_recv() is .Ok(b) { l.coming.push(move b) }
+}
+
+/// Waits for the thread, which ends after the scan it is at. Answers how many it finished.
+pub fn Press.close(move p: Press) -> u64 {
+    let Press { ready, thread } = move p
+    std.sync.Channel.close(ready)
+    let made: u64 = if move thread is .Some(t) { std.sys.Thread.join(move t) } else { 0 }
+    std.sync.Channel.release(move ready)
+    made
+}
+
+priv fn work(move o: Order) -> u64 needs { std.sys.Fs } {
+    let Order { dir, ready } = move o
+    let made: u64 = 0
+    for i in 0..scans().len() {
+        // Without its files a surface keeps its plain look.
+        let b = (try fetch(i, dir)).ok() ?? continue
+        if ready.send(move b) is .Err(_) { break }
+        made += 1
+    }
+    std.sync.Sink.release(move ready)
+    made
+}
+
+// ---- The shader ----
+
+/// Needs `FRAME` and `LIGHT` of `millionfold.shaders`.
+/// `skin(which, m, dx, dy, variety)` looks at the scan `which` at the place `m`, in metres; `dx` and `dy` are how `m`
+/// changes from pixel to pixel, asked for before any branch. `variety` lets two walls begin at different places.
+/// `skin_tint` answers by what a colour of the game, in linear light, is multiplied; `skin_facing` leans a normal.
+pub const GLSL: str = r#"
+#define SCANS
+layout(binding=14) uniform sampler2DArray scan_colour; // colour over the average, a quarter of it; height of the relief
+layout(binding=15) uniform sampler2DArray scan_relief; // for each scan two layers: slopes; roughness and openness
+layout(std140,binding=2) uniform Scans { vec4 SCAN_SIZE[64]; vec4 SCAN_MEAN[64]; }; // metres, strips, steps; average colour, how far it is there
+struct Skin { vec3 vary; vec2 lean; float rough; float open; float high; float shown; };
+#ifdef FAR
+Skin skin(int which,vec2 m,vec2 dx,vec2 dy,float variety){ return Skin(vec3(1),vec2(0),1.0,1.0,0.5,0.0); }
+#else
+void skin_look(int which,vec2 q,vec2 gx,vec2 gy,float near,out vec4 c,out vec4 r){ c=textureGrad(scan_colour,vec3(q,which),gx,gy); r=vec4(0.5,0.5,0.9,1.0);
+  if(near>0.0){ r.xy=textureGrad(scan_relief,vec3(q,which*2),gx,gy).rg; r.zw=textureGrad(scan_relief,vec3(q,which*2+1),gx,gy).rg; } }
+Skin skin(int which,vec2 m,vec2 dx,vec2 dy,float variety){ Skin s=Skin(vec3(1),vec2(0),1.0,1.0,0.5,0.0); vec4 size=SCAN_SIZE[which]; float there=SCAN_MEAN[which].w;
+  if(there<=0.0||pool.w>1.5) return s; float w=max(length(dx),length(dy)); // metres a pixel
+  s.shown=there; float seen=there*(1.0-smoothstep(0.10,0.25,w/size.y)); if(seen<=0.0) return s;
+  float near=1.0-smoothstep(0.012,0.035,w); vec2 q=m/size.xy,gx=dx/size.xy,gy=dy/size.xy; vec4 c,r;
+  if(size.z>0.0){ // Each strip of a wall takes one of the strips of the scan, moved by whole stones. Joints hide the seams.
+    float row=q.y*size.z,line=floor(row),pick=hash(vec2(line,floor(variety*991.0))); q=vec2(q.x+floor(fract(pick*57.0)*size.w)/size.w,(floor(pick*size.z)+row-line)/size.z); skin_look(which,q,gx,gy,near,c,r); }
+  else { // Slow noise chooses the place in the scan; where it changes its mind both show.
+    float k=texture(grain,m/(size.x*17.0)).r*9.0+variety*31.0,i=floor(k),f=smoothstep(0.38,0.62,k-i); vec2 a=sin(vec2(3.0,7.0)*i)*7.3,b=sin(vec2(3.0,7.0)*(i+1.0))*7.3;
+    if(f<1.0) skin_look(which,q+a,gx,gy,near,c,r); if(f>0.0){ vec4 c2,r2; skin_look(which,q+b,gx,gy,near,c2,r2); if(f<1.0){ c=mix(c,c2,f); r=mix(r,r2,f); } else { c=c2; r=r2; } } }
+  s.vary=mix(vec3(1),c.rgb*4.0,seen); s.high=c.a; s.lean=(r.xy*2.0-1.0)*near*there; s.rough=1.0-(1.0-r.z)*0.35*near*there; /* until `lit` has highlights as wide as real ones */ s.open=mix(1.0,r.w,near*there); return s; }
+#endif
+vec3 skin_tint(Skin s,int which,vec3 colour){ const vec3 L=vec3(0.2126,0.7152,0.0722); vec3 mean=SCAN_MEAN[which].rgb; float light=max(dot(s.vary*mean,L)/dot(mean,L),1e-3);
+  // Mortar is grey between red bricks and between yellow ones: how far the scan's own colours count goes by how much of its hue the new colour has.
+  vec3 a=log2(mean),t=log2(max(colour,vec3(1e-3))); a-=dot(a,vec3(1.0/3.0)); t-=dot(t,vec3(1.0/3.0)); float share=clamp((dot(a,t)+0.02)/(dot(a,a)+0.02),0.0,1.0);
+  // Pale walls have less contrast, or their joints would be brighter than snow. Both sides alike, so that the average stays.
+  float less=clamp((0.45/max(dot(colour,L),1e-3)-1.0)*0.7,0.25,1.0); return max(1.0+((light-1.0)+(s.vary-light)*share)*less,vec3(0.02)); }
+// px and py are how the place changes from pixel to pixel, mx and my how the metres on the surface do.
+vec3 skin_facing(vec3 n,vec2 lean,vec3 px,vec3 py,vec2 mx,vec2 my){ if(lean==vec2(0.0)) return n; vec3 a=cross(py,n),b=cross(n,px); float turn=dot(px,a)<0.0?-1.0:1.0; vec3 u=(a*mx.x+b*my.x)*turn,v=(a*mx.y+b*my.y)*turn;
+  float most=max(dot(u,u),dot(v,v)); if(most<=0.0) return n; float up=sqrt(max(1.0-dot(lean,lean),0.04)); return normalize(n*up+(u*lean.x+v*lean.y)*inversesqrt(most)); }
+"#
