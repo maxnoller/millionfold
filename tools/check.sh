@@ -40,8 +40,8 @@ if [ "${1:-}" = long ]; then
     run soak 40 "$logs/stress" soak "${SEED:-0}" 12 80 8000 jobs=3
     run same 10 "$logs/stress" same 200000 2
     if [ "${2:-}" = save ]; then keep=save=tools/baseline.txt; else keep=; fi
-    # Times mean something only when nobody else measures. Each phase counts by its fastest day.
-    flock /tmp/millionfold-bench.lock env BLOOD_THREADS=4 "$logs/stress" bench 1000000 8 against=tools/baseline.txt limit=60 $keep
+    # Only on a quiet computer: beside the compilers of others an unchanged game is up to 60 % slower than these stored times.
+    LIMIT=120 BLOOD_THREADS=4 tools/bench.sh "$logs/stress" bench 1000000 8 against=tools/baseline.txt limit=60 $keep
     exit
 fi
 
