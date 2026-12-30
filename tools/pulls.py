@@ -110,7 +110,11 @@ def main():
     words = [w for w in words if w != "--dry"]
     if words and words[0] != "merge" or not all(w.isdigit() for w in words[1:]):
         sys.exit(__doc__)
-    out("git", "fetch", "-q", "origin")
+    # All worktrees share one store, so somebody else may be fetching at the same moment.
+    for left in (3, 2, 1, 0):
+        if subprocess.run(["git", "fetch", "-q", "origin"], capture_output=left > 0).returncode == 0:
+            break
+        time.sleep(2)
     pulls = json.loads(out("gh", "pr", "list", "--limit", "100", "--json", FIELDS))
     known = out("git", "for-each-ref", "--format=%(objectname)", "refs/remotes/origin").split()
     missing = [str(p["number"]) for p in pulls if p["headRefOid"] not in known]
