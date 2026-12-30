@@ -95,6 +95,8 @@ pub enum Job {
     Return
     Load { path: str }
     Found { draft: Draft }
+    /// Brings the city to visit, or builds a part of it; see `visit.blood`.
+    Visit
     /// Draws the land a new city would stand on.
     Land { ground: str, seed: u64 }
     /// Reads what lies in the folders.
@@ -113,6 +115,8 @@ pub enum Job {
 /// What came of an errand.
 pub enum Answer {
     Nothing
+    /// More is to do; what is done lies in the errand.
+    Underway
     /// It did not work; a pattern for `Ui.sentence` and what goes into its gaps.
     Wrong { text: str, gaps: Vec<str> }
     Saved { title: str, auto: bool }
@@ -154,6 +158,9 @@ pub struct Errand {
     sight: Option<millionfold.aftermath.Sight> = .None
     /// The water on the screen, which need not be made again; see `aftermath.sheet_key`.
     wet: u64 = 0
+    /// The text of a city to visit, and that city while it is built.
+    text: str = ""
+    visit: Option<Visit> = .None
     /// What the player did while the city was away, see `App.hand_over`, and the memory for taking it back.
     late: Vec<Command> = []
     past: Option<millionfold.undo.History> = .None
@@ -284,6 +291,8 @@ pub fn Errand.run(mut e: Errand) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Cl
             _ => Answer.Wrong { text: "The disk refuses: {} ({})", gaps: [path.clone(), kind.message()] }
         }
         millionfold.rules.Refused { text } => Answer.Wrong { text: "{}", gaps: [text.clone()] }
+        millionfold.playbook.Unreadable { line, why } => Answer.Wrong { text: "This city cannot be built: {}", gaps: ["${e.text}, $line: $why"] }
+        std.Malformed { .. } => Answer.Wrong { text: "This city cannot be built: {}", gaps: [e.text.clone()] }
         millionfold.png.Refusal.TooLarge => Answer.Wrong { text: "This picture is too large.", gaps: [] }
         millionfold.png.Refusal.Interlaced => Answer.Wrong { text: "This picture is interlaced. Save it as a plain PNG.", gaps: [] }
         millionfold.png.Refusal.NotPng | millionfold.png.Refusal.Damaged | millionfold.png.Refusal.Unsupported => Answer.Wrong { text: "This is not a PNG picture that can be read.", gaps: [] }
@@ -332,8 +341,29 @@ pub fn trouble(t: millionfold.save.Trouble) -> Answer {
     }
 }
 
+/// Reads a saved city and brings it together with the mods in use. Answers what was saved beside it, and remarks.
+priv fn Errand.opened(mut e: Errand, path: str) -> (millionfold.save.Session, Vec<str>) needs { std.tasks.Tasks, std.sys.Fs } fails { millionfold.save.Trouble, std.sys.IoError } {
+    let (c, s) = millionfold.save.load(path)?
+    // In cities from before the unlock tree counted, everything was open.
+    if !c.difficulty.ladder { c.prog.everything = true }
+    let old = millionfold.mods.parse_record(s.record)
+    let now = used(e.mods)
+    let remarks: Vec<str> = []
+    for d in millionfold.mods.compare(old, now) { remarks.push(d.text.clone()) }
+    let cat = std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base()
+    let (r, gone) = join(move c, move cat, e.mods, s, false)
+    for g in gone { remarks.push(g.clone()) }
+    // A tape that cannot be read begins anew: the city itself is whole.
+    if s.tape.len() > 0 { r.tape = (try millionfold.timelapse.Tape.from_bytes(s.tape)).ok() }
+    s.tape = []
+    // The first day needs a picture as well.
+    e.next.push(picture(mut r.city))
+    e.realm = [move r]
+    (move s, move remarks)
+}
+
 priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock }
-    fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused, millionfold.png.Refusal, millionfold.mapedit.Refusal } {
+    fails { millionfold.save.Trouble, std.sys.IoError, millionfold.rules.Refused, millionfold.png.Refusal, millionfold.mapedit.Refusal, millionfold.playbook.Unreadable, std.Malformed } {
     let job = e.job.clone()
     match job {
         .Day => {
@@ -405,23 +435,34 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
         }
         .Return => .Nothing
         .Load { path } => {
-            let (c, s) = millionfold.save.load(path)?
-            // In cities from before the unlock tree counted, everything was open.
-            if !c.difficulty.ladder { c.prog.everything = true }
-            let old = millionfold.mods.parse_record(s.record)
-            let now = used(e.mods)
-            let remarks: Vec<str> = []
-            for d in millionfold.mods.compare(old, now) { remarks.push(d.text.clone()) }
-            let cat = std.mem.replace(mut e.catalog, .None) ?? millionfold.mods.data.Catalog.base()
-            let (r, gone) = join(move c, move cat, e.mods, s, false)
-            for g in gone { remarks.push(g.clone()) }
-            // A tape that cannot be read begins anew: the city itself is whole.
-            if s.tape.len() > 0 { r.tape = (try millionfold.timelapse.Tape.from_bytes(s.tape)).ok() }
-            s.tape = []
-            // The first day needs a picture as well.
-            e.next.push(picture(mut r.city))
-            e.realm = [move r]
-            .Opened { session: move s, remarks, new: false }
+            let (session, remarks) = e.opened(path)?
+            .Opened { session: move session, remarks: move remarks, new: false }
+        }
+        .Visit => {
+            let going = std.mem.replace(mut e.visit, .None)
+            match move going {
+                .None => {
+                    let text = std.sys.Fs.read_text(e.text)?
+                    let path = e.places.visited(text)
+                    // A file that cannot be read is made again.
+                    if std.sys.Fs.exists(path)? {
+                        let there = (try e.opened(path)).ok()
+                        if move there is .Some((session, _)) { return .Opened { session: move session, remarks: [], new: false } }
+                    }
+                    e.visit = .Some(Visit.new(text, path))
+                    .Underway
+                }
+                .Some(v) => {
+                    if !v.go_on(STRETCH)? {
+                        e.visit = .Some(move v)
+                        return .Underway
+                    }
+                    v.keep(e.places.visits())?
+                    let path = v.path.clone()
+                    let (session, _) = e.opened(path)?
+                    .Opened { session: move session, remarks: [], new: false }
+                }
+            }
         }
         .Found { draft } => {
             let seed = std.num.parse_u64(draft.seed) ?? 7
@@ -441,6 +482,7 @@ priv fn Errand.perform(mut e: Errand) -> Answer needs { std.tasks.Tasks, std.sys
                     free_money: draft.free, open_land: draft.wide, open_tree: draft.open, ladder: true, ..millionfold.difficulty.Rules.of(draft.level)
                 })
                 c.disasters = draft.disasters
+                c.w.roads.left_hand = draft.left
                 // The highway that comes with the land costs more a day than a village earns.
                 c.books.given = millionfold.roadcity.highway_upkeep(c.w)
             }
@@ -543,17 +585,24 @@ pub fn App.session(a: App) -> millionfold.save.Session {
     }
 }
 
+/// Seconds of play after which the game saves by itself, or none if the player does not want that.
+fn App.interval(a: App) -> f32 { AUTOSAVES[a.settings.autosave].to_f32() * 60.0 }
+
+/// True when the city should be saved by itself.
+pub fn App.overdue(a: App) -> bool { a.begun && a.changed && a.settings.autosave > 0 && !a.mapping() && a.unsaved >= a.interval() }
+
+/// Seconds after which a save the disk refused is tried again.
+const RETRY: f32 = 60.0
+
 /// The next thing to do behind the frames, if there is any and nothing else is out.
 pub fn App.next_errand(mut a: App) -> Option<Errand> {
     // A picture that is being taken must not see the city change.
     if a.out || a.exposing() { return .None }
     let job: Job = .Day
     if a.jobs.len() > 0 { job = a.jobs.remove(0) ?? return .None }
-    else if a.due() {}
-    else if a.begun && a.changed && a.settings.autosave > 0 && !a.mapping() && a.unsaved >= AUTOSAVES[a.settings.autosave].to_f32() * 60.0 {
-        a.unsaved = 0.0
-        job = .Autosave
-    } else { return .None }
+    // Before the next day: where a day takes longer to live than to pass, one is always due.
+    else if a.overdue() { job = .Autosave }
+    else if !a.due() { return .None }
     .Some(a.send_off(move job))
 }
 
@@ -561,13 +610,19 @@ pub fn App.next_errand(mut a: App) -> Option<Errand> {
 pub fn App.send_off(mut a: App, move job: Job) -> Errand {
     a.laps.begin()
     a.out = true
-    if job is .Load { .. } | .Found { .. } | .Try | .Return { a.busy = true }
+    if job is .Load { .. } | .Found { .. } | .Try | .Return | .Visit { a.busy = true }
+    // What is done from here on is not in the file.
+    if job is .Save { .. } | .Autosave { a.risked = std.mem.replace(mut a.unsaved, 0.0) }
     // On the start screen there is no city that mods could play with.
     let brings = job is .Day | .Flood | .Save { .. } | .Autosave | .KeepMap { .. } | .KeepDraft { .. } | .Relief { .. } | .Try || job is .Mods && a.begun
-    let opens = job is .Load { .. } | .Found { .. } | .Land { .. } | .Try
+    let opens = job is .Load { .. } | .Found { .. } | .Land { .. } | .Try | .Visit
     let e = Errand {
         job: move job, realm: [], session: a.session(), places: a.places.clone(), switches: a.switches.clone()
         mods: if opens { a.mods.clone() } else { [] }, catalog: if opens { .Some(a.rules.cat.clone()) } else { .None }, wet: a.wet
+    }
+    if e.job is .Visit {
+        e.text = a.trip.text.clone()
+        e.visit = std.mem.replace(mut a.trip.visit, .None)
     }
     if e.job is .Develop && a.studio.plates.len() > 0 { e.plate = (try a.studio.plates.remove(0)).ok() }
     if !brings { return e }
@@ -612,7 +667,7 @@ pub fn App.welcome(mut a: App, move e: Errand) {
     a.out = false
     a.busy = false
     let busy = a.waiting.len() > 0
-    let Errand { job, realm, session, next, answer, catalog, report, sight, past, rounds, refused, .. } = move e
+    let Errand { job, realm, session, next, answer, catalog, report, sight, past, rounds, refused, visit, .. } = move e
     if answer is .Opened { .. } {
         if job is .Try && (try next.pop()).ok() is .Some(map) { a.set_aside(move map) }
         if (try realm.pop()).ok() is .Some(r) { a.move_in(move r) }
@@ -654,13 +709,16 @@ pub fn App.welcome(mut a: App, move e: Errand) {
     }
     match move answer {
         .Nothing => {}
+        .Underway => a.underway(move visit)
         .Wrong { text, gaps } => {
             a.warn(text, move gaps)
             a.leaving = false
             if job is .Develop { a.break_off() }
+            // Nothing was saved, so all of it is still at risk; soon the game tries again.
+            if job is .Save { .. } | .Autosave { a.unsaved = std.num.min(a.unsaved + a.risked, std.num.max(a.interval() - RETRY, 0.0)) }
+            if job is .Visit { a.trip = Trip { text: a.trip.text.clone() } }
         }
         .Saved { title, auto } => {
-            a.unsaved = 0.0
             // What was done while the city was being saved is not in the file.
             if !auto {
                 a.changed = busy
@@ -684,6 +742,7 @@ pub fn App.welcome(mut a: App, move e: Errand) {
             a.spare = move next
             a.stale = true
             a.maker_opened(job)
+            if job is .Visit { a.arrive() }
         }
         .Developed { path, part } => a.developed(path, part)
         .Unfit { why } => a.refuse_map(job, why)

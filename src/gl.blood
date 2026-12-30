@@ -51,6 +51,11 @@ pub extern service G {
     fn create_program() -> u32 = "glCreateProgram"
     fn attach(p: u32, s: u32) = "glAttachShader"
     fn link(p: u32) = "glLinkProgram"
+    fn hint(p: u32, what: u32, v: i32) = "glProgramParameteri"
+    fn take_binary(p: u32, most: i32, mut n: i32, mut format: u32, @ptr mut out: [u8]) = "glGetProgramBinary"
+    fn give_binary(p: u32, format: u32, @ptr data: [u8], n: i32) = "glProgramBinary"
+    fn source_of(s: u32, most: i32, mut n: i32, @ptr mut out: [u8]) = "glGetShaderSource"
+    fn attached(p: u32, most: i32, mut n: i32, @ptr mut out: [u32]) = "glGetAttachedShaders"
     fn program_iv(p: u32, what: u32, mut v: i32) = "glGetProgramiv"
     fn use_program(p: u32) = "glUseProgram"
     fn uniform(p: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
@@ -104,6 +109,7 @@ pub extern service G {
     fn storage_ms(target: u32, samples: i32, format: u32, w: i32, h: i32, fixed: u8) = "glTexStorage2DMultisample"
     fn free_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
     fn free_frames(n: i32, @ptr ids: [u32]) = "glDeleteFramebuffers"
+    fn free_program(p: u32) = "glDeleteProgram"
     fn frame_layer(target: u32, what: u32, tex: u32, level: i32, layer: i32) = "glFramebufferTextureLayer"
     fn frame_state(target: u32) -> u32 = "glCheckFramebufferStatus"
     fn blit(x0: i32, y0: i32, x1: i32, y1: i32, u0: i32, v0: i32, u1: i32, v1: i32, mask: u32, filter: u32) = "glBlitFramebuffer"
@@ -294,34 +300,91 @@ pub fn Window.inputs(mut w: Window, mut out: Vec<Input>) needs { X } {
     }
 }
 
-priv fn shader(kind: u32, text: str) -> u32 needs { G } fails { Failure } {
+priv fn shader(p: u32, kind: u32, text: str) needs { G } {
     let s = G.create_shader(kind)
     provide { std.mem.Arena } {
         let c = std.ffi.CStr.from_str(text) ?? c""
         let list: [u64; 1] = [c.as_ptr()]
         G.shader_source(s, 1, list, 0)
-        G.compile(s)
     }
+    G.attach(p, s)
+}
+
+/// A program the card's driver has not translated yet: hand it to `make` before anything is drawn with it.
+pub fn order(vertex: str, fragment: str) -> u32 needs { G } {
+    let p = G.create_program()
+    shader(p, 0x8B31, vertex)
+    shader(p, 0x8B30, fragment)
+    p
+}
+
+priv fn shaders_of(p: u32) -> [u32; 2] needs { G } {
+    let of: [u32; 2] = [0, 0]
+    let n: i32 = 0
+    G.attached(p, 2, mut n, mut of)
+    of
+}
+
+/// The text of a program, both parts.
+pub fn text_of(p: u32) -> Vec<u8> needs { G } {
+    let all: Vec<u8> = []
+    for s in shaders_of(p) {
+        let n: i32 = 0
+        G.shader_iv(s, 0x8B88, mut n)
+        let part = Vec.filled<u8>(std.num.max(n, 1).to_u64(), 0)
+        G.source_of(s, n, mut n, mut part)
+        all.push_bytes(part)
+    }
+    all
+}
+
+/// A program as the driver has translated it, with a number that only the driver understands. Nothing if it does not give it away.
+pub fn pack(p: u32) -> Option<(u32, Vec<u8>)> needs { G } {
+    let n: i32 = 0
+    G.program_iv(p, 0x8741, mut n)
+    if n <= 0 { return .None }
+    let data = Vec.filled<u8>(n.to_u64(), 0)
+    let format: u32 = 0
+    G.take_binary(p, n, mut n, mut format, mut data)
+    data.truncate(std.num.max(n, 0).to_u64())
+    if data.len() == 0 { return .None }
+    .Some((format, move data))
+}
+
+/// Makes a program from what `pack` gave. A driver that has changed since refuses, and the program is still to be made.
+pub fn unpack(p: u32, format: u32, data: [u8]) -> bool needs { G } {
+    G.give_binary(p, format, data, data.len.to_i32())
     let ok: i32 = 0
-    G.shader_iv(s, 0x8B81, mut ok)
-    if ok == 0 {
+    G.program_iv(p, 0x8B82, mut ok)
+    // A refusal leaves a mark that nobody else should stumble over.
+    let _ = G.error()
+    ok != 0
+}
+
+/// Has the driver translate a program, unless it has done so.
+pub fn make(p: u32) needs { G } fails { Failure } {
+    let ok: i32 = 0
+    G.program_iv(p, 0x8B82, mut ok)
+    if ok != 0 { return }
+    for s in shaders_of(p) {
+        G.compile(s)
+        G.shader_iv(s, 0x8B81, mut ok)
+        if ok != 0 { continue }
         let log = Vec.filled<u8>(2000, 0)
         let n: i32 = 0
         G.shader_log(s, 2000, mut n, mut log)
         log.truncate(n.to_u64())
         fail Failure { what: std.text.from_utf8_lossy(log) }
     }
-    s
+    G.hint(p, 0x8257, 1)
+    G.link(p)
+    G.program_iv(p, 0x8B82, mut ok)
+    if ok == 0 { fail Failure { what: "a shader program did not link" } }
 }
 
 pub fn program(vertex: str, fragment: str) -> u32 needs { G } fails { Failure } {
-    let p = G.create_program()
-    G.attach(p, shader(0x8B31, vertex)?)
-    G.attach(p, shader(0x8B30, fragment)?)
-    G.link(p)
-    let ok: i32 = 0
-    G.program_iv(p, 0x8B82, mut ok)
-    if ok == 0 { fail Failure { what: "a shader program did not link" } }
+    let p = order(vertex, fragment)
+    make(p)?
     p
 }
 

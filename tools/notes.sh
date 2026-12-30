@@ -9,7 +9,7 @@ text=$(awk -v n="## ${number%%-*}" '$0 == n { on = 1; next } /^## / { on = 0 } o
 [ -n "$text" ] || { echo "CHANGELOG.md says nothing about $number" >&2; exit 1; }
 name=millionfold-$tag-linux-x86_64.tar.gz
 cat <<N
-![A city on both banks of a river in the evening sun](https://raw.githubusercontent.com/maxnoller/millionfold/$tag/docs/pictures/evening.jpg)
+![Towers beside a wide river in the evening sun](https://raw.githubusercontent.com/maxnoller/millionfold/$tag/docs/pictures/evening.jpg)
 $text
 
 ## Start it
