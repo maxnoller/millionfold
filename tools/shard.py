@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Shares the tests among several machines.
-usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2,3], and files
+usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2,3], files,
+                                               and build, whether the game is to be built, packed and started
        tools/shard.py PART PARTS [FILE...]     runs one part of these test files, or of all
 With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
-read the sources as text. Whatever else has changed (assets, mods, tools, the package) brings all tests, and so does no BASE.
+read the sources as text. Whatever else has changed (assets, mods, the package, CI itself) brings all tests, and so does no BASE;
+texts and the tools for people bring none.
 The files are dealt out by the seconds in tools/test-times.txt, which may be old: they only decide who runs what. New ones:
     gh run view RUN --log | grep -oE 'took [0-9]+ s src/.*' | sort -k4 | awk '{print $2, $4}' > tools/test-times.txt"""
 import json, os, re, subprocess, sys, tempfile, time
@@ -11,7 +13,11 @@ from collections import defaultdict
 from pathlib import Path
 
 os.chdir(Path(__file__).resolve().parent.parent)
-TEXT = re.compile(r"(\.md|^docs/pictures/.*|^\.github/(?!workflows/ci|actions).*|^LICENSE.*)$")
+# Texts, and tools for people: neither a test nor the packed game changes with them.
+APART = r"(.*\.md|docs/pictures/.*|LICENSE.*|\.gitignore|\.github/(?!workflows/ci\.|actions/).*|tools/(?!package\.sh|smoke\.sh|shard\.py).*)"
+# The packing has no tests but the build itself, and the game does not hold the tests.
+NO_TEST = re.compile(rf"{APART}|tools/(package|smoke)\.sh")
+NO_BUILD = re.compile(rf"{APART}|tools/shard\.py|src/\w+_tests\.blood")
 
 
 def out(*command):
@@ -39,12 +45,11 @@ def listed(files):
     sys.exit(f"the compiler does not list the tests (exit {code}):\n{text[-4000:]}")
 
 
-def reached(base, every):
-    """The test files that the changes since `base` can reach, or all of them where that is not certain."""
-    changes = [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", base, "HEAD").splitlines()]
+def reached(changes, every):
+    """The test files that these changes can reach, or all of them where that is not certain."""
     sources = []
     for state, path in changes:
-        if TEXT.search(path):
+        if NO_TEST.fullmatch(path):
             continue
         if not re.fullmatch(r"src/\w+\.blood", path) or state == "D":
             print(f"all tests, because of {path}", file=sys.stderr)
@@ -64,9 +69,15 @@ def main():
     every = sorted(str(p) for p in Path("src").glob("*.blood") if re.search(r"^\s*test ", p.read_text(encoding="utf-8"), re.M))
     seconds = {path: int(s) for s, path in (line.split() for line in open("tools/test-times.txt"))}
     if sys.argv[1] == "plan":
-        files = reached(sys.argv[2], every) if len(sys.argv) == 3 else every
-        # A machine works through about 300 of these seconds in two minutes, for it runs several tests at a time.
-        parts = min(8, -(-sum(seconds.get(f, 1) for f in files) // 300))
+        files, build = every, True
+        if len(sys.argv) == 3:
+            changes = [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", sys.argv[2], "HEAD").splitlines()]
+            files = reached(changes, every)
+            # A text that is gone may be missing in the package.
+            build = any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changes)
+        # A machine works through about 500 of these seconds in four minutes, for it runs several tests at a time.
+        parts = min(8, -(-sum(seconds.get(f, 1) for f in files) // 500))
+        print(f"build={str(build).lower()}")
         print(f"parts={json.dumps(list(range(1, parts + 1)))}")
         print(f"files={' '.join(files) if len(files) < len(every) else ''}")
         return 0
