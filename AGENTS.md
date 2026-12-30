@@ -66,3 +66,4 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   uses `estate` (owned land), `difficulty` and `money_causes`; `causes` is city life's. `roadplan` and `roadview` belong to the
   curved road network; the road meshes use `roadlayout` and `roadmeshview`.
 - New state in `City` or `World` must be saved: extend `src/save.blood` and its tests, and keep older saves loading.
+- Every release gets a town written by its own program in `assets/old_saves` (`src/oldtown.blood`, see the README there), and it must always open.

@@ -1,0 +1,165 @@
+/// Saving and loading while `roam.blood` plays. Now and then the player saves under one of three names or goes back to a city
+/// that was saved, and the game saves by itself as it does for everybody. All of it really happens, in a folder of its own,
+/// and every city that comes back must be the one that went.
+///
+/// With a journal the program may be killed at any moment: what it wrote until then tells how much play was lost. See
+/// `roam_kill.blood`.
+namespace millionfold.app
+
+/// A city as it was when it went into a file.
+@derive(Copy)
+struct Filed { digest: u64, day: u64 }
+
+pub struct Vault {
+    dir: str
+    rng: std.rand.Rng
+    kept: Vec<Filed> = []
+    /// Seconds of play without a menu, over all sittings.
+    played: f64 = 0.0
+    /// Where it is noted down, or nowhere.
+    journal: str = ""
+    told: f64 = 0.0
+    /// Seldom saves by hand, so that the game does it by itself.
+    lazy: bool = false
+    saves: u64 = 0, autosaves: u64 = 0, loads: u64 = 0, twins: u64 = 0
+}
+
+/// From now on this player saves and loads, in the folder `dir`. The game saves by itself every five minutes.
+pub fn Roamer.keep(mut r: Roamer, dir: str, seed: u64) {
+    r.p.app.places = Places { saves: dir.clone(), share: "$dir/share", mods: [] }
+    r.p.app.settings.autosave = 1
+    r.vault = [Vault { dir: dir.clone(), rng: std.rand.seeded(seed * 104729 + 5), lazy: seed % 3 == 0 }]
+}
+
+/// Goes on with the newest city in the folder, after `played` seconds of play in earlier sittings. The journal names the cities
+/// that were saved there.
+pub fn Roamer.resume(mut r: Roamer, journal: str, played: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = std.text.from_utf8_lossy(std.sys.Fs.read(journal)?)
+    for v in mut r.vault {
+        v.kept = Logbook.read(old).kept
+        v.played = played
+        v.told = played
+        v.journal = journal.clone()
+    }
+}
+
+/// What a journal says: how far the play had come, and what was saved at which moment of it.
+pub struct Logbook { at: f64 = 0.0, kept: Vec<Filed> = [], when: Vec<f64> = [] }
+
+pub fn Logbook.read(text: str) -> Logbook {
+    let b = Logbook {}
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w.len() == 2 && w[0] == "at" { b.at = std.num.parse_f64(w[1]) ?? b.at }
+        // The last line may have been cut short, but then nothing was saved yet either.
+        if w.len() == 5 && w[0] == "saves" && w[4] == "." {
+            b.when.push(std.num.parse_f64(w[1]) ?? 0.0)
+            b.kept.push(Filed { digest: std.num.parse_u64(w[2]) ?? 0, day: std.num.parse_u64(w[3]) ?? 0 })
+        }
+    }
+    b
+}
+
+priv fn Vault.note(mut v: Vault, line: str) needs { std.sys.Fs } {
+    if v.journal != "" { let _ = try append(v.journal, "$line\n") }
+}
+
+/// Adds a few bytes to the end of a file. Once this returns, they stay there whatever becomes of the program.
+pub fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let r = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Counts the play that could be lost, and orders something now and then.
+fn Roamer.mind_saves(mut r: Roamer, dt: f32) needs { std.sys.Fs } {
+    for v in mut r.vault {
+        if r.p.app.modal == .None && r.p.app.begun { v.played += dt.to_f64() }
+        if v.played >= v.told + 0.5 {
+            v.told = v.played
+            v.note("at ${v.played}")
+        }
+        if r.p.app.begun && r.p.app.jobs.len() == 0 {
+            if v.rng.below(if v.lazy { 20000 } else { 2500 }) == 0 { r.p.app.ask_for(.Save { title: ["Roam", "Roam/2", "Straße 3"][v.rng.below(3)].clone() }) }
+            else if v.journal == "" && v.kept.len() > 0 && v.rng.below(5000) == 0 {
+                let all = millionfold.save.list(v.dir)
+                // Mostly the newest, sometimes an old one.
+                if all.len() > 0 { r.p.app.ask_for(.Load { path: all[if v.rng.below(3) == 0 { v.rng.below(all.len()) } else { 0 }].path.clone() }) }
+            }
+        }
+    }
+}
+
+/// Really does an errand that saves or loads, and answers what is wrong with what came of it.
+fn Vault.run(mut v: Vault, mut e: Errand) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if e.job is .Load { path } {
+        e.run()
+        v.loads += 1
+        if !(e.answer is .Opened { .. }) { return .Some("load: $path did not open: ${refusal_of(e.answer)}") }
+        for q in e.realm {
+            let now = millionfold.stress.digest(q.city)
+            let known = false
+            for k in v.kept { if k.digest == now && k.day == q.city.w.day { known = true } }
+            if !known { return .Some("load: the city of day ${q.city.w.day} in $path was never saved like this") }
+            if millionfold.stress.broken_after_orders(q.city) is .Some(why) { return .Some("load: $why") }
+        }
+        return .None
+    }
+    let auto = e.job is .Autosave
+    let before: u64 = 0
+    for q in mut e.realm {
+        // The ways that are still being searched for are finished before a city is saved.
+        millionfold.travel.finish(mut q.city)
+        before = millionfold.stress.digest(q.city)
+        // Written down beforehand, for the program may end at any moment from here.
+        v.note("saves ${v.played} $before ${q.city.w.day} .")
+        v.kept.push(Filed { digest: before, day: q.city.w.day })
+    }
+    e.run()
+    if !(e.answer is .Saved { .. }) { return .Some("save: ${refusal_of(e.answer)}") }
+    if auto { v.autosaves += 1 } else { v.saves += 1 }
+    for q in e.realm { if millionfold.stress.digest(q.city) != before { return .Some("save: saving changed the city") } }
+    if v.rng.below(4) != 0 { return .None }
+    v.twin(mut e, before)
+}
+
+/// The city and what the file holds of it live a day side by side, so that nothing is forgotten that a digest does not see.
+/// Then the game goes on with the city of the file, as it was.
+priv fn Vault.twin(mut v: Vault, mut e: Errand, before: u64) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let all = millionfold.save.list(v.dir)
+    let path = ""
+    let newest = std.i64.MIN
+    for l in all {
+        let when = (try std.sys.Fs.lstat(l.path)).ok() ?? continue
+        if when.modified.ns > newest {
+            newest = when.modified.ns
+            path = l.path.clone()
+        }
+    }
+    let other = try { millionfold.save.load(path)?.0 } catch {
+        std.sys.IoError { kind, .. } => { return .Some("save: $path cannot be read back: ${kind.message()}") }
+        t => { return .Some("save: $path cannot be read back: ${refusal_of(trouble(t))}") }
+    }
+    let again = try { millionfold.save.load(path)?.0 } catch {
+        std.sys.IoError { kind, .. } => { return .Some("save: $path cannot be read back: ${kind.message()}") }
+        t => { return .Some("save: $path cannot be read back: ${refusal_of(trouble(t))}") }
+    }
+    if millionfold.stress.digest(other) != before { return .Some("save: $path holds another city than the one that was saved") }
+    for q in mut e.realm {
+        q.city.pass_day()
+        other.pass_day()
+        if millionfold.stress.digest(q.city) != millionfold.stress.digest(other) { return .Some("save: a day after it was saved, the city of $path is another than the one that stayed") }
+        q.city = move again
+        break
+    }
+    v.twins += 1
+    .None
+}
+
+priv fn refusal_of(a: Answer) -> str { match a { .Wrong { text, gaps } => "$text $gaps", _ => "another answer" } }
+
+/// How the saving went.
+pub fn Vault.tell(v: Vault) -> str {
+    "saved ${v.saves} times by hand and ${v.autosaves} times by itself, loaded ${v.loads} times, ${v.twins} days lived twice"
+}

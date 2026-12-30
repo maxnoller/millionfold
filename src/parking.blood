@@ -26,13 +26,15 @@ pub struct Park {
 pub struct Tally {
     cars: u64 = 0
     kerb: u64 = 0
+    /// Those of `kerb` who left the car in another street than the one they were bound for.
+    next: u64 = 0
     parked: u64 = 0
     /// Found no space they would pay for and gave the drive up for a bus, a bicycle or their feet.
     gave_up: u64 = 0
-    /// Went on looking until somebody left. `cars` is the sum of these four.
+    /// Went on looking until somebody left. `cars` is the sum of `kerb`, `parked`, `gave_up` and this.
     circling: u64 = 0
     spaces: u64 = 0
-    /// Minutes the average driver spent looking.
+    /// Minutes the average driver spent looking for a space and walking back from it.
     search: f32 = 0.0
     cents: i64 = 0
 }
@@ -43,9 +45,18 @@ priv const CHUNK: u64 = 512
 /// How much of what drivers expect comes from today. With all of it, everybody would drive one day and nobody the next.
 priv const FRESH: f32 = 0.25
 pub const WALK: f32 = 28.0
-/// Cars that fit along one side of a tile of road.
-pub const KERB: f32 = 2.6
 pub const DEAREST: u64 = 2000
+/// Tiles drivers walk back from a kerb in another street, and tiles somebody walks in a minute.
+pub const STROLL: f32 = 14.0
+priv const PACE: f32 = 5.25
+/// How many garages and streets drivers weigh against each other when their own is full.
+priv const CHOICES: u64 = 8
+/// Minutes to find a space in a garage with room, in a full street, and where there is none at all.
+priv const INSIDE: f32 = 0.6
+priv const LONGEST: f32 = 3.0
+priv const ENDLESS: f32 = 14.0
+/// Cents that are worth a minute to a driver.
+priv const MINUTE: f32 = 20.0
 
 /// The nearest garages of a joint, as numbers in `Parking.parks`, and the tiles to walk from each.
 @derive(Copy)
@@ -65,7 +76,7 @@ pub struct Parking {
     /// The garages have been listed, and `near` is being worked out anew.
     listed: bool = false
     priv searching: bool = false
-    /// For each joint: minutes to find a space, and what the average driver paid, in cents, as drivers remember
+    /// For each joint: minutes to find a space and to walk from it, and what the average driver paid, in cents, as drivers remember
     /// the last days. `tally` has today alone.
     search: Vec<f32>
     paid: Vec<f32>
@@ -90,17 +101,24 @@ pub fn set_price(mut fs: millionfold.facilities.Facilities, w: millionfold.world
     fs.rev += 1
 }
 
-/// Half of each road's kerb for each of its ends, where the player allows parking.
+/// Cars that fit along one side of a tile of road: in a marked lane one behind the other, and without one only where
+/// they are not in the way.
+pub fn along(road: millionfold.world.Road, marked: bool) -> f32 {
+    match road {
+        .Lane | .Street => if marked { 3.0 } else { 2.0 }
+        .Avenue => if marked { 3.0 } else { 1.0 }
+        _ => 0.0
+    }
+}
+
+/// Half of each road's kerb for each of its ends.
 priv fn kerb(g: millionfold.reach.Graph, r: millionfold.roads.Roads) -> Vec<u32> {
     let out = Vec.filled<u32>(g.first.len() - 1, 0)
     for i in 0..g.segments.len() {
         let way = g.segments[i]
         if !way.stands() { continue }
         let s = r.segments[i]
-        let sides: f32 = (if (s.right & millionfold.roads.SIDE_PARKING) != 0 { 1.0 } else { 0.0 })
-            + (if (s.left & millionfold.roads.SIDE_PARKING) != 0 { 1.0 } else { 0.0 })
-        if sides == 0.0 { continue }
-        let n = (way.tiles * KERB * sides).to_u32()
+        let n = (way.tiles * (along(s.kind, (s.right & millionfold.roads.SIDE_PARKING) != 0) + along(s.kind, (s.left & millionfold.roads.SIDE_PARKING) != 0))).to_u32()
         out[way.from] += n / 2
         out[way.to] += n - n / 2
     }
@@ -204,13 +222,66 @@ pub fn Parking.catch_up(mut p: Parking, w: millionfold.world.World, fs: millionf
 /// The share of drivers who would rather pay this than leave the car at home.
 pub fn willing(cents: u16) -> f32 { std.f32.exp(0.0 - cents.to_f32() / 700.0) }
 
-/// Drivers of one joint who still look for a space.
+/// Somewhere drivers may leave a car when their own street is full: a garage, as its number in `Parking.parks`, or
+/// the kerb of another joint, as its number behind them. `cost` is what it is worth in minutes, with the price.
 @derive(Copy)
-priv struct Group { joint: u32, rest: u32, placed: u32 = 0, ask: u32 = 0 }
+priv struct Choice { who: u32 = 4294967295, walk: f32 = 0.0, cost: f32 = 1.0e9 }
+
+/// Drivers of one joint who still look for a space, and where they try, the best first.
+@derive(Copy)
+priv struct Group {
+    joint: u32
+    rest: u32
+    /// Those who found one in a garage, and those in another street.
+    inside: u32 = 0
+    away: u32 = 0
+    ask: u32 = 0
+    choices: [Choice; 8] = [Choice {}, Choice {}, Choice {}, Choice {}, Choice {}, Choice {}, Choice {}, Choice {}]
+}
+
+/// The list stays sorted, and what came first wins a tie.
+priv fn Group.consider(mut g: Group, c: Choice) {
+    let at = CHOICES
+    while at > 0 && c.cost < g.choices[at - 1].cost {
+        if at < CHOICES { g.choices[at] = g.choices[at - 1] }
+        at -= 1
+    }
+    if at < CHOICES { g.choices[at] = c }
+}
+
+/// Finds the joints within a stroll along the roads, and the tiles to each. There are few, so a list will do.
+priv fn stroll(g: millionfold.reach.Graph, from: u32, mut seen: Vec<(u32, f32)>) {
+    seen.clear()
+    seen.push((from, 0.0))
+    let at: u64 = 0
+    while at < seen.len() && seen.len() < 48 {
+        let (j, d) = seen[at]
+        at += 1
+        for k in g.first[j]..g.first[j.to_u64() + 1] {
+            let r = g.roads[k]
+            let far = d + g.segments[r.segment].tiles
+            if far > STROLL { continue }
+            let known = false
+            for s in mut seen {
+                if s.0 != r.to { continue }
+                known = true
+                if far < s.1 { s.1 = far }
+            }
+            if !known { seen.push((r.to, far)) }
+        }
+    }
+}
+
+/// Minutes to find a space in a street where `cars` stand or want to: the last free ones take a while to find.
+priv fn looking_for(cars: u32, room: u32) -> f32 {
+    let full = cars.to_f32() / std.f32.max(room.to_f32(), 1.0)
+    std.f32.min(0.5 + 2.5 * std.f32.max(full - 0.8, 0.0) / 0.2, LONGEST)
+}
 
 /// Finds a space for every car. `cars` arrive at each joint, where the buildings have `yards` spaces of their
-/// own besides those at the kerb. Drivers try the nearest garage first and walk further for a cheaper one; a full one shares its spaces fairly.
-pub fn Parking.settle(mut p: Parking, cars: [u32], yards: [u32], mut purse: millionfold.purse.Purse) {
+/// own besides those at the kerb. Where a street is full its drivers go to what costs them least in walking, looking and
+/// coins: a garage or a free kerb round the corner. A full one shares its spaces fairly.
+pub fn Parking.settle(mut p: Parking, g: millionfold.reach.Graph, cars: [u32], yards: [u32], mut purse: millionfold.purse.Purse) {
     let joints = p.near.len()
     let t = Tally {}
     for k in mut p.parks {
@@ -222,80 +293,128 @@ pub fn Parking.settle(mut p: Parking, cars: [u32], yards: [u32], mut purse: mill
     let paid = std.mem.replace(mut p.paid, [])
     p.paid = Vec.filled<f32>(joints, 0.0)
     p.gave_up = Vec.filled<u32>(joints, 0)
-    let groups: Vec<Group> = []
-    for j in 0..std.num.min(joints, cars.len()) {
-        if cars[j] == 0 { continue }
-        let room = p.kerb[j] + (if j < yards.len() { yards[j] } else { 0 })
-        let kerb = std.num.min(cars[j], room)
-        t.cars += cars[j].to_u64()
-        t.kerb += kerb.to_u64()
-        // The last free spaces take a while to find.
-        p.search[j] = 0.5 + 2.5 * std.f32.max(cars[j].to_f32() / std.f32.max(room.to_f32(), 1.0) - 0.8, 0.0) / 0.2
-        p.search[j] = std.f32.min(p.search[j], 3.0)
-        if cars[j] > kerb { groups.push(Group { joint: j.to_u32(), rest: cars[j] - kerb }) }
+    let parks = p.parks.len()
+    let rooms: Vec<u32> = [p.kerb[j] + (if j < yards.len() { yards[j] } else { 0 }) for j in 0..joints]
+    // Who stands in each street in the end, and what is free: first in the garages, then at the kerbs.
+    let there = Vec.filled<u32>(joints, 0)
+    let free: Vec<u64> = [(k.spaces - k.taken).to_u64() for k in p.parks]
+    for j in 0..joints {
+        let n = if j < cars.len() { cars[j] } else { 0 }
+        there[j] = std.num.min(n, rooms[j])
+        t.cars += n.to_u64()
+        t.kerb += there[j].to_u64()
+        // The yards are for those who come to that building.
+        free.push(std.num.min(rooms[j] - there[j], p.kerb[j]).to_u64())
     }
-    for round in 0..KNOWN {
-        let asked = Vec.filled<u64>(p.parks.len(), 0)
-        let free: Vec<u64> = [(k.spaces - k.taken).to_u64() for k in p.parks]
-        for g in mut groups {
-            g.ask = 0
-            let k = p.choice(g.joint, round)
+    let groups: Vec<Group> = []
+    let seen: Vec<(u32, f32)> = []
+    for j in 0..std.num.min(joints, cars.len()) {
+        // Those whose street is nearly full weigh going elsewhere as well.
+        if cars[j] == 0 || cars[j].to_f32() < rooms[j].to_f32() * 0.9 { continue }
+        let x = Group { joint: j.to_u32(), rest: cars[j] - there[j] }
+        for k in 0..KNOWN {
+            let who = p.near[j].who[k]
+            if who == millionfold.reach.NOWHERE { continue }
+            let walk = p.near[j].walk[k] / PACE
+            x.consider(Choice { who, walk, cost: INSIDE + walk + p.parks[who].price.to_f32() / MINUTE })
+        }
+        stroll(g, x.joint, mut seen)
+        for s in seen {
+            if s.0 == x.joint || free[parks + s.0.to_u64()] == 0 { continue }
+            x.consider(Choice { who: parks.to_u32() + s.0, walk: s.1 / PACE, cost: 1.0 + s.1 / PACE })
+        }
+        groups.push(x)
+    }
+    let asked = Vec.filled<u64>(free.len(), 0)
+    // Minutes all of a joint's drivers walk back from where the car stands.
+    let walks = Vec.filled<f32>(joints, 0.0)
+    for round in 0..CHOICES {
+        for x in mut groups {
+            x.ask = 0
+            let k = x.choices[round].who
             if k == millionfold.reach.NOWHERE { continue }
-            let pay = (g.rest.to_f32() * p.parks[k].keen).to_u32()
-            if pay > g.placed { g.ask = pay - g.placed }
-            asked[k] += g.ask.to_u64()
+            x.ask = x.rest - x.away - x.inside
+            if k.to_u64() < parks {
+                let pay = ((x.rest - x.away).to_f32() * p.parks[k].keen).to_u32()
+                x.ask = std.num.min(x.ask, if pay > x.inside { pay - x.inside } else { 0 })
+            }
+            asked[k] += x.ask.to_u64()
         }
         // Everyone gets the same share of what is free, and the odd spaces go to the first who asked.
-        let odd = free.clone()
-        for g in groups {
-            if g.ask == 0 { continue }
-            let k = p.choice(g.joint, round)
-            odd[k] -= if asked[k] <= free[k] { g.ask.to_u64() } else { g.ask.to_u64() * free[k] / asked[k] }
+        let given: Vec<u32> = []
+        for x in groups {
+            let k = x.choices[round].who
+            given.push(if x.ask == 0 { 0 } else if asked[k] <= free[k] { x.ask } else { (x.ask.to_u64() * free[k] / asked[k]).to_u32() })
         }
-        for g in mut groups {
-            if g.ask == 0 { continue }
-            let k = p.choice(g.joint, round)
-            let ask = g.ask.to_u64()
-            let got = if asked[k] <= free[k] { ask } else { ask * free[k] / asked[k] }
-            let more = if asked[k] <= free[k] { 0 } else { std.num.min(odd[k], ask - got) }
-            odd[k] -= more
-            got += more
-            g.placed += got.to_u32()
-            p.parks[k].taken += got.to_u32()
-            p.parks[k].turned_away += (ask - got).to_u32()
-            p.paid[g.joint] += got.to_f32() * p.parks[k].price.to_f32()
+        for i in 0..groups.len() { if groups[i].ask > 0 { free[groups[i].choices[round].who] -= given[i].to_u64() } }
+        for i in 0..groups.len() {
+            let x = groups[i]
+            if x.ask == 0 { continue }
+            let c = x.choices[round]
+            asked[c.who] = 0
+            let more = std.num.min(free[c.who], (x.ask - given[i]).to_u64()).to_u32()
+            free[c.who] -= more.to_u64()
+            let got = given[i] + more
+            if c.who.to_u64() < parks {
+                groups[i].inside += got
+                p.parks[c.who].taken += got
+                p.parks[c.who].turned_away += x.ask - got
+                p.paid[x.joint] += got.to_f32() * p.parks[c.who].price.to_f32()
+                t.parked += got.to_u64()
+            } else {
+                groups[i].away += got
+                there[c.who.to_u64() - parks] += got
+                t.kerb += got.to_u64()
+                t.next += got.to_u64()
+            }
+            walks[x.joint] += got.to_f32() * c.walk
         }
     }
+    for j in 0..joints { p.search[j] = looking_for(there[j], rooms[j]) }
+    let own = p.search.clone()
     let looking: f32 = 0.0
-    for g in groups {
+    for x in groups {
+        let all = cars[x.joint]
         // Those who would have paid the cheapest price nearby go on looking; the rest leave the car at home.
         let keenest: f32 = 0.0
-        for round in 0..KNOWN {
-            let k = p.choice(g.joint, round)
-            if k != millionfold.reach.NOWHERE { keenest = std.f32.max(keenest, p.parks[k].keen) }
+        // Nobody looks longer in their own street than it takes to go to the next free space.
+        let patience = LONGEST
+        for c in x.choices {
+            if c.who == millionfold.reach.NOWHERE { continue }
+            if c.who.to_u64() < parks { keenest = std.f32.max(keenest, p.parks[c.who].keen) }
+            if free[c.who] > 0 { patience = std.f32.min(patience, c.cost) }
         }
-        let left = g.rest - g.placed
+        let left = x.rest - x.inside - x.away
         let keen = if keenest == 0.0 { left } else {
-            let pay = (g.rest.to_f32() * keenest).to_u32()
-            std.num.min(if pay > g.placed { pay - g.placed } else { 0 }, left)
+            let pay = ((x.rest - x.away).to_f32() * keenest).to_u32()
+            std.num.min(if pay > x.inside { pay - x.inside } else { 0 }, left)
         }
         // Without a space for days, one in four of them has had enough.
         let quit = left - keen + keen / 4
-        t.parked += g.placed.to_u64()
         t.gave_up += quit.to_u64()
         t.circling += (left - quit).to_u64()
-        p.gave_up[g.joint] = quit
-        let all = cars[g.joint].to_f32()
-        let first = p.choice(g.joint, 0)
+        p.gave_up[x.joint] = quit
+        let first = p.near[x.joint].who[0]
         let inside = if first == millionfold.reach.NOWHERE { 1.0 } else {
             let k = p.parks[first]
-            0.6 + 2.4 * std.f32.max(k.taken.to_f32() / std.num.max(k.spaces, 1).to_f32() - 0.85, 0.0) / 0.15 / k.skill
+            INSIDE + 2.4 * std.f32.max(k.taken.to_f32() / std.num.max(k.spaces, 1).to_f32() - 0.85, 0.0) / 0.15 / k.skill
         }
-        let kerb = all - g.rest.to_f32()
-        let circling = (left - quit).to_f32()
-        let drivers = std.f32.max(all - quit.to_f32(), 1.0)
-        p.search[g.joint] = (kerb * 3.0 + g.placed.to_f32() * inside + circling * 14.0) / drivers
-        p.paid[g.joint] /= drivers
+        let away: f32 = 0.0
+        if x.away > 0 {
+            // Streets that others came to as well are fuller now.
+            let n: f32 = 0.0
+            for c in x.choices {
+                if c.who == millionfold.reach.NOWHERE || c.who.to_u64() < parks { continue }
+                away += own[c.who.to_u64() - parks]
+                n += 1.0
+            }
+            away /= std.f32.max(n, 1.0)
+        }
+        let spent = (all - x.rest).to_f32() * std.f32.min(own[x.joint], std.f32.max(patience, 0.5))
+            + x.inside.to_f32() * inside + x.away.to_f32() * away + (left - quit).to_f32() * ENDLESS
+        let drivers = std.num.max(all - quit, 1).to_f32()
+        p.search[x.joint] = (spent + walks[x.joint]) / drivers
+        p.paid[x.joint] /= drivers
     }
     for j in 0..std.num.min(joints, cars.len()) { looking += p.search[j] * (cars[j] - p.gave_up[j]).to_f32() }
     // A new joint has nothing to remember.
@@ -309,13 +428,14 @@ pub fn Parking.settle(mut p: Parking, cars: [u32], yards: [u32], mut purse: mill
     p.tally = t
 }
 
-/// The garage a joint's drivers try in a round, or `NOWHERE`.
-priv fn Parking.choice(p: Parking, joint: u32, round: u64) -> u32 { p.near[joint].who[round] }
-
-/// What parking at a joint is worth to a driver, in hundredths of a second: the search and the price, at 20
-/// cents a minute. Traffic adds it to the drive.
+/// Hundredths of a second it takes to find a space for those bound for a joint, and to walk from it.
 pub fn Parking.burden(p: Parking, joint: u32) -> i32 {
     let j = joint.to_u64()
-    if j >= p.search.len() { return 0 }
-    ((p.search[j] + p.paid[j] / 20.0) * 6000.0).to_i32()
+    if j >= p.search.len() { 0 } else { (p.search[j] * 6000.0).to_i32() }
+}
+
+/// What the price of that space is worth to a driver, in hundredths of a second. Nobody spends that time on the road.
+pub fn Parking.price(p: Parking, joint: u32) -> i32 {
+    let j = joint.to_u64()
+    if j >= p.paid.len() { 0 } else { (p.paid[j] / MINUTE * 6000.0).to_i32() }
 }
