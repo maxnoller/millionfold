@@ -58,9 +58,11 @@ vec3 lit(Surface s, vec3 p);                                                    
 
 **4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
 
-**5. Pictures bound for all programs** (`binding`): 0 to 13 as today. 14 surfaces, colour. 15 surfaces, relief, roughness and openness. 16 leaves. 17 sky around the
-camera. 18 light of the sky from every direction, blurred by roughness. 19 air between here and there. 20 occlusion and indirect light of the screen.
-21 reflections of the screen. 22 shadow of the clouds. 23 the city as a coarse volume for indirect light. 24 to 31 are free: ask the lead.
+**5. Pictures bound for all programs** (`binding`): 0 to 13 as today, but 9 becomes the table of trees. 14 surfaces, colour. 15 surfaces, relief,
+roughness and openness. 16 leaves. 17 sky around the camera. 18 light of the sky from every direction, blurred by roughness. 19 air between here and
+there. 20 occlusion and indirect light of the screen. 21 reflections of the screen. 22 shadow of the clouds. 23 the city as a coarse volume for indirect
+light. 24 to 27 are what lay on 14 to 17 before (`district_of`, `painted_cells`, `yards`, `quarter`). 28 trees seen from many directions. 29 to 31 are
+free: ask the lead.
 Uniforms for all programs go into `Frame`, at its end.
 
 **6. A frame** runs in this order: shadows, depth with normals and movement, occlusion and indirect light, opaque surfaces, sky and clouds, water and glass, air,
