@@ -1,0 +1,41 @@
+# The reference views
+
+Eighteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: eight views at eye level in the
+street, seven from the height at which people play, one of a meadow and a motorway, one of a whole town, one of a city of a million.
+They are honest places, not handsome ones: what looks bad there looks bad in the game.
+
+## Taking them
+
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--film] [--hidden]
+
+writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
+one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
+restless. Both towns are grown once, in about ten seconds each, and kept in `~/.cache/millionfold/views`; from then on a view takes
+two or three seconds. The pictures are what the player sees, without names and panels: no photo mode, no filter.
+
+Two programs side by side, for a pull request:
+
+    git worktree add /tmp/main origin/main     # and build it there: that is "before"
+    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets avenue rain
+    tools/pictures.sh TOPIC /tmp/sheets/avenue.jpg /tmp/sheets/rain.jpg
+
+Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
+`/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
+
+## Reading the numbers
+
+- **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
+  and hardly touch the middle one.
+- **Memory** is what the driver had free before the game started, less what is free afterwards; other programs count, too.
+- **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
+  grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
+  `DIR/VIEW-unrest.png` shows them in red. "At rest" are points that change although nothing moves at all; there should be none.
+  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other.
+
+## Judging
+
+1. Look at the whole picture for one second. What gives it away as computed? That comes first.
+2. Look at the piece at full size: surfaces, edges, leaves, where things meet the ground.
+3. Think of a real photograph of such a place, at that hour, and name what differs: light, colour, dirt, detail, shapes.
+4. Say what is worse than before. Nearly every step forward breaks something elsewhere.
