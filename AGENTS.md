@@ -38,8 +38,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
   a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
-- In `docs/features.md` change only the line of an entry (its box, its State and the tests that prove it), then run
-  `python3 tools/features.py`: it counts the totals, the list of short proofs and the ranked gaps.
+- In `docs/features.md` change only the line of an entry: its box, its State and the tests that prove it. `python3 tools/features.py`
+  checks and counts them; no totals are kept in the file.
 - Temporary files go in a `mktemp -d` directory, and are deleted afterwards: the disk is nearly full.
 - While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`. The whole suite runs on
   GitHub for every pull request, in about seven minutes and at no cost. Do not run it here.
@@ -76,7 +76,8 @@ is green. Nobody pushes to `main`.
 - `.github/workflows/ci.yml` runs check, lint, all tests in eight parts, and the packed game without a screen. Try a workflow with
   `actionlint`. `tools/shard.sh`, `tools/package.sh` and `tools/smoke.sh` do the work and run here as well.
 - `soak.yml` holds the long runs, twice a week. A tag `v0.1.0` runs CI and publishes the game. Only the lead tags.
-- Every change that a player notices gets a line in `CHANGELOG.md` under "Next".
+- Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there). Nobody writes in
+  `CHANGELOG.md`: the lead joins the files into it before a release, with `tools/notes.sh join 0.4.0`.
 
 ## Lasting agreements
 - A module name belongs to whoever is on `main` first. Settled: `land` draws the ground, `rules` runs mods. The economy
