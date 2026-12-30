@@ -5,9 +5,9 @@ older saved cities keep loading.
 
 ## Next
 
-- **Quarters seen from the street**: corner houses have windows towards both streets, many houses a ground floor of stone, a plinth,
-  a back door and gutter pipes; flat roofs carry stair heads, coolers, skylights, tanks or washing; no two works look alike
-- **Farms** are a house, a barn, silos, sheds and a yard with a way out to the track, where a red box stood before
+- **Evening and night**: windows light up one after the other as it gets dark, by floor and team in offices and by household at
+  home, and go out late. The low sun is warm and the shade blue, shops light the pavement, and headlights the road
+- **Clouds** no longer leap when the wind changes
 
 ## 0.3.0
 
