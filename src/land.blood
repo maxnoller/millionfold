@@ -17,8 +17,13 @@ const DRY: f32 = -1000.0
 const SHEET: f32 = 0.03
 /// Corners around a change whose hidden water levels are drawn anew with it.
 const MARGIN: u64 = 24
-/// Chunks with new plots whose land is cut in one frame.
-const PATCH: u64 = 8
+/// Nanoseconds of a quiet frame for cutting land around new plots; one chunk takes about a million.
+const PATCH: u64 = 700_000
+/// A sweep looks at so many rows of chunks around the camera one after the other, and at the others in every second frame.
+const AT_ONCE: u64 = 8
+/// Nanoseconds of a quiet frame for chunks that may wait, and how many rings of chunks around the camera have their turn first.
+const CALM: u64 = 400_000
+const CLOSE: i64 = 4
 
 /// Tiles from the shore from which on water counts as the open sea, and how much of that a tile of the way into a bay or
 /// up a river takes away.
@@ -28,6 +33,10 @@ const CALMING: f32 = 0.45
 /// How the picture shows the water of one tile.
 @derive(Copy, Eq)
 priv enum Wet { No, Open, Stream }
+
+/// A tile under or in front of a quay: the most its ground may reach and the level of the water there, in metres.
+@derive(Copy, Eq)
+struct Pit { tile: u32, most: f32, level: f32 }
 
 pub struct Land {
     /// Ground height at the corners of tiles, in tiles.
@@ -45,6 +54,9 @@ pub struct Land {
     taken: Vec<f32>, drunk: Vec<f32>
     /// Metres the rivers stand below their full level on every tile, and the number `Rivers.rev` had then.
     ebb: Vec<f32> = [], tide: u64 = 0
+    /// The land that the quays have dug away, which only the picture knows, and for each tile which of these it is plus
+    /// one; empty without a harbour.
+    pits: Vec<Pit> = [], pit: Vec<u16> = []
     /// 255 on tiles where a stream runs.
     runs: Vec<u8>
     /// Steps from each corner to the water whose level it took.
@@ -66,13 +78,18 @@ pub struct Land {
     /// How full the curved roads are on each tile, while that is shown.
     flows: Vec<f32>
     buffer: u32, shapes: u32, vao: u32
-    room: u64, end: u64
+    room: u64, end: u64, moves: u64 = 0
     /// Pieces of the buffer given back by chunks that moved: start and size.
     gaps: Vec<(u64, u64)>
     at: Vec<u64>, cap: Vec<u64>
     /// Where each bin of each chunk starts, one more than there are bins.
     starts: Vec<u32>
     seen: Vec<u32>, dirty: Vec<bool>, waiting: u64 = 0
+    /// The same for what may wait: a house at another level, or lit by more or fewer people. In a large city that is news from
+    /// nearly every chunk on every day. `next` is the chunk whose turn it is.
+    tones: Vec<u32>, stale: Vec<bool>, stales: u64 = 0, next: u64 = 0
+    /// Whether this frame has no row to look at and time for what may wait.
+    quiet: bool = false
     /// For each chunk and each of the nine directions a number for what stands near that edge; the fifth for all of it.
     rims: Vec<u32>
     /// What stands between the houses of each chunk, and whether that is out of date.
@@ -94,8 +111,8 @@ pub struct Land {
     rebuilt: u64 = 0
     /// Nanoseconds spent on standing buildings up.
     placing: u64 = 0
-    /// Nanoseconds of the last step: cutting the land for roads, looking for what has changed, building chunks anew.
-    took: [u64; 3] = [0; 3]
+    /// Nanoseconds of the last step: cutting the land for roads, cutting it for plots, looking for what has changed, building chunks anew.
+    took: [u64; 4] = [0; 4]
     /// Our own layer in the stock, for lamps.
     layer: u64
     lamps: Vec<millionfold.render.Lamp>
@@ -129,6 +146,7 @@ pub fn Land.blank() -> Land {
         at: Vec.filled<u64>(CHUNKS, 0), cap: Vec.filled<u64>(CHUNKS, 0)
         starts: Vec.filled<u32>(CHUNKS * (millionfold.models.BINS + 1), 0)
         seen: Vec.filled<u32>(CHUNKS, 0), rims: Vec.filled<u32>(CHUNKS * 9, 0), gardens: [millionfold.yards.Plan {} for _ in 0..CHUNKS], wild: Vec.filled<bool>(CHUNKS, true), dirty: Vec.filled<bool>(CHUNKS, false)
+        tones: Vec.filled<u32>(CHUNKS, 0), stale: Vec.filled<bool>(CHUNKS, false)
         top: Vec.filled<f32>(CHUNKS, 1.0), low: Vec.filled<f32>(CHUNKS, 0.0)
         maker: millionfold.models.Maker.new(), layer: 0, lamps: [], known: [], sites: [], pixels: [], lot_pixels: [], city_pixels: []
     }
@@ -165,6 +183,9 @@ priv fn between(v: Vec<f32>, x: f32, z: f32) -> f32 {
 /// What `drunk` says of a tile where only the level of the river has changed.
 const TIDE: f32 = -10000.0
 
+/// What `taken` says of a tile that has to be looked at again.
+const MOVED: f32 = -10000.0
+
 /// Metres the water of a tile stands below its full level.
 priv fn Land.sunk(l: Land, i: u64) -> f32 { if l.ebb.len() == 0 { 0.0 } else { l.ebb[i] } }
 
@@ -178,8 +199,68 @@ priv fn Land.tides(mut l: Land, w: millionfold.world.World) {
     l.ebb = move new
 }
 
+/// How far the water in front of a quay is deep, and the depth, in tiles and metres.
+const BASIN: f32 = 2.2
+const DRAUGHT: f32 = 6.0
+
+/// What the harbours leave of the land: deep water in front of the wall and under its edge, and under the deck nothing that
+/// could show through it. Beyond that the bed rises to what nature left. The map itself stays as it is.
+fn dug(w: millionfold.world.World, sea: millionfold.sea.Sea) -> Vec<Pit> {
+    let list: Vec<Pit> = []
+    for h in sea.harbours {
+        if !h.alive { continue }
+        let (long, deep) = millionfold.sea.quay_size(h.freight, h.berths.len())
+        let half = long / 2.0
+        let wall = deep / 2.0 + h.pier
+        let berth = millionfold.siting.tile(h.berths[0])
+        let level = if berth is .Some(i) && w.water.len() > 0 && w.wet(i) { w.water[i] } else { millionfold.world.SEA }
+        let reach = std.f32.hypot(half, wall + 8.0) + 4.0
+        let (x0, x1) = (std.f32.clamp(h.at.x - reach, 0.0, EDGE).to_u64(), std.f32.clamp(h.at.x + reach, 0.0, EDGE - 1.0).to_u64())
+        let (z0, z1) = (std.f32.clamp(h.at.z - reach, 0.0, EDGE).to_u64(), std.f32.clamp(h.at.z + reach, 0.0, EDGE - 1.0).to_u64())
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let dx = x.to_f32() + 0.5 - h.at.x
+                let dz = z.to_f32() + 0.5 - h.at.z
+                let beyond = std.f32.max(std.f32.abs(dx * h.along.x + dz * h.along.z) - half, 0.0)
+                let out = dx * h.out.x + dz * h.out.z - wall
+                // Metres above the quay, or below it.
+                let most = if out > 0.0 - BASIN {
+                    // Beside the wall the shore is nature's own.
+                    if beyond > 0.8 && out < 0.0 { continue }
+                    level - DRAUGHT + std.f32.max(out - 1.0, 0.0) * 1.5 + beyond * 3.0
+                } else if beyond > 0.8 { continue } else {
+                    let inland = 0.0 - deep / 2.0 - (out + wall)
+                    if inland > 1.4 { continue }
+                    h.y + if inland < -1.0 { -0.9 } else if inland < 0.0 { -0.35 } else { 0.05 }
+                }
+                let i = millionfold.world.at(x, z)
+                if w.height[i] > most { list.push(Pit { tile: i.to_u32(), most, level }) }
+            }
+        }
+    }
+    list
+}
+
+/// Digs out the harbours again where they or their water have changed.
+fn Land.dig(mut l: Land, w: millionfold.world.World, sea: millionfold.sea.Sea) {
+    let new = dug(w, sea)
+    if new.len() == 0 && l.pits.len() == 0 || new == l.pits { return }
+    let changed: Vec<u32> = [p.tile for p in l.pits]
+    for p in new { changed.push(p.tile) }
+    l.pit = if new.len() == 0 { [] } else { Vec.filled<u16>(millionfold.world.TILES, 0) }
+    for k in 0..std.num.min(new.len(), 65535) { l.pit[new[k].tile] = (k + 1).to_u16() }
+    l.pits = move new
+    // The next look at the ground finds these tiles changed.
+    if l.taken.len() > 0 { for i in changed { l.taken[i] = MOVED } }
+}
+
+priv fn Land.pit_at(l: Land, i: u64) -> Option<Pit> {
+    if l.pit.len() == 0 || l.pit[i] == 0 { .None } else { .Some(l.pits[l.pit[i].to_u64() - 1]) }
+}
+
 /// How the picture shows the water of tile `i`.
 priv fn Land.wetness(l: Land, w: millionfold.world.World, i: u64) -> Wet {
+    if l.pit_at(i) is .Some(p) && p.most < p.level - 0.3 { return .Open }
     if !w.wet(i) || l.sunk(i) > 0.0 && w.water[i] - l.ebb[i] < w.height[i] + millionfold.rivers.FILM { .No }
     else if w.water.len() > 0 && w.water[i] > millionfold.world.SEA && std.f32.abs(w.water[i] - w.height[i] - millionfold.terraform.STREAM) < 0.002 { .Stream }
     else { .Open }
@@ -248,11 +329,13 @@ fn Land.carve(mut l: Land, w: millionfold.world.World, all: bool = true) needs {
 /// land and need not show in the same frame. The drawn land takes it in when all of them are done.
 fn Land.patch(mut l: Land, w: millionfold.world.World) needs { std.tasks.Tasks } {
     if l.later.len() == 0 || w.roads.rev != l.roads_rev { return }
-    let left = l.later.len() - std.num.min(l.later.len(), PATCH)
-    let chunks = l.later.view_of()[left..l.later.len()].to_vec()
-    l.later.truncate(left)
-    if l.graded.update(l.works, w.roads, w.height, chunks).len() > 0 { l.stirred = true }
-    if left > 0 || !l.stirred { return }
+    let began = std.perf.now_ns()
+    while l.later.len() > 0 && std.perf.now_ns() - began < PATCH {
+        // From all over the list, so that no part of the map is always last.
+        let .Ok(c) = try l.later.swap_remove(l.rebuilt * 31 % l.later.len()) else { break }
+        if l.graded.update(l.works, w.roads, w.height, [c], true).len() > 0 { l.stirred = true }
+    }
+    if l.later.len() > 0 || !l.stirred { return }
     l.stirred = false
     l.ask()
 }
@@ -266,9 +349,8 @@ pub fn Land.moved(l: Land, w: millionfold.world.World, row: u64) -> bool {
     w.water.len() > 0 && l.drunk.view_of()[from..to] != w.water.view_of()[from..to]
 }
 
-/// Heights of ground and water at some corners. Returns whether a corner fell dry or got wet.
-priv fn Land.survey(mut l: Land, w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) -> bool {
-    let shores = false
+/// Heights of ground and water at some corners.
+priv fn Land.survey(mut l: Land, w: millionfold.world.World, x0: u64, y0: u64, x1: u64, y1: u64) {
     for y in y0..y1 {
         let up = std.num.max(y, 1) - 1
         let down = std.num.min(y, N - 1)
@@ -282,12 +364,10 @@ priv fn Land.survey(mut l: Land, w: millionfold.world.World, x0: u64, y0: u64, x
             let brim = if many > 0.0 { (before.level + here.level) / many / 16.0 } else if before.runs || here.runs { h + SHEET } else { DRY }
             let k = y * CORNERS + x
             l.corner[k] = h
-            if (l.brim[k] == DRY) != (brim == DRY) { shores = true }
             l.brim[k] = brim
             before = here
         }
     }
-    shores
 }
 
 /// The highest and the lowest corner in a row of chunks.
@@ -306,13 +386,15 @@ priv fn Land.bound(mut l: Land, row: u64) {
 priv struct Column { ground: f32, level: f32 = 0.0, open: f32 = 0.0, runs: bool = false }
 
 priv fn Land.column(l: Land, w: millionfold.world.World, a: u64, b: u64) -> Column {
-    let c = Column { ground: l.graded.height[a] + l.graded.height[b] }
+    let c = Column { ground: 0.0 }
     for i in [a, b] {
+        let pit = l.pit_at(i)
+        c.ground += if pit is .Some(p) { std.f32.min(l.graded.height[i], p.most) } else { l.graded.height[i] }
         match l.wetness(w, i) {
             .No => {}
             .Open => {
                 c.open += 1.0
-                if w.water.len() > 0 { c.level += w.water[i] - l.sunk(i) } else { c.level += millionfold.world.SEA }
+                if pit is .Some(p) && !w.wet(i) { c.level += p.level } else if w.water.len() > 0 { c.level += w.water[i] - l.sunk(i) } else { c.level += millionfold.world.SEA }
             }
             .Stream => c.runs = true
         }
@@ -457,7 +539,7 @@ pub fn Land.study(mut l: Land, w: millionfold.world.World) {
     l.taken = l.graded.height.clone()
     l.drunk = w.water.clone()
     for i in 0..millionfold.world.TILES { l.runs[i] = if l.wetness(w, i) == .Stream { 255 } else { 0 } }
-    let _ = l.survey(w, 0, 0, CORNERS, CORNERS)
+    l.survey(w, 0, 0, CORNERS, CORNERS)
     for row in 0..ACROSS { l.bound(row) }
     l.settle(0, 0, CORNERS, CORNERS)
 }
@@ -475,8 +557,6 @@ pub fn Land.follow(mut l: Land, w: millionfold.world.World) -> Vec<Part> {
     // The tiles that changed, chunk by chunk.
     let parts: Vec<Part> = []
     let slot: Vec<u32> = []
-    // A river that rises or falls stays in its bed: all that shows of it lies close by.
-    let within = true
     for y in 0..N {
         let from = y * N
         if y % SIDE == 0 { slot = Vec.filled<u32>(ACROSS, NOWHERE) }
@@ -493,29 +573,27 @@ pub fn Land.follow(mut l: Land, w: millionfold.world.World) -> Vec<Part> {
                 let k = slot[x / SIDE]
                 parts[k] = parts[k].with(Part { x0: x, y0: y, x1: x + 1, y1: y + 1 })
             }
-            if l.taken[i] != l.graded.height[i] || (water && l.drunk[i] != TIDE && l.drunk[i] != w.water[i]) { within = false }
             l.taken[i] = l.graded.height[i]
             if water { l.drunk[i] = w.water[i] }
             l.runs[i] = if l.wetness(w, i) == .Stream { 255 } else { 0 }
         }
     }
     if parts.len() == 0 { return [] }
-    let shores = false
     let rows = Vec.filled<bool>(ACROSS, false)
     for p in parts {
         // A tile has a say in the corners around it, and shared corners belong to the row of chunks before and after.
-        if l.survey(w, p.x0, p.y0, p.x1 + 1, p.y1 + 1) { shores = true }
+        l.survey(w, p.x0, p.y0, p.x1 + 1, p.y1 + 1)
         for row in (std.num.max(p.y0, 1) - 1) / SIDE..std.num.min(p.y1 / SIDE + 1, ACROSS) { rows[row] = true }
     }
     for row in 0..ACROSS { if rows[row] { l.bound(row) } }
-    let list = if shores && !within { [all] } else {
-        joined([
-            Part {
-                x0: std.num.max(p.x0, MARGIN) - MARGIN, y0: std.num.max(p.y0, MARGIN) - MARGIN
-                x1: std.num.min(p.x1 + 1 + MARGIN, CORNERS), y1: std.num.min(p.y1 + 1 + MARGIN, CORNERS)
-            } for p in parts
-        ])
-    }
+    // Wherever a shore has moved, all that shows of it lies close by: farther off the surface runs on below the ground as before, and
+    // nothing there asks how far away its water is.
+    let list = joined([
+        Part {
+            x0: std.num.max(p.x0, MARGIN) - MARGIN, y0: std.num.max(p.y0, MARGIN) - MARGIN
+            x1: std.num.min(p.x1 + 1 + MARGIN, CORNERS), y1: std.num.min(p.y1 + 1 + MARGIN, CORNERS)
+        } for p in parts
+    ])
     for q in list { l.settle(q.x0, q.y0, q.x1, q.y1) }
     list
 }
@@ -692,6 +770,7 @@ priv fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> 
     let n = N
     let y0 = row * SIDE
     let sums = Vec.filled<u32>(ACROSS, 0)
+    let tones = Vec.filled<u32>(ACROSS, 0)
     let woods = Vec.filled<u32>(ACROSS, 0)
     if row == 0 { l.gutted = millionfold.aftermath.gutted(c) }
     l.pixels.clear()
@@ -734,7 +813,8 @@ priv fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> 
                     if taste != 0 { h = stir(h, taste.to_u32()) }
                     if c.w.style.tints.len() > 0 { h = stir(h, c.w.style.tints.of(.Building, millionfold.tints.house(b))) }
                     let lit: u32 = if b.used == 0 { 0 } else if b.used.to_u32() * 2 < b.cap.to_u32() { 1 } else { 2 }
-                    h = stir(h, b.level.to_u32() | (b.flags & 57).to_u32() << 8 | lit << 16 | l.side[id].to_u32() << 20)
+                    h = stir(h, (b.flags & 56).to_u32() << 8 | l.side[id].to_u32() << 20)
+                    tones[k] = stir(tones[k], b.level.to_u32() | (b.flags & 1).to_u32() << 8 | lit << 16)
                     if l.gutted.contains(id.to_u32()) { h = stir(h, 1) }
                     rim(mut rims, k, x % SIDE, y % SIDE, b.size.to_u64(), millionfold.yards.AROUND, stir(i.to_u32(), millionfold.yards.footing(b) + 8))
                     // An add-on that was built or torn down changes the picture.
@@ -808,6 +888,11 @@ priv fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> 
             l.waiting += 1
         }
         l.seen[id] = sums[k]
+        if l.tones[id] != tones[k] && !l.stale[id] {
+            l.stale[id] = true
+            l.stales += 1
+        }
+        l.tones[id] = tones[k]
         // Gardens reach over the edges of chunks: what has changed near an edge is news for the chunk beyond.
         for d in 0u64..9 {
             if l.rims[id * 9 + d] == rims[k * 9 + d] { continue }
@@ -847,6 +932,14 @@ priv fn px_lot(mut v: Vec<u8>, a: u8, b: u8, c: u8) {
 
 priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: millionfold.buildings.Buildings, stand_in: bool, mut stock: millionfold.render.Stock, mut flora: millionfold.flora.Flora) needs { millionfold.gl.G } {
     l.rebuilt += 1
+    if l.dirty[id] {
+        l.dirty[id] = false
+        l.waiting -= 1
+    }
+    if l.stale[id] {
+        l.stale[id] = false
+        l.stales -= 1
+    }
     l.maker.clear()
     l.lamps.clear()
     let pieces: Vec<millionfold.render.Piece> = []
@@ -964,8 +1057,17 @@ priv fn Land.claim(mut l: Land, id: u64, want: u64) needs { millionfold.gl.G } {
             return
         }
     }
-    if l.end + want > l.room {
-        let room = std.num.max(l.room * 3 / 2, l.end + want)
+    if l.end + want > l.room { l.grow(std.num.max(l.room * 3 / 2, l.end + want)) }
+    l.at[id] = l.end
+    l.cap[id] = want
+    l.end += want
+}
+
+/// Makes room for a city that grows by a third, so that no frame has to: a large one takes a frame and more to move.
+pub fn Land.spread_out(mut l: Land) needs { millionfold.gl.G } { l.grow(l.end + l.end / 3) }
+
+priv fn Land.grow(mut l: Land, room: u64) needs { millionfold.gl.G } {
+    if room > l.room {
         let bigger = millionfold.gl.buffer((room * 48).to_i64())
         millionfold.gl.G.bind_buffer(0x8F36, l.buffer)
         millionfold.gl.G.bind_buffer(0x8F37, bigger)
@@ -977,10 +1079,8 @@ priv fn Land.claim(mut l: Land, id: u64, want: u64) needs { millionfold.gl.G } {
         l.buffer = bigger
         l.vao = millionfold.gl.herd(l.shapes, bigger)
         l.room = room
+        l.moves += 1
     }
-    l.at[id] = l.end
-    l.cap[id] = want
-    l.end += want
 }
 
 /// Asks for a new look at the map. One already under way is finished first and then repeated.
@@ -989,7 +1089,7 @@ pub fn Land.ask(mut l: Land) {
 }
 
 /// True once everything that changed is drawn.
-pub fn Land.settled(l: Land) -> bool { l.row >= ACROSS && !l.again && l.waiting == 0 }
+pub fn Land.settled(l: Land) -> bool { l.row >= ACROSS && !l.again && l.waiting == 0 && l.stales == 0 }
 
 /// Row `k` in order of distance from `middle`.
 priv fn outward(k: u64, middle: u64) -> u64 {
@@ -1010,11 +1110,15 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
         l.carved = false
         l.carve(c.w, whole)
         l.tides(c.w)
+        l.dig(c.w, c.province.sea)
         // In a large city that is work enough for a frame; a later one looks at what has become of the ground. Under a brush, which cuts
         // in every frame, only two of three stop here.
         l.rested = if l.carved && !whole && l.rested < 2 { l.rested + 1 } else { 0 }
     }
-    if !whole { l.patch(c.w) }
+    let carved = std.perf.now_ns()
+    // Two rests in a row would let a sweep fall asleep.
+    l.quiet = !whole && (l.row >= ACROSS || (l.row > AT_ONCE && !l.quiet))
+    if l.quiet { l.patch(c.w) }
     if whole { l.shape(c.w) }
     if l.row == 0 { l.middle = hz.to_u64() }
     if !(overlay is .Traffic | .Delay) { l.flows.clear() } else if l.row == 0 || l.shown != overlay { l.flows = along_roads(c.net, overlay) }
@@ -1022,7 +1126,7 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
     if l.shown != overlay && overlay != .None { l.color_in(c, overlay, 0, N) }
     l.shown = overlay
     let cut = std.perf.now_ns()
-    let bands: u64 = if whole { ACROSS } else if l.row == 0 && l.rested > 0 { 0 } else { 12 }
+    let bands: u64 = if whole { ACROSS } else if l.quiet || (l.row == 0 && l.rested > 0) { 0 } else { 12 }
     for b in 0..bands {
         if l.row >= ACROSS || (b >= 1 && !whole && std.perf.now_ns() - began > 900_000) { break }
         let row = outward(l.row, l.middle)
@@ -1063,7 +1167,7 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
     // A pile of work, as after a big change, may take more of a frame for a moment.
     let limit = budget + (std.f32.clamp(l.waiting.to_f32() - 12.0, 0.0, 60.0) * 40_000.0).to_u64()
     let started = std.perf.now_ns()
-    l.took = [cut - began, started - cut, 0]
+    l.took = [carved - began, cut - carved, started - cut, 0]
     for ring in 0..last {
         if l.waiting == 0 || (!whole && std.perf.now_ns() - started > limit) { break }
         for cz in std.num.max(hz - ring, 0)..std.num.min(hz + ring + 1, last) {
@@ -1071,12 +1175,27 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
                 if std.num.max((cx - hx).abs(), (cz - hz).abs()) != ring { continue }
                 let id = (cz * last + cx).to_u64()
                 if !l.dirty[id] || (!whole && std.perf.now_ns() - started > limit) { continue }
-                l.dirty[id] = false
-                l.waiting -= 1
                 l.rebuild(c, id, buildings, stand_in, mut stock, mut flora)
             }
         }
     }
-    l.took[2] = std.perf.now_ns() - started
+    // What may wait gets a little of every quiet frame: what is close to the camera first, then the whole map in turns.
+    let rest = std.perf.now_ns()
+    for ring in 0..(if whole || l.quiet { CLOSE } else { 0 }) {
+        for cz in std.num.max(hz - ring, 0)..std.num.min(hz + ring + 1, last) {
+            for cx in std.num.max(hx - ring, 0)..std.num.min(hx + ring + 1, last) {
+                let id = (cz * last + cx).to_u64()
+                if l.stales == 0 || !l.stale[id] || (!whole && std.perf.now_ns() - rest > CALM) { continue }
+                l.rebuild(c, id, buildings, stand_in, mut stock, mut flora)
+            }
+        }
+    }
+    for _ in 0..CHUNKS {
+        if l.stales == 0 || (!whole && (!l.quiet || std.perf.now_ns() - rest > CALM)) { break }
+        let id = l.next
+        l.next = (l.next + 1) % CHUNKS
+        if l.stale[id] { l.rebuild(c, id, buildings, stand_in, mut stock, mut flora) }
+    }
+    l.took[3] = std.perf.now_ns() - started
     l.begun = true
 }
