@@ -180,6 +180,20 @@ random player 5 to 15 ms (load 5). Now what the undo needs is written down in 0.
 The stops of this measurement lie anywhere in the city, so that the search for the way between them is a long one. The road network grows anew after an
 order for signs in ten pieces, one in a frame; a piece takes 2 to 5 ms, and on a crowded machine up to 14.
 
+**Random orders in flight.** `pace … wild=SEED each=MS` gives any order a player can give, near the camera, every MS milliseconds (usually 1000), and names the
+slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 20 s each, three seeds at one order a second and five at four:
+
+| Orders | State | Load | Frames | Over 16.7 ms | Over 50 ms | Longest |
+|---|---|---|---|---|---|---|
+| one a second | before 0.3.0 | 8 | 3,440 | 61 (1.8 %) | 2 | 144 ms |
+| four a second | before 0.3.0 | 15 to 28 | 4,424 | 442 (10 %) | 9 | 175 ms |
+| one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
+
+The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
+4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
+48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
+from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
+
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
 100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
