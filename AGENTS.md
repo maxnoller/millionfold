@@ -24,7 +24,8 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - `blood map src/scene.blood`: every type and function with its signature and first comment, an eighth of the file
 - `blood show millionfold.scene.Scene.draw`: the source of one function; `--callers` who uses it, `--sig` how it is called
 - `blood test --all-reaching src/land.blood --list`: the tests that a change of this file can reach (a minute; GitHub does it for you)
-- [docs/blood.md](docs/blood.md): what everybody got wrong in Blood at first, and what works. `blood guide list` has the rest
+- [docs/blood.md](docs/blood.md): what everybody got wrong in Blood at first, and what works. `blood guide list` has the rest,
+  for the version that `package.blood` names: `blood` runs that one in each checkout. Signatures: `blood map --sig std.Vec.push`
 - Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
   without a graphics card does. Whatever is drawn fills a `Surface` (`surface(...)` in `src/surfaces.blood`) and ends in
   `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
@@ -75,7 +76,8 @@ is green. Nobody pushes to `main`.
    characters that a player or a reader of the code understands ("Windows show rooms behind the glass"). `--draft` while it is
    not finished: drafts cost no machine time.
 4. **Pictures**: whatever changes how the game looks shows the same views before and after, at the same hour, with the time per
-   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text.
+   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text. The reference
+   views and what they cost, before and after: `tools/views.sh BEFORE AFTER DIR [VIEW...]`, see `docs/views.md`.
 5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
