@@ -17,7 +17,9 @@ version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
 base="mf-base-$(echo "$version" | tr . -)"
 pool=/tmp/millionfold-pool
 mkdir -p "$pool"
-out=$(mktemp -d)
+out=$(mktemp -d /tmp/millionfold-cloud.XXXXXX)
+# /tmp is memory: the logs of earlier runs go after a day.
+find /tmp -maxdepth 1 -user "$(id -un)" -name 'millionfold-cloud.??????' -mmin +1440 -exec rm -r {} + 2> /dev/null
 mine=""
 now() { date +%s; }
 
@@ -37,8 +39,8 @@ tidy() {
 }
 give_back() {
   for id in $mine; do now > "$pool/$id/used"; : > "$pool/$id/busy"; done
-  # The logs stay; the copy of the sources does not, for /tmp is memory.
-  [ ! -d "$out/src" ] || rm -r "$out/src"
+  # The logs stay for a day; the copies of the sources and of a built program do not.
+  rm -rf "$out/src" "$out/down" "$out/text"
   if [ -n "$mine" ]; then (trap '' HUP; sleep 1220; tidy) > /dev/null 2>&1 < /dev/null & fi
 }
 trap give_back EXIT

@@ -13,6 +13,7 @@ lets them live on.
 | `old5.city` | d1730ff | the state of the afternoon of the first day | 1,052 | 2,853,010 | 42 |
 | `old6.city` | 083db04 | release `v0.1.0` | 6,036 | 2,389,929 | 194 |
 | `old7.city` | 3958c53 | release `v0.2.0`, with speed limits | 6,201 | 2,400,586 | 169 |
+| `old8.city` | b076921 | release `v0.3.0`, traffic on the left | 6,207 | 2,418,493 | 163 |
 
 It is the same town in the first five: a plain with a river, 592 tiles of road, homes, shops and industry, a gas plant, a pump, a
 school, a clinic, a fire house and a park, after 30 days. In all but the first, the park and a rule belong to the mod `towers`,
