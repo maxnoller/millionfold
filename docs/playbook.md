@@ -72,7 +72,7 @@ Options: `one-way clear foot over free`, `lift=` metres of the places in between
 | `landmark N X Z` | one of the landmarks |
 | `district X Z X Z ... style= rules=1,2 limit= : NAME` | frames that make a quarter; before the zones if its style is to count |
 | `fields farming\|forestry\|mining\|drilling\|quarrying X Z X Z` | raw materials |
-| `copy NAME X Z X Z`, `paste NAME X Z ANGLE` | the copy tool |
+| `copy NAME X Z X Z`, `paste NAME X Z ANGLE` | the copy tool; a town that keeps the other side gets it mirrored |
 | `raze X Z X Z` | takes away |
 | `care`, `care off` | looks once a day where most people lack a service and places one there, as a watchful player would |
 

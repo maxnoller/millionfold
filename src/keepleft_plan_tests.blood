@@ -1,0 +1,173 @@
+/// A plan belongs to the side its traffic keeps to. Put down in a city that keeps the other side, it is mirrored as a whole.
+namespace millionfold.app
+
+/// Tiles along each side of the plan, and from its corner to the empty field beside it.
+const FIELD: u64 = 60
+const BESIDE: u64 = 64
+
+priv fn mark(x: f32, z: f32) -> millionfold.roads.Point { millionfold.roads.Point { x, z } }
+
+/// A player on flat, empty land, and the corner of the first field.
+priv fn founder(left: bool) -> (millionfold.player.Player, u64, u64) {
+    let p = millionfold.player.Player.new(millionfold.glyphs.Font.even(), 1600, 900)
+    p.app.speed = 0
+    p.app.city.w.money = 50_000_000
+    p.app.city.w.unlimited = true
+    p.app.city.w.roads.left_hand = left
+    std.slice.fill(mut p.app.city.w.height, 8.0)
+    std.slice.fill(mut p.app.city.w.trees, 0)
+    (move p, millionfold.world.N / 2 - FIELD - 2, millionfold.world.N / 2 - FIELD / 2)
+}
+
+/// A motorway with an avenue above it and four ramps, a ring on a street, an avenue with a bus lane on one side and parking on
+/// the other, a one-way lane, homes on one side of a street, a clinic and a bench. Nothing of it is its own mirror image.
+priv fn lay_works(mut p: millionfold.player.Player, x: u64, y: u64) fails { millionfold.world.Refusal, millionfold.roads.Refused, millionfold.rules.Refused, millionfold.style.Refusal } {
+    let (ox, oz) = (x.to_f32(), y.to_f32())
+    let _ = millionfold.roadcity.stamp(mut p.app.city.w, millionfold.roads.Stamp { shape: .Diamond, at: mark(ox + 22.0, oz + 28.0), kind: .Highway, cross: .Avenue })?
+    millionfold.roadcity.lay_line(mut p.app.city.w, x + 52, y + 2, x + 52, y + 28, .Street)?
+    let _ = millionfold.roadcity.stamp(mut p.app.city.w, millionfold.roads.Stamp { shape: .Roundabout, at: mark(ox + 52.5, oz + 14.5), radius: 2.5, cross: .Street })?
+    let _ = millionfold.roadcity.lay(mut p.app.city.w, millionfold.roads.Order {
+        paths: [millionfold.roads.Path { curve: millionfold.roads.straight(mark(ox + 44.5, oz + 40.5), mark(ox + 58.5, oz + 40.5)) }], kind: .Avenue
+        right: millionfold.roads.SIDE_BUS_LANE, left: millionfold.roads.SIDE_PARKING
+    })?
+    let _ = millionfold.roadcity.lay(mut p.app.city.w, millionfold.roads.Order {
+        paths: [millionfold.roads.Path { curve: millionfold.roads.straight(mark(ox + 44.5, oz + 52.5), mark(ox + 58.5, oz + 52.5)) }], kind: .Lane, one_way: true
+    })?
+    let _ = millionfold.roadcity.paint_zone(mut p.app.city.w, x + 53, y + 20, x + 56, y + 28, .HomesLow)
+    let _ = p.app.rules.carry_out(mut p.app.city, .Place { what: "clinic", x: x + 47, y: y + 42 })?
+    let _ = millionfold.style.carry_out(mut p.app.city.w, .Place { item: millionfold.decor.Item { at: mark(ox + 6.0, oz + 54.0), turn: 0.5, kind: .Bench } })?
+}
+
+/// Whether two parts have the same roads, wherever these are divided: each piece lies on one of the other with the same kind,
+/// height, sides and way.
+priv fn alike(a: millionfold.cutout.Part, b: millionfold.cutout.Part) -> bool needs { std.test.Asserts } {
+    for s in a.strips {
+        let m = s.curve.at(0.5)
+        let way = s.curve.heading(0.5)
+        let met = false
+        for t in b.strips {
+            if t.kind != s.kind || t.foot != s.foot || t.one_way != s.one_way { continue }
+            for k in 0u64..=100 {
+                let u = k.to_f32() / 100.0
+                if t.curve.at(u).gap(m) > 0.25 { continue }
+                let same = t.curve.heading(u).x * way.x + t.curve.heading(u).z * way.z
+                let lift = t.lift_a + (t.lift_b - t.lift_a) * u
+                if std.f32.abs(lift - (s.lift_a + s.lift_b) / 2.0) > 1.0 { continue }
+                if same > 0.97 && t.right == s.right && t.left == s.left { met = true }
+                if same < -0.97 && !s.one_way && t.right == s.left && t.left == s.right { met = true }
+            }
+        }
+        if !met {
+            std.r#test.fail_msg("${s.kind} one way ${s.one_way} at ${m.x} ${m.z} sides ${s.right} ${s.left} lifts ${s.lift_a} ${s.lift_b}")
+            return false
+        }
+    }
+    true
+}
+
+/// 1 if all of the ring runs clockwise as seen from above, -1 if all of it runs the other way.
+priv fn round(p: millionfold.cutout.Part, middle: millionfold.roads.Point) -> f32 {
+    let (with, against) = (0u64, 0u64)
+    for s in p.strips {
+        let m = s.curve.at(0.5)
+        if !s.one_way || m.gap(middle) > 3.0 { continue }
+        let way = s.curve.heading(0.5)
+        if (m.x - middle.x) * way.z - (m.z - middle.z) * way.x > 0.0 { with += 1 } else { against += 1 }
+    }
+    if with > 0 && against == 0 { 1.0 } else if against > 0 && with == 0 { -1.0 } else { 0.0 }
+}
+
+/// Lanes and capacity of all roads for cars, and the edges with a bus lane.
+priv fn carries(mut c: millionfold.city.City) -> (u64, f32, u64) {
+    c.refresh_net()
+    let (lanes, load, buses) = (0u64, 0.0f32, 0u64)
+    for e in c.net.edges {
+        lanes += e.lanes.to_u64()
+        load += e.capacity
+        if e.bus { buses += 1 }
+    }
+    (lanes, load, buses)
+}
+
+/// Alive roads, zoned lots, buildings and decoration.
+priv fn sum_of(p: millionfold.player.Player) -> (u64, u64, u64, u64) {
+    let w = p.app.city.w
+    let (roads, homes, standing) = (0u64, 0u64, 0u64)
+    for s in w.roads.segments { if s.alive { roads += 1 } }
+    for l in w.roads.lots { if l.alive && l.zone == .HomesLow { homes += 1 } }
+    for b in w.buildings { if b.alive { standing += 1 } }
+    (roads, homes, standing, w.style.decor.count)
+}
+
+test "a plan with a ring, ramps and a bus lane is mirrored where traffic keeps the other side, and goes back in one step" {
+    for left in [false, true] {
+        let (from, x, y) = founder(left)
+        lay_works(mut from, x, y)?
+        let made = millionfold.cutout.take(from.app.city, from.app.rules, x, y, x + FIELD - 1, y + FIELD - 1)
+        // It says so in its file, and a file that says nothing is for traffic on the right.
+        assert made.left == left && made.text().contains("side left") == left
+        let plan = millionfold.cutout.read(made.text())?
+        assert plan.left == left
+        let ring = mark(52.5 - 30.0, 14.5 - 30.0)
+        assert round(plan, ring) == (if left { 1.0 } else { -1.0 })
+        let want = plan.mirrored()
+        assert round(want, mark(0.0 - ring.x, ring.z)) == (if left { -1.0 } else { 1.0 })
+        assert want.left != left && alike(want.mirrored(), plan)
+
+        let (p, tx, ty) = founder(!left)
+        p.look_at(tx + 30, ty + 30, 0.0, 1.2, 90.0)
+        p.click("Land")
+        p.click("Tab Copy")
+        p.app.take_in_hand(plan.clone())
+        let before = sum_of(p)
+        let q = p.pixel(tx + 30, ty + 30) ?? (0.0, 0.0)
+        p.point(q.0, q.1)
+        p.wait(8)
+        // What lies there as a trial is the mirrored part, and one line says so.
+        assert p.app.scissors.fit.left == !left && alike(p.app.scissors.fit, want) && p.app.scissors.locked == 0
+        if p.app.scissors.told is .Some(o) { for m in o.misses { std.r#test.fail_msg("$left ${m.sort} ${m.which} ${m.why} ${m.at.x} ${m.at.z}") } }
+        assert p.app.scissors.told is .Some(o) && o.misses.len() == 0
+        assert p.app.put_label() == (if left { "\nMirrored, because traffic keeps right here" } else { "\nMirrored, because traffic keeps left here" })
+        p.app.ui.speak(true)
+        assert p.app.put_label() == (if left { "\nGespiegelt, weil hier rechts gefahren wird" } else { "\nGespiegelt, weil hier links gefahren wird" })
+        p.app.ui.speak(false)
+        assert sum_of(p) == before
+        p.click_at(q.0, q.1)
+        let spot = p.app.scissors.spot
+        let (cx, cy) = ((spot.at.x - 30.0).to_u64(), (spot.at.z - 30.0).to_u64())
+        let now = millionfold.cutout.take(p.app.city, p.app.rules, cx, cy, cx + FIELD - 1, cy + FIELD - 1)
+        assert alike(now, want) && alike(want, now)
+        assert now.services.len() == 1 && now.services[0].at.gap(want.services[0].at) < 0.6
+        assert now.items.len() == 1 && now.items[0].at.gap(want.items[0].at) < 0.01 && std.f32.abs(now.items[0].turn - want.items[0].turn) < 0.001
+        for k in now.plots { if k.zone != .None { assert want.plots.any({ z => z.zone == k.zone && z.at.gap(k.at) < 1.6 }) } }
+        assert now.zoned() > 0 && round(now, mark(0.0 - ring.x, ring.z)) == (if left { -1.0 } else { 1.0 })
+        // Its roads carry what they carried at home.
+        let (here, home) = (carries(mut p.app.city), carries(mut from.app.city))
+        assert here.0 == home.0 && std.f32.abs(here.1 - home.1) < 1.0 && here.2 == home.2 && here.2 > 0
+        let after = sum_of(p)
+        p.click("Take back")
+        assert sum_of(p) == before
+        p.click("Do again")
+        assert sum_of(p) == after
+        if p.missed.len() > 0 { std.r#test.fail_msg(std.text.join(p.missed, "\n")) }
+        assert p.missed.len() == 0
+    }
+}
+
+test "a plan stays as it is where traffic keeps the side it was made for, and older plans are for the right" {
+    for left in [false, true] {
+        let (p, x, y) = founder(left)
+        lay_works(mut p, x, y)?
+        let made = millionfold.cutout.take(p.app.city, p.app.rules, x, y, x + FIELD - 1, y + FIELD - 1)
+        let spot = millionfold.cutout.Spot { at: mark((x + BESIDE + FIELD / 2).to_f32(), (y + FIELD / 2).to_f32()) }
+        let o = millionfold.cutout.paste(mut p.app.city.w, p.app.rules, made, spot, millionfold.cutout.Choice {})
+        for m in o.misses { std.r#test.fail_msg("$left ${m.sort} ${m.which} ${m.why} ${m.at.x} ${m.at.z}") }
+        let now = millionfold.cutout.take(p.app.city, p.app.rules, x + BESIDE, y, x + BESIDE + FIELD - 1, y + FIELD - 1)
+        assert alike(now, made) && alike(made, now)
+        p.app.take_in_hand(move made)
+        assert p.app.put_label().is_empty()
+    }
+    let head = "millionfold plan 1\nsize 4 4\n"
+    assert !millionfold.cutout.read(head)?.left && !millionfold.cutout.read("${head}side right\n")?.left && millionfold.cutout.read("${head}side left\n")?.left
+    assert (try millionfold.cutout.read("${head}side up\n")) is .Err(e) && e.line == 3
+}
