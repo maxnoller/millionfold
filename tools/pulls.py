@@ -3,8 +3,9 @@
 usage: tools/pulls.py                    lists them: size, checks, conflicts with main, and with which others they collide
        tools/pulls.py merge [NUMBER...]  lets GitHub squash the ready ones as soon as their checks are green: small ones with
                                          few collisions first, and of those that collide only one; --dry only says so
+       tools/pulls.py again NUMBER...    stops the checks of these and starts them anew, on today's main with today's workflow
 Ready is what is no draft, goes into main, has no failed check and no conflict. Run it again after a merge for the rest."""
-import json, subprocess, sys
+import json, subprocess, sys, time
 from collections import defaultdict
 
 FIELDS = "number,title,headRefName,headRefOid,baseRefName,isDraft,additions,deletions,autoMergeRequest,statusCheckRollup"
@@ -24,21 +25,57 @@ def collide(a, b):
 
 
 def checks(pull):
-    # A check that ran again counts by its last run.
-    last = {}
-    for c in sorted(pull["statusCheckRollup"], key=lambda c: c.get("startedAt") or ""):
-        last[c.get("name") or c.get("context")] = c.get("conclusion") or c.get("state") or ""
+    # Only the newest run of CI counts: an older one that was stopped stays in the list with its failures.
+    runs = defaultdict(dict)
+    for c in pull["statusCheckRollup"]:
+        if c.get("workflowName") == "CI":
+            runs[int(c["detailsUrl"].split("/runs/")[1].split("/")[0])][c["name"]] = c.get("conclusion") or ""
+    last = runs[max(runs)] if runs else {}
+    if "CANCELLED" in last.values() and "FAILURE" not in {c for n, c in last.items() if n != "CI passed"}:
+        return "failed", "stopped, start it with again"
     bad = [n for n, c in last.items() if c in ("FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED")]
     if bad:
         return "failed", "failed: " + ", ".join(bad[:2]) + (f" and {len(bad) - 2} more" if len(bad) > 2 else "")
-    left = sum(c in ("", "PENDING", "EXPECTED") for c in last.values())
+    left = sum(not c for c in last.values())
     if left or not last:
         return "running", f"{left} checks left" if last else "no checks yet"
     return "green", "green"
 
 
+def again(number):
+    """Closing and opening is the way to a new merge with main without a commit; the branch stays."""
+    pull = json.loads(out("gh", "pr", "view", number, "--json", "state,headRefName,autoMergeRequest"))
+    if pull["state"] != "OPEN":
+        return print(f"#{number} is {pull['state'].lower()}")
+    for run in json.loads(out("gh", "run", "list", "--branch", pull["headRefName"], "--limit", "10", "--json", "databaseId,status,event")):
+        if run["status"] != "completed" and run["event"] == "pull_request":
+            # It may have ended by itself in the meantime.
+            subprocess.run(["gh", "run", "cancel", str(run["databaseId"])], capture_output=True)
+    out("gh", "pr", "close", number)
+    for _ in range(4):
+        if subprocess.run(["gh", "pr", "reopen", number], capture_output=True).returncode == 0:
+            break
+        time.sleep(3)
+    else:
+        sys.exit(f"#{number} IS CLOSED and does not open again: gh pr reopen {number}")
+    # GitHub forgets this when a pull request is closed.
+    if pull["autoMergeRequest"]:
+        out("gh", "pr", "merge", number, "--squash", "--auto")
+    print(f"#{number} starts anew" + (", and merges by itself as before" if pull["autoMergeRequest"] else ""))
+
+
+def all_tests():
+    """The last complete run of all tests on main, for the list."""
+    runs = json.loads(out("gh", "run", "list", "--workflow", "hourly.yml", "--limit", "10", "--json", "status,conclusion,headSha,url,createdAt"))
+    bad = next((r for r in runs if r["status"] == "completed"), None)
+    if bad and bad["conclusion"] not in ("success", "cancelled"):
+        print(f"ALL TESTS ON MAIN: {bad['conclusion']} at {bad['headSha'][:8]}, {bad['url']}")
+
+
 def main():
     words = sys.argv[1:]
+    if words and words[0] == "again" and len(words) > 1 and all(w.isdigit() for w in words[1:]):
+        return [again(w) for w in words[1:]]
     dry = "--dry" in words
     words = [w for w in words if w != "--dry"]
     if words and words[0] != "merge" or not all(w.isdigit() for w in words[1:]):
@@ -62,13 +99,17 @@ def main():
                 p["with"][q["number"]] = q["with"][p["number"]] = files
     pulls.sort(key=lambda p: (len(p["with"]), p["size"]))
     if not words:
+        all_tests()
         for p in pulls:
             marks = ["draft"] * p["isDraft"] + ["merges by itself"] * bool(p["autoMergeRequest"]) + [f"onto {p['baseRefName']}"] * (p["baseRefName"] != "main")
             print(f"#{p['number']} {p['title']}  ({', '.join([p['headRefName'], str(p['size']) + ' lines', p['say'], *marks])})")
             if p["main"]:
                 print(f"    conflicts with main: {', '.join(p['main'])}")
-            if p["with"]:
-                print("    collides with " + "; ".join(f"#{n}: {', '.join(f)}" for n, f in sorted(p["with"].items())))
+            # Whoever conflicts with main must merge it first, and is no news for the others until then.
+            stuck = {q["number"] for q in pulls if q["main"]}
+            others = [f"#{n}: {', '.join(f)}" for n, f in sorted(p["with"].items()) if n not in stuck]
+            if others and not p["main"]:
+                print("    collides with " + "; ".join(others))
         return
     asked, taken = {int(w) for w in words[1:]}, []
     # Whatever merges by itself already comes first, for it cannot be held back here.
