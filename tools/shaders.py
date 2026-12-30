@@ -53,7 +53,7 @@ prog('flora',full(M,0,sh('FLORA_V')),full(M,1,sh('FLORA_F')))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
 HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define AIR_HIGH 8.0\n#define DUST_HIGH 1.2\n#define DUST_KEEPS 0.9\n#define DUST_G 0.7\n'
-for n in ('AROUND_F','BETWEEN_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
+for n in ('AROUND_F','BETWEEN_F','SOFT_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
 cl=lambda n:const('clouds',n)
 prog('clouds noise',full('',0,sh('FULL_V')),'#version 430 core\n'+cl('NOISE_F'))
 for n,b in (('march',const('sky','READ')+cl('FIELD')+cl('CLOUD_F')),('mend',cl('MEND_F')),('shade',cl('FIELD')+cl('SHADE_F'))): prog('clouds '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+b))
