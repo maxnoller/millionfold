@@ -33,16 +33,18 @@ The order weighs three things: in how many of the eighteen views (the number), h
 | 18 | **Seasons disagree.** Cherry trees blossom among autumn leaves, roses bloom beside ochre lawns (`park`) | 1 | `plants` |
 
 ## What moves
-Forty frames with a camera that turns a tenth of a pixel each time. A point is restless if it turns between brighter and darker more than four times.
-The nearer views have 0.5 to 2 % of such points. **From the height at which people play it is 8 %**, and there it is the first thing that gives the game away:
+Forty frames with a camera that turns a tenth of a pixel each time, while the world stands still. A point is restless if it turns between
+brighter and darker more than four times. At eye level that is 0.5 to 2 % of the picture. **From the height at which people play it is 4 to 8 %, for
+a million residents 15 %, in snow 18 %.** There it is the first thing that gives the game away, and no still picture shows it:
 
 | | What flickers | Where | Who |
 |---|---|---|---|
 | A | Facades in the middle distance and beyond: frames, balconies and floors thinner than a pixel. Whole towers light up in the chart | `quarter`, `towers`, `shops` | `light` (smoothing over time), `buildings` (average from afar) |
-| B | Woods and street trees in the distance: every leaf card for itself | `quarter`, `towers`, `park` | `plants`, `light` |
-| C | Kerbs, verges and markings far away, as unbroken lines | `night`, `towers`, `quarter` | `streets` |
-| D | Two surfaces in the same place, even near by: doors and gable windows, corner strips of board walls, brick corners | `rain`, `old-town` | `buildings` |
+| B | Woods and street trees in the distance: every leaf card for itself. Under snow every crown, even near by | `snow`, `country`, `city`, `harbour`, `quarter` | `plants`, `light` |
+| C | Kerbs, verges and markings far away, as unbroken lines; on motorways each dash | `country`, `harbour`, `night`, `towers` | `streets` |
+| D | Two surfaces in the same place, even near by: doors and gable windows, corner strips of board walls, brick corners; the meadow in the quay | `rain`, `old-town`, `harbour` | `buildings`, `land` |
 | E | Cobbles, from the far side of the square on | `market` | `surfaces` |
+| F | Mirror images of cranes in the water | `harbour` | `land` |
 
 ## Quick to repair
 Plain mistakes, seen while looking. Each spoils a view by itself, and none needs new technique.
@@ -60,6 +62,30 @@ Plain mistakes, seen while looking. Each spoils a view by itself, and none needs
 
 ## What to do first
 If only five things could be done: crowns of trees (1), grass (2), light in the shade (3), rooms and reflections in glass (4), and smoothing over
-time (A, B). Each of the first four is in ten views or more. Asphalt (5) and colours (6) come next and cost the least.
+time (A, B). Each of the first four is in ten views or more. Asphalt (5) and colours (6) come next.
 At street level only trees, glass and shade together will bring a view across the line; each alone will not.
 
+## Numbers of 0.3.0
+Best, 1920×1080, on the card of 2016 that the plan is made for. The aim is at most 16 ms and 3,500 MB. So there is room: 2.5 ms in the
+dearest views, 6 to 11 ms at eye level.
+
+| View | Card, ms | Worst frame | Triangles, thousands | Memory, MB | Restless points |
+|---|---|---|---|---|---|
+| avenue | 7.82 | 10.70 | 10,441 | 851 | 1.1 % |
+| shops | 6.14 | 13.15 | 5,072 | 1040 | 0.5 % |
+| old-town | 5.95 | 9.09 | 6,764 | 1060 | 0.8 % |
+| rain | 4.92 | 6.36 | 4,464 | 1034 | 1.5 % |
+| suburb | 5.83 | 7.62 | 4,968 | 752 | 1.0 % |
+| market | 6.39 | 14.16 | 6,812 | 881 | 1.4 % |
+| park | 9.55 | 15.29 | 10,807 | 1068 | 2.0 % |
+| junction | 5.77 | 12.06 | 6,229 | 1060 | 1.4 % |
+| evening | 5.71 | 13.29 | 5,073 | 846 | 0.8 % |
+| quarter | 8.83 | 11.28 | 5,308 | 1042 | 8.4 % |
+| towers | 11.84 | 14.82 | 6,859 | 1050 | 7.8 % |
+| night | 13.47 | 15.48 | 6,386 | 1031 | 3.9 % |
+| works | 6.78 | 7.77 | 3,026 | 859 | 6.2 % |
+| harbour | 9.33 | 10.39 | 3,793 | 867 | 8.1 % |
+| snow | 10.27 | 12.09 | 6,297 | 1056 | 18.4 % |
+| country | 8.58 | 9.90 | 3,563 | 1053 | 7.5 % |
+| city | 7.37 | 24.94 | 2,996 | 735 | 10.3 % |
+| million | 13.29 | 15.58 | 4,923 | 1076 | 14.8 % |
