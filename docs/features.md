@@ -4,23 +4,16 @@ What a player expects from a modern city-builder, and how to tell whether Millio
 
 ## What is still missing
 
-| | Core | Important | Extra | Total |
-|---|---|---|---|---|
-| ☑ Built and proven | 42 | 74 | 20 | 136 |
-| ☐ Partly built: something is missing | 0 | 0 | 0 | 0 |
-| ☐ Partly built: there, but the Test is not fully shown | 2 | 2 | 1 | 5 |
-| ☐ Comes with the switch to curved roads | 0 | 0 | 0 | 0 |
-| ☐ Missing | 0 | 0 | 0 | 0 |
-| All | 44 | 76 | 21 | 141 |
+`python3 tools/features.py` counts the entries by state and priority, and names those whose Test is not fully shown. Nothing here is counted by hand.
 
 Of the 141 abilities, 44 were gaps in the first plan (G1 to G44), 10 were found missing in this list itself (G45 to G54), and 87 were in somebody's brief (F).
 
 ### Ranked gaps
 
-The order is my judgement of how much a player would miss each one, core first. Sizes: *small* is a sheet, a button or a term; *medium* is one new panel, map or rule with its tests; *large* touches the simulation, the picture and saves together. "Who" names the area whose code it belongs to. An entry that is built leaves the table, and the others keep their numbers.
+The order is my judgement of how much a player would miss each one, core first. Sizes: *small* is a sheet, a button or a term; *medium* is one new panel, map or rule with its tests; *large* touches the simulation, the picture and saves together. "Who" names the area whose code it belongs to. Whoever builds an entry takes its line out.
 
-| | Entry | Priority | What a player misses | Who could build it, and how | Size |
-|---|---|---|---|---|---|
+| Entry | Priority | What a player misses | Who could build it, and how | Size |
+|---|---|---|---|---|
 
 ### Waits for a branch
 
@@ -28,7 +21,7 @@ The switch to curved roads has landed, and of the entries that waited for it onl
 
 ### Built, but the Test is not fully shown
 
-5 entries work as far as I can read, but no test asserts their whole Test; the column State says which sentence is open. Core: F15, F66. Important: G26, F67. Extra: G34.
+The entries with "Partly, proof short": they work as far as I can read, but no test asserts their whole Test, and the column State says which sentence is open.
 
 ### What nobody has measured
 
@@ -36,7 +29,7 @@ The switch to curved roads has landed, and of the entries that waited for it onl
 - Measured since, in [scale.md](scale.md): frames at 1,000,000 residents by view, light and quality, a year with everything counted at 1,000,000 and 3,000,000, 1,000 days of money, saving and loading.
 - Measured, but the Test is not met: P1 (a grown city of a million has 0.2 percent of frames over 16.7 ms, but single frames above 200 ms; a generated one has more than 5 percent on a crowded machine), G26 (a lower quality always spares the card, but not always the whole frame), P5 (4 to 5 s; the first start of a new version reaches the city in 6 to 10 s, but on a crowded computer the first pictures sometimes come only after 11 to 12 s).
 - Measured since for the complaints: triangles of a frame (P4, not met), flicker at junctions (F7, none), a hundred years of deaths (P21, met), rents (P23, not met) and monthly results (P14, met).
-- I found no recorded result for a recorded camera flight (F66), or for ten minutes at top speed with random building (P2).
+- I found no recorded result for ten minutes at top speed with random building (P2).
 
 I read code and tests and ran none of them, so "proven" rests on the suite passing at this commit. The complaints P1 to P25 (section 3) were checked later, on the merge of 29 December 2026, with tests and measurements of my own; their column State says what I ran and what I only read.
 
@@ -190,7 +183,7 @@ Written before the work began. For what is open now, see [What is still missing]
 | | The player can … | It is missing when … | Test | State at `092c7fe` | Priority | Covered by | Basis |
 |---|---|---|---|---|---|---|---|
 | ☑ F14 | watch residents choose between walking, cycling, car and transit by time, cost and comfort | Everyone drives whatever the player builds. | A fast line beside a jammed road takes riders; doubling its fare loses some. | **Proven.** `street_proof` "a fast line beside a jammed avenue takes riders, and twice the fare loses some of them"; `travel` "a bus line takes riders off the road and earns fares"; `travel` "a dear fare drives riders away, and a small fleet leaves people behind". | core | traffic and city transit | [S2](#s2) |
-| ☐ F15 | see cars keep lanes, overtake, queue, give way and park, near the camera | Cars slide through each other or jump. | In 10,000 steps with 20,000 vehicles there is no overlap, and none leaves the road. | **Partly, proof short.** `streetlife` "a town of straight roads with real residents stays calm", `streetlife` "the rush hour stays calm" and `streetlife` "people keep to pavements, cross when it is their turn and are not run over" find no overlap and nobody off the road, in smaller scenes. Tried with the numbers of the Test (`trials crowd 10000`, seeds 9 and 4, 24,000 to 35,000 vehicles, `docs/scale.md`): none left the road and none ran a red light, but each run had 11 overlaps, most of them 4 to 12 cm between a turning lorry and a bicycle. | core | street life, scale | [S2](#s2) |
+| ☐ F15 | see cars keep lanes, overtake, queue, give way and park, near the camera | Cars slide through each other or jump. | In 10,000 steps with 20,000 vehicles there is no overlap, and none leaves the road. | **Partly, proof short.** `streetlife` "a town of straight roads with real residents stays calm", `streetlife` "the rush hour stays calm" and `streetlife` "people keep to pavements, cross when it is their turn and are not run over" find no overlap and nobody off the road, in smaller scenes; `streetlife_bikes` finds no vehicle against a bicycle in five towns where that used to happen. Tried with the numbers of the Test (`trials crowd 10000`, ten seeds, `docs/scale.md`): none left the road, none ran a red light, and no lorry met a bicycle any more, but 19 meetings were left, most of them a lorry that brushes a vehicle by 5 to 32 cm at a sharp corner. Bicycles side by side in a bend, the longest of them, are repaired since; the ten seeds have not been run again. | core | street life, scale | [S2](#s2) |
 | ☑ F16 | set junctions to signals, stop signs, give way or roundabout, or leave them automatic | Junction problems cannot be solved. | Changing the control changes delay in the direction the panel predicted. | **Proven.** The panel names the seconds a car waits under each rule at the junction pointed at: `traffic_panel` "the panel tells for each rule how long cars would wait, before one is chosen". `delay` "where nobody can drive round it, a junction does under each rule what was foretold for it" compares that with some days under each rule, and "in a town with other ways a rule foretold to be twice as slow does make its junction slower" does so where drivers can go elsewhere. A small difference can still be lost there, because drivers choose other roads. At a junction about to choke the forecast is too high, because some then leave the car at home; its direction holds. The setting itself: `traffic` "junction rules differ the way they should". | core | traffic and city transit; road meshes | [S1](#s1), [S2](#s2) |
 | ☑ F17 | view flow and volume for the city and for one road | The player cannot find the bottleneck. | The five worst roads in the overlay are the five with the highest delay in the data. | **Proven.** The map Lost time and the tool Worst roads: `delay` "the darkest roads of the map of lost time are the worst of the list, and those with the highest delay in the data" and `traffic_panel` "the list of lost time leads to each of its roads". The map Traffic shows how full each road is, and Follow the traffic shows one road. Picture: `ui-shot` state losses. | core | traffic and city transit; app and interface | [S2](#s2) |
 | ☑ F18 | meet accidents that block a lane until help arrives | Nothing ever goes wrong on the road. | An accident lowers capacity until cleared, and emergency vehicles reach it sooner on a clear road. | **Proven.** `streetlife_rescue` "an accident lowers what a road can take until help has cleared it, and a patrol of the city comes" and "help reaches an accident that blocks a lane, sooner on a clear road"; the truck of a breakdown post, on curved roads: `streetlife_rescue` "where there is a breakdown post its truck takes the wreck away". The lane is open again as soon as the wreck is towed: `rounds` "a road has its lane back the moment the wreck is towed away, and the next trips take it". | important | traffic and city transit; street life | [S2](#s2) |
@@ -286,7 +279,7 @@ Written before the work began. For what is open now, see [What is still missing]
 
 | | The player can … | It is missing when … | Test | State at `092c7fe` | Priority | Covered by | Basis |
 |---|---|---|---|---|---|---|---|
-| ☐ F66 | fly from the whole city down to street level smoothly | Close views are empty or far views flicker. | A flight from high to street level shows no popping larger than a few pixels between frames. | **Partly, proof short.** `smooth` "a jump is as large as the largest square in which everything has changed"; `render` "a chunk between two levels of detail gets both, and any other only one"; `flora` "a wood thins out tree by tree"; `camera` "flight ends in the same place at any frame rate, and stops at walls". Shadow pictures now blend into each other, so no edge jumps on a tower any more. Measured with `millionfold smooth flight PEOPLE --hidden` (1,320 frames at 1280x720 from 620 tiles away down to a pavement): over 31,181 / 207,666 / 614,402 people the largest jump is 4 / 6 / 4 pixels wide. Open: at 207,666 people 3 frames have a jump of 5 or 6 pixels, all of them people of the street who go out of sight at once; street life is to fade them. | core | graphics; photo mode, time lapse, map editor | [S27](#s27), [S36](#s36) |
+| ☑ F66 | fly from the whole city down to street level smoothly | Close views are empty or far views flicker. | A flight from high to street level shows no popping larger than a few pixels between frames. | **Proven.** `smooth` "a jump is as large as the largest square in which everything has changed"; `render` "a chunk between two levels of detail gets both, and any other only one"; `flora` "a wood thins out tree by tree"; `camera` "flight ends in the same place at any frame rate, and stops at walls". Shadow pictures now blend into each other, so no edge jumps on a tower any more. Measured with `millionfold smooth flight PEOPLE --hidden` (1,320 frames at 1280x720 from 620 tiles away down to a pavement; the program answers 1 above 4 pixels): over 34,597 / 220,220 / 653,554 people the largest jump is 4 pixels wide, and no frame has a wider one. `streetlife.stage` "what is in the picture is seen with its own camera, how far away it is with the one before". | core | graphics; photo mode, time lapse, map editor | [S27](#s27), [S36](#s36) |
 | ☐ F67 | see a lit city at night | Night is black or grey. | At midnight streets, windows and headlights are readable in the picture without overlays. | **Partly, proof short.** `scene` "the sun stands high at noon and the lamps burn at night" and "windows light up one after the other at dusk and go out late". `docs/pictures/night.jpg` shows lit windows and streets; headlights light the road, but no picture kept here shows them. | important | graphics; architecture | [S9](#s9) |
 | ☑ F68 | see people, dogs, birds and boats going about the city | The city looks abandoned. | Crowds follow the hour: more people outside shops at noon than at four in the morning. | **Proven.** `streetlife_town` "more people are outside the shops at noon than at four in the morning, and more than outside homes"; `streetlife` "more are out at noon than at night"; children: `streetlife_town` "children are in the yard of a school at noon, as many as it has pupils for, and nobody at night". | important | street life | [S12](#s12), [S35](#s35) |
 | ☑ F69 | see construction, fire, smoke and dereliction on buildings | Buildings pop up finished. | For each state, the picture and the inspector agree. | **Proven.** `condition` "for every state of a house the picture and its sheet agree, with the cause, in both languages"; `buildings` "a building site goes through its stages with the design that will stand there". | important | graphics; architecture | [S4](#s4), [S9](#s9) |
