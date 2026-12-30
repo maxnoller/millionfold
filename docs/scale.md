@@ -190,8 +190,9 @@ slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 
 | one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
 
 The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
-4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The frames over 50 ms come from two places: strokes of the brush and undoing them, 20 to 48 ms
-for the order alone, and threads of street life that wait for a processor on a crowded machine.
+4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
+48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
+from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
