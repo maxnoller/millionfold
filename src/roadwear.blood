@@ -1,0 +1,181 @@
+/// What the vertices of carriageways and markings tell the shader in `roadglsl`: metres along and across the road, how
+/// its lanes lie, how old it is and how much drives on it. From these the shader works out wheel tracks, oil, patches,
+/// cracks, seams, covers and drains, so that none of them costs a triangle and all of them end where a road ends.
+///
+/// Along a road a vertex holds `u` metres along, `v` metres to the right of the line between the directions, and as glow,
+/// which these surfaces have none of, the metres to the kerb. The tint is a whole number for the lanes plus the age as its
+/// fraction; the twelfth float holds length, seed, class and colour, see `Way.tint` and `Way.variety`.
+namespace millionfold.roadmesh
+
+/// How a surface is laid out: like anything else, along a road, on the level plate of a junction, or as a wheel track on
+/// such a plate.
+@derive(Copy, Eq, Show)
+enum Lay { Plain, Road, Plate, Track }
+
+/// Colours of a carriageway: bare, a bus lane, a cycle lane, and the concrete that tram rails lie in.
+@derive(Copy, Eq, Show)
+enum Hue { Bare, Bus, Cycle, Slab }
+
+/// The road or junction that is being drawn.
+@derive(Copy)
+struct Way {
+    lane: f32 = 3.0, half: f32 = 0.0, split: f32 = 0.0
+    /// Distance from the segment's line to the kerb, and lanes, on the right and on the left.
+    right: f32 = 0.0, left: f32 = 0.0
+    many_r: u64 = 0, many_l: u64 = 0
+    long: f32 = 0.0
+    /// From 0, just laid, to 1.
+    age: f32 = 0.3
+    seed: u32 = 0
+    /// Traffic: 0 lane, 1 street, 2 avenue, 3 highway.
+    class: u32 = 1
+    /// Whether traffic stops at the end it arrives at, on the right and on the left.
+    stop_r: bool = false, stop_l: bool = false
+    hand: f32 = 1.0
+}
+
+priv fn class_of(k: millionfold.world.Road) -> u32 { match k { .None | .Lane => 0, .Street => 1, .Avenue => 2, .Highway => 3 } }
+
+/// The age of a surface, from the condition of the road and from its place: neighbours were mostly laid in the same years.
+priv fn age_at(x: f32, z: f32, worn: u64, seed: u32) -> f32 {
+    let quarter = millionfold.world.noise(71, x / 260.0, z / 260.0)
+    let street = part_of(seed, 11)
+    std.f32.clamp(0.10 + worn.to_f32() * 0.17 + std.f32.smoothstep(0.25, 0.75, quarter) * 0.30 + street * street * 0.24, 0.0, 0.98)
+}
+
+priv fn seed_at(x: f32, z: f32) -> u32 { millionfold.world.mix((x * 0.5).to_u32() * 7919 + (z * 0.5).to_u32()) }
+
+/// The layout of segment `i`.
+fn Works.way(w: Works, i: u64, mid: Spot) -> Way {
+    let sp = w.spans[i]
+    let p = sp.p
+    let seed = seed_at(mid.x, mid.z)
+    let (a, b) = (w.gate(i, false).line != .None, w.gate(i, true).line != .None)
+    Way {
+        lane: p.lane, half: p.med * 0.5, split: p.split, right: p.r.c, left: p.l.c, many_r: p.r.lanes, many_l: p.l.lanes, long: sp.len
+        age: age_at(mid.x, mid.z, p.worn, seed), seed, class: class_of(p.kind)
+        // Who keeps right arrives at the far end on the right.
+        stop_r: if p.hand > 0.0 { b } else { a }, stop_l: if p.hand > 0.0 { a } else { b }, hand: p.hand
+    }
+}
+
+/// The layout of a junction's plate.
+fn plate_way(node: Node, top: millionfold.world.Road, worn: u64) -> Way {
+    let seed = seed_at(node.x, node.z)
+    Way { age: age_at(node.x, node.z, worn, seed), seed, class: class_of(top) }
+}
+
+/// Bits 0 to 2 lanes on this side, 3 to 9 their width in 5 cm, 10 to 15 half the central reservation in 10 cm; plus the
+/// age. A plate has no lanes and the width 1, a wheel track the width 2.
+fn Way.tint(y: Way, lay: Lay, right: bool) -> f32 {
+    let k: u64 = match lay {
+        .Plate => 8, .Track => 16
+        _ => std.num.min(if right { y.many_r } else { y.many_l }, 7) + std.num.clamp((y.lane * 20.0 + 0.5).to_u64(), 3, 127) * 8
+            + std.num.min((y.half * 10.0 + 0.5).to_u64(), 63) * 1024
+    }
+    k.to_f32() + std.f32.floor(y.age * 256.0) / 256.0
+}
+
+/// Bits 0 to 9 the length in half metres, 10 whether traffic stops on this side, 11 whether it does so at the far end,
+/// 12 to 19 a seed, 20 and 21 the class, 22 and 23 the colour. As a number from 0 to 1.
+fn Way.variety(y: Way, hue: Hue, right: bool) -> f32 {
+    let stop: u32 = if (if right { y.stop_r } else { y.stop_l }) { 1024 } else { 0 }
+    let far: u32 = if right == (y.hand > 0.0) { 2048 } else { 0 }
+    let tone: u32 = match hue { .Bare => 0, .Bus => 1, .Cycle => 2, .Slab => 3 }
+    let k = std.num.min((y.long * 2.0 + 0.5).to_u32(), 1023) + stop + far + (y.seed & 255) * 4096 + y.class * 1048576 + tone * 4194304
+    k.to_f32() / 16777216.0
+}
+
+/// A triangle of a carriageway or of paint. Each lies on one side of the line between the directions, or counts as such.
+fn Pen.lay(mut o: Pen, ps: [Spot; 3], ns: [Spot; 3], skin: Skin) {
+    let y = o.way
+    let right = ps[0].t + ps[1].t + ps[2].t >= y.split * 3.0
+    let tint = y.tint(skin.lay, right)
+    let variety = y.variety(skin.hue, right)
+    for k in 0u64..3 {
+        let (p, n) = (ps[k], ns[k])
+        let (u, v, rim): (f32, f32, f32) = match skin.lay {
+            .Road => (p.s, p.t - y.split, std.f32.max(if right { y.right - p.t } else { y.left + p.t }, 0.0))
+            .Track => (p.s, p.t, 9.0)
+            _ => (p.x, p.z, 9.0)
+        }
+        let item: [f32; 12] = [p.x / TILE, p.y / TILE, p.z / TILE, skin.of.id(), n.x, n.y, n.z, rim, u, v, tint, variety]
+        for f in item { o.m.data.push(f) }
+    }
+}
+
+/// How far the wheels of a car are from the middle of its lane, and half the width of what they leave.
+const WHEEL: f32 = 0.78
+const TREAD: f32 = 0.42
+
+/// The tracks that wheels leave on the plate of a junction, along each way that traffic takes across it. They are strips
+/// just above the surface which repeat it, darker in their middle, so they have no edges.
+fn Pen.tracks(mut o: Pen, node: Node, arms: Vec<Arm>, mouths: Vec<Station>) {
+    let skin = Skin { of: .Marking, lay: .Track }
+    let step: u64 = 0
+    for i in 0..arms.len() {
+        for k in 0..arms.len() {
+            let (a, b, hand) = (arms[i].p.righted(), arms[k].p.righted(), arms[i].p.hand)
+            // In on `a`, seen from the joint on its left, and out on `b`'s right.
+            if i == k || a.l.lanes == 0 || b.r.lanes == 0 || a.plaza || b.plaza || a.walk || b.walk { continue }
+            let cos = arms[i].dx * arms[k].dx + arms[i].dz * arms[k].dz
+            if cos > 0.75 { continue }
+            // Positive where the way out lies to the right of the way in, or to the left where traffic keeps left.
+            let turn = (arms[i].dz * arms[k].dx - arms[i].dx * arms[k].dz) * hand
+            let ahead = cos < -0.75
+            let lanes = if ahead { std.num.min(a.l.lanes, b.r.lanes) } else { 1 }
+            for q in 0..lanes {
+                // Who turns to the near side keeps to the outer lanes, who crosses the others to the inner ones.
+                let (la, lb) = if ahead { (q, q) } else if turn > 0.0 { (a.l.lanes - 1, b.r.lanes - 1) } else { (0u64, 0u64) }
+                let xa = a.split - a.med * 0.5 - a.lane * (la.to_f32() + 0.5)
+                let xb = b.split + b.med * 0.5 + b.lane * (lb.to_f32() + 0.5)
+                let mid: Vec<Spot> = []
+                fillet(
+                    mut mid, mouths[i].at(xa * hand, 0.0), - mouths[i].hx, - mouths[i].hz, mouths[k].at(xb * hand, 0.0), mouths[k].hx, mouths[k].hz
+                    if cos < -0.999 { 3 } else { 11 }
+                )
+                let line: Vec<Spot> = []
+                for p in mid { if line.len() == 0 || size(less(p, line[line.len() - 1])) > 0.05 { line.push(p) } }
+                if line.len() < 2 { continue }
+                let strong: f32 = (if ahead { 0.75 } else { 1.0 }) * (0.7 + 0.1 * class_of(a.kind).to_f32())
+                for side in [- WHEEL, WHEEL] {
+                    o.track(line, side, node.y + 0.003 + (step % 6).to_f32() * 0.0025, strong, strong * (if ahead { 0.9 } else { 0.65 }), skin)
+                    step += 1
+                }
+            }
+        }
+    }
+    if node.shape != .Ring { return }
+    // Round the island.
+    let ring = node.outer - node.inner
+    let lanes = std.num.max((ring / 5.0).to_u64(), 1)
+    for q in 0..lanes {
+        let r = node.inner + ring * (q.to_f32() + 0.5) / lanes.to_f32()
+        let line: Vec<Spot> = []
+        for k in 0u64..49 {
+            let (s, c) = std.f32.sin_cos((k % 48).to_f32() / 48.0 * TAU)
+            line.push(spot(node.x + c * r, 0.0, node.z + s * r))
+        }
+        for side in [- WHEEL, WHEEL] { o.track(line, side, node.y + 0.019, 0.8, 0.8, skin) }
+    }
+}
+
+/// One wheel's track beside a line; `s` of its points holds how dark it is and `t` runs across it from -1 to 1.
+priv fn Pen.track(mut o: Pen, line: Vec<Spot>, side: f32, y: f32, from: f32, to: f32, skin: Skin) {
+    let n = line.len()
+    let rows: Vec<(Spot, Spot)> = []
+    for k in 0..n {
+        let d = unit(less(line[std.num.min(k + 1, n - 1)], line[if k > 0 { k - 1 } else { 0 }]))
+        let dark = from + (to - from) * k.to_f32() / (n - 1).to_f32()
+        let (l, r) = (side - TREAD, side + TREAD)
+        rows.push((
+            Spot { x: line[k].x - d.z * l, y, z: line[k].z + d.x * l, s: dark, t: -1.0 },
+            Spot { x: line[k].x - d.z * r, y, z: line[k].z + d.x * r, s: dark, t: 1.0 },
+        ))
+    }
+    let up = spot(0.0, 1.0, 0.0)
+    for k in 0..(n - 1) {
+        o.facing(rows[k].0, rows[k].1, rows[k + 1].1, up, skin)
+        o.facing(rows[k].0, rows[k + 1].1, rows[k + 1].0, up, skin)
+    }
+}
