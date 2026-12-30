@@ -1,6 +1,6 @@
 # Millionfold: notes for agents
 
-An original city-builder written entirely in Blood 0.0.26 (anomalyco/blood) with GLSL shaders. No C, no engine. The goal
+An original city-builder written entirely in Blood (anomalyco/blood) with GLSL shaders. No C, no engine. The goal
 is a full-featured game of the genre with cities of 1,000,000 residents and more, on a map of about 16 km.
 
 **Original work only.** Own name, art, buildings, maps, texts, sounds, music and numbers. Only scans of surfaces may come from
@@ -8,8 +8,9 @@ CC0 libraries, listed in `assets/SOURCES.md`: see `docs/realism.md`, the plan fo
 interface or data from Cities: Skylines or any other game, and no real brands.
 
 ## Blood
-- `export PATH=$HOME/.blood/bin:$PATH`. Guides: `~/.blood/toolchains/v0.0.26/share/guide/*.md` (read language, ownership and
-  traps first); signatures: `~/.blood/toolchains/v0.0.26/share/skill/std.sig` and `pkg.sig`.
+- `export PATH=$HOME/.blood/bin:$PATH`. `package.blood` names the version, and `blood` runs that one in each checkout, whatever
+  the default is. Guides of that version: `blood guide language`, `ownership` and `traps` first, then `blood guide list`;
+  signatures: `blood map --sig std.Vec.push`, or `std.sig` and `pkg.sig` in `~/.blood/toolchains/vVERSION/share/skill`.
 - Only the entry `millionfold.main` may provide `std.Unsafe`; everything else asks for it with `needs`.
 - A closure cannot read a struct while one of its fields is written: take the field out with `std.mem.take`, then put it back.
 
