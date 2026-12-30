@@ -38,6 +38,9 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
   a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
+- Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
+  without a graphics card does. Whatever is drawn fills a `Surface` (from `surface(...)` in `src/surfaces.blood`, or by itself) and ends
+  in `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
 - In `docs/features.md` change only the line of an entry: its box, its State and the tests that prove it. `python3 tools/features.py`
   checks and counts them; no totals are kept in the file.
 - Temporary files go in a `mktemp -d` directory, and are deleted afterwards: the disk is nearly full.
