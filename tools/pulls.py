@@ -95,11 +95,14 @@ def again(number):
 
 
 def all_tests():
-    """The last complete run of all tests on main, for the list."""
-    runs = json.loads(out("gh", "run", "list", "--workflow", "hourly.yml", "--limit", "10", "--json", "status,conclusion,headSha,url,createdAt"))
-    bad = next((r for r in runs if r["status"] == "completed"), None)
-    if bad and bad["conclusion"] not in ("success", "cancelled"):
-        print(f"ALL TESTS ON MAIN: {bad['conclusion']} at {bad['headSha'][:8]}, {bad['url']}")
+    """Says so if the last complete run of all tests on main has failed. Most runs of hourly.yml only looked whether one was due."""
+    for run in json.loads(out("gh", "run", "list", "--workflow", "hourly.yml", "--status", "completed", "--limit", "30", "--json", "databaseId,headSha,url")):
+        jobs = json.loads(out("gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs/{run['databaseId']}/jobs?per_page=100"))["jobs"]
+        end = next((j["conclusion"] for j in jobs if j["name"] == "all / CI passed"), None)
+        if end == "failure":
+            print(f"ALL TESTS ON MAIN FAILED at {run['headSha'][:8]}: {run['url']}")
+        if end in ("success", "failure"):
+            return
 
 
 def main():
