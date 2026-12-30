@@ -17,14 +17,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Comes first, so that a mistake which the compiler sees costs one machine and not eleven, and finds out what is to be run.
   check:
     name: Types, lint and lists
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      parts: ${{ steps.plan.outputs.parts }}
+      files: ${{ steps.plan.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 2 }
       - uses: ./.github/actions/blood
       - run: blood check
       - name: blood lint
@@ -34,33 +38,49 @@ jobs:
           tail -n 1 lint.txt
           if grep ': error' lint.txt; then exit 1; fi
           grep -qE ' (warning|advice) lint|^ok' lint.txt || { cat lint.txt; exit 1; }
-      - name: The feature list is counted
+      - name: The feature list and the notes for players are in order
         run: |
           python3 tools/features.py
-          git diff --exit-code -- docs/features.md
+          tools/notes.sh next
       - name: Nothing private
         run: tools/private.sh
       - name: shellcheck
         run: shellcheck --severity=warning tools/*.sh
+      # A pull request runs the tests that its changes can reach. What is merged only has its types checked here, for
+      # hourly.yml runs all tests on the newest state. A tag and a start by hand run everything.
+      - name: The tests to run
+        id: plan
+        env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+          MERGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          if [ "$MERGED" = true ]; then printf 'parts=[]\nfiles=\n' > plan.txt; else tools/shard.py plan ${SINCE:+"$SINCE"} > plan.txt; fi
+          tee -a "$GITHUB_OUTPUT" < plan.txt
 
   test:
-    name: Tests ${{ matrix.part }} of 8
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: Tests ${{ matrix.part }}
+    needs: check
+    if: needs.check.outputs.parts != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        part: ${{ fromJSON(needs.check.outputs.parts) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: ./.github/actions/blood
-      - run: tools/shard.sh ${{ matrix.part }} 8
+      - env:
+          FILES: ${{ needs.check.outputs.files }}
+        run: |
+          # shellcheck disable=SC2086 # one word for each file
+          tools/shard.py ${{ matrix.part }} ${{ strategy.job-total }} $FILES
 
   build:
     name: Build and start
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: check
+    if: needs.check.outputs.parts != '[]'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -104,6 +124,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # Only a change that needs no test, of texts for example, may leave jobs out.
       - run: |
           echo '${{ toJSON(needs.*.result) }}'
-          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (!contains(needs.*.result, 'skipped') || (needs.check.result == 'success' && needs.check.outputs.parts == '[]')) }}
