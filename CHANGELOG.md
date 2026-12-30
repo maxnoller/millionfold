@@ -8,9 +8,6 @@ older saved cities keep loading.
 - **Evening and night**: windows light up one after the other as it gets dark, by floor and team in offices and by household at
   home, and go out late. The low sun is warm and the shade blue, shops light the pavement, and headlights the road
 - **Clouds** no longer leap when the wind changes
-- **How often disasters come** is chosen when a city is founded and later under Progress → Difficulty: off, rare, normal or often.
-  New cities start with normal, about one in two years. Storms belong to autumn and winter, woods burn when it is dry, and only
-  towns with low ground by the water are flooded. Older cities and scenarios keep rare
 
 ## 0.3.0
 
