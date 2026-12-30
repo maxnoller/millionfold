@@ -199,10 +199,19 @@ build)
   plain "$out/log"
   [ $code = 0 ] || exit $code
   # The machine opens nothing to the outside, so the program comes as text through the same channel as every answer.
-  "$boat" exec "$id" --timeout 300 -- sh -c "sha256sum < /dev/shm/program | cut -c1-64 > /dev/shm/sum; cat /dev/shm/sum; gzip -9c /dev/shm/program | base64 -w 0" > "$out/down" 2>&1
+  # An answer is cut off after some megabytes, so a big program comes in pieces of three.
+  "$boat" exec "$id" --timeout 300 -- sh -c "sha256sum < /dev/shm/program | cut -c1-64; gzip -9c /dev/shm/program > /dev/shm/packed; wc -c < /dev/shm/packed" > "$out/down" 2>&1
   plain "$out/down" > "$out/text"
-  tail -n +2 "$out/text" | base64 -d | gunzip > "$3.new"
-  [ "$(head -1 "$out/text")" = "$(sha256sum < "$3.new" | cut -c1-64)" ] || { echo "the program came damaged"; exit 1; }
+  sum=$(sed -n 1p "$out/text") size=$(sed -n 2p "$out/text" | tr -cd 0-9)
+  at=0
+  : > "$out/packed"
+  while [ "$at" -lt "${size:-0}" ]; do
+    "$boat" exec "$id" --timeout 300 -- sh -c "tail -c +$((at + 1)) /dev/shm/packed | head -c 3000000 | base64 -w 0" > "$out/down" 2>&1
+    plain "$out/down" | base64 -d >> "$out/packed"
+    at=$((at + 3000000))
+  done
+  gunzip < "$out/packed" > "$3.new"
+  [ "$sum" = "$(sha256sum < "$3.new" | cut -c1-64)" ] || { rm -f "$3.new"; echo "the program came damaged: $(wc -c < "$out/packed") of $size bytes"; exit 1; }
   chmod +x "$3.new" && mv "$3.new" "$3"
   ;;
 run)
