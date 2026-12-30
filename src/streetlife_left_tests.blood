@@ -1,0 +1,142 @@
+/// Traffic that keeps left. The street works it out in a mirror, so a town whose roads are the mirror image of another
+/// has to live exactly as that one does, step by step, only the other way round.
+namespace millionfold.streetlife.left
+
+const NONE: u32 = 4294967295
+
+priv fn flipped(p: millionfold.roads.Point) -> millionfold.roads.Point { millionfold.roads.Point { x: - p.x, z: p.z } }
+
+/// The same roads seen in a mirror, with traffic on the left.
+priv fn mirror(r: millionfold.roads.Roads) -> millionfold.roads.Roads {
+    let q = millionfold.roads.Roads.new()
+    q.rev = r.rev
+    q.left_hand = true
+    q.joints = [millionfold.roads.Joint { at: flipped(j.at), ..j } for j in r.joints]
+    q.segments = [millionfold.roads.Segment {
+        curve: millionfold.roads.Curve { a: flipped(s.curve.a), b: flipped(s.curve.b), c: flipped(s.curve.c), d: flipped(s.curve.d) }, right: s.left, left: s.right, ..s
+    } for s in r.segments]
+    q.lots = [millionfold.roads.Lot { side: - l.side, at: flipped(l.at), turn: - l.turn, ..l } for l in r.lots]
+    q
+}
+
+/// Lights with the indicators of both sides exchanged.
+priv fn crossed(bits: u32) -> u32 { bits & ~6u32 | (bits & 2) << 1 | (bits & 4) >> 1 }
+
+/// Lets both streets go on side by side and compares everybody in them. Answers how many vehicles and people were compared, and
+/// how many buses stood at a stop and people there got on one.
+priv fn alike(mut a: millionfold.streetlife.Street, mut b: millionfold.streetlife.Street, steps: u64) -> (u64, u64, u64, u64) needs { std.tasks.Tasks } {
+    let (cars, people) = (0u64, 0u64)
+    let (stood, queued, boarded): (Set<u32>, Set<u32>, Set<u32>) = (Set.new(), Set.new(), Set.new())
+    for k in 0..steps {
+        a.step(8.0, 0.1)
+        b.step(8.0, 0.1)
+        for x in b.fleet.cars { if x.body == .Bus && x.mode == .Dwell { let _ = stood.insert(x.id) } }
+        for x in b.crowd.people {
+            if x.act == .Queue { let _ = queued.insert(x.id) }
+            if x.act == .Leave && queued.contains(x.id) { let _ = boarded.insert(x.id) }
+        }
+        assert a.fleet.cars.len() == b.fleet.cars.len() && a.crowd.people.len() == b.crowd.people.len()
+        if k % 10 != 0 { continue }
+        for i in 0..a.fleet.cars.len() {
+            let (x, y) = (a.fleet.cars[i], b.fleet.cars[i])
+            assert x.id == y.id && x.lane == y.lane && x.mode == y.mode && x.s == y.s
+            let (p, q) = (millionfold.streetlife.stand(a.ways, x), millionfold.streetlife.stand(b.ways, y))
+            assert std.f32.abs(p.x + q.x) < 0.001 && std.f32.abs(p.z - q.z) < 0.001 && std.f32.abs(p.y - q.y) < 0.001
+            assert std.f32.abs(millionfold.streetlife.ways.wrap(p.yaw + q.yaw)) < 0.001 && std.f32.abs(p.steer + q.steer) < 0.001
+            assert millionfold.streetlife.lights(a.ways, x) == crossed(millionfold.streetlife.lights(b.ways, y))
+            cars += 1
+        }
+        for i in 0..a.crowd.people.len() {
+            let (x, y) = (a.crowd.people[i], b.crowd.people[i])
+            assert x.id == y.id && x.path == y.path && x.act == y.act
+            assert std.f32.abs(x.x + y.x) < 0.001 && std.f32.abs(x.z - y.z) < 0.001
+            people += 1
+        }
+    }
+    (cars, people, stood.len(), boarded.len())
+}
+
+test "where traffic keeps left a town lives as its mirror image does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Buses, parked cars, bicycles, people at stops and crossings, and an ambulance on its way.
+        let r = millionfold.streetlife.samples.town(6, 9, 4.0)
+        let d = millionfold.streetlife.samples.demand(r, 2500, 26000.0, 8.0, 3)
+        millionfold.streetlife.samples.line(r, mut d, 2, 44, 90.0, 0x2E8B83)
+        let trip = millionfold.streetlife.samples.siren(r, mut d, 7, 40)
+        let at = millionfold.streetlife.samples.point(28.0, 28.0)
+        let (a, b) = (millionfold.streetlife.Street.new(7, .{ radius: 900.0 }), millionfold.streetlife.Street.new(7, .{ radius: 900.0 }))
+        let _ = a.look(r, d, at, 8.0)
+        let _ = b.look(mirror(r), d, flipped(at), 8.0)
+        assert b.ways.hand == -1.0
+        assert a.call(trip) == b.call(trip)
+        let (cars, people, buses, boarded) = alike(mut a, mut b, 900)
+        std.sys.Stdio.eprintln("compared $cars vehicles and $people people; $buses buses stood at stops, $boarded people got on")
+        assert cars > 20_000 && people > 20_000 && buses > 0 && boarded > 5
+    }
+}
+
+/// How far to the right of the middle of its road a vehicle is, for somebody who drives its way; nothing on a turn.
+priv fn aside(r: millionfold.roads.Roads, s: millionfold.streetlife.Street, c: millionfold.streetlife.cars.Car) -> Option<f32> {
+    let l = s.ways.lanes[c.lane]
+    if l.dir == NONE || l.sort == .Siren || c.mode == .TurnOff || c.mode == .TurnOn || c.s < c.len + 1.0 || l.len - c.s < 1.0 { return .None }
+    let code = s.ways.dirs[l.dir].code
+    let q = r.segments[code / 2]
+    if q.ahead == 0 || q.back == 0 { return .None }
+    let p = millionfold.streetlife.stand(s.ways, c)
+    let at = millionfold.streetlife.samples.point(p.x / 16.0, p.z / 16.0)
+    let (best, far) = (0.0f32, 1.0e9f32)
+    for k in 0u64..=64 {
+        let t = k.to_f32() / 64.0
+        let d = q.curve.at(t).gap(at)
+        if d < far {
+            far = d
+            best = t
+        }
+    }
+    let h = q.curve.heading(best).times(if code % 2 == 0 { 1.0 } else { -1.0 })
+    .Some(h.right().dot(at.minus(q.curve.at(best))) * 16.0)
+}
+
+/// Streets, avenues, one-way streets, a ring and cloverleaves, driven for three minutes.
+priv fn driven(left: bool) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { millionfold.roads.Refused } {
+    let r = millionfold.roads.sided(left)?
+    let d = millionfold.streetlife.Demand.none()
+    for q in r.segments {
+        let ramp = (q.ahead == 0) != (q.back == 0)
+        for lanes in [q.ahead, q.back] { d.flow.push(if !q.alive || lanes == 0 { 0.0 } else if ramp { 60.0 } else { 250.0 }) }
+        d.walk.push(if q.alive && (q.kind == .Street || q.kind == .Avenue) { 12.0 } else { 0.0 })
+    }
+    let s = millionfold.streetlife.Street.new(3, .{ radius: 1400.0 })
+    let _ = s.look(r, d, millionfold.streetlife.samples.point(64.0, 50.0), 8.0)
+    let (wrong, right, hits, rounds) = (0u64, 0u64, 0u64, 0u64)
+    let mid = millionfold.streetlife.samples.point(if left { 68.0 } else { 60.0 }, 20.0)
+    for k in 0u64..1800 {
+        s.step(8.0, 0.1)
+        if k % 20 != 0 { continue }
+        hits += millionfold.streetlife.trials.crashes(s, 0.02, false)
+        for c in s.fleet.cars {
+            if aside(r, s, c) is .Some(x) { if x * r.hand() > 0.0 { right += 1 } else { wrong += 1 } }
+            // Round the ring: clockwise on the map, where z grows to the south, if they keep left.
+            let p = millionfold.streetlife.stand(s.ways, c)
+            let off = millionfold.streetlife.samples.point(p.x / 16.0, p.z / 16.0).minus(mid)
+            if c.v > 1.0 && std.f32.abs(std.f32.hypot(off.x, off.z) - 2.5) < 0.2 {
+                let way = off.x * std.f32.cos(p.yaw) - off.z * std.f32.sin(p.yaw)
+                if std.f32.abs(way) > 2.0 {
+                    rounds += 1
+                    assert (way > 0.0) == left
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("left $left: $right on their side, $wrong on the other, $rounds seen on the ring, $hits touches, ${s.fleet.cars.len()} vehicles")
+    assert right > 2000 && wrong == 0 && rounds > 20
+    (right, hits)
+}
+
+test "nobody is on the wrong side of the road, whichever that is, and rings are driven round the right way" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (_, a) = driven(false)?
+        let (_, b) = driven(true)?
+        assert b <= a
+    }
+}
