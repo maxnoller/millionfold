@@ -1,8 +1,8 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
 #   picture   up to three side by side, while 1.2 GB of the card's memory are free
-#   measure   alone on the card, for everything whose time counts. Whoever needs the bench lock as well takes that first:
-#             flock /tmp/millionfold-bench.lock tools/card.sh measure COMMAND…, or two runs wait for each other for good
+#   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
+#             processors as well (tools/bench.sh), so it needs no other lock
 # The old way (flock /tmp/millionfold-gpu.lock …) still works and counts as measure, but may wait longer.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
@@ -27,7 +27,9 @@ picture)
 measure)
   flock 7
   exec 8>> "$g.lock"
-  flock 8 ;;
+  flock 8
+  exec 7>&-
+  ONLY_SHARE=yes LIMIT=${LIMIT:-180} exec "$(dirname "$0")/bench.sh" "$@" ;;
 *) sed -n 2,6p "$0"; exit 2 ;;
 esac
 exec 7>&-

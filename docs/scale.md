@@ -151,6 +151,21 @@ frames, in ms:
 An order takes 12 ms (longest 24), about once a second. Sending a day off and taking it back, 63 ms once a day on 29 December, now take 0.04 and 1.1 ms,
 at most 11 and 1.7.
 
+**Orders for lines and signs** in a grown city of 1,020,000 people with 24 lines (`net_bench from=FILE`), 30 December, 12 threads. Before, load 17 to 20;
+after, load 24. The middle one of nine, for the order itself. Before, a copy of the whole city for the undo came on top; whole orders of this kind took the
+random player 5 to 15 ms (load 5). Now what the undo needs is written down in 0.03 ms:
+
+| Order | Before | After |
+|---|---|---|
+| running hours of a line | 9.3 ms | 0.05 ms |
+| vehicles of a line | 6.4 ms | 0.10 ms |
+| a stop put in, moved or taken away | 9 to 15 ms | 0.8 to 1.9 ms |
+| signals, one-way street, cycle lanes, speed limit, crossing | 2.5 to 3.9 ms | 0.01 to 0.07 ms |
+| the picture of the city follows such an order, once a day | 6.9 ms | 1.3 ms |
+
+The stops of this measurement lie anywhere in the city, so that the search for the way between them is a long one. The road network grows anew after an
+order for signs in ten pieces, one in a frame; a piece takes 2 to 5 ms, and on a crowded machine up to 14.
+
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
 100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
@@ -175,6 +190,7 @@ four people in five.
     blood build millionfold.roam.main -o roam --release
     ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
     ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
+    ./roam one SEED FRAMES PEOPLE times from=FILE     in a saved city, with a table of what the frames waited for
 
 | Run | Cities | Frames at most | Crashes of the game | Contradictions |
 |---|---|---|---|---|
