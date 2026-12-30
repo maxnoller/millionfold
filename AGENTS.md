@@ -24,9 +24,10 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 ## Working side by side
 - One worktree per agent; own your files, touch others' files with a few lines at most, and report each such edit.
 - 12 cores are shared by about sixteen agents: `BLOOD_THREADS=2 BLOOD_JOBS=2` for builds, tests and runs.
-- Every `blood build`, `blood test` and `blood check` here goes through the queue, one at a time per agent:
-  `tools/turn.sh blood test --release src/NAME_tests.blood`. It lets six run at a
-  time and only while memory is free: a compiler takes up to 2.5 GB, and thirteen at once have already killed an agent.
+- Every `blood` command that checks, tests or builds goes through the queue: `tools/turn.sh blood test --release src/NAME_tests.blood`.
+  Checks have a lane of their own and wait for no tests. Up to six others run, while memory is free: a compiler takes up to 2.5 GB,
+  and thirteen at once have already killed an agent. `tools/turn.sh` alone shows who has a turn. The lead makes the compiler's cache
+  smaller with `tools/prune.sh`; `blood cache prune` beside a running build breaks that build.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
 - Whoever needs both locks takes the bench lock first, then the card, never the other way round:
@@ -38,8 +39,8 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - For pictures prefer the graphics card without any window: `flock /tmp/millionfold-gpu.lock ./program shot|ui-shot … --hidden`,
   a few seconds at a time, because the card also draws the user's desktop. In your own viewer: `let hidden =
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
-- In `docs/features.md` change only the line of an entry (its box, its State and the tests that prove it), then run
-  `python3 tools/features.py`: it counts the totals, the list of short proofs and the ranked gaps.
+- In `docs/features.md` change only the line of an entry: its box, its State and the tests that prove it. `python3 tools/features.py`
+  checks and counts them; no totals are kept in the file.
 - Temporary files go in a `mktemp -d` directory, and are deleted afterwards: the disk is nearly full.
 - While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`. The whole suite runs on
   GitHub for every pull request, in about seven minutes and at no cost. Do not run it here.
@@ -76,7 +77,8 @@ is green. Nobody pushes to `main`.
 - `.github/workflows/ci.yml` runs check, lint, all tests in eight parts, and the packed game without a screen. Try a workflow with
   `actionlint`. `tools/shard.sh`, `tools/package.sh` and `tools/smoke.sh` do the work and run here as well.
 - `soak.yml` holds the long runs, twice a week. A tag `v0.1.0` runs CI and publishes the game. Only the lead tags.
-- Every change that a player notices gets a line in `CHANGELOG.md` under "Next".
+- Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there). Nobody writes in
+  `CHANGELOG.md`: the lead joins the files into it before a release, with `tools/notes.sh join 0.4.0`.
 
 ## Lasting agreements
 - A module name belongs to whoever is on `main` first. Settled: `land` draws the ground, `rules` runs mods. The economy

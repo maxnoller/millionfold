@@ -43,7 +43,7 @@ It is playable and still in development.
 <td><img src="docs/pictures/velmouth-garden-suburb.jpg" alt="Houses with gardens and fences along a bending street"><br><sub>A garden suburb from near</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/harbour.jpg" alt="A container ship under blue cranes at a freight harbour, industry behind it"><br><sub>Freight comes by lorry, rail and ship</sub></td>
+<td><img src="docs/pictures/velmouth-harbour.jpg" alt="A container ship at the quay under blue cranes, mirrored in the water"><br><sub>Freight comes by lorry, rail and ship</sub></td>
 <td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night over the big city</sub></td>
 </tr>
 <tr>
