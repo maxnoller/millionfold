@@ -25,6 +25,9 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - `blood show millionfold.scene.Scene.draw`: the source of one function; `--callers` who uses it, `--sig` how it is called
 - `blood test --all-reaching src/land.blood --list`: the tests that a change of this file can reach (a minute; GitHub does it for you)
 - [docs/blood.md](docs/blood.md): what everybody got wrong in Blood at first, and what works. `blood guide list` has the rest
+- Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
+  without a graphics card does. Whatever is drawn fills a `Surface` (`surface(...)` in `src/surfaces.blood`) and ends in
+  `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
 - `src/app.blood` is the game with its window, `scene` the picture, `city` a day of the simulation, `world` the map, `save` the files,
   `words` all texts in both languages. What is measured stands in [docs/scale.md](docs/scale.md)
 
