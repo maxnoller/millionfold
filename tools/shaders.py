@@ -26,7 +26,7 @@ if not ok: sys.exit('no context')
 cs=fn('glCreateShader',I,I); ss=fn('glShaderSource',None,I,I,C.POINTER(C.c_char_p),V); cc=fn('glCompileShader',None,I); gi=fn('glGetShaderiv',None,I,I,C.POINTER(I)); gl=fn('glGetShaderInfoLog',None,I,I,V,C.c_char_p)
 cp=fn('glCreateProgram',I); at=fn('glAttachShader',None,I,I); lk=fn('glLinkProgram',None,I); pi=fn('glGetProgramiv',None,I,I,C.POINTER(I)); pl=fn('glGetProgramInfoLog',None,I,I,V,C.c_char_p)
 N=re.search(r'const N: u64 = (\d+)',open('src/world.blood').read())[1]
-def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+define+sh('FRAME')+(sh('LIGHT')+const('surfaces','SURFACES') if light else '')+body
+def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+define+sh('FRAME')+(sh('LIGHT')+const('scans','GLSL')+const('surfaces','SURFACES') if light else '')+body
 bad=0
 def prog(name,v,f):
     global bad; p=cp(); r=I(); b=C.create_string_buffer(6000)
