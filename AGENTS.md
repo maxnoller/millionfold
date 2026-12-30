@@ -16,7 +16,8 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
-| `tools/card.sh measure COMMAND` | alone on the graphics card, for times |
+| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames |
+| `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
 | `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine |
 
 ## Reading the code
@@ -51,8 +52,9 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - About ten agents share 12 cores and 31 GB: `BLOOD_THREADS=2 BLOOD_JOBS=2` for whatever you run without the tools above. Every
   `blood build` and `blood test` goes through `tools/turn.sh`: too many compilers at once have already killed an agent.
 - The whole suite runs on GitHub, not here. Send what takes minutes to the background and go on; do not wait for it with `sleep`.
-- Times that matter: `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`, a minute at most. With the graphics card
-  as well, the bench lock comes first: `flock /tmp/millionfold-bench.lock tools/card.sh measure ./program … --hidden`.
+- Times that matter: whatever draws takes `tools/card.sh measure`, everything else `tools/bench.sh`, never both. Both serve in the order
+  of asking, end a run that takes too long, and keep the compilers of the others away from it. Compare two versions in turn, A B A B, and never
+  with times from another hour: beside the others the same game has been 60 % slower.
 - Never open a window on the user's display and never play sound on the user's speakers. Programs draw with `--hidden`, a few seconds
   at a time, for the card also draws the user's desktop. In your own viewer: `let hidden = millionfold.gl.wants_hidden(mut args)`,
   `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`. Without the card, one at a time:
