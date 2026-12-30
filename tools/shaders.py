@@ -56,4 +56,6 @@ prog('tree_pictures_cast',full(T+K,0,FL('TREE','FAR_V')),full(T+K,0,FL('YEAR','F
 prog('tree_portrait',FL('TAKE_V'),FL('TAKE_F')); prog('tree_copy',FL('COPY_V'),FL('COPY_F')); prog('leaf_sheet',const('leafsheet','LEAF_V'),const('leafsheet','LEAF_F'))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
+prog('post',full('',0,sh('FULL_V')),full('',0,sh('FILM')+sh('POST_F')))
+prog('photo',const('post','FULL'),const('post','SHARED')+sh('FILM')+const('post','FINISH'))
 print('errors',bad); sys.exit(bad>0)
