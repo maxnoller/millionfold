@@ -14,7 +14,7 @@ pub enum Hold { Tiles, Lines, Nothing }
 
 /// One for each tool.
 @derive(Copy, Eq)
-pub enum Trade { Draw, Path, Ring, Circle, Cross, Clover, Rebuild, Verges, Out }
+pub enum Trade { Draw, Path, Shore, Ring, Circle, Cross, Clover, Rebuild, Move, Verges, Out }
 
 /// The state of a city in which an order was looked at.
 @derive(Copy, Eq)
@@ -24,6 +24,10 @@ struct Seen { roads: u64 = 0, built: u64 = 0, money: i64 = 0 }
 pub struct Pencil {
     line: Line = .Straight
     hold: Hold = .Tiles
+    /// The lines it holds to: at right angles to a road or the last stroke, straight on from it, and those of roads nearby.
+    square: bool = true
+    tangent: bool = true
+    guides: bool = true
     one_way: bool = false
     clear: bool = false
     /// A second road beside the first, this many tiles away from middle to middle.
@@ -43,12 +47,17 @@ pub struct Pencil {
     /// The whole street, or the piece between two junctions.
     whole: bool = true
     options: u16 = 0
+    /// The place on a road that the hand has taken hold of, and the metres it goes up or down.
+    grab: Option<millionfold.roads.Grip> = .None
+    rise: f32 = 0.0
     /// Lanes and verges of new roads, right and left; picked up from a road that has them, see `pickup.blood`.
     right: u16 = 0, left: u16 = 0
     pen: millionfold.roads.Pen = millionfold.roads.Pen {}
     /// The press that is held has set the first point.
     pulled: bool = false
     trail: Vec<millionfold.roads.Point> = []
+    /// The two places between which the shore was last looked for.
+    coast: Option<(millionfold.roads.Point, millionfold.roads.Point, bool)> = .None
     snap: Option<millionfold.roads.Snap> = .None
     /// What a click would order, and the state of the city it was looked at in.
     wish: Option<millionfold.roadtool.Deed> = .None
@@ -87,7 +96,11 @@ pub fn path_kit() -> Kit {
     Kit { group: "Roads", tab: "Roads", crafts: [
         Craft {
             price: millionfold.roads.price(.Lane, true, .Ground), unit: "each 16 m"
-            ..trade("Footpath", "For walkers and cyclists", 262.0, { mut a, t => a.use_draft(.Path, t) }, { mut a, r => a.road_form(r) })
+            ..trade("Footpath", "For walkers and cyclists", 292.0, { mut a, t => a.use_draft(.Path, t) }, { mut a, r => a.road_form(r) })
+        }
+        Craft {
+            price: millionfold.roads.price(.Lane, true, .Ground) + millionfold.roads.option_price(millionfold.roads.SIDE_QUAY), unit: "each 16 m"
+            ..trade("Promenade", "A walk along the water", 50.0, { mut a, t => a.use_draft(.Shore, t) }, { mut a, r => a.shore_form(r) })
         }
     ] }
 }
@@ -96,14 +109,15 @@ pub fn junction_kit() -> Kit {
     Kit { group: "Roads", tab: "Junctions", crafts: [
         trade("Roundabout", "On a crossing or open ground", 122.0, { mut a, t => a.use_draft(.Ring, t) }, { mut a, r => a.ring_form(r) })
         trade("Turning circle", "At the end of a road", 122.0, { mut a, t => a.use_draft(.Circle, t) }, { mut a, r => a.ring_form(r) })
-        trade("Interchange", "Two levels and four ramps", 84.0, { mut a, t => a.use_draft(.Cross, t) }, { mut a, r => a.level_form(r) })
-        trade("Cloverleaf", "Four loops, nobody has to wait", 122.0, { mut a, t => a.use_draft(.Clover, t) }, { mut a, r => a.level_form(r) })
+        trade("Interchange", "Two levels and four ramps", 112.0, { mut a, t => a.use_draft(.Cross, t) }, { mut a, r => a.level_form(r) })
+        trade("Cloverleaf", "Four loops, nobody has to wait", 150.0, { mut a, t => a.use_draft(.Clover, t) }, { mut a, r => a.level_form(r) })
     ] }
 }
 
 pub fn rebuild_kit() -> Kit {
     Kit { group: "Roads", tab: "Rebuild", crafts: [
         trade("Another kind", "Wider, narrower or renewed", 142.0, { mut a, t => a.use_draft(.Rebuild, t) }, { mut a, r => a.kind_form(r) })
+        trade("Move and raise", "Pull a road where it should lie", 92.0, { mut a, t => a.use_draft(.Move, t) }, { mut a, r => a.haul_form(r) })
         trade("Lanes and verges", "Buses, cycles, trees, parking", 172.0, { mut a, t => a.use_draft(.Verges, t) }, { mut a, r => a.verge_form(r) })
         trade("Take out a road", "The houses beside it stay", 50.0, { mut a, t => a.use_draft(.Out, t) }, { mut a, r => a.reach_form(r) })
     ] }
@@ -114,7 +128,9 @@ pub fn Pencil.put_away(mut d: Pencil) -> bool {
     let begun = d.pen.points.len() > 0 || d.trail.len() > 0
     d.pen.rest()
     d.trail.clear()
+    d.coast = .None
     d.pulled = false
+    d.grab = .None
     d.snap = .None
     d.wish = .None
     d.seen = Seen {}
@@ -135,6 +151,8 @@ pub fn App.use_draft(mut a: App, j: Trade, t: Touch) {
             return
         }
         .Ring | .Circle | .Cross | .Clover => a.stamp_at(j, t.at)
+        .Move => a.haul_at(t)
+        .Shore => a.shore_at(t)
         _ => a.change_at(j, t)
     }
     a.weigh(wish)
@@ -142,6 +160,9 @@ pub fn App.use_draft(mut a: App, j: Trade, t: Touch) {
         let junction = d is .Stamp(_)
         if a.order(.Net(d)) {
             if junction { a.pencil.laid = .Some((t.at, a.city.w.road_rev)) }
+            // The next road one points at is not raised as well.
+            a.pencil.rise = 0.0
+            a.pencil.grab = .None
             a.weigh(.None)
         }
     }
@@ -154,7 +175,7 @@ priv fn App.aim_road(a: App, t: Touch) -> millionfold.roads.Snap {
     let reach = std.f32.clamp(a.camera.dist * 0.018, 0.35, 1.2)
     let free = a.pencil.hold == .Nothing
     let lines = a.pencil.hold == .Lines
-    let s = r.snap(t.at, start, reach, millionfold.roads.Snaps { joints: !free, segments: !free, square: lines, tangent: lines, lengths: lines, guides: lines })
+    let s = r.snap(t.at, start, reach, millionfold.roads.Snaps { joints: !free, segments: !free, square: lines && a.pencil.square, tangent: lines && a.pencil.tangent, lengths: lines, guides: lines && a.pencil.guides })
     if a.pencil.hold == .Tiles {
         let m = millionfold.roads.Point { x: std.f32.floor(t.at.x) + 0.5, z: std.f32.floor(t.at.z) + 0.5 }
         if s.pull == .Free { s.at = m }
@@ -187,7 +208,8 @@ priv fn App.draft_road(mut a: App, j: Trade, t: Touch) {
     c.right = if c.foot { 0 } else { a.pencil.right }
     c.left = if c.foot { 0 } else { a.pencil.left }
     c.lift = a.pencil.lift
-    c.twin = if a.pencil.second { a.pencil.apart } else { 0.0 }
+    // Of two one-way roads the second runs back, on the side where oncoming traffic belongs.
+    c.twin = if !a.pencil.second { 0.0 } else if c.one_way { a.pencil.apart * (0.0 - a.city.w.roads.hand()) } else { a.pencil.apart }
     c.long = a.pencil.long
     c.deep = a.pencil.deep
     a.pencil.pen = move c
@@ -300,7 +322,7 @@ priv fn App.stamp_at(mut a: App, j: Trade, at: millionfold.roads.Point) -> Optio
             s.shape = if j == .Clover { .Cloverleaf } else { .Diamond }
             s.radius = c.loops
             s.kind = .Highway
-            s.cross = if c.kind == .Highway { .Avenue } else { c.kind }
+            s.cross = c.kind
             s.whole = !c.ramps
         }
     }
@@ -308,6 +330,43 @@ priv fn App.stamp_at(mut a: App, j: Trade, at: millionfold.roads.Point) -> Optio
     let mark = if on is .Some(k) && (j == .Ring || j == .Circle) { a.city.w.roads.joints[k].at } else { s.at }
     a.pencil.snap = .Some(millionfold.roads.Snap { at: mark, pull: if on is .Some(_) { .Joint } else { .Free } })
     .Some(.Stamp(s))
+}
+
+/// The walk along the water between where the button went down and where the pointer is now.
+priv fn App.shore_at(mut a: App, t: Touch) -> Option<millionfold.roadtool.Deed> {
+    a.pencil.snap = .Some(millionfold.roads.Snap { at: t.at, pull: .Free })
+    if !t.held && !t.released { a.pencil.coast = .None }
+    if !t.held && !t.released || t.from.gap(t.at) < 2.0 { return .None }
+    let asked = (t.from, t.at, a.pencil.clear)
+    if a.pencil.coast is .Some(q) { if q.0 == asked.0 && q.1 == asked.1 && q.2 == asked.2 { return a.pencil.wish.clone() } }
+    a.pencil.coast = .Some(asked)
+    let .Some(s) = millionfold.roadcity.ground(a.city.w).shore(t.from, t.at) else { return .None }
+    let order = (move s).order(a.pencil.clear)
+    .Some(.Lay { order: move order, over: false })
+}
+
+/// A joint or a place on a road in the hand, and where it would go. Without a pull it goes up or down where it is.
+priv fn App.haul_at(mut a: App, t: Touch) -> Option<millionfold.roadtool.Deed> {
+    a.pencil.snap = .None
+    let r = a.city.w.roads
+    let reach = std.f32.clamp(a.camera.dist * 0.02, 0.8, 1.5)
+    if t.pressed || !t.held && !t.released { a.pencil.grab = r.grip(if t.pressed { t.from } else { t.at }, reach) }
+    let .Some(g) = a.pencil.grab else { return .None }
+    let .Some(from) = r.held_at(g) else { return .None }
+    let to = if (t.held || t.released) && t.at.gap(t.from) >= 0.5 { a.drop_at(g, t.at, reach) } else { from }
+    a.pencil.snap = .Some(millionfold.roads.Snap { at: to, pull: .Joint })
+    if to.gap(from) < 0.02 && a.pencil.rise == 0.0 { return .None }
+    .Some(.Shift(millionfold.roads.Shift { grip: g, to, rise: a.pencil.rise, clear: a.pencil.clear }))
+}
+
+/// Where a road in the hand would lie: on another road, in the middle of a tile, or right at the pointer.
+priv fn App.drop_at(a: App, g: millionfold.roads.Grip, p: millionfold.roads.Point, reach: f32) -> millionfold.roads.Point {
+    if a.pencil.hold == .Nothing { return p }
+    let r = a.city.w.roads
+    let own: Vec<u32> = match g { .Joint(j) => r.arms(j).to_vec(), .Road { segment, .. } => [segment] }
+    if r.nearest_joint(p, reach) is .Some(j) { if !own.any({ id => r.segments[id].from == j || r.segments[id].to == j }) { return r.joints[j].at } }
+    if r.nearest_segment(p, reach) is .Some(n) { if !own.contains(n.segment) { return n.at } }
+    if a.pencil.hold == .Tiles { millionfold.roads.Point { x: std.f32.floor(p.x) + 0.5, z: std.f32.floor(p.z) + 0.5 } } else { p }
 }
 
 priv fn App.change_at(mut a: App, j: Trade, t: Touch) -> Option<millionfold.roadtool.Deed> {
@@ -330,6 +389,7 @@ pub fn App.draft_step(mut a: App, up: bool) -> bool {
     let .Some(c) = craft(a.tool) else { return false }
     let way: f32 = if up { 1.0 } else { -1.0 }
     if a.tool is .Road(_) || c.name == "Footpath" { a.pencil.lift = std.f32.clamp(a.pencil.lift + LIFT * way, DEEPEST, HIGHEST) }
+    else if c.name == "Move and raise" { a.pencil.rise = std.f32.clamp(a.pencil.rise + LIFT * way, 0.0 - HIGHEST, HIGHEST) }
     else if c.name == "Interchange" || c.name == "Cloverleaf" { a.pencil.turn = std.f32.rem_euclid(a.pencil.turn + way * std.f32.PI / 12.0, std.f32.TAU) }
     else { return false }
     true
@@ -379,7 +439,14 @@ pub fn App.draft_label(mut a: App) -> str {
             0 => match a.pencil.line { .Bend => "Click where the road begins", .Grid => "Click a corner of the quarter", .Freehand => "Pull along the way", _ => "Pull, or click point by point" }
             1 => "Now the next point", _ => "Now the end"
         })}") }
+    } else if craft(a.tool) is .Some(c) && c.name == "Promenade" {
+        if a.pencil.wish is .None { s.push("\n${a.ui.told("Pull along the edge of the water")}") }
     } else if a.pencil.wish is .None && a.pencil.snap is .None { s.push("\n${a.ui.told("Point at a road")}") }
+    else if craft(a.tool) is .Some(c) && c.name == "Move and raise" {
+        let up = a.pencil.rise
+        if up != 0.0 { s.push("\n${a.ui.sentence(if up > 0.0 { "{} m higher than now" } else { "{} m lower than now" }, [millionfold.names.whole(up.abs().to_i64())])}") }
+        if a.pencil.wish is .None { s.push("\n${a.ui.told("Pull it where it should lie, or choose a height")}") }
+    }
     s
 }
 
@@ -483,6 +550,17 @@ priv fn App.road_form(mut a: App, r: millionfold.ui.Rect) {
     for i in 0..holds.len() { if holds[i] == a.pencil.hold { held = .Some(i) } }
     let words: Vec<str> = ["Hold to tiles", "Hold to lines", "Hold nothing"]
     if a.columns(r, mut y, 3, words, held) is .Some(k) { a.pencil.hold = holds[k] }
+    if a.pencil.hold == .Lines {
+        // Each kind of line can be switched off.
+        let each = (r.w + 4.0) / 3.0
+        let kinds = [("Right angles", a.pencil.square), ("Tangents", a.pencil.tangent), ("Guide lines", a.pencil.guides)]
+        for k in 0u64..3 {
+            let (name, on) = kinds[k]
+            if !a.ui.button(millionfold.ui.rect(r.x + k.to_f32() * each, y, each - 4.0, 25.0), "Pick $name", name, on) { continue }
+            match k { 0 => a.pencil.square = !on, 1 => a.pencil.tangent = !on, _ => a.pencil.guides = !on }
+        }
+        y += 28.0
+    }
     y += 6.0
     if a.tool is .Road(_) { a.verge_row(r, mut y) }
     if a.pencil.line == .Grid {
@@ -549,7 +627,7 @@ priv fn App.ring_form(mut a: App, r: millionfold.ui.Rect) {
 priv fn App.level_form(mut a: App, r: millionfold.ui.Rect) {
     a.rule(r)
     let y = r.y + 16.0
-    a.kind_row(r, mut y, [.Lane, .Street, .Avenue])
+    a.kind_row(r, mut y, [.Lane, .Street, .Avenue, .Highway])
     if craft(a.tool) is .Some(c) && c.name == "Cloverleaf" {
         a.loops_row(r, y)
         y += 38.0
@@ -561,6 +639,20 @@ priv fn App.level_form(mut a: App, r: millionfold.ui.Rect) {
 
 priv fn App.whole_row(mut a: App, r: millionfold.ui.Rect, mut y: f32) {
     if a.columns(r, mut y, 2, ["Whole street", "One piece"], .Some(if a.pencil.whole { 0u64 } else { 1 })) is .Some(k) { a.pencil.whole = k == 0 }
+}
+
+priv fn App.haul_form(mut a: App, r: millionfold.ui.Rect) {
+    a.rule(r)
+    let y = r.y + 16.0
+    let up = a.pencil.rise
+    let told = a.ui.sentence("{} m", [if up > 0.0 { "+${up.to_i64()}" } else { "${up.to_i64()}" }])
+    a.pencil.rise = std.f32.clamp(up + LIFT * a.notches(r, mut y, "Height", told), 0.0 - HIGHEST, HIGHEST)
+    a.clear_row(r, y + 4.0)
+}
+
+priv fn App.shore_form(mut a: App, r: millionfold.ui.Rect) {
+    a.rule(r)
+    a.clear_row(r, r.y + 16.0)
 }
 
 priv fn App.reach_form(mut a: App, r: millionfold.ui.Rect) {

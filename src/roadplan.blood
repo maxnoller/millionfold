@@ -3,7 +3,7 @@
 namespace millionfold.roads
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere, TooNarrow, NotOurs, Claimed }
+pub enum Why { OffMap, TooSteep, TooShort, TooSharp, Blocked, Water, NoMoney, NothingThere, TooNarrow, NotOurs, Claimed, NoCrossing }
 
 /// Why a command cannot be carried out, and the place to point at.
 @derive(Copy)
@@ -27,9 +27,13 @@ pub struct Order {
     /// Side options of the new segments, sums of the `SIDE_` bits.
     right: u16 = 0
     left: u16 = 0
+    /// A ramp, which may run into a road at a slant.
+    slant: bool = false
+    /// Metres above the sea at which the whole road lies, however the ground rises and falls; a walk along the water.
+    held: Option<f32> = .None
 }
 
-pub fn Order.spec(o: Order) -> Spec { if o.foot { foot() } else { spec(o.kind) } }
+pub fn Order.spec(o: Order) -> Spec { if o.foot && ((o.right | o.left) & SIDE_QUAY) != 0 { quay() } else if o.foot { foot() } else { spec(o.kind) } }
 
 /// Metres two roads must keep between them where one passes over the other.
 pub const CLEARANCE: f32 = 5.0
@@ -40,6 +44,8 @@ pub const SHORTEST: f32 = 0.6
 pub const WELD: f32 = 0.6
 /// Two roads must leave a joint at least this far apart, in radians (26 degrees).
 pub const ACUTE: f32 = 0.45
+/// The same for ramps, whose traffic only leaves or joins there (8 degrees).
+pub const SLIGHT: f32 = 0.14
 
 /// A joint of the plan: one that exists, a new one on a segment that is split there, or a new one.
 @derive(Copy)
@@ -69,6 +75,8 @@ pub struct Plan {
     displaced: Vec<u32>
     /// Houses that lose only their garden.
     shortened: Vec<u32> = []
+    /// Ramps, see `Order`.
+    slant: bool = false
 }
 
 /// What a command changed. Each list names everything that is new, different or gone; look at `alive`.
@@ -113,6 +121,7 @@ struct Trace {
     lo: Vec<f32>
     hi: Vec<f32>
     cuts: Vec<Cut>
+    held: Option<f32> = .None
 }
 
 priv fn Trace.length(k: Trace) -> f32 { k.s[k.s.len() - 1] }
@@ -195,8 +204,8 @@ priv fn Trace.solve(mut k: Trace, g: Land, stops: [Stop], slope: f32) fails { Re
         let ground = g.at(k.p[i])
         let level = g.level(k.p[i])
         let bore = lift < -3.0
-        up.push(if bore { ground + lift } else { std.f32.max(ground + lift, if ground < level { level + CLEARANCE } else { level + 1.0 }) })
-        lo.push(if !bore && ground < level { level + 1.0 } else { -1.0e9 })
+        up.push(if k.held is .Some(y) { y } else if bore { ground + lift } else { std.f32.max(ground + lift, if ground < level { level + CLEARANCE } else { level + 1.0 }) })
+        lo.push(if !bore && k.held is .None && ground < level { level + 1.0 } else { -1.0e9 })
         hi.push(1.0e9)
         if k.lo.len() == n {
             lo[i] = std.f32.max(lo[i], k.lo[i])
@@ -239,7 +248,8 @@ priv fn Trace.solve(mut k: Trace, g: Land, stops: [Stop], slope: f32) fails { Re
 }
 
 /// `way` is the direction of the path at hand while it is straight.
-struct Draft { stops: Vec<Stop>, traces: Vec<Trace>, half: f32, way: Point = ORIGIN }
+/// `exact`: ends lie where they were asked for, and only a road right under them takes them.
+struct Draft { stops: Vec<Stop>, traces: Vec<Trace>, half: f32, way: Point = ORIGIN, exact: bool = false, held: Option<f32> = .None }
 
 /// The stop on a segment `along` tiles from its start: one of its joints when that is near, or a split.
 priv fn Draft.split(mut d: Draft, r: Roads, segment: u32, along: f32) -> u32 {
@@ -250,6 +260,8 @@ priv fn Draft.split(mut d: Draft, r: Roads, segment: u32, along: f32) -> u32 {
     if long - along < WELD { return d.at_joint(r, s.to, want) }
     for i in 0..d.stops.len() {
         if d.stops[i].segment == segment && std.f32.abs(d.stops[i].along - along) < WELD { return i.to_u32() }
+        // A joint that slides may have come close.
+        if d.stops[i].slides && (d.stops[i].joint == s.from || d.stops[i].joint == s.to) && d.stops[i].at.gap(want) < WELD { return i.to_u32() }
     }
     let t = r.index.tracks[segment].t_at(along)
     d.stops.push(Stop { at: s.curve.at(t), y: r.height_at(segment, t), segment, along })
@@ -266,7 +278,13 @@ priv fn Draft.at_joint(mut d: Draft, r: Roads, joint: u32, want: Point) -> u32 {
         let along = k.along_at(t)
         // However often it slides, neither side grows too long.
         let rest = k.length() - along
-        if along >= SHORTEST && rest >= SHORTEST && std.f32.max(along, rest) <= LONGEST * 1.05 {
+        // Nor does it come close to another place where this order meets the same road.
+        let free = true
+        for q in d.stops {
+            let near = q.segment != NONE && (r.segments[q.segment].from == joint || r.segments[q.segment].to == joint) || q.slides && r.next_to(joint, q.joint)
+            if near && q.at.gap(s.curve.at(t)) < SHORTEST { free = false }
+        }
+        if free && along >= SHORTEST && rest >= SHORTEST && std.f32.max(along, rest) <= LONGEST * 1.05 {
             d.stops.push(Stop { at: s.curve.at(t), y: s.height(r.joints[s.from].y, r.joints[s.to].y, t), joint, slides: true })
             return (d.stops.len() - 1).to_u32()
         }
@@ -300,7 +318,7 @@ priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u3
     if !g.holds(p) { fail Refused { why: .OffMap, at: p } }
     let ground = g.at(p)
     let level = g.level(p)
-    let y = if ground < level && lift > -3.0 { level + lift } else if lift > -3.0 { std.f32.max(ground + lift, level + 1.0) } else { ground + lift }
+    let y = if d.held is .Some(all) { all } else if ground < level && lift > -3.0 { level + lift } else if lift > -3.0 { std.f32.max(ground + lift, level + 1.0) } else { ground + lift }
     let best = NONE
     let gap: f32 = 1.0e30
     for j in r.index.joints.find(Bounds.around(p, WELD)) {
@@ -328,7 +346,7 @@ priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u3
             let ahead = r.segments[id].curve.heading(t)
             if std.f32.abs(ahead.dot(d.way)) > 0.98 && std.f32.abs(ahead.dot(p.minus(r.segments[id].curve.at(t)))) > o * 0.98 { continue }
         }
-        if o < gap && o < d.half + r.segments[id].half() + 0.02 && level_with(o, y, r.height_at(id, t)) {
+        if o < gap && o < (if d.exact { 0.1 } else { d.half + r.segments[id].half() + 0.02 }) && level_with(o, y, r.height_at(id, t)) {
             gap = o
             best = id
             along = k.along_at(t)
@@ -338,7 +356,7 @@ priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u3
     for j in 0..d.traces.len() {
         for i in 1..d.traces[j].s.len() {
             let (o, f) = piece_gap(d.traces[j].p[i - 1], d.traces[j].p[i], p)
-            if o < gap && o < d.half * 2.0 + 0.02 {
+            if o < gap && o < (if d.exact { 0.1 } else { d.half * 2.0 + 0.02 }) {
                 let s = d.traces[j].s[i - 1] + (d.traces[j].s[i] - d.traces[j].s[i - 1]) * f
                 if !level_with(o, y, d.traces[j].y_at(s)) { continue }
                 gap = o
@@ -349,7 +367,7 @@ priv fn Draft.attach(mut d: Draft, r: Roads, g: Land, p: Point, lift: f32) -> u3
     }
     if path != NONE.to_u64() { return d.on_trace(path, along) }
     if best != NONE { return d.split(r, best, along) }
-    if ground < level && lift > -3.0 && lift < 3.0 { fail Refused { why: .Water, at: p } }
+    if d.held is .None && ground < level && lift > -3.0 && lift < 3.0 { fail Refused { why: .Water, at: p } }
     d.stops.push(Stop { at: p, y })
     (d.stops.len() - 1).to_u32()
 }
@@ -360,7 +378,7 @@ struct Hit { s: f32, segment: u32, along: f32, at: Point }
 
 /// Where the pieces `a`-`b` and `c`-`d` cross, as shares of each.
 @inline
-priv fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<(f32, f32)> {
+fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<(f32, f32)> {
     let v = b.minus(a)
     let w = d.minus(c)
     let q = v.cross(w)
@@ -390,6 +408,32 @@ priv fn Roads.next_to(r: Roads, a: u32, b: u32) -> bool {
     if a == NONE { return false }
     for id in r.index.links[a] { if r.segments[id].from == b || r.segments[id].to == b { return true } }
     false
+}
+
+/// Whether a path ends on a road so close to the joint `j` of that road that it passes it by, without touching any other
+/// road there. Drawn to the joint as well, it would run back along the road it has just reached.
+priv fn Draft.ends_beside(d: Draft, r: Roads, k: Trace, end: Stop, j: u32) -> bool {
+    if end.at.gap(r.joints[j].at) > 3.0 { return false }
+    let on = NONE
+    for id in r.index.links[j] {
+        let s = r.segments[id]
+        if id == end.segment || (end.joint != NONE && (s.from == end.joint || s.to == end.joint)) { on = id }
+    }
+    if on == NONE { return false }
+    let out = r.segments[on].leaving(j)
+    // The road itself, going on behind the joint, and the others.
+    let own: Vec<u32> = [id for id in r.index.links[j] if id == on || angle(out, r.segments[id].leaving(j)) > 2.6]
+    for id in r.index.links[j] {
+        if own.contains(id) { continue }
+        for p in k.p {
+            let (t, gap) = r.index.tracks[id].near(p)
+            if p.gap(end.at) > 5.0 || gap >= d.half + r.segments[id].half() { continue }
+            // Across the road from where the other begins, or on the road itself, where all of them meet anyway.
+            if t <= (if r.segments[id].from == j { 0.0 } else { -1.0 }) || t >= (if r.segments[id].to == j { 1.0 } else { 2.0 }) { continue }
+            if !own.any({ o => r.index.tracks[o].near(p).1 < r.segments[o].half() }) { return false }
+        }
+    }
+    true
 }
 
 /// Finds every place where a path meets the roads that exist and the paths before it.
@@ -432,6 +476,7 @@ priv fn Draft.meet(mut d: Draft, r: Roads, mut k: Trace) {
                     if r.joints[j].at.gap(first.at) < WELD || r.joints[j].at.gap(last.at) < WELD { continue }
                     // The other end of a short road that this path begins or ends at lies behind it, not beside it.
                     if (s < 0.01 && r.next_to(first.joint, j)) || (s > k.s[n - 1] - 0.01 && r.next_to(last.joint, j)) { continue }
+                    if d.ends_beside(r, k, first, j) || d.ends_beside(r, k, last, j) { continue }
                     k.cuts.push(Cut { s, stop: d.at_joint(r, j, r.joints[j].at) })
                 }
             }
@@ -604,13 +649,16 @@ pub fn Roads.steepest(r: Roads, segment: u32) -> f32 {
 priv const OVER: u8 = 1
 priv const BELOW: u8 = 2
 
+/// A walk along the water stands on its wall in water as deep as this, in metres.
+const BROOK: f32 = 1.5
+
 /// What each station needs: 0 for ground, `OVER` for a bridge, `BELOW` for a tunnel.
 priv fn Trace.needs_of(k: Trace, g: Land) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..k.s.len() {
         let ground = g.at(k.p[i])
         let fill = k.y[i] - ground
-        out.push(if fill < -6.5 { BELOW } else if ground < g.level(k.p[i]) || fill > 4.6 || (k.lo.len() > 0 && k.lo[i] > -1.0e8) { OVER } else { 0 })
+        out.push(if fill < -6.5 { BELOW } else if ground < g.level(k.p[i]) - (if k.held is .Some(_) { BROOK } else { 0.0 }) || fill > 4.6 || (k.lo.len() > 0 && k.lo[i] > -1.0e8) { OVER } else { 0 })
     }
     out
 }
@@ -761,13 +809,34 @@ priv fn arms(r: Roads, stops: [Stop], pieces: [Piece], half: f32, i: u32) -> Vec
     out
 }
 
+/// Whether the road of an arm goes on into a segment within a few metres, over joints that only divide it.
+priv fn Arm.leads_to(a: Arm, r: Roads, id: u32) -> bool {
+    if a.segment == NONE || a.to >= FRESH { return false }
+    let at = a.to.to_u32()
+    let last = a.segment
+    let run: f32 = 0.0
+    while run < 4.0 {
+        let on = NONE
+        for o in r.index.links[at] {
+            if o == last || angle(r.segments[last].leaving(at), r.segments[o].leaving(at)) < 2.6 { continue }
+            if o == id { return true }
+            on = o
+        }
+        if on == NONE { return false }
+        run += r.length(on)
+        at = if r.segments[on].from == at { r.segments[on].to } else { r.segments[on].from }
+        last = on
+    }
+    false
+}
+
 /// Tiles from a stop within which piece `k` may still touch another road, given that road's own joints.
-priv fn grace(at: [Arm], dir: Point, k: u64, segment: u32, piece: u64, ends: [u64; 2], both: f32) -> f32 {
+priv fn grace(r: Roads, at: [Arm], dir: Point, k: u64, segment: u32, piece: u64, ends: [u64; 2], both: f32) -> f32 {
     let out: f32 = 0.0
     for a in at {
         if a.piece == k { continue }
         let same = if segment != NONE { a.segment == segment } else { a.piece == piece }
-        if same || a.to == ends[0] || a.to == ends[1] { out = std.f32.max(out, fork(angle(a.dir, dir), both)) }
+        if same || a.to == ends[0] || a.to == ends[1] || (segment != NONE && a.leads_to(r, segment)) { out = std.f32.max(out, fork(angle(a.dir, dir), both)) }
     }
     out
 }
@@ -790,6 +859,37 @@ priv fn Plan.weave(p: Plan, k: u64, track: Track, other: Track, on: (bool, bool)
     }
 }
 
+/// The same for piece `k` at its stop `end`. Where the path only goes on from one piece to the next there, what the
+/// pieces before it have left counts.
+priv fn Plan.grace_on(p: Plan, r: Roads, meet: [Vec<Arm>], tracks: [Track], k: u64, end: u32, segment: u32, other: u64, ends: [u64; 2], both: f32) -> f32 {
+    let piece = k
+    let at = end
+    let run: f32 = 0.0
+    while run < 4.0 {
+        let q = p.pieces[piece]
+        let dir = if q.a == at { q.curve.heading(0.0) } else { q.curve.heading(1.0).times(-1.0) }
+        let left = grace(r, meet[at], dir, piece, segment, other, ends, both)
+        if left > 0.0 { return std.f32.max(left - run, 0.0) }
+        if meet[at].len() != 2 { return 0.0 }
+        let next = if meet[at][0].piece == piece { meet[at][1].piece } else { meet[at][0].piece }
+        if next == NOTHING || next == piece { return 0.0 }
+        piece = next
+        run += tracks[piece].length()
+        at = if p.pieces[piece].a == at { p.pieces[piece].b } else { p.pieces[piece].a }
+    }
+    0.0
+}
+
+/// Whether two places lie on one road that is there: ramps on its two sides may part there as slowly as they like.
+priv fn Roads.carries_both(r: Roads, a: Point, b: Point, y: f32) -> bool {
+    for id in r.index.segments.find(Bounds.around(a, 0.0)) {
+        let (t, gap) = r.index.tracks[id].near(a)
+        let most = r.segments[id].half()
+        if gap < most && r.index.tracks[id].near(b).1 < most && std.f32.abs(r.height_at(id, t) - y) < 1.0 { return true }
+    }
+    false
+}
+
 /// Refuses a piece that runs into a road it does not join.
 priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track], boxes: [Bounds]) fails { Refused } {
     let q = p.pieces[k]
@@ -797,14 +897,12 @@ priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track]
     let long = track.length()
     let half = p.width / 2.0
     let n = std.f32.ceil(long / 0.3).to_u64() + 1
-    let head = q.curve.heading(0.0)
-    let tail = q.curve.heading(1.0).times(-1.0)
     for id in r.index.segments.find(boxes[k]) {
         let s = r.segments[id]
         let both = half + s.half()
         let ends: [u64; 2] = [s.from.to_u64(), s.to.to_u64()]
-        let from = grace(meet[q.a], head, k, id, 0, ends, both)
-        let to = grace(meet[q.b], tail, k, id, 0, ends, both)
+        let from = p.grace_on(r, meet, tracks, k, q.a, id, 0, ends, both)
+        let to = p.grace_on(r, meet, tracks, k, q.b, id, 0, ends, both)
         if from > 0.0 || to > 0.0 { p.weave(k, track, r.index.tracks[id], (p.stops[q.a].lies_on(id, s), p.stops[q.b].lies_on(id, s))) { t => r.height_at(id, t) }? }
         for i in 0..=n {
             let x = long * i.to_f32() / n.to_f32()
@@ -819,16 +917,16 @@ priv fn Plan.strike(p: Plan, r: Roads, k: u64, meet: [Vec<Arm>], tracks: [Track]
         if !boxes[k].meets(boxes[j]) { continue }
         let o = p.pieces[j]
         let ends: [u64; 2] = [key(p.stops, o.a), key(p.stops, o.b)]
-        let from = grace(meet[q.a], head, k, NONE, j, ends, p.width)
-        let to = grace(meet[q.b], tail, k, NONE, j, ends, p.width)
-        if from > 0.0 || to > 0.0 { p.weave(k, track, tracks[j], (q.a == o.a || q.a == o.b, q.b == o.a || q.b == o.b)) { t => p.height_at(j, t) }? }
+        let from = p.grace_on(r, meet, tracks, k, q.a, NONE, j, ends, p.width)
+        let to = p.grace_on(r, meet, tracks, k, q.b, NONE, j, ends, p.width)
+        if from > 0.0 || to > 0.0 || p.slant { p.weave(k, track, tracks[j], (q.a == o.a || q.a == o.b, q.b == o.a || q.b == o.b)) { t => p.height_at(j, t) }? }
         for i in 0..=n {
             let x = long * i.to_f32() / n.to_f32()
             if x < from || long - x < to { continue }
             let t = track.t_at(x)
             let at = q.curve.at(t)
             let (u, gap) = tracks[j].near(at)
-            if gap < p.width - 0.03 && std.f32.abs(p.height_at(k, t) - p.height_at(j, u)) < CLEARANCE - 0.8 { fail Refused { why: .Blocked, at } }
+            if gap < p.width - 0.03 && std.f32.abs(p.height_at(k, t) - p.height_at(j, u)) < CLEARANCE - 0.8 && !(p.slant && r.carries_both(at, o.curve.at(u), p.height_at(k, t))) { fail Refused { why: .Blocked, at } }
         }
     }
 }
@@ -886,9 +984,16 @@ fn Roads.tread(r: Roads, g: Land, k: Track, s: Segment, ends: (f32, f32), clear:
 
 /// Whether a road could lie here again: the ground is ours and free, and no building stands in its way but those in `mine`.
 pub fn Roads.fits(r: Roads, g: Land, s: Segment, mine: Vec<u32>) -> bool {
+    let .Some(found) = r.in_its_way(g, s) else { return false }
+    for b in found { if !mine.contains(b) { return false } }
+    true
+}
+
+/// The buildings that stand where a road lies or could lie, or nothing if the ground itself does not allow it.
+pub fn Roads.in_its_way(r: Roads, g: Land, s: Segment) -> Option<Vec<u32>> {
     let k = Track.new(s.curve)
     let found: Vec<u32> = []
-    if (try r.tread(g, k, s, (r.joints[s.from].y, r.joints[s.to].y), true, mut found)).is_err() { return false }
+    if (try r.tread(g, k, s, (r.joints[s.from].y, r.joints[s.to].y), true, mut found)).is_err() { return .None }
     if s.form != .Tunnel {
         for id in r.index.lots.find(k.bounds().grown(s.half())) {
             let l = r.lots[id]
@@ -896,8 +1001,7 @@ pub fn Roads.fits(r: Roads, g: Land, s: Segment, mine: Vec<u32>) -> bool {
             if l.building != 0 && k.lot_gap(l) < std.f32.max(s.half() - 0.45, 0.02) { found.push(l.building - 1) }
         }
     }
-    for b in found { if !mine.contains(b) { return false } }
-    true
+    .Some(found)
 }
 
 /// Works out an order in full, or says why and where it cannot be done. The roads must be fresh.
@@ -909,7 +1013,7 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
         ahead: if o.one_way { s.lanes * 2 } else { s.lanes }, back: if o.one_way { 0 } else { s.lanes }
     }
     if !like.has_room(o.right) || !like.has_room(o.left) { fail Refused { why: .TooNarrow, at: like.curve.a } }
-    let d = Draft { stops: [], traces: [], half: s.width / 2.0 }
+    let d = Draft { stops: [], traces: [], half: s.width / 2.0, exact: o.slant, held: o.held }
     for path in o.paths {
         let c = path.curve
         d.way = if c.is_straight() { c.d.minus(c.a).unit() } else { ORIGIN }
@@ -923,6 +1027,7 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
             fail Refused { why: .TooSharp, at: c2.at(worst.to_f32() / 32.0) }
         }
         let k = trace(c2, path.lift_a, path.lift_b)
+        k.held = o.held
         for p in k.p { if !g.holds(p) { fail Refused { why: .OffMap, at: p } } }
         k.cuts.push(Cut { s: 0.0, stop: a })
         k.cuts.push(Cut { s: k.length(), stop: b })
@@ -941,7 +1046,7 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
     let p = Plan {
         stops: std.mem.take(mut d.stops), pieces: move pieces, kind: if o.foot { .Lane } else { o.kind }, width: s.width
         ahead: like.ahead, back: like.back
-        right: o.right, left: o.left, cleared: [], displaced: []
+        right: o.right, left: o.left, cleared: [], displaced: [], slant: o.slant
     }
     let meet: Vec<Vec<Arm>> = []
     for i in 0..p.stops.len() { meet.push(arms(r, p.stops, p.pieces, p.width / 2.0, i.to_u32())) }
@@ -949,7 +1054,7 @@ pub fn Roads.plan(r: Roads, g: Land, o: Order) -> Plan fails { Refused } {
         for a in 0..meet[i].len() {
             for b in 0..a {
                 if meet[i][a].piece == NOTHING && meet[i][b].piece == NOTHING { continue }
-                if angle(meet[i][a].dir, meet[i][b].dir) < ACUTE { fail Refused { why: .TooSharp, at: p.stops[i].at } }
+                if angle(meet[i][a].dir, meet[i][b].dir) < (if o.slant { SLIGHT } else { ACUTE }) { fail Refused { why: .TooSharp, at: p.stops[i].at } }
             }
         }
     }
