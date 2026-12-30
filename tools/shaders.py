@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""shaders.py [soft]   Translates the shaders of the city from the sources of this folder, without a window and without a build, and
+prints what the driver complains about. Five seconds instead of minutes. Run it twice: on the graphics card, and with `soft` as computers
+without one do it, because the two forgive different mistakes. New programs: add a line at the end."""
+import ctypes as C, re, sys
+def const(f,n):
+    s=open(f'src/{f}.blood').read(); m=re.search(r'const '+n+r'\b[^=]*= r#"(.*?)"#',s,re.S)
+    if not m: sys.exit(f'no {n} in {f}')
+    return m[1]
+sh=lambda n:const('shaders',n)
+E=C.CDLL('libEGL.so.1'); E.eglGetProcAddress.restype=C.c_void_p; E.eglGetProcAddress.argtypes=[C.c_char_p]
+def fn(n,r,*a): return C.CFUNCTYPE(r,*a)(E.eglGetProcAddress(n.encode()))
+V=C.c_void_p; I=C.c_int
+devs=(V*8)(); k=I(); fn('eglQueryDevicesEXT',I,I,C.POINTER(V),C.POINTER(I))(8,devs,C.byref(k))
+gpd=fn('eglGetPlatformDisplayEXT',V,I,V,V)
+E.eglInitialize.argtypes=[V,V,V]; E.eglCreateContext.restype=V; E.eglCreateContext.argtypes=[V,V,V,C.POINTER(I)]; E.eglMakeCurrent.argtypes=[V]*4; E.eglBindAPI.argtypes=[I]; E.eglTerminate.argtypes=[V]
+ok=False
+for i in range(k.value):
+    d=gpd(0x313F,devs[i],None)
+    if not d or not E.eglInitialize(d,None,None): continue
+    E.eglBindAPI(0x30A2); x=E.eglCreateContext(d,None,None,(I*7)(0x3098,4,0x30FB,3,0x30FD,1,0x3038))
+    if x and E.eglMakeCurrent(d,None,None,x):
+        s=fn('glGetString',C.c_char_p,I)(0x1F01).decode(); want='llvmpipe' if 'soft' in sys.argv else 'NVIDIA'
+        if want.lower() in s.lower() or want=='NVIDIA' and 'GTX' in s: ok=True; print(s); break
+if not ok: sys.exit('no context')
+cs=fn('glCreateShader',I,I); ss=fn('glShaderSource',None,I,I,C.POINTER(C.c_char_p),V); cc=fn('glCompileShader',None,I); gi=fn('glGetShaderiv',None,I,I,C.POINTER(I)); gl=fn('glGetShaderInfoLog',None,I,I,V,C.c_char_p)
+cp=fn('glCreateProgram',I); at=fn('glAttachShader',None,I,I); lk=fn('glLinkProgram',None,I); pi=fn('glGetProgramiv',None,I,I,C.POINTER(I)); pl=fn('glGetProgramInfoLog',None,I,I,V,C.c_char_p)
+N=re.search(r'const N: u64 = (\d+)',open('src/world.blood').read())[1]
+def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+define+sh('FRAME')+(sh('LIGHT')+const('surfaces','SURFACES') if light else '')+body
+bad=0
+def prog(name,v,f):
+    global bad; p=cp(); r=I(); b=C.create_string_buffer(6000)
+    for t,x in ((0x8B31,v),(0x8B30,f)):
+        o=cs(t); ss(o,1,(C.c_char_p*1)(x.encode()),None); cc(o); gi(o,0x8B81,C.byref(r))
+        if not r.value: gl(o,6000,None,b); bad+=1; print(name,'vertex' if t==0x8B31 else 'fragment',b.value.decode()[:1500])
+        at(p,o)
+    lk(p); pi(p,0x8B82,C.byref(r))
+    if not r.value: pl(p,6000,None,b); bad+=1; print(name,'link',b.value.decode()[:600])
+    else: print('ok',name)
+COV,SUR,PLA=(const('decor_draw',n) for n in('COVERS','SURFACE','PLACE'))
+M='#define MELT 0.25\n'; F='#define FAR\n'
+arch=''.join(re.findall(r'= r#"(.*?)"#',open('src/arch_glsl.blood').read(),re.S))
+arch='const vec3 ARCH_PAL[256]=vec3[256]('+','.join(['vec3(0.5)']*256)+');\nconst vec4 ARCH_OPEN[64]=vec4[64]('+','.join(['vec4(0.5)']*64)+');\n'+arch
+houses=arch+COV+SUR+sh('MESH_F'); st=PLA+sh('MESH_V')
+prog('land',full('',0,sh('LAND_V')),full('',1,COV+const('ground_draw','PAINTED')+sh('LAND_F')))
+prog('water',full('',0,const('waves','CORNERS')),full('',1,const('waves','SURFACE')+const('waves','FRAGMENT')))
+prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
+prog('mesh',full('',0,st),full('',1,houses))
+prog('mesh_melt',full(M,0,st),full(M,1,houses))
+prog('mesh_far',full(F,0,st),full(F,1,houses))
+prog('flora',full(M,0,sh('FLORA_V')),full(M,1,sh('FLORA_F')))
+prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
+prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
+print('errors',bad); sys.exit(bad>0)
