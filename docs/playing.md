@@ -17,6 +17,13 @@ Choose **New city**, a kind of land, and a difficulty. A guide with nine steps t
 
 You can skip the guide at any time. The **Handbook** in the menu explains every rule.
 
+## A city to look at
+
+**Visit a city** on the start screen shows what a grown town can look like: Velmouth, on a river bay, with 180,000 people,
+an old centre, a harbour, a business quarter and garden suburbs. The first visit builds it, which takes about half a minute; later ones
+load it. A flight then takes you to nine places. End it whenever you like: the city waits, and from then on it is yours to
+change. Saving asks for a name, so the next visit finds Velmouth as it was.
+
 ## Keys
 
 All of them can be changed under Settings, and F1 shows them in the game.
