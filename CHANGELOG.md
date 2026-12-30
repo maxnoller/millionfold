@@ -5,7 +5,7 @@ older saved cities keep loading.
 
 ## Next
 
-Nothing a player would notice yet.
+- A cloverleaf whose loops are too tight to climb to the upper road says so, instead of blaming the ground
 
 ## 0.3.0
 
