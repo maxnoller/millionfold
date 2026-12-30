@@ -1,0 +1,570 @@
+/// The ground between and behind houses: gardens, hedges, car parks, courts and works yards, where there would otherwise
+/// be plain meadow. Lengths are in tiles of 16 m.
+///
+/// Every patch of open ground belongs to the nearest building, up to a depth behind it and beside it, and is laid out along
+/// its walls. `sheet` tells the ground shader which building that is on every tile (`plotted` in `shaders.LAND_F`), and the
+/// shader paints the parcels as far as the eye reaches. `plan` puts hedges, sheds and cars where the painting has room for
+/// them; they are made of parts that vanish at a few tiles' distance.
+namespace millionfold.yards
+
+const N: u64 = millionfold.world.N
+const TAU: f32 = 6.2831853
+
+/// How paved the ground around a works is; nothing else reaches this.
+pub const WORKS: u32 = 15
+/// The shader learns where a building stands to 1/128 of a tile, and how long its sides are to 1/32.
+const FINE: f32 = 128.0
+const COARSE: f32 = 32.0
+/// How far the ground in front of a building goes on; the road mostly covers it.
+const FORE: f32 = 0.35
+/// The most ground beside and behind a building.
+const ASIDE: f32 = 0.875
+const BEHIND: f32 = 1.9
+
+/// How paved the ground beside a building is, 0 for gardens to 15 for a works; nothing for what stands in open country.
+pub fn worth(b: millionfold.world.Building) -> Option<u32> {
+    if !b.alive { return .None }
+    .Some(match b.zone {
+        .HomesLow => 0, .Terrace => 1, .HomesMid | .LowCost => 4, .HomesHigh => 5, .Mixed => 7
+        .Offices => 9, .ShopsLow => 11, .ShopsHigh => 12, .Industry => WORKS
+        .None => match b.kind {
+            .Park | .Cemetery => 1
+            .Plaza => 6
+            .SeaWind | .RiverDam | .Landfill | .SolarField | .WindFarm | .Pump | .Outfall | .HeatWell => { return .None }
+            _ => if millionfold.models.lot(b) == 5 { WORKS } else { 7 }
+        }
+    })
+}
+
+/// The part of a tile's state that the ground of buildings depends on, for the fingerprint of its chunk.
+pub fn trace(w: millionfold.world.World, i: u64) -> u32 {
+    if w.trees[i] >= WOODS || w.is_claimed(i) { 7 } else if w.roads.live && w.road[i] != .None { 1 } else { 0 }
+}
+
+/// The part of a building's state that its ground depends on.
+pub fn footing(b: millionfold.world.Building) -> u32 {
+    match worth(b) { .Some(q) => 1 + q + b.size.to_u32() * 16, .None => 0 }
+}
+
+/// From so many trees on a tile is a wood and stays one.
+const WOODS: u8 = 60
+
+/// Dry, free of woods, and not taken by a railway or the like.
+priv fn is_land(w: millionfold.world.World, i: u64) -> bool {
+    !w.wet(i) && w.trees[i] < WOODS && !w.is_claimed(i) && (w.roads.live || w.road[i] == .None)
+}
+
+/// A building with the ground it uses, as the shader sees it. `u` runs along its front and `v` towards its road.
+@derive(Copy)
+pub struct Plot {
+    at: millionfold.roads.Point, face: millionfold.roads.Point, turn: f32
+    /// Half its width and depth.
+    wide: f32, deep: f32
+    /// Half its diagonal.
+    round: f32
+    back: f32, left: f32, right: f32
+    paved: u32
+    /// Where it stands in 128ths of a tile, how it is turned in 1024ths, and the number its ground is drawn from.
+    kx: i64, kz: i64, kt: u32, h: u32
+    /// Building index plus one.
+    id: u32
+}
+
+pub fn Plot.is_green(p: Plot) -> bool { p.paved != WORKS && (p.h >> 20 & 15) >= p.paved }
+
+/// The building in `slot` and the number its ground is drawn from, or nothing for one that has no ground of its own.
+@overflow(wrap)
+pub fn Plot.of(w: millionfold.world.World, slot: u32) -> Option<Plot> {
+    let .Some(paved) = worth(w.buildings[slot]) else { return .None }
+    let s = millionfold.roadcity.stance(w, slot)
+    let kx = std.f32.round(s.x * FINE).to_i64()
+    let kz = std.f32.round(s.z * FINE).to_i64()
+    let kt = std.f32.round(std.f32.rem_euclid(s.turn / TAU, 1.0) * 1024.0).to_u32() % 1024
+    let turn = kt.to_f32() * TAU / 1024.0
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let h = millionfold.world.mix((kx.to_u32() * 374761393) ^ (kz.to_u32() * 668265263))
+    .Some(Plot {
+        at: millionfold.roads.Point { x: kx.to_f32() / FINE, z: kz.to_f32() / FINE }, face: millionfold.roads.Point { x: sin, z: cos }, turn
+        wide: coarse(s.width / 2.0, 255), deep: coarse(s.depth / 2.0, 255), round: std.f32.hypot(s.width, s.depth) / 2.0 + 0.05, back: 0.0, left: 0.0, right: 0.0, paved, kx, kz, kt, h, id: slot + 1
+    })
+}
+
+/// Finds out how far the ground of a building goes before a road ends it.
+priv fn Plot.spread(mut p: Plot, w: millionfold.world.World) {
+    // Behind a large building less, so that nobody who shares that ground stands further off than `AROUND`.
+    let want = std.f32.min(1.0 + (BEHIND - 1.0) * (p.h >> 4 & 15).to_f32() / 15.0, std.f32.max((AROUND.to_f32() - 0.3 - p.deep) / 2.0, 0.0))
+    let u = p.wide * 0.8
+    for x in [0.0 - u, 0.0, u] { want = std.f32.min(want, p.open(w, x, 0.0 - p.deep, 0.0, -1.0, want)) }
+    p.back = coarse(want, 63)
+    let side = std.f32.clamp((AROUND.to_f32() - 0.3 - p.wide) / 2.0, 0.0, ASIDE)
+    for v in [0.0f32, p.deep * -0.8] {
+        p.left = std.f32.max(p.left, p.open(w, 0.0 - p.wide, v, -1.0, 0.0, side))
+        p.right = std.f32.max(p.right, p.open(w, p.wide, v, 1.0, 0.0, side))
+    }
+    p.left = std.f32.floor(p.left * 8.0) / 8.0
+    p.right = std.f32.floor(p.right * 8.0) / 8.0
+}
+
+priv fn coarse(x: f32, most: u32) -> f32 { std.f32.min(std.f32.round(x * COARSE), most.to_f32()) / COARSE }
+
+/// How far one can go from a wall until the middle of a road, which is where its tiles begin and half a tile more.
+priv fn Plot.open(p: Plot, w: millionfold.world.World, u: f32, v: f32, du: f32, dv: f32, most: f32) -> f32 {
+    let far: f32 = 0.25
+    while far < most {
+        let q = p.place(u + du * far, v + dv * far)
+        if q.x < 0.0 || q.z < 0.0 || q.x >= N.to_f32() || q.z >= N.to_f32() { return 0.0 }
+        let i = millionfold.world.at(q.x.to_u64(), q.z.to_u64())
+        if w.road[i] != .None && w.plot[i] == 0 { return std.f32.min(far + 0.4, most) }
+        far += 0.25
+    }
+    most
+}
+
+/// The point at `u`, `v` of a plot.
+pub fn Plot.place(p: Plot, u: f32, v: f32) -> millionfold.roads.Point {
+    millionfold.roads.Point { x: p.at.x + p.face.z * u + p.face.x * v, z: p.at.z - p.face.x * u + p.face.z * v }
+}
+
+/// The other way round.
+priv fn Plot.frame(p: Plot, q: millionfold.roads.Point) -> (f32, f32) {
+    let d = q.minus(p.at)
+    (d.x * p.face.z - d.z * p.face.x, d.x * p.face.x + d.z * p.face.z)
+}
+
+/// Distance from a point to the walls; 0 inside.
+@inline
+pub fn Plot.gap(p: Plot, q: millionfold.roads.Point) -> f32 {
+    let (u, v) = p.frame(q)
+    let (x, y) = (std.f32.max(std.f32.abs(u) - p.wide, 0.0), std.f32.max(std.f32.abs(v) - p.deep, 0.0))
+    std.f32.sqrt(x * x + y * y)
+}
+
+/// How far inside the ground of a building a point lies, neighbours left aside; below 0 outside.
+priv fn Plot.within(p: Plot, q: millionfold.roads.Point) -> f32 {
+    let (u, v) = p.frame(q)
+    std.f32.min(std.f32.min(u + p.wide + p.left, p.wide + p.right - u), std.f32.min(v + p.deep + p.back, p.deep + FORE - v))
+}
+
+/// Tiles around a stretch of land from which buildings may reach into it.
+pub const AROUND: u64 = 5
+/// How far from the walls of a building the shader may ask for it.
+const ASKED: f32 = 2.8
+
+/// All buildings with ground of their own that matter to the `side` by `side` tiles from `left`, `top`.
+pub fn plots_around(w: millionfold.world.World, left: u64, top: u64, side: u64) -> Vec<Plot> {
+    let (x0, y0) = (std.num.max(left, AROUND) - AROUND, std.num.max(top, AROUND) - AROUND)
+    let (x1, y1) = (left + side + AROUND, top + side + AROUND)
+    let here = millionfold.roads.Bounds { x0: left.to_f32(), z0: top.to_f32(), x1: (left + side).to_f32(), z1: (top + side).to_f32() }
+    let out: Vec<Plot> = []
+    let seen: Vec<u32> = []
+    for y in y0..std.num.min(y1, N) {
+        for x in x0..std.num.min(x1, N) {
+            let i = y * N + x
+            let p = w.plot[i]
+            if p == 0 || (x > x0 && w.plot[i - 1] == p) || (y > y0 && w.plot[i - N] == p) || seen.contains(p) { continue }
+            seen.push(p)
+            if Plot.of(w, p - 1) is .Some(plain) {
+                let q = plain
+                if here.meets(millionfold.roads.Bounds.around(q.at, q.round + ASKED)) { q.spread(w) }
+                out.push(q)
+            }
+        }
+    }
+    out
+}
+
+/// The nearest building of each tile for the shader, two numbers a tile, for the `side` by `side` tiles from `x0`, `y0`.
+pub fn sheet(w: millionfold.world.World, plots: Vec<Plot>, x0: u64, y0: u64, side: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(side * side * 2, 0)
+    let best = Vec.filled<f32>(side * side, ASKED)
+    for p in plots {
+        let r = p.round + ASKED
+        let ax = std.f32.max(p.at.x - r - x0.to_f32(), 0.0).to_u64()
+        let ay = std.f32.max(p.at.z - r - y0.to_f32(), 0.0).to_u64()
+        let bx = std.num.min(std.f32.max(p.at.x + r + 1.0 - x0.to_f32(), 0.0).to_u64(), side)
+        let by = std.num.min(std.f32.max(p.at.z + r + 1.0 - y0.to_f32(), 0.0).to_u64(), side)
+        for y in ay..by {
+            for x in ax..bx {
+                // Under another building nobody asks for this one.
+                let i = millionfold.world.at(x0 + x, y0 + y)
+                if w.plot[i] != p.id && (w.plot[i] != 0 || !is_land(w, i)) { continue }
+                let gap = p.gap(millionfold.roads.Point { x: (x0 + x).to_f32() + 0.5, z: (y0 + y).to_f32() + 0.5 })
+                let k = y * side + x
+                if gap >= best[k] { continue }
+                let cx = p.kx - ((x0 + x) * 128).to_i64() + 1024
+                let cz = p.kz - ((y0 + y) * 128).to_i64() + 1024
+                if cx < 0 || cz < 0 || cx > 2047 || cz > 2047 { continue }
+                best[k] = gap
+                out[k * 2] = cx.to_u32() | cz.to_u32() << 11 | p.paved << 22 | (p.left * 8.0).to_u32() << 26 | (p.right * 8.0).to_u32() << 29
+                out[k * 2 + 1] = p.kt | (p.wide * COARSE).to_u32() << 10 | (p.deep * COARSE).to_u32() << 18 | (p.back * COARSE).to_u32() << 26
+            }
+        }
+    }
+    out
+}
+
+/// What stands on open ground.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Thing { Tree, Bush, Shed, Bed, Table, Car, Planter, Bench, Skip, Crates, Pipes }
+
+/// Half the size of the round place each thing needs.
+pub fn Thing.needs(t: Thing) -> f32 {
+    match t { .Tree => 0.15, .Bush => 0.07, .Shed => 0.11, .Bed => 0.10, .Table => 0.10, .Car => 0.145, .Planter => 0.08, .Bench => 0.07, .Skip => 0.16, .Crates => 0.14, .Pipes => 0.15 }
+}
+
+@derive(Copy)
+pub struct Spot { at: millionfold.roads.Point, turn: f32, what: Thing, h: u32
+    /// Building index plus one of the house it belongs to.
+    id: u32
+}
+
+/// A straight hedge or fence.
+@derive(Copy)
+pub struct Hedge { a: millionfold.roads.Point, b: millionfold.roads.Point, h: u32 }
+
+pub struct Plan { hedges: Vec<Hedge> = [], spots: Vec<Spot> = [] }
+
+/// Room a hedge keeps from walls, pavements and decorations, measured from its middle line.
+const KEEP: f32 = 0.05
+/// Shorter pieces of hedge are left out.
+const SHORT: f32 = 0.18
+
+/// What garden things keep clear of besides buildings: roads by number with half their width, and decorations.
+pub struct Ground { ways: Vec<(u32, f32)> = [], things: Vec<(millionfold.roads.Point, f32)> = [] }
+
+pub fn Ground.of(w: millionfold.world.World, b: millionfold.roads.Bounds) -> Ground {
+    let g = Ground {}
+    for id in w.roads.segments_in(b) {
+        let s = w.roads.segments[id]
+        if s.form != .Tunnel { g.ways.push((id, s.half())) }
+    }
+    if w.style.decor.items.len() == 0 { return g }
+    let mid = millionfold.roads.Point { x: (b.x0 + b.x1) / 2.0, z: (b.z0 + b.z1) / 2.0 }
+    for id in w.style.decor.near(mid, (b.x1 - b.x0 + b.z1 - b.z0) / 2.0) {
+        let i = w.style.decor.items[id]
+        g.things.push((i.at, i.kind.spec().reach / 2.0 + i.long / 2.0))
+    }
+    g
+}
+
+/// Whether a point keeps `r` away from roads and decorations, on land that may be used.
+pub fn Ground.is_free(g: Ground, w: millionfold.world.World, p: millionfold.roads.Point, r: f32) -> bool {
+    let top = N.to_f32() - 1.0
+    if p.x < 1.0 || p.z < 1.0 || p.x >= top || p.z >= top || !is_land(w, millionfold.world.at(p.x.to_u64(), p.z.to_u64())) { return false }
+    for s in g.ways { if w.roads.index.tracks[s.0].near(p).1 - s.1 < r { return false } }
+    g.is_kept(p, r)
+}
+
+priv fn Ground.is_kept(g: Ground, p: millionfold.roads.Point, r: f32) -> bool {
+    for s in g.things { if s.0.gap(p) - s.1 < r { return false } }
+    true
+}
+
+/// Plans what stands on the ground of the buildings whose middle lies on the `side` by `side` tiles from `x0`, `y0`.
+pub fn plan(w: millionfold.world.World, plots: Vec<Plot>, x0: u64, y0: u64, side: u64) -> Plan {
+    let out = Plan {}
+    let g = Ground.of(w, millionfold.roads.Bounds { x0: x0.to_f32() - 4.0, z0: y0.to_f32() - 4.0, x1: (x0 + side).to_f32() + 4.0, z1: (y0 + side).to_f32() + 4.0 })
+    for p in plots {
+        if p.at.x < x0.to_f32() || p.at.z < y0.to_f32() || p.at.x >= (x0 + side).to_f32() || p.at.z >= (y0 + side).to_f32() { continue }
+        let reach = p.wide + p.deep + BEHIND + 0.5
+        // Where the ground of a neighbour begins on ours, both walls are equally far, so this is as far as neighbours matter.
+        let most = p.round + 2.0 * std.f32.max(p.back, std.f32.max(p.left, p.right)) + 0.1
+        let rivals = [q for q in plots if q.gap(p.at) < most && q.id != p.id]
+        let open = p.is_open(rivals)
+        if !open.0 && !open.1 && !open.2 { continue }
+        let near = Ground { ways: [s for s in g.ways if w.roads.index.tracks[s.0].near(p.at).1 - s.1 < reach + ASIDE], things: g.things.clone() }
+        if p.is_green() { p.hedge(w, rivals, near, open, mut out) }
+        p.fill(w, rivals, near, mut out)
+    }
+    out
+}
+
+/// Whether there is ground on the left, behind and on the right, or neighbours stand close to that wall all along.
+priv fn Plot.is_open(p: Plot, rivals: Vec<Plot>) -> (bool, bool, bool) {
+    let a = 0.0 - p.deep - 0.2
+    let left = p.left > 0.2 && (p.is_clear(rivals, 0.0 - p.wide - 0.2, p.deep * -0.8) || p.is_clear(rivals, 0.0 - p.wide - 0.2, p.deep * 0.8))
+    let back = p.back > 0.2 && (p.is_clear(rivals, 0.0, a) || p.is_clear(rivals, p.wide * -0.8, a) || p.is_clear(rivals, p.wide * 0.8, a))
+    let right = p.right > 0.2 && (p.is_clear(rivals, p.wide + 0.2, p.deep * -0.8) || p.is_clear(rivals, p.wide + 0.2, p.deep * 0.8))
+    (left, back, right)
+}
+
+priv fn Plot.is_clear(p: Plot, rivals: Vec<Plot>, u: f32, v: f32) -> bool {
+    let at = p.place(u, v)
+    for o in rivals { if o.gap(at) < 0.2 { return false } }
+    true
+}
+
+/// Runs a hedge around the ground of a building: along its own edge, and where a neighbour's ground begins.
+priv fn Plot.hedge(p: Plot, w: millionfold.world.World, rivals: Vec<Plot>, g: Ground, open: (bool, bool, bool), mut out: Plan) {
+    // Rays from the walls outwards, from the front on the left round the back to the front on the right.
+    let rays: Vec<(f32, f32, f32, f32)> = []
+    let (l, r, b) = (0.0 - p.wide - p.left, p.wide + p.right, 0.0 - p.deep - p.back)
+    let along = std.f32.ceil(p.deep * 2.0 / 0.8)
+    let across = std.f32.ceil(p.wide * 2.0 / 0.8)
+    if open.0 { for k in 0..along.to_u64() {
+        let v = p.deep - p.deep * 2.0 * k.to_f32() / along
+        rays.push((0.0 - p.wide, v, l, v))
+    } }
+    if open.0 || open.1 { fan(mut rays, 0.0 - p.wide, 0.0 - p.deep, l, b, false) }
+    if open.1 { for k in 1..across.to_u64() {
+        let u = 0.0 - p.wide + p.wide * 2.0 * k.to_f32() / across
+        rays.push((u, 0.0 - p.deep, u, b))
+    } }
+    if open.1 || open.2 { fan(mut rays, p.wide, 0.0 - p.deep, r, b, true) }
+    if open.2 { for k in 1..=along.to_u64() {
+        let v = p.deep * 2.0 * k.to_f32() / along - p.deep
+        rays.push((p.wide, v, r, v))
+    } }
+    let last = p.at
+    let from = p.at
+    let whose: u64 = 0
+    let run = false
+    for k in 0..rays.len() {
+        let q = rays[k]
+        let (end, who) = p.reach_of(p.place(q.0, q.1), p.place(q.2, q.3), rivals)
+        // Where a neighbour's ground begins, the hedge belongs to one of the two.
+        let ours = who == 0 || { let o = rivals[who - 1]
+            !o.is_green() || p.h < o.h }
+        if run {
+            let straight = std.f32.abs(end.minus(from).unit().cross(last.minus(from).unit())) < 0.03
+            if !ours || who != whose || (last.gap(from) > 0.01 && !straight) {
+                trim(w, g, p, rivals, from, last, mut out)
+                // A corner joins the two pieces; a change of neighbour leaves no more than a step.
+                from = last
+            }
+        }
+        if ours && !run { from = end }
+        run = ours
+        whose = who
+        last = end
+    }
+    if run { trim(w, g, p, rivals, from, last, mut out) }
+}
+
+/// Rays from a corner of the walls to the outline of the ground around it.
+priv fn fan(mut rays: Vec<(f32, f32, f32, f32)>, u: f32, v: f32, u1: f32, v1: f32, back: bool) {
+    let a: [(f32, f32); 5] = [(u1, v), (u1, v + (v1 - v) * 0.5), (u1, v1), (u + (u1 - u) * 0.5, v1), (u, v1)]
+    for k in 0u64..5 {
+        let e = a[if back { 4 - k } else { k }]
+        rays.push((u, v, e.0, e.1))
+    }
+}
+
+/// How far the ground of a building goes on the way from its wall to its edge, and which neighbour ends it, counted from 1.
+priv fn Plot.reach_of(p: Plot, a: millionfold.roads.Point, b: millionfold.roads.Point, rivals: Vec<Plot>) -> (millionfold.roads.Point, u64) {
+    let far = a.gap(b)
+    let tip = b
+    let end: f32 = 1.0
+    let who: u64 = 0
+    if far < 0.01 { return (a, 0) }
+    for k in 0..rivals.len() {
+        // Neighbours whose circle the ray does not reach are the most.
+        let (dx, dz) = (rivals[k].at.x - tip.x, rivals[k].at.z - tip.z)
+        let clear = far * end + rivals[k].round
+        if dx * dx + dz * dz > clear * clear { continue }
+        // The ray leaves the wall by the shortest way, so its length is the distance to the wall.
+        if rivals[k].gap(tip) >= far * end { continue }
+        let q = rivals[k]
+        let lo: f32 = 0.0
+        let hi = end
+        // Both distances are nearly straight lines, so the point where they cross is found in a few steps.
+        let below = q.gap(a)
+        let above = q.gap(a.mix(b, hi)) - far * hi
+        for _ in 0u64..3 {
+            let t = lo + (hi - lo) * below / std.f32.max(below - above, 0.0001)
+            let off = q.gap(a.mix(b, t)) - far * t
+            if off < 0.0 {
+                hi = t
+                above = off
+            } else {
+                lo = t
+                below = off
+            }
+        }
+        end = lo + (hi - lo) * below / std.f32.max(below - above, 0.0001)
+        tip = a.mix(b, end)
+        who = k + 1
+    }
+    (tip, who)
+}
+
+/// Lays a hedge along the clear stretches of a line.
+priv fn trim(w: millionfold.world.World, g: Ground, p: Plot, rivals: Vec<Plot>, a: millionfold.roads.Point, b: millionfold.roads.Point, mut out: Plan) {
+    let long = a.gap(b)
+    if long < SHORT { return }
+    let mid = a.mix(b, 0.5)
+    let near = Ground { ways: [s for s in g.ways if w.roads.index.tracks[s.0].near(mid).1 - s.1 < long / 2.0 + KEEP], things: [s for s in g.things if s.0.gap(mid) - s.1 < long / 2.0 + KEEP] }
+    let walls = [q for q in rivals if q.gap(mid) < long / 2.0 + KEEP]
+    let steps = std.f32.ceil(long / 0.12).to_u64()
+    let begun: u64 = 0
+    for k in 0..=steps + 1 {
+        if k <= steps {
+            let q = a.mix(b, k.to_f32() / steps.to_f32())
+            let good = p.gap(q) > KEEP
+            // Between two rays the line may cut a corner of a neighbour.
+            for o in walls { if o.gap(q) < KEEP { good = false } }
+            if good && near.is_free(w, q, KEEP) { continue }
+        }
+        if k > begun + 1 {
+            let c = a.mix(b, begun.to_f32() / steps.to_f32())
+            let d = a.mix(b, (k - 1).to_f32() / steps.to_f32())
+            if c.gap(d) >= SHORT { out.hedges.push(Hedge { a: c, b: d, h: p.h }) }
+        }
+        begun = k + 1
+    }
+}
+
+/// Where in the plan the things of the last building begin.
+priv fn own_from(out: Plan, id: u32) -> u64 {
+    let k = out.spots.len()
+    while k > 0 && out.spots[k - 1].id == id { k -= 1 }
+    k
+}
+
+/// Puts one thing on the ground of a building if there is room for it. `v` counts from the back wall outwards.
+priv fn Plot.put(p: Plot, w: millionfold.world.World, rivals: Vec<Plot>, g: Ground, mut out: Plan, what: Thing, u: f32, v: f32, turn: f32, k: u32) {
+    let q = p.place(u, 0.0 - p.deep - v)
+    let r = what.needs()
+    let gap = p.gap(q)
+    if gap < r || p.within(q) < r + 0.03 { return }
+    // The crown of a tree may hang over a hedge.
+    let over = if what == .Tree { 0.16 } else { r * 2.0 + 0.05 }
+    for o in rivals { if o.gap(q) - gap < over { return } }
+    for s in out.spots.view_of()[own_from(out, p.id)..] {
+        // Cars park side by side.
+        let row = what == .Car && s.what == .Car && std.f32.abs(p.frame(s.at).1 + p.deep + v) < 0.02
+        if !row && s.at.gap(q) < r + s.what.needs() - 0.02 { return }
+    }
+    if !g.is_free(w, q, r + 0.03) { return }
+    out.spots.push(Spot { at: q, turn: p.turn + turn, what, id: p.id, h: millionfold.world.mix(p.h + k) })
+}
+
+/// Trees over the ground of a building, `share` sixteenths of what there is room for.
+priv fn Plot.wood(p: Plot, w: millionfold.world.World, rivals: Vec<Plot>, g: Ground, mut out: Plan, share: u32) {
+    let (left, wide) = (0.0 - p.wide - p.left, p.wide * 2.0 + p.left + p.right)
+    let many = std.f32.max(std.f32.round(wide / 0.62), 1.0).to_u32()
+    let rows = std.f32.max(std.f32.round(p.back / 0.62), 1.0).to_u32()
+    for k in 0..many * (rows + 1) {
+        let q = millionfold.world.mix(p.h + 60 + k)
+        if (q & 15) >= share { continue }
+        let row = k / many
+        let u = left + wide * ((k % many).to_f32() + 0.3 + 0.4 * (q >> 8 & 255).to_f32() / 255.0) / many.to_f32()
+        // The last row stands beside the house instead of behind it.
+        let v = if row == rows { p.deep * -0.9 } else { p.back - 0.24 - 0.62 * row.to_f32() - 0.15 * (q >> 16 & 255).to_f32() / 255.0 }
+        p.put(w, rivals, g, mut out, .Tree, u, v, 0.0, 60 + k)
+    }
+}
+
+/// Furnishes the ground of one building. The shader paints beds, bays and courts at the same places.
+priv fn Plot.fill(p: Plot, w: millionfold.world.World, rivals: Vec<Plot>, g: Ground, mut out: Plan) {
+    let kind = p.h >> 24 & 7
+    let across = p.wide * 2.0
+    if p.paved == WORKS {
+        let many = std.f32.max(std.f32.floor(across / 0.5), 1.0)
+        for k in 0..many.to_u32() * 2 {
+            let q = millionfold.world.mix(p.h + k * 7)
+            if (q & 3) == 0 { continue }
+            let u = ((k / 2).to_f32() + 0.5) / many * across - p.wide
+            p.put(w, rivals, g, mut out, match q >> 2 & 3 { 0 => .Skip, 1 => .Pipes, _ => .Crates }, u, if k % 2 == 0 { 0.32 } else { 0.85 }, (q >> 5 & 1).to_f32() * 1.5707964, k)
+        }
+        return
+    }
+    if !p.is_green() {
+        p.wood(w, rivals, g, mut out, if kind < 5 { 3 } else { 8 })
+        if kind < 5 {
+            // Two rows of bays, the way in between them.
+            let many = std.f32.floor(across / BAY).to_u32()
+            for k in 0..many * 2 {
+                let q = millionfold.world.mix(p.h + k * 3)
+                if (q & 7) < 3 { continue }
+                p.put(w, rivals, g, mut out, .Car, ((k / 2).to_f32() + 0.5) * BAY - p.wide, if k % 2 == 0 { 0.20 } else { p.back - 0.20 }, if (q >> 4 & 1) == 0 { 0.0 } else { 3.1415927 }, k)
+            }
+        } else {
+            let many = std.f32.floor(across / COURT).to_u32()
+            for k in 0..many * 3 {
+                let u = ((k / 3).to_f32() + 0.5) * COURT - p.wide
+                let v = ((k % 3).to_f32() + 0.5) * COURT
+                p.put(w, rivals, g, mut out, .Planter, u, v, 0.0, k)
+                if (p.h >> (k % 12) & 1) == 0 { p.put(w, rivals, g, mut out, .Bench, u + COURT / 2.0, v, 1.5707964, k + 50) }
+            }
+        }
+        return
+    }
+    p.wood(w, rivals, g, mut out, 13)
+    // A shed in one corner, shrubs along the hedge, and beds or a table on the lawn.
+    let side: f32 = if (p.h >> 9 & 1) == 0 { 1.0 } else { -1.0 }
+    if kind < 4 { p.put(w, rivals, g, mut out, .Shed, side * (p.wide - 0.16), p.back - 0.17, 0.0, 1) }
+    if kind == 2 || kind == 3 || kind == 5 { for k in 0u32..4 { p.put(w, rivals, g, mut out, .Bed, side * (0.24 * (k % 2).to_f32() - 0.1), p.back - 0.2 - 0.24 * (k / 2).to_f32(), 0.0, 10 + k) } }
+    if kind != 6 { p.put(w, rivals, g, mut out, .Table, side * -0.1, 0.14, 0.0, 2) }
+    let many = std.f32.ceil(across / 0.55).to_u32()
+    for k in 0..many {
+        let q = millionfold.world.mix(p.h + 20 + k)
+        if (q & 3) == 0 { continue }
+        p.put(w, rivals, g, mut out, .Bush, ((k.to_f32() + 0.5) / many.to_f32() - 0.5) * across + 0.1 * (q >> 8 & 3).to_f32(), if (q & 4) == 0 { p.back - 0.12 } else { p.back * 0.55 }, 0.0, 20 + k)
+    }
+    for s in [-1.0f32, 1.0] { p.put(w, rivals, g, mut out, .Bush, s * (p.wide + 0.2), p.deep * -0.6, 0.0, if s > 0.0 { 40 } else { 41 }) }
+}
+
+/// Width of a parking bay and of the squares a court is laid out in, as in the shader.
+const BAY: f32 = 0.17
+const COURT: f32 = 0.5
+
+/// Builds what stands on a stretch of open ground. `level` tells the height of the ground.
+pub fn furnish(mut m: millionfold.models.Maker, p: Plan, level: (f32, f32) -> f32) {
+    m.glow = 0.0
+    m.decay = 0.0
+    for e in p.hedges {
+        let (ya, yb) = (level(e.a.x, e.a.z), level(e.b.x, e.b.z))
+        let mid = e.a.mix(e.b, 0.5)
+        let rest = std.f32.abs(ya - yb)
+        // A box up a steep bank would float at one end.
+        if rest > 0.09 { continue }
+        let v = e.b.minus(e.a)
+        m.stand(mid.x, std.f32.min(ya, yb) - 0.01, mid.z, std.f32.atan2(v.x, v.z))
+        let tone = (e.h >> 8 & 255).to_f32() / 255.0
+        if (e.h & 7) < 6 { m.part(millionfold.models.FINE, 0.0, 0.0, 0.0, 0.055, 0.065 + 0.03 * tone + rest, v.size() + 0.04, millionfold.models.LEAF, tone, 0.0, 0.0, 0.0) }
+        else { m.add(millionfold.models.FINE, 0.0, 0.0, 0.0, 0.012, 0.075 + rest, v.size(), millionfold.models.FENCE, tone) }
+    }
+    for s in p.spots {
+        m.stand(s.at.x, level(s.at.x, s.at.z) - 0.004, s.at.z, s.turn)
+        s.what.build(mut m, s.h)
+    }
+}
+
+priv fn Thing.build(t: Thing, mut m: millionfold.models.Maker, h: u32) {
+    let tone = (h >> 5 & 255).to_f32() / 255.0
+    let fine = millionfold.models.FINE
+    match t {
+        .Tree => m.tree(0.0, 0.0, 0.34 + 0.12 * tone, tone)
+        .Bush => {
+            let size = 0.07 + 0.03 * tone
+            m.part(millionfold.models.POSTS, 0.0, 0.0, 0.0, size * 1.1, size * 0.5, size * 1.1, millionfold.models.LEAF, tone, 0.0, -0.2, 0.0)
+            m.part(millionfold.models.POSTS, 0.0, size * 0.5, 0.0, size * 1.3, size * 0.8, size * 1.3, millionfold.models.LEAF, tone, 0.0, 0.6, 0.0)
+        }
+        .Shed => {
+            m.add(fine, 0.0, 0.0, 0.0, 0.14, 0.11, 0.11, millionfold.models.FENCE, tone)
+            m.part(fine, 0.0, 0.11, 0.0, 0.16, 0.05, 0.13, millionfold.models.METAL, tone, 0.0, 0.7, 0.0)
+        }
+        .Bed => {
+            for x in [-0.045f32, 0.045] { m.add(fine, x, 0.0, 0.0, 0.035, 0.02 + 0.012 * tone, 0.17, millionfold.models.LEAF, tone + x) }
+        }
+        .Table => {
+            m.part(millionfold.models.POSTS, 0.0, 0.0, 0.0, 0.055, 0.045, 0.055, millionfold.models.WHITE, tone, 0.0, 0.0, 0.0)
+            for x in [-0.07f32, 0.07] { m.add(fine, x, 0.0, 0.0, 0.025, 0.028, 0.06, millionfold.models.FENCE, tone) }
+            let shade = match h >> 13 & 3 { 0 => millionfold.models.RED, 1 => millionfold.models.YELLOW, 2 => millionfold.models.TEAL, _ => millionfold.models.WHITE }
+            m.part(millionfold.models.POSTS, 0.0, 0.13, 0.0, 0.16, 0.035, 0.16, shade, tone, 0.0, 0.9, 0.0)
+        }
+        .Car => m.part(millionfold.models.PARKED, 0.0, 0.0, 0.0, 0.112, 0.092, 0.265, millionfold.models.CAR, tone, 0.0, 0.0, 1.0)
+        .Planter => {
+            m.add(fine, 0.0, 0.0, 0.0, 0.10, 0.03, 0.10, millionfold.models.STONE, tone)
+            m.part(fine, 0.0, 0.03, 0.0, 0.085, 0.05 + 0.04 * tone, 0.085, millionfold.models.LEAF, tone, 0.0, 0.3, 0.0)
+        }
+        .Bench => m.add(fine, 0.0, 0.0, 0.0, 0.03, 0.03, 0.11, millionfold.models.FENCE, tone)
+        .Skip => {
+            let paint = [millionfold.models.BLUE, millionfold.models.YELLOW, millionfold.models.RED, millionfold.models.METAL]
+            m.add(fine, 0.0, 0.0, 0.0, 0.14, 0.11, 0.27, paint[(h >> 11 & 3).to_u64()], tone)
+        }
+        .Crates => for k in 0u32..3 { m.add(fine, (k.to_f32() - 1.0) * 0.085, 0.0, 0.0, 0.075, 0.05 + 0.05 * (h >> (k + 3) & 1).to_f32(), 0.15, millionfold.models.FENCE, tone) }
+        .Pipes => for k in 0u32..4 { m.add(fine, if k == 3 { 0.0 } else { (k.to_f32() - 1.0) * 0.045 }, if k == 3 { 0.04 } else { 0.0 }, 0.0, 0.04, 0.04, 0.25, millionfold.models.CONCRETE, 0.3 + 0.1 * k.to_f32()) }
+    }
+}
