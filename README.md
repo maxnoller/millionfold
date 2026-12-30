@@ -15,7 +15,7 @@
 
 </div>
 
-![A city on both banks of a river in the evening sun, joined by two bridges](docs/pictures/evening.jpg)
+![Towers of many shapes beside a wide river in the evening sun](docs/pictures/evening.jpg)
 
 Millionfold is an original city-builder. You draw the streets, and people move in: each resident has a home, a job or a
 school, a purse, a family and a way to work, and every car you see is going somewhere. The whole game, simulation,
@@ -31,21 +31,30 @@ It is playable and still in development.
 <td width="50%"><img src="docs/pictures/autumn-street.jpg" alt="Cars wait at a crossing between autumn trees"><br><sub>Cars queue, turn, give way and park</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/night.jpg" alt="Lit windows beside a dark river with a bridge"><br><sub>Night, with lamps, windows and headlights</sub></td>
+<td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night, with lamps, windows and headlights</sub></td>
 <td><img src="docs/pictures/winter.jpg" alt="The same city under snow"><br><sub>Four seasons, with weather that people and heating feel</sub></td>
 </tr>
 <tr>
 <td><img src="docs/pictures/spring-park.jpg" alt="A park in blossom between houses and towers"><br><sub>Parks in blossom</sub></td>
-<td><img src="docs/pictures/bridge-at-dusk.jpg" alt="A long bridge at dusk with sailing boats"><br><sub>Dusk from the roofs</sub></td>
+<td><img src="docs/pictures/bridge-at-dusk.jpg" alt="A long bridge over a wide river at dusk, seen from the roofs"><br><sub>Dusk from the roofs</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines on the map and the sheet of a resident"><br><sub>Draw lines stop by stop, and ask a resident how life is</sub></td>
+<td><img src="docs/pictures/gardens.jpg" alt="Shops with car parks, gardens and hedges between low houses"><br><sub>Gardens, yards and car parks fill the lots</sub></td>
+<td><img src="docs/pictures/waterfront.jpg" alt="Houses on the shore of a wide river"><br><sub>Rivers that flow, flood and carry ships</sub></td>
+</tr>
+<tr>
+<td><img src="docs/pictures/harbour.jpg" alt="A container ship under blue cranes at a freight harbour, industry behind it"><br><sub>Freight comes by lorry, rail and ship</sub></td>
+<td><img src="docs/pictures/garden-suburb.jpg" alt="Rings of small houses among autumn woods around a monument"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
+</tr>
+<tr>
+<td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines drawn on the town, with their riders"><br><sub>Draw lines stop by stop, and see who rides</sub></td>
 <td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>Twenty-seven maps show what helps and what hurts</sub></td>
 </tr>
 </table>
 
-<sub>All pictures come straight from the game. The city by the river was laid out by a generator for these pictures; the town
-with the interface was built and played by a script.</sub>
+<sub>All pictures come straight from the game. The city by the river was laid out by a generator for these pictures. The harbour
+and the garden suburb belong to Velmouth, a city of 200,000 that a script built with a player's own orders: "Visit a city" on
+the start screen takes you there. The town with the interface was played by a script, too.</sub>
 
 ## What you can do
 
@@ -53,7 +62,8 @@ with the interface was built and played by a script.</sub>
   follow the street.
 - **An economy that adds up.** Goods travel from field and mine through works to the shops. The budget books every coin and
   says why it changed.
-- **A city that moves.** Buses, trams, metro, trains and ferries, lorries, taxis, bicycles, harbours and airports.
+- **A city that moves.** Buses, trams, metro, trains and ferries, lorries, taxis, bicycles, harbours and
+  airports. Speed limits by road and by district.
 - **Services with limits.** Beds, school places, hearses, ploughs, cables and pipes, each with its own vehicles and queues.
 - **People with lives.** Follow anyone through the day, read their story, and see what lifts or spoils their mood.
 - **Land to shape.** Six kinds of land 16 km across, rivers that flow and flood, forests that grow, and a map editor.
