@@ -10,7 +10,6 @@ older saved cities keep loading.
 - **Colours like a photograph**: walls and lawns are calmer, lights roll off softly instead of glaring, and photo mode shows the same
   picture as the game
 - **Clouds** no longer leap when the wind changes
-- **Cinema**, a fifth picture quality for photographs and films: everything at its finest, even where it no longer runs smoothly
 
 ## 0.3.0
 

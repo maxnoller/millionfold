@@ -25,4 +25,5 @@ done
 wait
 bad=0
 for c in "$out"/part*.code; do [ "$(cat "$c")" = 0 ] || { bad=1; grep -vE 'pass cases|^ *pass' "${c%.code}.log" | head -60; }; done
+[ $bad = 0 ] && rm -r "$out"
 exit $bad
