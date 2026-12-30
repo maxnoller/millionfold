@@ -44,11 +44,27 @@ def checks(pull):
     return "green", "green"
 
 
+def fresh(number):
+    """Waits until GitHub has merged the pull request with the newest state of its base for the checks. It does so only when
+    asked, and otherwise a run starts on a state from before the last merges, with their old workflow."""
+    for _ in range(10):
+        pull = json.loads(out("gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{number}"))
+        if pull["mergeable"] is False:
+            sys.exit(f"#{number} conflicts with {pull['base']['ref']}: its author merges that first")
+        if pull["mergeable"]:
+            tip = out("gh", "api", f"repos/{{owner}}/{{repo}}/commits/{pull['base']['ref']}", "--jq", ".sha").strip()
+            if out("gh", "api", f"repos/{{owner}}/{{repo}}/commits/{pull['merge_commit_sha']}", "--jq", ".parents[0].sha").strip() == tip:
+                return
+        time.sleep(3)
+    print(f"#{number}: GitHub has not merged it with the newest state, so its checks may run on an older one")
+
+
 def again(number):
     """Closing and opening is the way to a new merge with main without a commit; the branch stays."""
     pull = json.loads(out("gh", "pr", "view", number, "--json", "state,headRefName,autoMergeRequest"))
     if pull["state"] != "OPEN":
         return print(f"#{number} is {pull['state'].lower()}")
+    fresh(number)
     for run in json.loads(out("gh", "run", "list", "--branch", pull["headRefName"], "--limit", "10", "--json", "databaseId,status,event")):
         if run["status"] != "completed" and run["event"] == "pull_request":
             # It may have ended by itself in the meantime.
