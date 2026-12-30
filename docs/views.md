@@ -25,6 +25,8 @@ Each sheet has before on the left and after on the right: above the whole pictur
 
 ## Reading the numbers
 
+- **The same twice**: people, vehicles, clouds and rain stand in the same places in every run, in whatever order the views are taken.
+  Only birds and a few other small things far away differ, at most one point in a thousand. A larger difference comes from the program.
 - **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
   and hardly touch the middle one.
 - **Memory** is what the driver had free before the game started, less what is free afterwards; other programs count, too.
