@@ -13,6 +13,9 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   signatures: `blood map --sig std.Vec.push`, or `std.sig` and `pkg.sig` in `~/.blood/toolchains/vVERSION/share/skill`.
 - Only the entry `millionfold.main` may provide `std.Unsafe`; everything else asks for it with `needs`.
 - A closure cannot read a struct while one of its fields is written: take the field out with `std.mem.take`, then put it back.
+- A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:
+  `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
+  before it goes in. Nothing else belongs into that pull request.
 
 ## Shared contracts
 - `src/roads.blood` (types `Point`, `Curve`, `Joint`, `Segment`, `Lot`, `Roads`) and `src/mesh.blood` (`Mesh`, `Vertex`,
