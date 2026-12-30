@@ -27,24 +27,24 @@ It is playable and still in development.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/pictures/downtown.jpg" alt="Towers of many shapes along avenues with trees"><br><sub>Every building is made by rules, not taken from a library</sub></td>
-<td width="50%"><img src="docs/pictures/autumn-street.jpg" alt="Cars wait at a crossing between autumn trees"><br><sub>Cars queue, turn, give way and park</sub></td>
+<td width="50%"><img src="docs/pictures/velmouth-market.jpg" alt="Striped market stalls on a cobbled square, with people walking between them"><br><sub>Market day in the old centre</sub></td>
+<td width="50%"><img src="docs/pictures/velmouth-shopping-street.jpg" alt="Cars queue at a crossing, people wait at a bus stop"><br><sub>Rush hour: cars queue, turn, give way and park</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night, with lamps, windows and headlights</sub></td>
-<td><img src="docs/pictures/winter.jpg" alt="The same city under snow"><br><sub>Four seasons, with weather that people and heating feel</sub></td>
+<td><img src="docs/pictures/velmouth-riverside.jpg" alt="An avenue along the river towards tall houses at sunset"><br><sub>Along the river at sunset</sub></td>
+<td><img src="docs/pictures/downtown.jpg" alt="Towers of many shapes along avenues with trees"><br><sub>Every building is made by rules, not taken from a library</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/spring-park.jpg" alt="A park in blossom between houses and towers"><br><sub>Parks in blossom</sub></td>
-<td><img src="docs/pictures/bridge-at-dusk.jpg" alt="A long bridge over a wide river at dusk, seen from the roofs"><br><sub>Dusk from the roofs</sub></td>
+<td><img src="docs/pictures/velmouth-snow.jpg" alt="The market square and the town hall under snow"><br><sub>Four seasons, with weather that people and heating feel</sub></td>
+<td><img src="docs/pictures/velmouth-towers-at-dusk.jpg" alt="Shop fronts and street lamps along an avenue at dusk"><br><sub>Lamps, shop fronts and headlights at dusk</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/gardens.jpg" alt="Shops with car parks, gardens and hedges between low houses"><br><sub>Gardens, yards and car parks fill the lots</sub></td>
-<td><img src="docs/pictures/waterfront.jpg" alt="Houses on the shore of a wide river"><br><sub>Rivers that flow, flood and carry ships</sub></td>
+<td><img src="docs/pictures/garden-suburb.jpg" alt="Rings of small houses among autumn woods around a monument"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
+<td><img src="docs/pictures/velmouth-garden-suburb.jpg" alt="Houses with gardens and fences along a bending street"><br><sub>A garden suburb from near</sub></td>
 </tr>
 <tr>
 <td><img src="docs/pictures/harbour.jpg" alt="A container ship under blue cranes at a freight harbour, industry behind it"><br><sub>Freight comes by lorry, rail and ship</sub></td>
-<td><img src="docs/pictures/garden-suburb.jpg" alt="Rings of small houses among autumn woods around a monument"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
+<td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night over the big city</sub></td>
 </tr>
 <tr>
 <td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines drawn on the town, with their riders"><br><sub>Draw lines stop by stop, and see who rides</sub></td>
@@ -52,14 +52,14 @@ It is playable and still in development.
 </tr>
 </table>
 
-<sub>All pictures come straight from the game. The city by the river was laid out by a generator for these pictures. The harbour
-and the garden suburb belong to Velmouth, a city of 200,000 that a script built with a player's own orders: "Visit a city" on
-the start screen takes you there. The town with the interface was played by a script, too.</sub>
+<sub>All pictures come straight from the game. Most show Velmouth, a city of 200,000 on a river bay that a script built with a
+player's own orders: "Visit a city" on the start screen takes you there. The big city by the river was laid out by a generator, and
+the town with the interface was played by a script.</sub>
 
 ## What you can do
 
 - **Roads as you like them.** Bends, arcs, grids at any angle, bridges, tunnels, roundabouts and interchanges, on lots that
-  follow the street.
+  follow the street. Bend and move them later, and keep right or left.
 - **An economy that adds up.** Goods travel from field and mine through works to the shops. The budget books every coin and
   says why it changed.
 - **A city that moves.** Buses, trams, metro, trains and ferries, lorries, taxis, bicycles, harbours and

@@ -3,6 +3,26 @@
 Versions follow [Semantic Versioning](https://semver.org). Below 1.0 a new middle number may change rules and balance;
 older saved cities keep loading.
 
+## 0.3.0
+
+- **Finished roads can be changed**: bend, move, raise and lower them by hand. Each kind of snapping can be switched off
+- **Traffic on the left** when a city is founded: roads, signs, vehicles, stops and rules are the mirror image, and plans copied
+  from other cities turn round to fit
+- **Interchanges**: ramps leave and join in a bend, find two roads that already cross, and in light traffic nobody stops at a
+  cloverleaf
+- **Promenades** along the water, and level crossings where everybody waits for the train
+- **The map edge**: a page of the trade sheet shows how full each road, railway, port and airport out of the city is, and what helps
+- **From far away** a town now reads as a town, by day and at night, and each picture costs the graphics card less than before
+- **Long games**: towns without free land no longer die out, for families move closer together. The ill stay in bed, students can
+  pay a room, and nobody waits for a funeral without end
+- **Ploughs, crews and sirens** get through the traffic, and ploughs set out at once
+- **Buildings beside wide roads** have a door there; before, power stations could stand dark without a word
+- **Ports and power**: ships lie along the quay, buried cables run below water, and a reactor warns before its pool is full
+- **Velmouth** has a market, and is built in about ten seconds before the first visit
+
+Known gaps: in very large cities single pictures can take much longer than the others, and the monthly result still swings in
+large towns. `docs/features.md` lists all gaps.
+
 ## 0.2.0
 
 - **Visit a city**: Velmouth, 200,000 people on a river bay, with a harbour, railways, trams and garden suburbs, and a tour of it.
