@@ -749,7 +749,8 @@ const SEARCHERS: u64 = 256
 
 /// Everybody on the list looks around at the same time, each with luck of their own.
 priv fn City.look_around(c: City, list: Vec<u32>, rooms: Vec<u32>, why: Move) -> Vec<Vec<Search>> needs { std.tasks.Tasks } {
-    if rooms.len() == 0 { return [] }
+    // Without a free bed anywhere, families still look at their own four walls.
+    if rooms.len() == 0 && why != .Nursery && why != .Grown { return [] }
     let starts: Vec<u64> = [k * SEARCHERS for k in 0..(list.len() + SEARCHERS - 1) / SEARCHERS]
     std.tasks.par_map_dynamic(starts, 1) { from =>
         let out = Vec.with_capacity<Search>(SEARCHERS)
@@ -758,7 +759,7 @@ priv fn City.look_around(c: City, list: Vec<u32>, rooms: Vec<u32>, why: Move) ->
             if s.n == 0 { continue }
             let rng = std.rand.seeded(std.rand.splitmix_mix(c.w.seed ^ (c.w.day << 34 | why.turn() << 32 | s.who.to_u64())))
             let top: f32 = -1000.0
-            for look in 0..s.looks {
+            for look in 0..(if rooms.len() == 0 { 0 } else { s.looks }) {
                 let j = rooms[rng.below(rooms.len())]
                 let b = c.w.buildings[j]
                 if !b.alive || b.used.to_u64() + s.n > b.cap.to_u64() { continue }
@@ -772,7 +773,7 @@ priv fn City.look_around(c: City, list: Vec<u32>, rooms: Vec<u32>, why: Move) ->
             }
             // Whoever saw nothing better stays.
             if why == .Change && s.to != NOWHERE && !c.worth_it(c.w.residents[s.who].home - 1, s.to, s.purse) { continue }
-            if s.to != NOWHERE || why == .Homeless { out.push(s) }
+            if s.to != NOWHERE || why != .Change { out.push(s) }
         }
         out
     }
@@ -785,6 +786,31 @@ priv fn City.claim(mut c: City, mut rooms: Vec<u32>, s: Search) -> u32 {
         if b.alive && b.used.to_u64() + s.n <= b.cap.to_u64() { return s.to }
     }
     c.find_room(mut rooms, s.n, s.purse, s.strict, s.looks)
+}
+
+/// How many may live in a home when a baby or a partner has to squeeze in, because there is no larger home to be had.
+/// Strangers need a free bed. If families did, too, a town without room to build would fill up with singles and die out.
+pub fn squeezed(b: millionfold.world.Building) -> u16 { b.cap + b.cap / 8 + 1 }
+
+/// Singles under one roof become couples first, those of like age together; the others stay on the list.
+priv fn City.pair_neighbours(mut c: City, mut list: Vec<u32>) {
+    let doors: Vec<(u64, u32)> = []
+    for i in list {
+        let p = c.w.residents[i]
+        if p.alive && p.home != 0 && p.kin == 0 { doors.push((p.home.to_u64() << 32 | p.age_days.to_u64() << 16, i)) }
+    }
+    doors.sort_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let k: u64 = 0
+    while k + 1 < doors.len() {
+        if doors[k].0 >> 32 == doors[k + 1].0 >> 32 {
+            c.unite(doors[k].1, doors[k + 1].1)
+            k += 1
+        }
+        k += 1
+    }
+    let left: Vec<u32> = []
+    for i in list { if c.w.residents[i].kin == 0 { left.push(i) } }
+    list = move left
 }
 
 /// Finds homes for the homeless, for those who want a change, for grown children and for new couples.
@@ -814,12 +840,16 @@ pub fn City.rehouse(mut c: City) needs { std.tasks.Tasks } {
     }
     for part in c.look_around(todo.nursery, rooms, .Nursery) {
         for first in part {
-            if rooms.len() == 0 { break }
             // They may have had a child already.
             let s = Search { n: c.kin_of(first.who).len() + 1, ..first }
+            let home = c.w.residents[s.who].home - 1
             let to = c.claim(mut rooms, s)
-            if to == NOWHERE || to == c.w.residents[s.who].home - 1 { continue }
-            c.move_house(s.who, to)
+            if to == NOWHERE || to == home {
+                // Nothing larger to be had: the cradle goes beside their own bed. A third child waits for more room.
+                let b = c.w.buildings[home]
+                if c.household(s.who, false).kids >= 2 || !b.alive || (b.flags & millionfold.world.ABANDONED) != 0 || b.used >= squeezed(b) { continue }
+                to = home
+            } else { c.move_house(s.who, to) }
             let baby = c.settle(to, 0, 0)
             c.w.residents[baby].cash = 0
             c.unite(s.who, baby)
@@ -830,13 +860,19 @@ pub fn City.rehouse(mut c: City) needs { std.tasks.Tasks } {
     }
     for part in c.look_around(todo.grown, rooms, .Grown) {
         for s in part {
-            if rooms.len() == 0 { break }
+            let p = c.w.residents[s.who]
             let to = c.claim(mut rooms, s)
-            if to == NOWHERE { continue }
+            if to == NOWHERE {
+                // In a full house they take a room of their own under the same roof, once they can pay for it.
+                let b = c.w.buildings[p.home - 1]
+                if b.alive && b.used >= b.cap && p.cash >= 0 { c.part(s.who) }
+                continue
+            }
             c.part(s.who)
             c.move_house(s.who, to)
         }
     }
+    c.pair_neighbours(mut todo.pairs)
     let k: u64 = 0
     while k + 1 < todo.pairs.len() {
         let a = todo.pairs[k]
@@ -848,8 +884,12 @@ pub fn City.rehouse(mut c: City) needs { std.tasks.Tasks } {
         if p.home != q.home {
             let here = c.w.buildings[p.home - 1]
             let there = c.w.buildings[q.home - 1]
-            if here.alive && here.used < here.cap && (here.flags & millionfold.world.ABANDONED) == 0 { c.move_house(b, p.home - 1) }
-            else if there.alive && there.used < there.cap && (there.flags & millionfold.world.ABANDONED) == 0 { c.move_house(a, q.home - 1) }
+            let open = here.alive && (here.flags & millionfold.world.ABANDONED) == 0
+            let ajar = there.alive && (there.flags & millionfold.world.ABANDONED) == 0
+            if open && here.used < here.cap { c.move_house(b, p.home - 1) }
+            else if ajar && there.used < there.cap { c.move_house(a, q.home - 1) }
+            else if open && here.used < squeezed(here) { c.move_house(b, p.home - 1) }
+            else if ajar && there.used < squeezed(there) { c.move_house(a, q.home - 1) }
             else { continue }
         }
         c.unite(a, b)
