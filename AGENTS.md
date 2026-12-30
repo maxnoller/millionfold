@@ -23,9 +23,10 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 ## Working side by side
 - One worktree per agent; own your files, touch others' files with a few lines at most, and report each such edit.
 - 12 cores are shared by about sixteen agents: `BLOOD_THREADS=2 BLOOD_JOBS=2` for builds, tests and runs.
-- Every `blood build`, `blood test` and `blood check` here goes through the queue, one at a time per agent:
-  `tools/turn.sh blood test --release src/NAME_tests.blood`. It lets six run at a
-  time and only while memory is free: a compiler takes up to 2.5 GB, and thirteen at once have already killed an agent.
+- Every `blood` command that checks, tests or builds goes through the queue: `tools/turn.sh blood test --release src/NAME_tests.blood`.
+  Checks have a lane of their own and wait for no tests. Up to six others run, while memory is free: a compiler takes up to 2.5 GB,
+  and thirteen at once have already killed an agent. `tools/turn.sh` alone shows who has a turn. The lead makes the compiler's cache
+  smaller with `tools/prune.sh`; `blood cache prune` beside a running build breaks that build.
 - Timings that matter: take the machine-wide lock and use all cores, at most a minute each:
   `flock /tmp/millionfold-bench.lock env BLOOD_THREADS=12 ./program`.
 - Whoever needs both locks takes the bench lock first, then the card, never the other way round:
