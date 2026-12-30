@@ -5,7 +5,7 @@ older saved cities keep loading.
 
 ## Next
 
-Nothing a player would notice yet.
+- Roads and their markings no longer sparkle when one looks at them from far away and moves
 
 ## 0.3.0
 
