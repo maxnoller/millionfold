@@ -13,7 +13,7 @@ What we keep: a million residents in a picture, levels of detail for everything,
   towers, harbour, park, junction, countryside, whole city; morning, noon, dusk, night; rain, snow, fog). One command takes them all
   and measures the time on the card. Every pull request here shows the ones it touches, before and after.
 - **Compared with photographs, not with last week.** For each view: what gives it away as computed within one second? That
-  is the next thing to do. Look at the picture at full size, and at pieces of it.
+  is the next thing to do: [the ranked list](realism-list.md). Look at the picture at full size, and at pieces of it.
 - **Moving.** A film of forty frames in which nothing shimmers, pops, swims or leaves trails.
 - **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents:
 
@@ -57,7 +57,9 @@ after `shaders.LIGHT`. `python3 tools/shaders.py` translates all shaders in seco
 **3. Vertices stay twelve floats** (`mesh.blood`): place and material, normal and glow, `u` and `v` in metres, tint, and the twelfth, which was 0:
 **variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. In the
 meshes of houses and decoration it already holds the pattern of windows and covers; there variety comes from the copy, `fract(plan.y)`. For
-`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. Tangents are derived in the shader.
+`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. The one exception is
+`Marking`: paint on roads has no use for variety and keeps the shape of its line there and how worn the asphalt below it is, as a whole
+number (`roadmesh.Coat`). Tangents are derived in the shader.
 
 **4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
 
