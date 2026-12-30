@@ -43,7 +43,7 @@ prints a second table: the restless points of each view before and after, split 
 rails are known from the pass that drew the point. Houses and streets are told apart by the place: on a road with its pavements it is
 `streets`; on the plot of a home, a shop or an office with all that stands in its garden `buildings`; on any other plot `civic`. A pull request
 that draws something shows this table for the views it touches. It may not add restless points without saying why. The same program counts the same
-points to within a few in a hundred.
+points again to about one in a thousand, so a difference of a few in a hundred is real.
 
 ## Judging
 
