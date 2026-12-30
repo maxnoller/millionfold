@@ -5,6 +5,9 @@ older saved cities keep loading.
 
 ## Next
 
+- **Calm months**: a town left alone now earns about the same each month. Shops and works no longer take each other's staff every
+  sixty days, shelves stay full, firms let people go as fast as their trouble is great, and people of all ages move in, so a town
+  no longer retires all at once
 - **Evening and night**: windows light up one after the other as it gets dark, by floor and team in offices and by household at
   home, and go out late. The low sun is warm and the shade blue, shops light the pavement, and headlights the road
 - **Clouds** no longer leap when the wind changes
