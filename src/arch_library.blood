@@ -16,11 +16,11 @@ pub struct Span { first: u32 = 0, count: u32 = 0 }
 @derive(Copy)
 pub struct Model { plan: Plan, mid: Span, far: Span, height: f32 }
 
-/// How many designs to keep for each zone, level and lot size: `common` for the sizes a growing city uses most,
-/// `rare` for the others, `public` for each kind the player places. `ruins` adds every design as a derelict and as a
+/// How many designs to keep for each zone, level and lot size: `common` for the sizes a growing city uses most (and half
+/// as many again for houses on single tiles), `rare` for the others, all primes for the sake of `stride`, `public` for each kind the player places. `ruins` adds every design as a derelict and as a
 /// burnt-out building; without them the shader ages the sound ones by the `wear` of the instance.
 @derive(Copy)
-pub struct Stock { common: u8 = 12, rare: u8 = 4, public: u8 = 4, ruins: bool = true }
+pub struct Stock { common: u8 = 13, rare: u8 = 5, public: u8 = 4, ruins: bool = true }
 
 pub struct Library {
     vertices: Vec<f32>
@@ -34,6 +34,10 @@ pub struct Library {
     ruins: u32 = 0
     /// The first add-on of each sound design; those without any answer `NONE`.
     annexes: Vec<u32> = []
+    /// How many add-ons there are in each state: first the sound ones, then derelict and burnt ones in the same order.
+    more: u32 = 0
+    /// `stride` of each number of designs.
+    strides: Vec<u64> = []
 }
 
 const NONE: u32 = 4294967295
@@ -49,6 +53,8 @@ pub struct Site {
     state: State = .Standing
     /// The family a district prefers; most of its buildings follow it.
     family: Option<Family> = .None
+    /// The tile of the building on the map: neighbours never get the same design. Without it the seed decides alone.
+    cell: Option<(u32, u32)> = .None
     /// Middle of the lot at ground level, in tiles.
     x: f32
     y: f32
@@ -101,6 +107,44 @@ priv fn usual(zone: u64, size: u64) -> bool {
     size <= match zone { 0 | 3 => 1, 1 | 4 => 2, _ => 3 }
 }
 
+/// How many designs there are for a case.
+priv fn Stock.count(s: Stock, zone: u64, size: u64) -> u64 {
+    let n = std.num.max(if usual(zone, size) { s.common } else { s.rare }, 1).to_u64()
+    if zone < 2 && size == 1 && n > 4 { n + n / 2 } else { n }
+}
+
+/// Designs are dealt out by place, not by chance: a lot `x` to the east and `y` to the south gets number
+/// `x + stride(n) * y` of `n`. Answers the step that keeps equal numbers farthest apart; of several, one with which streets
+/// along both axes and both diagonals run through as many designs as they can. With a prime `n` that is all of them.
+pub fn stride(n: u64) -> u64 {
+    if n < 2 { return 0 }
+    let best: u64 = 0
+    let good: u64 = 0
+    for b in 1..n {
+        let row = std.num.min(period(b, n), std.num.min(period(b + 1, n), period(n + b - 1, n)))
+        let apart = 2 * n * n
+        for y in 0..n {
+            for x in 0..n {
+                if x + y == 0 || (x + b * y) % n != 0 { continue }
+                // `x` stands for `x - n` as well.
+                let d = std.num.min(x, n - x)
+                apart = std.num.min(apart, (if y == 0 { n * n } else { d * d }) + y * y)
+            }
+        }
+        let score = std.num.min(row, 8) * 10_000 + apart
+        if score > good { good = score; best = b }
+    }
+    best
+}
+
+/// After how many steps of `b` a count modulo `n` comes round.
+priv fn period(b: u64, n: u64) -> u64 {
+    let at = b % n
+    let k: u64 = 1
+    while at != 0 { at = (at + b) % n; k += 1 }
+    k
+}
+
 /// Every plan of the stock in order, with the cases they belong to.
 pub fn plans(s: Stock) -> (Vec<Plan>, Vec<Span>) {
     let list: Vec<Plan> = []
@@ -109,7 +153,7 @@ pub fn plans(s: Stock) -> (Vec<Plan>, Vec<Span>) {
     for z in 0..ZONES {
         for level in 1u64..=5 {
             for size in 1u64..=4 {
-                let n = std.num.max(if usual(z, size) { s.common } else { s.rare }, 1).to_u64()
+                let n = s.count(z, size)
                 cases.push(Span { first: list.len().to_u32(), count: n.to_u32() })
                 // The seed leaves the level out, so a building that improves keeps its form.
                 for i in 0..n {
@@ -147,6 +191,7 @@ pub fn Library.new(s: Stock) -> Library needs { std.tasks.Tasks } {
         }
     }
     let annexes = Vec.filled<u32>(sound.to_u64(), NONE)
+    let begin = list.len()
     let first = cases[ZONES * 20].first.to_u64()
     let hosts: Vec<Plan> = [list[i] for i in first..sound.to_u64()]
     let more_of = std.tasks.par_map_dynamic(hosts.view_of(), 2) { p => extras(p) }
@@ -156,10 +201,15 @@ pub fn Library.new(s: Stock) -> Library needs { std.tasks.Tasks } {
         annexes[first + i] = list.len().to_u32()
         for e in more { list.push(e) }
     }
+    let more = list.len() - begin
+    if s.ruins { for state in [State.Derelict, State.Burnt] { for i in begin..begin + more { list.push(Plan { state, ..list[i] }) } } }
     let parts = std.tasks.par_map_dynamic(list.view_of(), 16) { p => (build(p, .Mid), build(p, .Far), fittings(p)) }
     let total: u64 = 0
     for b in parts { total += b.0.data.len() + b.1.data.len() }
     let vertices = Vec.with_capacity<f32>(total)
+    let most: u64 = 8
+    for c in cases { most = std.num.max(most, c.count.to_u64()) }
+    let strides = [stride(n) for n in 0..=most]
     let models = Vec.with_capacity<Model>(parts.len())
     let extras: Vec<Fittings> = []
     for k in 0..parts.len() {
@@ -174,14 +224,16 @@ pub fn Library.new(s: Stock) -> Library needs { std.tasks.Tasks } {
         let far = stow(mut vertices, parts[k].1.data)
         models.push(Model { plan: list[k], mid, far, height })
     }
-    Library { vertices: move vertices, models: move models, fittings: move extras, cases: move cases, sound, ruins, annexes: move annexes }
+    Library { vertices: move vertices, models: move models, fittings: move extras, cases: move cases, sound, ruins, annexes: move annexes, more: more.to_u32(), strides }
 }
 
-/// The model of an add-on for a building that stands as `model`, sound or a ruin: `copy` 1 is the second of two alike.
+/// The model of an add-on for a building that stands as `model`, in the same state as that: `copy` 1 is the second of two alike.
 pub fn Library.annex(l: Library, model: u32, addon: u8, copy: u8) -> Option<u32> {
-    let i = if l.ruins > 0 && model >= l.ruins { (model - l.ruins) % l.sound } else { model }
+    let ruined = l.ruins > 0 && model >= l.ruins
+    let i = if ruined { (model - l.ruins) % l.sound } else { model }
+    let state = if ruined { 1 + (model - l.ruins) / l.sound } else { 0 }
     if i.to_u64() >= l.annexes.len() || l.annexes[i] == NONE { return .None }
-    match extra_index(l.models[i].plan.kind, addon, copy) { .Some(n) => .Some(l.annexes[i] + n.to_u32()), .None => .None }
+    match extra_index(l.models[i].plan.kind, addon, copy) { .Some(n) => .Some(l.annexes[i] + n.to_u32() + state * l.more), .None => .None }
 }
 
 priv fn stow(mut all: Vec<f32>, part: Vec<f32>) -> Span {
@@ -264,17 +316,29 @@ pub fn case_of(s: Site) -> u64 {
     if k >= GROWN { ZONES * 20 + place_of(k) } else { zone_index(zone) * 20 + (level - 1) * 4 + size - 1 }
 }
 
+/// One of `n` for a site: by its place on the map if that is known, or by `chance`.
+priv fn Library.deal(l: Library, s: Site, n: u64, chance: u64) -> u64 {
+    // Building sites and public buildings are few and go by chance.
+    if case_of(s) >= ZONES * 20 { return chance % n }
+    match s.cell {
+        .Some((x, y)) => { let size = std.num.clamp(s.size, 1, 4).to_u64(); (x.to_u64() / size + l.strides[n] * (y.to_u64() / size)) % n }
+        .None => chance % n
+    }
+}
+
 /// Which model stands for a building. The same seed keeps its variant from level to level.
 pub fn Library.choose(l: Library, s: Site) -> u32 {
     let c = l.cases[case_of(s)]
     let n = c.count.to_u64()
     let h = hash(s.seed, 5)
-    let i = (h >> 4).to_u64() % n
+    let i = l.deal(s, n, (h >> 4).to_u64())
     if s.family is .Some(f) {
-        // Three buildings in four follow the district. Variants take turns through the families.
-        if h % 4 != 0 && n >= FAMILIES && s.state == .Standing {
+        // Most buildings follow the district, and stay what they are when they fall into ruin. Variants take turns through the families.
+        if n >= FAMILIES && s.state is .Standing | .Derelict | .Burnt {
             let rows = n / FAMILIES
-            i = (i / FAMILIES % rows) * FAMILIES + f.index()
+            // Next to those that follow, a few of other families keep neighbours apart.
+            let k = l.deal(s, if rows > 2 { std.num.max(rows + 1, 5) } else { rows + 1 }, (h >> 4).to_u64())
+            i = if k < rows { k * FAMILIES + f.index() } else { i % rows * FAMILIES + (f.index() + 1 + k - rows) % FAMILIES }
         }
     }
     let model = c.first + i.to_u32()
@@ -294,7 +358,9 @@ pub fn Library.instance(l: Library, s: Site) -> Instance {
     let grown = s.kind.index() < GROWN
     let h = hash(s.seed, 6)
     // Repeated designs differ a little in height and colour; public buildings do not.
-    let sy: f32 = if grown && s.zone != .HomesLow { 0.95 + 0.10 * (h & 255).to_f32() / 255.0 } else { 1.0 }
+    // Towers are seen from afar, where only their outline tells them apart, so they differ more.
+    let spread: f32 = if !grown || s.zone == .HomesLow { 0.0 } else if s.zone == .HomesHigh || s.zone == .Offices { 0.12 } else { 0.05 }
+    let sy = 1.0 + spread * ((h & 255).to_f32() / 127.5 - 1.0)
     let tone: f32 = if grown { (h >> 8 & 255).to_f32() / 255.0 } else { 0.5 }
     let wear: f32 = match s.state { .Derelict => 1.0, .Burnt => 2.0, _ => 0.0 }
     let light = if wear > 0.0 || case_of(s) >= ZONES * 20 + KINDS { 0.0 } else { std.f32.clamp(s.light, 0.0, 1.0) }
@@ -306,7 +372,7 @@ pub fn Site.of_building(b: millionfold.world.Building, ground: f32, turn: f32) -
     let s = b.size.to_f32()
     let on = (b.flags & 1) != 0 && b.used > 0
     Site {
-        kind: b.kind, zone: b.zone, level: b.level, size: b.size, seed: b.seed
+        kind: b.kind, zone: b.zone, level: b.level, size: b.size, seed: b.seed, cell: .Some((b.x.to_u32(), b.y.to_u32()))
         state: if (b.flags & 136) == 136 { .Burnt } else if (b.flags & 16) != 0 { .Derelict } else if (b.flags & 32) != 0 { .Frame } else { .Standing }
         x: b.x.to_f32() + s / 2.0, y: ground, z: b.y.to_f32() + s / 2.0, turn
         light: if !on { 0.0 } else { 0.35 + 0.65 * std.f32.min(b.used.to_f32() / std.f32.max(b.cap.to_f32(), 1.0), 1.0) }
