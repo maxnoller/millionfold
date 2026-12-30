@@ -34,6 +34,48 @@ pub struct Roamer {
     frames: u64 = 0, days: u64 = 0, done: u64 = 0, refused: u64 = 0, windows: u64 = 0
     /// The most there ever were at once.
     cars: u64 = 0, walkers: u64 = 0
+    /// Nanoseconds that each sort of work in a frame has taken, every time. Kept only if `timed`.
+    timed: bool = false
+    laps: Vec<(str, Vec<u64>)> = []
+}
+
+priv fn Roamer.lap(mut r: Roamer, name: str, from: u64) {
+    if !r.timed { return }
+    let took = std.perf.now_ns() - from
+    for l in mut r.laps { if l.0 == name {
+        l.1.push(took)
+        return
+    } }
+    r.laps.push((name.clone(), [took]))
+}
+
+/// What of the player's and of the city's work a frame had to wait for, the slowest first: how often, half of them, the worst.
+pub fn Roamer.times(r: Roamer) -> str {
+    let laps = r.laps.clone()
+    for l in mut laps { l.1.sort_u64() }
+    laps.sort_by { (a: (str, Vec<u64>), b: (str, Vec<u64>)) -> Ordering => b.1[b.1.len() - 1].cmp(a.1[a.1.len() - 1]) }
+    let out = "| What | Times | Median | p99 | Worst | Over 4 ms | (microseconds)\n"
+    for l in laps {
+        let over: u64 = 0
+        for t in l.1 { if t > 4_000_000 { over += 1 } }
+        let n = l.1.len()
+        out.push("| ${l.0} | $n | ${l.1[n / 2] / 1000} | ${l.1[(n - 1) * 99 / 100] / 1000} | ${l.1[n - 1] / 1000} | $over |\n")
+    }
+    out
+}
+
+/// The sort of an order, without its places and numbers.
+priv fn sort_of(k: Command) -> str {
+    match k {
+        .Road(s) => "road ${s.kind}", .Net(d) => d.name(), .Ramp { .. } => "ramp of land"
+        .Traffic(w) => match w {
+            .Begin { ride, .. } => "begin line $ride", .Extend { .. } => "extend line", .Insert { .. } => "insert stop", .Shift { .. } => "move stop", .Drop { .. } => "drop stop"
+            .Close { .. } => "close line", .Steer { .. } => "one way", .Cycle { .. } => "cycle track", .Dig { .. } => "dig", .FillIn { .. } => "fill in"
+            .Junction { .. } => "junction", .Crossing { .. } => "zebra", .Fleet { .. } => "fleet", .Hours { .. } => "hours", _ => "signs"
+        }
+        .Build { tool, .. } => match tool { .Raze => "raze", .Zone { .. } => "zone", _ => "place" }
+        _ => named(k)
+    }
 }
 
 /// A city of so many people in curved roads, with lines, and a player who may do everything. With `served` the windows
@@ -253,7 +295,9 @@ pub fn Roamer.frame(mut r: Roamer) -> Option<str> needs { std.tasks.Tasks, std.s
         r.p.app.jobs.clear()
         if r.p.app.speed == 0 { r.p.app.speed = 3 }
     }
+    let t0 = std.perf.now_ns()
     r.p.app.step(mut r.p.inbox, dt, r.p.width, r.p.height)
+    r.lap("step", t0)
     r.mind_saves(dt)
     if r.rng.below(12) == 0 && r.p.app.begun && !r.p.app.busy {
         let k = r.think()
@@ -261,7 +305,11 @@ pub fn Roamer.frame(mut r: Roamer) -> Option<str> needs { std.tasks.Tasks, std.s
         if k is .Undo { r.last = "${r.last} ${r.p.app.past.next_undo() ?? "nothing"}" }
         if k is .Redo { r.last = "${r.last} ${r.p.app.past.next_redo() ?? "nothing"}" }
         if r.loud { std.sys.Stdio.eprintln(r.last) }
-        if r.p.app.order(k) {
+        let sort = if r.timed { "order: ${sort_of(k)}${if r.p.app.away { ", city away" } else { "" }}${if k is .Undo { " of ${r.p.app.past.next_undo() ?? "nothing"}" } else if k is .Redo { " of ${r.p.app.past.next_redo() ?? "nothing"}" } else { "" }}" } else { "" }
+        let t1 = std.perf.now_ns()
+        let went = r.p.app.order(k)
+        r.lap(sort, t1)
+        if went {
             r.done += 1
             if !r.p.app.away && r.p.app.begun { if millionfold.stress.broken(r.p.app.city) is .Some(why) { return .Some(why) } }
         } else { r.refused += 1 }
@@ -278,7 +326,9 @@ pub fn Roamer.frame(mut r: Roamer) -> Option<str> needs { std.tasks.Tasks, std.s
         r.cars = std.num.max(r.cars, r.street.fleet.cars.len())
         r.walkers = std.num.max(r.walkers, r.street.crowd.people.len())
     }
+    let t2 = std.perf.now_ns()
     r.p.app.meet(mut r.street, r.town)
+    r.lap("meet", t2)
     r.trade()
     r.serve()
 }
@@ -307,18 +357,31 @@ priv fn Roamer.serve(mut r: Roamer) -> Option<str> needs { std.tasks.Tasks, std.
             return .None
         }
         // As in the game, what the player did meanwhile is done behind the frames as well, in as many rounds as it takes.
-        if r.p.app.hand_over(mut r.out[0]) {
+        let t0 = std.perf.now_ns()
+        let again = r.p.app.hand_over(mut r.out[0])
+        r.lap("hand over", t0)
+        if again {
+            let t1 = std.perf.now_ns()
             r.out[0].run()
+            r.lap("behind the frames: late orders", t1)
             r.out_for = 1 + r.rng.below(4)
             return .None
         }
+        let t2 = std.perf.now_ns()
         for e in move std.mem.take(mut r.out) { r.p.app.welcome(move e) }
+        r.lap("welcome", t2)
         if !r.p.app.away && r.p.app.begun { if millionfold.stress.broken(r.p.app.city) is .Some(why) { return .Some(why) } }
     }
+    let t3 = std.perf.now_ns()
     if r.p.app.next_errand() is .Some(e) {
+        r.lap("send off", t3)
         if e.job is .Day { r.days += 1 }
         // Nothing of the computer it runs on is read or written but for the city itself, and what is saved if so wished.
-        if e.job is .Day { e.run() }
+        if e.job is .Day {
+            let t4 = std.perf.now_ns()
+            e.run()
+            r.lap("behind the frames: a day", t4)
+        }
         else if e.job is .Save { .. } | .Autosave | .Load { .. } { for v in mut r.vault { if v.run(mut e) is .Some(why) { return .Some(why) } } }
         r.out.push(move e)
         r.out_for = r.rng.below(12)
