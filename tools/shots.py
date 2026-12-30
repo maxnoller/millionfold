@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Takes pictures with the hidden graphics card and puts them on one sheet, under the lock for the card.
+"""Takes pictures with the hidden graphics card and puts them on one sheet, when it is its turn (tools/card.sh).
 usage: tools/shots.py SHEET.jpg PROGRAM[,PROGRAM] [crop=X,Y,W,H] [wide=PIXELS] COMMAND...
 The place for the pictures in COMMAND is written @. Two programs, before and after, stand side by side, with the share of
 the picture that differs between them:
     tools/shots.py found.jpg build/millionfold ui-shot @ 1280 720 found,road
     tools/shots.py roads.jpg /var/tmp/before,build/millionfold shot coast @ 512,512,0.7,0.35,60,16
 The programs must be started from the folder of the project. Pictures for a pull request: at most 600 kB, tools/pictures.sh."""
-import fcntl, glob, os, subprocess, sys, tempfile
+import glob, os, subprocess, sys, tempfile
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -27,9 +27,9 @@ def main():
         for k, program in enumerate(programs):
             prefix = f"{place}/{k}-"
             command = [os.path.abspath(program), *(w.replace("@", prefix) for w in words), "--hidden"]
-            with open("/tmp/millionfold-gpu.lock", "w") as card:
-                fcntl.flock(card, fcntl.LOCK_EX)
-                run = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=180)
+            # Three programs may take pictures side by side; whoever measures has the card alone.
+            turn = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "card.sh"), "measure" if "time" in words else "picture"]
+            run = subprocess.run([*turn, *command], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             files = sorted(glob.glob(glob.escape(prefix) + "*.ppm"), key=lambda f: (os.path.getmtime(f), f))
             print(f"{program}: {len(files)} pictures, exit {run.returncode}")
             # The program's own lines on time and errors of the card, not its whole report.
