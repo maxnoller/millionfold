@@ -21,7 +21,7 @@ interface or data from Cities: Skylines or any other game, and no real brands.
 - The same seed gives the same city, whatever the number of threads.
 
 ## Working side by side
-- One worktree and branch per agent; own your files, touch others' files with a few lines at most, and report each such edit.
+- One worktree per agent; own your files, touch others' files with a few lines at most, and report each such edit.
 - 12 cores are shared by about sixteen agents: `BLOOD_THREADS=2 BLOOD_JOBS=2` for builds, tests and runs.
 - Every `blood build`, `blood test` and `blood check` here goes through the queue, one at a time per agent:
   `tools/turn.sh blood test --release src/NAME_tests.blood`. It lets six run at a
@@ -39,31 +39,46 @@ interface or data from Cities: Skylines or any other game, and no real brands.
   millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`.
 - In `docs/features.md` change only the line of an entry (its box, its State and the tests that prove it), then run
   `python3 tools/features.py`: it counts the totals, the list of short proofs and the ranked gaps.
-- Temporary files go in a `mktemp -d` directory. Commit small; never push, open pull requests or merge.
-- While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`.
-- The whole suite runs on rented machines, not here: `tools/cloud.sh test 2` tests the committed state in about ten minutes
-  and costs this computer nothing. Once before you report is enough. Machine starts are scarce (60 an hour and 200 a day for
-  all of us together), hours are not, so machines are shared: a run takes over free ones (`tools/cloud.sh pool` shows them).
-  Two machines at a time, and one longer run rather than several short ones; single files run here.
-- Long simulations and soak runs go there, too. A program is built there only when this computer is crowded (load over 14):
-  `tools/cloud.sh run 'blood build millionfold.stress.main -o s --release && ./s soak 1 4 400 60000 jobs=2'` and
-  `tools/cloud.sh build millionfold.main PROGRAM`, which brings the program here.
-- Do not start machines in any other way, do not change the account, and never switch on paid extra starts. Only if it says
-  that the account is not signed in or the day is used up: `tools/suite.sh` here, which queues with everybody else's.
+- Temporary files go in a `mktemp -d` directory, and are deleted afterwards: the disk is nearly full.
+- While you work, run only the test files you touched: `blood test --release src/NAME_tests.blood`. The whole suite runs on
+  GitHub for every pull request, in about seven minutes and at no cost. Do not run it here.
+- Long simulations and soak runs go to rented machines: `tools/cloud.sh run 'blood build millionfold.stress.main -o s --release
+  && ./s soak 1 4 400 60000 jobs=2'`. `tools/cloud.sh test 2` tests a committed state there, for changes that you do not want to
+  publish yet. Machine starts are scarce (60 an hour and 200 a day for all of us), hours are not: `tools/cloud.sh pool` shows
+  the shared ones. Never start machines in another way, change the account or switch on paid starts.
 - Rented machines have no graphics card, and their timings say nothing: pictures and measurements stay here.
-- Before finishing: `blood check`, `blood lint` on your files, `tools/cloud.sh test 2`.
 
-## GitHub
+## Pull requests
+`main` on GitHub is the only line of the game. It takes nothing but pull requests, each squashed into one commit, once "CI passed"
+is green. Nobody pushes to `main`.
+
+1. **Start** each topic from the newest state: `git fetch origin && git switch -c AREA/TOPIC origin/main`. `AREA` is your field
+   (`light`, `buildings`, `roads`, `economy` …). One topic per pull request, small enough to be read at one go: a pull request that
+   waits for days is worth less than three that go in today.
+2. **Commit** as often as you like; the single commits vanish. Before you push: `blood check`, `blood lint` on your files, the tests
+   you touched.
+3. **Open it**: `git push -u origin HEAD`, then `gh pr create --title … --body-file …` with the template filled in. The title and
+   the text become the commit on `main`, so they describe the result, not the way there. A title is a sentence of at most 70
+   characters that a player or a reader of the code understands ("Windows show rooms behind the glass"). `--draft` while it is
+   not finished: drafts cost no machine time.
+4. **Pictures**: whatever changes how the game looks shows the same views before and after, at the same hour, with the time per
+   frame on both sides: `tools/pictures.sh NAME before.jpg after.jpg` prints the Markdown for the text.
+5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
+   while somebody is reading.
+6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
+   check fails, repair it in the same branch: `gh pr checks`, `gh run view --log-failed`.
+7. **Afterwards** the branch is gone. The next topic starts from `origin/main` again. If you went on from an unmerged branch:
+   `git rebase --onto origin/main OLD_HEAD`, where `OLD_HEAD` is the last commit that was merged.
+
+- The repository is public, and so is every commit of a pull request, for good: no names of people, addresses, paths of this
+  computer or keys in files, messages, branch names and pull requests. `tools/private.sh` checks every push and every pull request.
 - `.github/workflows/ci.yml` runs check, lint, all tests in eight parts, and the packed game without a screen. Try a workflow with
   `actionlint`. `tools/shard.sh`, `tools/package.sh` and `tools/smoke.sh` do the work and run here as well.
-- `soak.yml` holds the long runs, twice a week. A tag `v0.1.0` runs CI and publishes the game. Only the lead pushes and tags.
-- The repository is public: no names of people, addresses, paths of this computer or keys in files and commit messages.
+- `soak.yml` holds the long runs, twice a week. A tag `v0.1.0` runs CI and publishes the game. Only the lead tags.
+- Every change that a player notices gets a line in `CHANGELOG.md` under "Next".
 
-## Merging
-- The lead merges into `millionfold`. Bring `millionfold` into your own branch before you report, and solve the conflicts there:
-  you know your code best. After a merge run the check, your tests and everybody else's.
-- The simulation branches go in one after the other: economy, traffic, city life, scale. Then curved roads, then what draws them.
-- A module name belongs to whoever is on `millionfold` first. Settled: `land` draws the ground, `rules` runs mods. The economy
+## Lasting agreements
+- A module name belongs to whoever is on `main` first. Settled: `land` draws the ground, `rules` runs mods. The economy
   uses `estate` (owned land), `difficulty` and `money_causes`; `causes` is city life's. `roadplan` and `roadview` belong to the
   curved road network; the road meshes use `roadlayout` and `roadmeshview`.
 - New state in `City` or `World` must be saved: extend `src/save.blood` and its tests, and keep older saves loading.

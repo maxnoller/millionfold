@@ -3,6 +3,10 @@
 Versions follow [Semantic Versioning](https://semver.org). Below 1.0 a new middle number may change rules and balance;
 older saved cities keep loading.
 
+## Next
+
+Nothing a player would notice yet.
+
 ## 0.3.0
 
 - **Finished roads can be changed**: bend, move, raise and lower them by hand. Each kind of snapping can be switched off
