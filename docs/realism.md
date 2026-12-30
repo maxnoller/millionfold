@@ -1,0 +1,94 @@
+# Towards pictures that pass for photographs
+
+The aim: a picture of a street, a quarter or the whole city, taken at any hour and in any weather, that somebody glancing at it
+takes for a photograph. This page is the plan, the measure and the agreements between those who work on it.
+
+## Where we stand (0.3.0)
+Surfaces are plain colours with a little noise, trees are balls, asphalt is blue, corners are razor-sharp, shade has one flat
+colour, glass shows a gradient, and vehicles and people are toys near the camera. Light is good at its best hour only.
+What we keep: a million residents in a picture, levels of detail for everything, nothing that flickers from afar.
+
+## How we judge
+- **Reference views.** `millionfold.views` holds about sixteen fixed views (street at eye level, shopping street, garden suburb,
+  towers, harbour, park, junction, countryside, whole city; morning, noon, dusk, night; rain, snow, fog). One command takes them all
+  and measures the time on the card. Every pull request here shows the ones it touches, before and after.
+- **Compared with photographs, not with last week.** For each view: what gives it away as computed within one second? That
+  is the next thing to do. Look at the picture at full size, and at pieces of it.
+- **Moving.** A film of forty frames in which nothing shimmers, pops, swims or leaves trails.
+- **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents:
+
+| Level | Time on the card, at most | What it is |
+|---|---|---|
+| Low | as today | without a card, and for old machines: no new texture is needed to see it well |
+| Middle | 7 ms | scanned surfaces, new light and trees, simple reflections |
+| High | 11 ms | everything, at half resolution where that does not show |
+| Best | 16 ms | everything |
+| Cinema | 40 ms | new; for pictures, films and cards of today |
+
+Best is split up like this: shadows 2.5 ms, opaque surfaces 5.5, occlusion and indirect light 2, reflections 1, sky, clouds and air 1.5,
+water and glass 1, smoothing and finishing 1.3, interface 0.3; the rest is reserve. On the card together at most 3.5 GB: surfaces 700 MB,
+meshes 1 GB, shadows 300 MB, pictures of the frame 500 MB. A start takes at most two seconds longer than in 0.3.0, once the prepared
+surfaces are stored.
+
+## What may come from elsewhere
+Buildings, vehicles, people, plants as models, roads, sounds, texts and layouts are our own. **Scans of surfaces** (brick, plaster, asphalt,
+bark, leaves, soil …) may come from libraries that give them to the public domain (CC0: ambientCG, Poly Haven), because nobody can
+invent a brick wall better than a photograph of one. Each file is listed in `assets/SOURCES.md` with its name, address, licence
+and what we changed. Nothing under any other licence, nothing with a brand, a readable sign or a face on it. All of them together stay
+under 60 MB in this repository.
+
+## Agreements between the parts
+**1. Units.** One tile is 16 m. Colours are linear. Light has physical proportions: sun, sky, lamps and windows are to each other as they are
+outdoors, and exposure makes a picture of it, as an eye or a camera does. No surface has a colour brighter than fresh snow (0.85) or
+darker than fresh asphalt (0.03). Strong colours are rare in a city: most walls have a saturation under 0.25.
+
+**2. One way to light everything.** Whatever is drawn describes its surface and lets `shaders.LIGHT` do the rest:
+```glsl
+struct Surface { vec3 base; vec3 n; vec3 flat_n; float rough; float metal; float open; vec3 glow; float through; };
+// base colour; normal with and without its fine relief; 0.04 mirror .. 1 chalk; 0 or 1; 0..1 how open to the sky (cracks, corners);
+// own light; 0..1 how much light shines through (leaves, cloth)
+Surface surface(int material, vec2 metres, vec3 n, vec3 p, float tint, float variety);   // from the library of surfaces
+vec3 lit(Surface s, vec3 p);                                                            // sun, sky, lamps, reflections, air
+```
+`finish(…)` of today stays as a thin cover over `lit` until nobody calls it. Nobody else computes sun, sky, shadow or haze.
+`surface` measures the size of a pixel, so it only works in fragment shaders; a program that wants it adds `millionfold.surfaces.SURFACES`
+after `shaders.LIGHT`. `python3 tools/shaders.py` translates all shaders in seconds, without a build.
+
+**3. Vertices stay twelve floats** (`mesh.blood`): place and material, normal and glow, `u` and `v` in metres, tint, and the twelfth, which was 0:
+**variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. In the
+meshes of houses and decoration it already holds the pattern of windows and covers; there variety comes from the copy, `fract(plan.y)`. For
+`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. Tangents are derived in the shader.
+
+**4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
+
+**5. Pictures bound for all programs** (`binding`): 0 to 13 as today, but 9 becomes the table of trees. 14 surfaces, colour. 15 surfaces, relief,
+roughness and openness. 16 leaves. 17 sky around the camera. 18 light of the sky from every direction, blurred by roughness. 19 air between here and
+there. 20 occlusion and indirect light of the screen. 21 reflections of the screen. 22 shadow of the clouds. 23 the city as a coarse volume for indirect
+light. 24 to 27 are what lay on 14 to 17 before (`district_of`, `painted_cells`, `yards`, `quarter`). 28 trees seen from many directions. 29 to 31 are
+free: ask the lead.
+Uniforms for all programs go into `Frame`, at its end.
+
+**6. A frame** runs in this order: shadows, depth with normals and movement, occlusion and indirect light, opaque surfaces, sky and clouds, water and glass, air,
+reflections, smoothing over time, glow, exposure and tone, interface. Everything that moves says where it was in the frame before.
+
+**7. Levels of detail** stay the business of whoever owns the model, and each step is measured. A thing that is smaller than a pixel must
+have the average colour, roughness and brightness of the thing near by.
+
+**8. Everything works without a card**: `Low` in software, for the tests on GitHub.
+
+## Who does what
+| Field | Work |
+|---|---|
+| `views` | Reference views, one command for pictures and times, the honest list of what still gives each view away |
+| `light` | The frame: linear light throughout, smoothing over time, sharp and soft shadows, exposure, tone. Then indirect light and reflections |
+| `sky` | Air and sun by physics, clouds with volume and their shadows, haze and fog with depth, stars, moon; light of the sky for everything else |
+| `surfaces` | The library: scans, preparation, loading in the background, compression, mixing near and far, dirt, wetness, snow |
+| `buildings` | Walls with depth, frames, sills, gutters, rooms behind glass, roofs with their clutter, wear, calmer colours; shops with goods |
+| `civic` | Service buildings, industry and stations to the same standard |
+| `streets` | Asphalt with patches, cracks and tracks, worn markings, kerbs, drains, paving; masts, signs, bins, benches, fences |
+| `plants` | Trees with branches and leaves, hedges, flowers, grass, crops; wind; all of them from afar |
+| `traffic` | Vehicles with real proportions, paint, glass, wheels, lights; people with clothes, bodies and gaits |
+| `rails` | Trains, trams, ships, aircraft, tracks, catenary, cranes |
+| `land` | Ground near and far, rock, beaches, fields, banks; water with waves, depth, foam and what it mirrors |
+
+First come `views`, `light`, `sky` and `surfaces`, because all others build on them. Models can start at once: they need only agreements 2 to 4.
