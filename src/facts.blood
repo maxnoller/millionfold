@@ -232,10 +232,9 @@ priv fn place_of(z: millionfold.world.Zone) -> u64 {
     match z { .None => 0, .HomesLow => 0, .HomesMid => 1, .HomesHigh => 2, .ShopsLow => 3, .ShopsHigh => 4, .Industry => 5, .Offices => 6, .Terrace => 7, .LowCost => 8, .Mixed => 9 }
 }
 
-/// Counts land and roads on the tiles that the network and its lots are drawn on.
-priv fn Facts.land(mut f: Facts, w: millionfold.world.World) {
-    let free: [u64; 10] = [0u64; 10]
-    for i in 0..millionfold.world.TILES {
+/// Counts land and roads on some of the tiles that the network and its lots are drawn on.
+priv fn Facts.land(mut f: Facts, w: millionfold.world.World, from: u64, to: u64) {
+    for i in from..to {
         let r = w.road[i]
         if r != .None {
             f.road += 1
@@ -247,11 +246,19 @@ priv fn Facts.land(mut f: Facts, w: millionfold.world.World) {
         let k = place_of(z)
         f.zones[k] += 1
     }
-    for i in 0..w.roads.lots.len() {
+}
+
+/// Counts the open ones among some lots, by zone.
+priv fn count_open(w: millionfold.world.World, from: u64, to: u64, mut free: [u64; 10]) {
+    for i in from..to {
         if !millionfold.ground.is_open(w, i.to_u32()) { continue }
         let l = w.roads.lots[i]
         free[place_of(l.zone)] += std.num.max(millionfold.roadcity.tiles_of(l).len(), 1)
     }
+}
+
+/// Once all tiles and lots are counted: what they are worth to homes, shops and work.
+priv fn Facts.plots(mut f: Facts, w: millionfold.world.World, free: [u64; 10]) {
     for s in w.roads.segments { if s.alive && s.kind != .Highway && is_shaped(s) { f.shaped = true; break } }
     for k in 0..ZONES.len() {
         // Homes over shops are land for both.
@@ -286,15 +293,18 @@ pub struct Look {
     sum: f32 = 0.0
     /// Building costs of each service, which the ledger turns into its bill.
     base: [i64; 16]
+    /// Tiles and lots seen so far, and the open land on those lots by zone. They come before the buildings.
+    tiles: u64 = 0, lots: u64 = 0, free: [u64; 10] = [0; 10], landed: bool = false
     /// Buildings seen so far, in the first round and then in the second.
     at: u64 = 0
-    second: bool = false
+    second: bool = false, seen: bool = false
     /// Homes without a park nearby.
     dull: Vec<millionfold.coverplan.Need> = []
 }
 
-/// Buildings a frame has time for.
-pub const GLANCE: u64 = 15_000
+/// Buildings a frame has time for, and how many tiles take as long as one of them.
+pub const GLANCE: u64 = 8_000
+const TILES_FOR_ONE: u64 = 16
 
 pub fn Facts.look(c: millionfold.city.City) -> Facts {
     let l = Look.begin(c)
@@ -302,13 +312,12 @@ pub fn Facts.look(c: millionfold.city.City) -> Facts {
     move l.f
 }
 
-/// Looks at the land; the buildings follow in `go_on`.
+/// Looks at what is known without counting; the land and the buildings follow in `go_on`.
 pub fn Look.begin(c: millionfold.city.City) -> Look {
     let f = Facts {
         wells: c.wells_yield(), later: c.water_later(), leave: c.grid.leave, day: c.w.day, money: c.w.money, unlimited: c.w.unlimited, gifted: millionfold.difficulty.has_been_gifted(c), stats: c.stats, taxes: c.taxes, demand: c.demand
         ..Facts.blank()
     }
-    f.land(c.w)
     f.unreached = c.travel.stats.lost[millionfold.travel.Purpose.School.index()] + c.travel.stats.lost[millionfold.travel.Purpose.College.index()]
     if c.books.loans.len() < 5 { f.credit = std.num.max(millionfold.ledger.credit_limit(c) - millionfold.ledger.debt(c), 0) }
     f.sellers = [seller(c, .Power), seller(c, .Water)]
@@ -341,10 +350,29 @@ pub fn Look.begin(c: millionfold.city.City) -> Look {
 }
 
 /// Whether the city still stands as it did when the look began.
-pub fn Look.holds(l: Look, c: millionfold.city.City) -> bool { l.built == c.w.build_rev && l.paved == c.net_rev && l.on.len() == c.w.buildings.len() }
+pub fn Look.holds(l: Look, c: millionfold.city.City) -> bool { l.built == c.w.build_rev && l.paved == c.net_rev && l.on.len() == c.w.buildings.len() && l.lots <= c.w.roads.lots.len() }
 
-/// Looks at up to `most` more buildings. True once `f` is whole.
+/// Looks at up to `most` more buildings, or at as much land. True once `f` is whole.
 pub fn Look.go_on(mut l: Look, c: millionfold.city.City, most: u64) -> bool {
+    // Each part has a frame of its own, also in a small city: the sum at the end may have to look for water on the whole map.
+    let whole = most == std.u64.MAX
+    if !l.landed {
+        let all = millionfold.world.TILES
+        let lots = c.w.roads.lots.len()
+        if l.tiles < all {
+            let to = std.num.min(l.tiles + std.num.max(std.num.min(most, all) * TILES_FOR_ONE, 4096), all)
+            l.f.land(c.w, l.tiles, to)
+            l.tiles = to
+            if to < all || !whole { return false }
+        }
+        let to = std.num.min(l.lots + std.num.min(most, lots), lots)
+        count_open(c.w, l.lots, to, mut l.free)
+        l.lots = to
+        if to < lots { return false }
+        l.f.plots(c.w, l.free)
+        l.landed = true
+        if !whole { return false }
+    }
     let n = l.on.len()
     let end = l.at + std.num.min(most, n - l.at)
     if !l.second {
@@ -354,13 +382,15 @@ pub fn Look.go_on(mut l: Look, c: millionfold.city.City, most: u64) -> bool {
         for p in 0..l.pieces.len() { if l.pieces[p].people > l.pieces[l.main].people { l.main = p } }
         l.at = 0
         l.second = true
-        // A small city is seen at one glance.
-        if most < n { return false }
+        if !whole { return false }
         end = n
     }
     l.see(c, l.at, end)
     l.at = end
-    if end < n { return false }
+    if !whole && !l.seen {
+        l.seen = end == n
+        return false
+    }
     l.sum_up(c)
     true
 }
