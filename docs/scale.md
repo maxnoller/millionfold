@@ -112,9 +112,18 @@ frame, also those in which other programs held the processor. Work of the proces
 | grown, 30 December, middle view | high | 4.6 ms | 12.1 ms | 18.6 ms | 1 of 1,185 (0.1 %) | | 14 to 16 |
 | generated 1M, middle view | high | 11.0 ms | 21.5 ms | 27.4 ms | 71 of 1,141 (6 %) | | 13 to 16 |
 | generated 3M, middle view | high | 18.0 ms | 43.9 ms | 61.1 ms | 737 of 1,221 (60 %) | | 13 to 16 |
+| *the same three flights, 20 s each, after the work of 30 December on slow frames:* | | | | | | | |
+| grown, middle view, three times | high | 4.4 to 4.8 ms | 10.2 to 10.7 ms | 28.6 ms | 12 of 3,552 (0.3 %) | | 5 to 6 |
+| generated 1M, middle view, three times | high | 8.1 to 8.9 ms | 15.2 to 17.2 ms | 24.6 ms | 25 of 3,529 (0.7 %) | | 5 to 7 |
+| generated 3M, middle view | high | 12.1 ms | 27.1 ms | 35.9 ms | 124 of 979 (13 %) | | 7 |
+| *and with release 0.3.0 merged, on a crowded machine:* | | | | | | | |
+| grown, middle view | high | 4.9 ms | 21.8 ms | 39.8 ms | 21 of 823 (3 %) | | 29 |
+| generated 1M, middle view, three times | high | 9.1 to 9.8 ms | 22.1 to 26.3 ms | 100.5 ms | 199 of 2,732 (7 %) | | 14 to 26 |
+| generated 3M, middle view, three times | high | 11.3 to 12.1 ms | 28.8 to 30.6 ms | 60.4 ms | 365 of 2,088 (17 %) | | 12 to 26 |
 
-So the grown city keeps 60 frames a second also on a crowded machine, the generated one nearly, and at three million it does not. The single frames of 230 to
-660 ms that were seen on 29 December did not come back in 7,400 frames on the 30th; the longest had 61 ms of work.
+On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
+0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
+people). At three million one frame in eight is still too long; before, on a machine as quiet, it was 557 of 950 (59 %), with a median of 17.6 ms.
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26); at three million a day takes 1.3 s behind the frames, and 19 days passed in 20 s.
 
@@ -134,22 +143,27 @@ become cheaper to translate: land, solids and the three kinds of meshes take thr
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
 
-`pace 1 30`, "high", 3,280,000 people, load 13 to 16: 737 of 1,221 frames worked longer than 16.7 ms. Mean time by part, slow frames against all
-frames, in ms:
+`pace 1 20`, "high", 3,200,000 people, load 7: 124 of 979 frames worked longer than 16.7 ms. Mean time by part, slow frames against all
+frames, in ms, and all frames before the work of 30 December (load 13 to 16):
 
-| Part | Slow | All |
-|---|---|---|
-| a step of the city | 3.2 | 2.6 |
-| street life | 5.0 | 4.0 |
-| drawing | 14.5 | 12.2 |
-| of it, news of the city for the picture | 11.1 | 9.0 |
-| of that, roads | 3.9 | 3.3 |
-| of it, choosing what is seen | 1.1 | 1.0 |
-| of it, orders to the card | 3.5 | 3.0 |
-| player's orders | 0.4 | 0.3 |
+| Part | Slow | All | All, before |
+|---|---|---|---|
+| a step of the city | 1.6 | 1.4 | 2.6 |
+| street life | 5.7 | 3.7 | 4.0 |
+| drawing | 12.6 | 7.2 | 12.2 |
+| of it, news of the city for the picture | 9.9 | 3.6 | 9.0 |
+| of that, roads | 3.7 | 1.2 | 3.3 |
+| of it, choosing what is seen | 1.8 | 1.4 | 1.0 |
+| of it, orders to the card | 5.9 | 3.0 | 3.0 |
+| player's orders | 0.3 | 0.1 | 0.3 |
 
-An order takes 12 ms (longest 24), about once a second. Sending a day off and taking it back, 63 ms once a day on 29 December, now take 0.04 and 1.1 ms,
-at most 11 and 1.7.
+An order takes 2.4 ms (longest 6.1) at three million and 1.4 ms (longest 2.6) at a million, before 12 ms (longest 24). Sending a day off and taking it back,
+63 ms once a day on 29 December, now take 0.04 and 1.1 ms, at most 11 and 1.7.
+
+What made the difference: whatever is only looked at (wear of roads, light and level of houses) waits for a frame that has time, and a frame that has already
+worked for 6 ms puts off news of the city, two frames in a row at most; the small map, the advisor's stock and new street names are taken in over several
+frames; buffers on the card get room to grow when the city is first drawn. The price: a new shape reaches the picture a little later at
+three million; in one frame of a hundred 117 to 131 pieces of land wait for it, before 80 to 85.
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
