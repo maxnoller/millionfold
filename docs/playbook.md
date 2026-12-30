@@ -94,7 +94,7 @@ X Z ... area radius= soft=`, `name place\|building\|street X Z : TEXT`.
 
 ## City hall, time and the flight
 
-`taxes HOMES SHOPS WORKS OFFICES` in percent, `budget SERVICE PERCENT`, `rule N`, `style N`, `disasters on\|off`,
+`taxes HOMES SHOPS WORKS OFFICES` in percent, `budget SERVICE PERCENT`, `rule N`, `style N`, `disasters off\|rare\|normal\|often`,
 `level Gentle\|Fair\|Harsh free open wide`, `days N`, and `stop X Z TURN TILT DISTANCE seconds=` for each stop of the flight
 that shows the city; the first is also where the visitor stands at the end.
 

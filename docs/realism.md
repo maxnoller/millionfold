@@ -13,7 +13,7 @@ What we keep: a million residents in a picture, levels of detail for everything,
   towers, harbour, park, junction, countryside, whole city; morning, noon, dusk, night; rain, snow, fog). One command takes them all
   and measures the time on the card. Every pull request here shows the ones it touches, before and after.
 - **Compared with photographs, not with last week.** For each view: what gives it away as computed within one second? That
-  is the next thing to do. Look at the picture at full size, and at pieces of it.
+  is the next thing to do: [the ranked list](realism-list.md). Look at the picture at full size, and at pieces of it.
 - **Moving.** A film of forty frames in which nothing shimmers, pops, swims or leaves trails.
 - **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents:
 
