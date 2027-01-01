@@ -1,0 +1,1 @@
+- Roofs of sheet metal show their age: lengths that faded differently, dirt that ran down between the seams, and spots of rust.
