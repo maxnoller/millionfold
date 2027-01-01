@@ -130,6 +130,8 @@ pub struct Facts {
     unanswered: Trouble = Trouble {}
     /// Hit by a fire or a disaster and not repaired yet.
     hurt: Trouble = Trouble {}
+    /// Homes among them that no emergency shelter reaches.
+    adrift: Trouble = Trouble {}
     /// Homes in whose street the dead wait for a funeral, and how many of them wait in the whole city.
     mourning: Trouble = Trouble {}
     unburied: u64 = 0
@@ -143,8 +145,9 @@ pub struct Facts {
     /// Schools and colleges on such roads, and the pupils and students of the city who found no way yesterday.
     remote: Trouble = Trouble {}
     unreached: u64 = 0
-    /// The gap to close for people who are cut off, for buildings without power, for those without water, and for clogged homes.
-    gaps: [Gap; 5]
+    /// The gap to close for people who are cut off, for buildings without power, for those without water, for clogged homes, and
+    /// for those with too little power and too little water.
+    gaps: [Gap; 6]
     /// Homes out of reach of a service, by the layers of `millionfold.city`.
     bare: [Trouble; 8]
     /// Where parks would reach those who have none, also on marked land that is still empty; looked for only while a part of
@@ -173,7 +176,7 @@ pub const BARE: f32 = 0.1
 pub const SMOKY: f32 = 0.5
 pub const LOUD: f32 = 0.6
 
-pub fn Facts.blank() -> Facts { Facts { placed: [], zones: [0u64; 10], sellers: [0u32; 2], bare: [Trouble {}; 8], gaps: [Gap {}; 5] } }
+pub fn Facts.blank() -> Facts { Facts { placed: [], zones: [0u64; 10], sellers: [0u32; 2], bare: [Trouble {}; 8], gaps: [Gap {}; 6] } }
 
 priv fn Trouble.add(mut t: Trouble, id: u64, b: millionfold.world.Building, weight: u32) {
     t.buildings += 1
@@ -278,7 +281,7 @@ priv fn Facts.plots(mut f: Facts, w: millionfold.world.World, free: [u64; 10]) {
 
 /// What a connected piece of road carries.
 @derive(Copy)
-struct Piece { makes: f32 = 0.0, power: bool = false, water: bool = false, sewer: bool = false, people: u64 = 0 }
+struct Piece { makes: f32 = 0.0, lifts: f32 = 0.0, power: bool = false, water: bool = false, sewer: bool = false, people: u64 = 0 }
 
 /// A look at a city that is not over yet. In a city of millions it takes longer than a frame has, so the game spreads it.
 pub struct Look {
@@ -411,6 +414,10 @@ priv fn Look.find_pieces(mut l: Look, c: millionfold.city.City, from: u64, to: u
         if makes_power(b.kind) || (b.flags & 1) != 0 { l.pieces[p].power = true }
         if makes_power(b.kind) { l.pieces[p].makes += millionfold.powerplan.sure(b.kind) }
         if makes_water(b.kind) || (b.flags & 2) != 0 { l.pieces[p].water = true }
+        // A pump that stands still for want of power is no reason to lead anybody there.
+        if b.kind == .Pump && (b.flags & 1) != 0 {
+            l.pieces[p].lifts += millionfold.city.makes_water(.Pump) * (if c.w.shore(millionfold.world.at(b.x.to_u64(), b.y.to_u64()), 3) == millionfold.world.TILES { millionfold.powerplan.WELL } else { 1.0 })
+        }
         if b.kind is .Treatment | .Outfall { l.pieces[p].sewer = true }
         if b.kind == .Homes { l.pieces[p].people += b.used.to_u64() }
     }
@@ -457,7 +464,10 @@ priv fn Look.see(mut l: Look, c: millionfold.city.City, from: u64, to: u64) {
             l.f.burning.add(i, b, used)
             if served(c, millionfold.city.FIRE, at) < BARE { l.f.unanswered.add(i, b, used) }
         }
-        if (b.flags & millionfold.world.DAMAGED) != 0 { l.f.hurt.add(i, b, used) }
+        if (b.flags & millionfold.world.DAMAGED) != 0 {
+            l.f.hurt.add(i, b, used)
+            if home && used > 0 && served(c, millionfold.city.REFUGE, at) < BARE { l.f.adrift.add(i, b, used) }
+        }
         if !home || used == 0 { continue }
         // One of them in eight by eight tiles already weighs half as much as many.
         if c.grid.bodies[millionfold.services.cell_of(at)] >= 1.0 { l.f.mourning.add(i, b, used) }
@@ -490,8 +500,9 @@ priv fn Look.sum_up(mut l: Look, c: millionfold.city.City) {
     if l.f.smoky.worst != 0 { l.f.smoke_from = source(c, l.f.smoky) }
     l.f.jam = jam(c.net)
     if l.f.thirsty.buildings > 0 || l.f.later is .Some(_) || c.stats.watered - c.stats.drained > 0.03 {
-        l.f.find_water(c.w)
-        l.f.find_ground(c)
+        let home: Option<u32> = if l.fresh && c.net.pieces > 1 { .Some(l.main.to_u32()) } else { .None }
+        l.f.find_water(c.w, { at => is_joined(c, home, at) })
+        l.f.find_ground(c, { at => is_joined(c, home, at) })
         let sum: f32 = 0.0
         for t in c.grid.thirst { sum += t }
         l.f.lasting = std.f32.clamp(c.stats.water_made - sum * c.wells_yield() + c.grid.lasting(), 0.0, c.stats.water_made)
@@ -571,8 +582,19 @@ priv fn free_plot(w: millionfold.world.World, x: f32, y: f32, size: u64, reach: 
 priv const FAR: u64 = 160
 priv const FURTHER: u64 = 40
 
-/// Looks for open water in growing squares around the middle of the city.
-pub fn Facts.find_water(mut f: Facts, w: millionfold.world.World) {
+/// Whether a tile gets its cables and mains from this piece of road, the one on which most people live. A pump on any other
+/// would stand there without power, and its water would not reach the town.
+priv fn is_joined(c: millionfold.city.City, home: Option<u32>, at: u64) -> bool {
+    let .Some(piece) = home else { return true }
+    let s = c.province.grids.streets
+    if s.cells.len() == 0 { return true }
+    let n = millionfold.world.N
+    let k = s.cells[millionfold.siting.cell(millionfold.siting.point((at % n).to_f32() + 0.5, (at / n).to_f32() + 0.5))]
+    k != 0 && s.patches[k - 1].piece == piece
+}
+
+/// Looks for open water in growing squares around the middle of the city, and for a plot there that `joined` accepts.
+pub fn Facts.find_water(mut f: Facts, w: millionfold.world.World, joined: u64 -> bool) {
     let n = millionfold.world.N
     let (cx, cy) = (f.x.to_i64(), f.y.to_i64())
     let last = FAR
@@ -588,7 +610,7 @@ pub fn Facts.find_water(mut f: Facts, w: millionfold.world.World) {
                 continue
             }
             if f.bank.known || w.plot[i] != 0 || w.road[i] != .None || w.shore(i, 3) == millionfold.world.TILES { continue }
-            if beside_street(w, x.to_u64(), y.to_u64()) && (try w.can_place(x.to_u64(), y.to_u64(), 1)).is_ok() { f.bank = Place { known: true, x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 } }
+            if beside_street(w, x.to_u64(), y.to_u64()) && joined(i) && (try w.can_place(x.to_u64(), y.to_u64(), 1)).is_ok() { f.bank = Place { known: true, x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 } }
         }
     }
 }
@@ -602,7 +624,7 @@ priv fn around(r: u64, k: u64) -> (i64, i64) {
 
 /// Looks around the middle of the city for a plot at a street whose groundwater no well has touched. Land that is marked for
 /// something else comes second.
-pub fn Facts.find_ground(mut f: Facts, c: millionfold.city.City) {
+pub fn Facts.find_ground(mut f: Facts, c: millionfold.city.City, joined: u64 -> bool) {
     let n = millionfold.world.N.to_i64()
     let second = Place {}
     for r in 0..FAR {
@@ -614,7 +636,7 @@ pub fn Facts.find_ground(mut f: Facts, c: millionfold.city.City) {
             if c.w.plot[i] != 0 || c.w.road[i] != .None || (second.known && c.w.zone[i] != .None) { continue }
             let cell = millionfold.services.cell_of(i)
             if cell < c.grid.thirst.len() && c.grid.thirst[cell] > 0.0 || c.grid.ground[cell] < millionfold.services.WELL * 0.7 { continue }
-            if !beside_street(c.w, x.to_u64(), y.to_u64()) || (try c.w.can_place(x.to_u64(), y.to_u64(), 1)).is_err() { continue }
+            if !beside_street(c.w, x.to_u64(), y.to_u64()) || !joined(i) || (try c.w.can_place(x.to_u64(), y.to_u64(), 1)).is_err() { continue }
             let here = Place { known: true, x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 }
             if c.w.zone[i] == .None { f.ground = here; return }
             second = here
@@ -688,7 +710,7 @@ priv fn beside_street(w: millionfold.world.World, x: u64, y: u64) -> bool {
 priv fn Look.find_gaps(mut l: Look, c: millionfold.city.City) {
     if !l.fresh || c.net.pieces < 2 { return }
     let cut = if l.f.apart.worst != 0 { l.f.apart.worst } else if l.f.away.worst != 0 { l.f.away.worst } else { l.f.remote.worst }
-    let ends = [cut, l.f.dark.worst, l.f.dry.worst, l.f.clogged.worst, l.f.dim.worst]
+    let ends = [cut, l.f.dark.worst, l.f.dry.worst, l.f.clogged.worst, l.f.dim.worst, l.f.thirsty.worst]
     for k in 0..ends.len {
         if ends[k] == 0 || l.on[ends[k] - 1] == millionfold.traffic.NONE { continue }
         let here = l.on[ends[k] - 1].to_u64()
@@ -702,8 +724,9 @@ priv fn Look.find_gaps(mut l: Look, c: millionfold.city.City) {
         let there = l.main
         // The mains may stand on another piece than most people: then the way leads there.
         let feeds: Vec<bool> = [if k == 1 { p.power } else if k == 2 { p.water } else if k == 3 { p.sewer } else { false } for p in l.pieces]
-        // Whoever has too little power is led to where most of it is made.
+        // Whoever has too little power or water is led to where most of it is made.
         if k == 4 { for p in 0..l.pieces.len() { if l.pieces[p].makes > l.pieces[there].makes { there = p } } }
+        else if k == 5 { for p in 0..l.pieces.len() { if l.pieces[p].lifts > l.pieces[there].lifts { there = p } } }
         else if k > 0 && !feeds[there] || there == here { for p in 0..feeds.len() { if p != here && feeds[p] { there = p; break } } }
         if there != here { l.f.gaps[k] = gap(c.w, c.net, here.to_u32(), there.to_u32()) }
     }

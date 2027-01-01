@@ -50,10 +50,11 @@ pub fn Hollows.survey(mut h: Hollows, w: millionfold.world.World) {
     let now = stamp(w)
     if h.low_stamp == now { return }
     h.low_stamp = now
+    let top = surfaces(w)
     let from: Vec<u32> = []
-    for i in 0..w.height.len() { if w.wet(i) && w.surface(i) <= millionfold.world.SEA + 0.01 { from.push(i.to_u32()) } }
-    h.sill = spill(w, from, REACH)
-    h.sunk = sunken(w, h.sill)
+    for i in 0..w.height.len() { if top[i] <= millionfold.world.SEA + 0.01 && w.wet(i) { from.push(i.to_u32()) } }
+    h.sill = spill(top, from, REACH)
+    h.sunk = sunken(w, top, h.sill)
 }
 
 /// Works out which hollows rain fills, if the land has changed. Open water and the rim of the map take what runs off.
@@ -62,67 +63,106 @@ pub fn Hollows.survey_rain(mut h: Hollows, w: millionfold.world.World) {
     if h.rain_stamp == now { return }
     h.rain_stamp = now
     let n = millionfold.world.N
+    let top = surfaces(w)
     let from: Vec<u32> = []
     for i in 0..w.height.len() {
         let (x, y) = (i % n, i / n)
         if w.wet(i) || x == 0 || y == 0 || x == n - 1 || y == n - 1 { from.push(i.to_u32()) }
     }
-    h.bowls = sunken(w, spill(w, from, NEVER))
+    h.bowls = sunken(w, top, spill(top, from, NEVER))
     h.bowls.retain { b => b.span() >= SHALLOW }
 }
 
-/// For each tile the highest place of the lowest way there from any of `from`; `NEVER` where that is above `limit`.
-priv fn spill(w: millionfold.world.World, from: [u32], limit: f32) -> Vec<f32> {
-    let out = Vec.filled<f32>(w.height.len(), NEVER)
+/// How high the ground of every tile stands, or the water over it.
+priv fn surfaces(w: millionfold.world.World) -> Vec<f32> { [w.surface(i) for i in 0..w.height.len()] }
+
+/// For each tile the highest place of the lowest way there from any of `from`; `NEVER` where that is above `limit`. `top` is the
+/// ground, or the water over it.
+///
+/// Uphill the way there is never higher than the tile itself, so whole slopes are climbed at once. Only tiles from which it
+/// goes on downhill or level wait until all lower ones are done.
+priv fn spill(top: [f32], from: [u32], limit: f32) -> Vec<f32> {
+    let n = millionfold.world.N
+    let count = top.len()
+    let out = Vec.filled<f32>(count, NEVER)
     let heap = std.BinaryHeap.new<u64>()
-    // Tiles on the level that is being filled wait here, which spares most of the sorting.
-    let level: Vec<u32> = []
-    for t in from {
-        out[t] = w.surface(t.to_u64())
-        heap.push(millionfold.terraform.ticket(out[t], t.to_u64()))
-    }
-    loop {
-        let t: u64 = if (try level.pop()) is .Ok(t) { t.to_u64() } else {
-            let .Some(r) = heap.pop() else { break }
-            r & 4294967295
+    // Tiles on the level that is being filled wait in `climb` with those above it.
+    let climb: Vec<u32> = []
+    let later: Vec<u32> = []
+    for t in from { out[t] = top[t] }
+    // In the middle of a lake there is nowhere to go, and above the limit no way begins.
+    for t in from { if out[t] <= limit && open_side(out, t.to_u64(), n) { heap.push(millionfold.terraform.ticket(out[t], t.to_u64())) } }
+    while heap.pop() is .Some(r) {
+        climb.push((r & 4294967295).to_u32())
+        let level = out[r & 4294967295]
+        while climb.len() > 0 {
+            let t = (climb.pop() ?? 0).to_u64()
+            let here = out[t]
+            let waits = false
+            let x = t % n
+            for d in 0u64..4 {
+                let j: u64 = match d {
+                    0 => if x + 1 < n { t + 1 } else { continue }
+                    1 => if x > 0 { t - 1 } else { continue }
+                    2 => if t + n < count { t + n } else { continue }
+                    _ => if t >= n { t - n } else { continue }
+                }
+                if out[j] < NEVER { continue }
+                let up = top[j]
+                if up > here {
+                    if up > limit { continue }
+                    out[j] = up
+                    climb.push(j.to_u32())
+                } else if here == level {
+                    // Everything lower is done, so this is the lowest way.
+                    out[j] = level
+                    climb.push(j.to_u32())
+                } else { waits = true }
+            }
+            if waits { later.push(t.to_u32()) }
         }
-        for d in 0u64..4 {
-            let j = millionfold.traffic.beside(t, d)
-            if j == millionfold.traffic.NONE.to_u64() || out[j] < NEVER { continue }
-            let up = std.f32.max(w.surface(j), out[t])
-            if up > limit { continue }
-            out[j] = up
-            if up == out[t] { level.push(j.to_u32()) } else { heap.push(millionfold.terraform.ticket(up, j)) }
-        }
+        // Most of what was open on the way up has been reached by now from another side.
+        for t in later { if open_side(out, t.to_u64(), n) { heap.push(millionfold.terraform.ticket(out[t], t.to_u64())) } }
+        later.clear()
     }
     out
 }
 
-/// The dry tiles below their sills, with the bottom of the hollow each lies in.
-priv fn sunken(w: millionfold.world.World, sill: [f32]) -> Vec<Hollow> {
-    let out: Vec<Hollow> = []
-    let seen = Vec.filled<bool>(sill.len(), false)
+/// Whether a tile has a neighbour to which no way is known yet.
+priv fn open_side(out: [f32], t: u64, n: u64) -> bool {
+    let x = t % n
+    x + 1 < n && out[t + 1] >= NEVER || x > 0 && out[t - 1] >= NEVER || t + n < out.len() && out[t + n] >= NEVER || t >= n && out[t - n] >= NEVER
+}
+
+/// The dry tiles below their sills, in the order of the map, with the bottom of the hollow each lies in.
+priv fn sunken(w: millionfold.world.World, top: [f32], sill: [f32]) -> Vec<Hollow> {
+    // For each tile in a hollow its number in `bottoms`, from 1.
+    let of = Vec.filled<u32>(sill.len(), 0)
+    let bottoms: Vec<f32> = []
+    let next: Vec<u32> = []
+    let count: u64 = 0
     for i in 0..sill.len() {
-        if seen[i] || sill[i] >= NEVER || w.surface(i) >= sill[i] || w.wet(i) { continue }
-        let first = out.len()
+        if top[i] >= sill[i] || sill[i] >= NEVER || of[i] != 0 || w.wet(i) { continue }
         let to = sill[i]
         let bottom = w.height[i]
-        let next: Vec<u32> = [i.to_u32()]
-        seen[i] = true
-        loop {
-            let .Ok(t) = (try next.pop()) else { break }
+        let id = bottoms.len().to_u32() + 1
+        next.push(i.to_u32())
+        of[i] = id
+        while next.len() > 0 {
+            let t = (next.pop() ?? 0).to_u64()
+            count += 1
             bottom = std.f32.min(bottom, w.height[t])
-            out.push(Hollow { tile: t, bottom: 0.0, sill: to })
             for d in 0u64..4 {
-                let j = millionfold.traffic.beside(t.to_u64(), d)
-                if j == millionfold.traffic.NONE.to_u64() || seen[j] || sill[j] != to || w.surface(j) >= to || w.wet(j) { continue }
-                seen[j] = true
+                let j = millionfold.traffic.beside(t, d)
+                if j == millionfold.traffic.NONE.to_u64() || of[j] != 0 || sill[j] != to || top[j] >= to || w.wet(j) { continue }
+                of[j] = id
                 next.push(j.to_u32())
             }
         }
-        for k in first..out.len() { out[k].bottom = bottom }
+        bottoms.push(bottom)
     }
-    out.sort_by { a, b => a.tile.cmp(b.tile) }
+    let out = Vec.with_capacity<Hollow>(count)
+    for i in 0..of.len() { if of[i] != 0 { out.push(Hollow { tile: i.to_u32(), bottom: bottoms[of[i] - 1], sill: sill[i] }) } }
     out
 }
 
