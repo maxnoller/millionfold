@@ -19,7 +19,7 @@ esac
 # The single pictures take 4 MB each, so they do not go into a /tmp that may be memory.
 dir=$(mktemp -d /var/tmp/millionfold-film.XXXXXX)
 trap 'rm -rf "${dir:?}"' EXIT
-flock /tmp/millionfold-gpu.lock "$game" shot "$city" "$dir/f" film "$frames" "$@" --hidden
+LIMIT=600 "$(dirname "$0")/card.sh" picture "$game" shot "$city" "$dir/f" film "$frames" "$@" --hidden
 ffmpeg -loglevel error -y -threads 2 -framerate 25 -pattern_type glob -i "$dir/f*.ppm" -vf scale=960:540:flags=area \
     -c:v libwebp -quality "${QUALITY:-21}" -compression_level 6 -preset picture -loop 0 "$out"
 ls -l "$out"
