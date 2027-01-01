@@ -5,6 +5,9 @@ buildings, policies, maps, scenarios and balance values, and it can bring script
 of simple solids, so no other program is needed. `mods/tidewater`, `mods/quiet_streets` and `mods/town_steward` are
 complete examples.
 
+**Not working yet.** Three things on this page are read and checked, but the game does not use them: models
+(`[[building.part]]`), looks for grown buildings (`[[style]]`), and `reach` and `strength` of a building. Each is marked below.
+
 ```sh
 millionfold check-mods mods                      # every mistake, with file and line
 millionfold run-script test.lua --days 100       # play without a window
@@ -66,10 +69,12 @@ price = 9000              # all that is not mentioned stays as it was
 | `upkeep` | Cost a day; the usual is a ninetieth of the price |
 | `size` | Tiles along one side, 1 to 8; a tile is 16 m |
 | `jobs` | 0 to 5000 |
-| `reach`, `strength` | Radius of its service in tiles (1 to 400), and how good it is (0 to 1) |
-| `[[building.part]]` | Its model; without parts it looks like the building in `like` |
+| `reach`, `strength` | Radius of its service in tiles (1 to 400), and how good it is (0 to 1). **Not working yet:** they stay those of the building in `like` |
+| `[[building.part]]` | Its model; without parts it looks like the building in `like`. **Not working yet:** it always does |
 
 ### Models: `part`
+
+**Not working yet:** models are checked as described here, but not drawn.
 
 Lengths are in metres. x runs east, y up and z south, and the origin is the middle of the plot on the ground.
 
@@ -89,6 +94,8 @@ Lengths are in metres. x runs east, y up and z south, and the origin is the midd
 A model may have 200 parts and 20,000 triangles, and must stay on its plot.
 
 ### Looks for grown buildings: `[[style]]`
+
+**Not working yet:** looks are checked as described here, but no building grows with them.
 
 `name`; `zones`, a list of `homes_low`, `homes_mid`, `homes_high`, `shops_low`, `shops_high`, `industry` and `offices`;
 `size`, 1 to 3 tiles; `levels = [1, 3]`, the building levels it suits; `weight`, its chance against the game's own look,

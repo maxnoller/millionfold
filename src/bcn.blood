@@ -1,0 +1,253 @@
+/// Pictures packed into blocks of four by four pixels, as graphics cards read them: BC7 for colours, BC5 for pairs of
+/// numbers that have nothing to do with each other, such as the two slopes of a relief. A byte for each pixel.
+namespace millionfold.bcn
+
+/// Of the sixteen steps between the two ends of a BC7 block, in 64ths.
+const STEPS: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+/// Bytes a picture of this size takes, at one byte for each pixel and at least one block.
+pub fn packed(w: u64, h: u64) -> u64 { ((w + 3) / 4) * ((h + 3) / 4) * 16 }
+
+priv fn round(x: f32) -> i32 { (std.f32.clamp(x, 0.0, 255.0) + 0.5).to_i32() }
+
+/// The end of a line that seven bits for each channel and one shared bit come nearest to: the four sevens, and the bit.
+priv fn seven(e: [f32; 4]) -> ([i32; 4], i32) {
+    let best: [i32; 4] = [0; 4]
+    let bit = 0i32
+    let least: f32 = 1.0e30
+    for p in 0i32..2 {
+        let q: [i32; 4] = [0; 4]
+        let sum: f32 = 0.0
+        for k in 0u64..4 {
+            q[k] = std.num.clamp(((e[k] - p.to_f32()) * 0.5 + 0.5).to_i32(), 0, 127)
+            let d = (q[k] * 2 + p).to_f32() - e[k]
+            sum += d * d
+        }
+        if sum < least {
+            least = sum
+            best = q
+            bit = p
+        }
+    }
+    (best, bit)
+}
+
+@derive(Copy)
+struct Fit { a: [i32; 4], b: [i32; 4], pa: i32, pb: i32, at: [u8; 16], miss: f32 }
+
+/// The best step for every pixel between two ends, and how far off the block then is.
+priv fn fit(px: [f32; 64], from: [f32; 4], to: [f32; 4]) -> Fit {
+    let (a, pa) = seven(from)
+    let (b, pb) = seven(to)
+    let lo: [f32; 4] = [0.0; 4]
+    let way: [f32; 4] = [0.0; 4]
+    let long: f32 = 0.0
+    for k in 0u64..4 {
+        lo[k] = (a[k] * 2 + pa).to_f32()
+        way[k] = (b[k] * 2 + pb).to_f32() - lo[k]
+        long += way[k] * way[k]
+    }
+    let at: [u8; 16] = [0; 16]
+    let miss: f32 = 0.0
+    let scale: f32 = if long > 0.0 { 15.0 / long } else { 0.0 }
+    for i in 0u64..16 {
+        let along: f32 = 0.0
+        for k in 0u64..4 { along += (px[i * 4 + k] - lo[k]) * way[k] }
+        let s = std.num.clamp((along * scale + 0.5).to_i32(), 0, 15)
+        at[i] = s.to_u8()
+        let t = STEPS[s.to_u64()].to_f32() / 64.0
+        for k in 0u64..4 {
+            let d = lo[k] + way[k] * t - px[i * 4 + k]
+            miss += d * d
+        }
+    }
+    Fit { a, b, pa, pb, at, miss }
+}
+
+/// Moves both ends to where the chosen steps would like them, by least squares.
+priv fn better(px: [f32; 64], f: Fit) -> ([f32; 4], [f32; 4]) {
+    let (aa, ab, bb): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let pa: [f32; 4] = [0.0; 4]
+    let pb: [f32; 4] = [0.0; 4]
+    for i in 0u64..16 {
+        let t = STEPS[f.at[i].to_u64()].to_f32() / 64.0
+        let s = 1.0 - t
+        aa += s * s
+        ab += s * t
+        bb += t * t
+        for k in 0u64..4 {
+            pa[k] += s * px[i * 4 + k]
+            pb[k] += t * px[i * 4 + k]
+        }
+    }
+    let det = aa * bb - ab * ab
+    let from: [f32; 4] = [0.0; 4]
+    let to: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        if std.f32.abs(det) < 0.0001 {
+            from[k] = (pa[k] + pb[k]) / 16.0
+            to[k] = from[k]
+        } else {
+            from[k] = std.f32.clamp((pa[k] * bb - pb[k] * ab) / det, 0.0, 255.0)
+            to[k] = std.f32.clamp((pb[k] * aa - pa[k] * ab) / det, 0.0, 255.0)
+        }
+    }
+    (from, to)
+}
+
+/// One block of BC7 in its mode 6: a line through the four channels with sixteen steps on it.
+pub fn colour_block(px: [f32; 64], mut out: [u8]) {
+    let mean: [f32; 4] = [0.0; 4]
+    for i in 0u64..64 { mean[i % 4] += px[i] / 16.0 }
+    // The direction in which the pixels differ most.
+    let spread: [f32; 16] = [0.0; 16]
+    for i in 0u64..16 {
+        for j in 0u64..4 {
+            let d = px[i * 4 + j] - mean[j]
+            for k in j..4 { spread[j * 4 + k] += d * (px[i * 4 + k] - mean[k]) }
+        }
+    }
+    for j in 0u64..4 { for k in 0..j { spread[j * 4 + k] = spread[k * 4 + j] } }
+    let axis: [f32; 4] = [0.5, 0.5, 0.5, 0.1]
+    for turn in 0u64..5 {
+        let next: [f32; 4] = [0.0; 4]
+        let most: f32 = 0.0
+        for j in 0u64..4 {
+            for k in 0u64..4 { next[j] += spread[j * 4 + k] * axis[k] }
+            most = std.f32.max(most, std.f32.abs(next[j]))
+        }
+        if most <= 0.0001 { break }
+        for j in 0u64..4 { axis[j] = next[j] / most }
+    }
+    let long: f32 = 0.0
+    for k in 0u64..4 { long += axis[k] * axis[k] }
+    let (lo, hi): (f32, f32) = (0.0, 0.0)
+    for i in 0u64..16 {
+        let t: f32 = 0.0
+        for k in 0u64..4 { t += (px[i * 4 + k] - mean[k]) * axis[k] }
+        lo = std.f32.min(lo, t / long)
+        hi = std.f32.max(hi, t / long)
+    }
+    let from: [f32; 4] = [0.0; 4]
+    let to: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        from[k] = std.f32.clamp(mean[k] + axis[k] * lo, 0.0, 255.0)
+        to[k] = std.f32.clamp(mean[k] + axis[k] * hi, 0.0, 255.0)
+    }
+    let f = fit(px, from, to)
+    let (a, b) = better(px, f)
+    let g = fit(px, a, b)
+    if g.miss < f.miss { f = g }
+    // The first pixel has only three bits: it must lie in the first half of the line.
+    if f.at[0] > 7 {
+        f = Fit { a: f.b, b: f.a, pa: f.pb, pb: f.pa, at: f.at, miss: f.miss }
+        for i in 0u64..16 { f.at[i] = 15 - f.at[i] }
+    }
+    let low: u64 = 64
+    let at: u64 = 7
+    for k in 0u64..4 {
+        low |= f.a[k].to_u64() << at
+        low |= f.b[k].to_u64() << (at + 7)
+        at += 14
+    }
+    low |= f.pa.to_u64() << 63
+    let high: u64 = f.pb.to_u64() | (f.at[0].to_u64() << 1)
+    for i in 1u64..16 { high |= f.at[i].to_u64() << (i * 4) }
+    for i in 0u64..8 {
+        out[i] = (low >> (i * 8) & 255).to_u8()
+        out[i + 8] = (high >> (i * 8) & 255).to_u8()
+    }
+}
+
+/// Half a block of BC5: sixteen numbers between two, with six steps between them.
+pub fn number_block(px: [f32; 16], mut out: [u8]) {
+    let (lo, hi): (f32, f32) = (255.0, 0.0)
+    for x in px {
+        lo = std.f32.min(lo, x)
+        hi = std.f32.max(hi, x)
+    }
+    let a = round(hi)
+    let b = round(lo)
+    out[0] = a.to_u8()
+    out[1] = b.to_u8()
+    let bits: u64 = 0
+    if a > b {
+        let scale = 7.0 / (a - b).to_f32()
+        for i in 0u64..16 {
+            // Counted from the upper end: 0 is that end itself, 7 the lower one, which the format calls 1.
+            let s = std.num.clamp(((a.to_f32() - px[i]) * scale + 0.5).to_i32(), 0, 7).to_u64()
+            let code: u64 = if s == 0 { 0 } else if s == 7 { 1 } else { s + 1 }
+            bits |= code << (i * 3)
+        }
+    }
+    for i in 0u64..6 { out[i + 2] = (bits >> (i * 8) & 255).to_u8() }
+}
+
+/// Packs a picture of four numbers a pixel, 0..255, row by row, and adds it to `out`.
+pub fn colours(px: [f32], w: u64, h: u64, mut out: Vec<u8>) {
+    let block: [u8; 16] = [0; 16]
+    for by in 0..(h + 3) / 4 {
+        for bx in 0..(w + 3) / 4 {
+            let p: [f32; 64] = [0.0; 64]
+            for i in 0u64..16 {
+                let x = std.num.min(bx * 4 + i % 4, w - 1)
+                let y = std.num.min(by * 4 + i / 4, h - 1)
+                for k in 0u64..4 { p[i * 4 + k] = px[(y * w + x) * 4 + k] }
+            }
+            colour_block(p, mut block)
+            out.push_bytes(block)
+        }
+    }
+}
+
+/// Packs a picture of two numbers a pixel, 0..255, in the same way.
+pub fn pairs(px: [f32], w: u64, h: u64, mut out: Vec<u8>) {
+    let half: [u8; 8] = [0; 8]
+    for by in 0..(h + 3) / 4 {
+        for bx in 0..(w + 3) / 4 {
+            for c in 0u64..2 {
+                let p: [f32; 16] = [0.0; 16]
+                for i in 0u64..16 {
+                    let x = std.num.min(bx * 4 + i % 4, w - 1)
+                    let y = std.num.min(by * 4 + i / 4, h - 1)
+                    p[i] = px[(y * w + x) * 2 + c]
+                }
+                number_block(p, mut half)
+                out.push_bytes(half)
+            }
+        }
+    }
+}
+
+/// What a card makes of a block that `colour_block` wrote; nothing if it is not of that mode.
+pub fn read_colours(b: [u8]) -> Option<[f32; 64]> {
+    let (low, high): (u64, u64) = (0, 0)
+    for i in 0u64..8 {
+        low |= b[i].to_u64() << (i * 8)
+        high |= b[i + 8].to_u64() << (i * 8)
+    }
+    if low & 127 != 64 { return .None }
+    let out: [f32; 64] = [0.0; 64]
+    for i in 0u64..16 {
+        let s = if i == 0 { high >> 1 & 7 } else { high >> (i * 4) & 15 }
+        for k in 0u64..4 {
+            let a = ((low >> (7 + k * 14) & 127) * 2 + (low >> 63)).to_i32()
+            let c = ((low >> (14 + k * 14) & 127) * 2 + (high & 1)).to_i32()
+            out[i * 4 + k] = (((64 - STEPS[s]) * a + STEPS[s] * c + 32) / 64).to_f32()
+        }
+    }
+    .Some(out)
+}
+
+/// What a card makes of what `number_block` wrote.
+pub fn read_numbers(b: [u8]) -> [f32; 16] {
+    let bits: u64 = 0
+    for i in 0u64..6 { bits |= b[i + 2].to_u64() << (i * 8) }
+    let (a, c) = (b[0].to_f32(), b[1].to_f32())
+    let out: [f32; 16] = [0.0; 16]
+    for i in 0u64..16 {
+        let code = bits >> (i * 3) & 7
+        out[i] = if code == 0 { a } else if code == 1 { c } else { ((8 - code).to_f32() * a + (code - 1).to_f32() * c) / 7.0 }
+    }
+    out
+}
