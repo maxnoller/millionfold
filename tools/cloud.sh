@@ -160,12 +160,12 @@ send() {
   ready "$1" && "$boat" exec "$1" --timeout 60 -- sh -c 'find /dev/shm -mindepth 1 -delete' > "$2" 2>&1 &&
     "$boat" push "$1" "$out/src" --to "$work" >> "$2" 2>&1 || { cat "$2"; return 1; }
 }
-# On some fresh machines the compiler gives up at once ("the compiler store could not be read"), with its store on the disk
-# or in memory, and starts well a moment later: `blood` tries again when it could not even start. A test that failed is
-# never repeated.
+# On some fresh machines the first call of the compiler gives up ("the compiler store could not be read", or "source is
+# corrupt" after some twenty seconds), with its store on the disk or in memory, and the next one works: `blood` tries again
+# when it could not even start. A test that failed is never repeated.
 warm='export PATH=$HOME/.blood/bin:$PATH; mkdir -p /dev/shm/blood; blood() { t=0; while :; do
   BLOOD_DB=${BLOOD_DB:-/dev/shm/blood/db} command blood "$@" > /dev/shm/said.$$ 2>&1; c=$?; t=$((t + 1))
-  if [ $c != 0 ] && [ $t -lt 4 ] && grep -q "compiler store could not be read" /dev/shm/said.$$ && ! grep -q "executed=[1-9]" /dev/shm/said.$$; then echo "the compiler could not start, once more"; sleep 3; continue; fi
+  if [ $c != 0 ] && [ $t -lt 4 ] && grep -qE "compiler store could not be read|source is corrupt" /dev/shm/said.$$ && ! grep -q "executed=[1-9]" /dev/shm/said.$$; then echo "the compiler could not start, once more"; sleep 3; continue; fi
   cat /dev/shm/said.$$; return $c; done; }'
 # begin MACHINE SECONDS COMMAND: starts a program there that needs no connection, and says its number in $there.
 begin() {
