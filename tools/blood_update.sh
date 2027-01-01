@@ -26,4 +26,6 @@ blood --version
 blood pkg update
 # One step after the other, as each version brings rules only for the one before it.
 blood rewrite --to "$new" --from "$old" --apply --allow-dirty || echo "the migration rules did not go through: see above"
+# The image for rented machines, so that it is there before anybody needs it. GitHub has no account for them.
+if [ -x "${BOAT:-$HOME/.ascii/bin/boat}" ]; then tools/cloud.sh base || echo "no image for rented machines yet: tools/cloud.sh base"; fi
 git --no-pager diff --stat

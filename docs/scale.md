@@ -112,9 +112,18 @@ frame, also those in which other programs held the processor. Work of the proces
 | grown, 30 December, middle view | high | 4.6 ms | 12.1 ms | 18.6 ms | 1 of 1,185 (0.1 %) | | 14 to 16 |
 | generated 1M, middle view | high | 11.0 ms | 21.5 ms | 27.4 ms | 71 of 1,141 (6 %) | | 13 to 16 |
 | generated 3M, middle view | high | 18.0 ms | 43.9 ms | 61.1 ms | 737 of 1,221 (60 %) | | 13 to 16 |
+| *the same three flights, 20 s each, after the work of 30 December on slow frames:* | | | | | | | |
+| grown, middle view, three times | high | 4.4 to 4.8 ms | 10.2 to 10.7 ms | 28.6 ms | 12 of 3,552 (0.3 %) | | 5 to 6 |
+| generated 1M, middle view, three times | high | 8.1 to 8.9 ms | 15.2 to 17.2 ms | 24.6 ms | 25 of 3,529 (0.7 %) | | 5 to 7 |
+| generated 3M, middle view | high | 12.1 ms | 27.1 ms | 35.9 ms | 124 of 979 (13 %) | | 7 |
+| *and with release 0.3.0 merged, on a crowded machine:* | | | | | | | |
+| grown, middle view | high | 4.9 ms | 21.8 ms | 39.8 ms | 21 of 823 (3 %) | | 29 |
+| generated 1M, middle view, three times | high | 9.1 to 9.8 ms | 22.1 to 26.3 ms | 100.5 ms | 199 of 2,732 (7 %) | | 14 to 26 |
+| generated 3M, middle view, three times | high | 11.3 to 12.1 ms | 28.8 to 30.6 ms | 60.4 ms | 365 of 2,088 (17 %) | | 12 to 26 |
 
-So the grown city keeps 60 frames a second also on a crowded machine, the generated one nearly, and at three million it does not. The single frames of 230 to
-660 ms that were seen on 29 December did not come back in 7,400 frames on the 30th; the longest had 61 ms of work.
+On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
+0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
+people). At three million one frame in eight is still too long; before, on a machine as quiet, it was 557 of 950 (59 %), with a median of 17.6 ms.
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26); at three million a day takes 1.3 s behind the frames, and 19 days passed in 20 s.
 
@@ -134,22 +143,127 @@ become cheaper to translate: land, solids and the three kinds of meshes take thr
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
 
-`pace 1 30`, "high", 3,280,000 people, load 13 to 16: 737 of 1,221 frames worked longer than 16.7 ms. Mean time by part, slow frames against all
-frames, in ms:
+`pace 1 20`, "high", 3,200,000 people, load 7: 124 of 979 frames worked longer than 16.7 ms. Mean time by part, slow frames against all
+frames, in ms, and all frames before the work of 30 December (load 13 to 16):
 
-| Part | Slow | All |
+| Part | Slow | All | All, before |
+|---|---|---|---|
+| a step of the city | 1.6 | 1.4 | 2.6 |
+| street life | 5.7 | 3.7 | 4.0 |
+| drawing | 12.6 | 7.2 | 12.2 |
+| of it, news of the city for the picture | 9.9 | 3.6 | 9.0 |
+| of that, roads | 3.7 | 1.2 | 3.3 |
+| of it, choosing what is seen | 1.8 | 1.4 | 1.0 |
+| of it, orders to the card | 5.9 | 3.0 | 3.0 |
+| player's orders | 0.3 | 0.1 | 0.3 |
+
+An order takes 2.4 ms (longest 6.1) at three million and 1.4 ms (longest 2.6) at a million, before 12 ms (longest 24). Sending a day off and taking it back,
+63 ms once a day on 29 December, now take 0.04 and 1.1 ms, at most 11 and 1.7.
+
+What made the difference: whatever is only looked at (wear of roads, light and level of houses) waits for a frame that has time, and a frame that has already
+worked for 6 ms puts off news of the city, two frames in a row at most; the small map, the advisor's stock and new street names are taken in over several
+frames; buffers on the card get room to grow when the city is first drawn. The price: a new shape reaches the picture a little later at
+three million; in one frame of a hundred 117 to 131 pieces of land wait for it, before 80 to 85.
+
+**Orders for lines and signs** in a grown city of 1,020,000 people with 24 lines (`net_bench from=FILE`), 30 December, 12 threads. Before, load 17 to 20;
+after, load 24. The middle one of nine, for the order itself. Before, a copy of the whole city for the undo came on top; whole orders of this kind took the
+random player 5 to 15 ms (load 5). Now what the undo needs is written down in 0.03 ms:
+
+| Order | Before | After |
 |---|---|---|
-| a step of the city | 3.2 | 2.6 |
-| street life | 5.0 | 4.0 |
-| drawing | 14.5 | 12.2 |
-| of it, news of the city for the picture | 11.1 | 9.0 |
-| of that, roads | 3.9 | 3.3 |
-| of it, choosing what is seen | 1.1 | 1.0 |
-| of it, orders to the card | 3.5 | 3.0 |
-| player's orders | 0.4 | 0.3 |
+| running hours of a line | 9.3 ms | 0.05 ms |
+| vehicles of a line | 6.4 ms | 0.10 ms |
+| a stop put in, moved or taken away | 9 to 15 ms | 0.8 to 1.9 ms |
+| signals, one-way street, cycle lanes, speed limit, crossing | 2.5 to 3.9 ms | 0.01 to 0.07 ms |
+| the picture of the city follows such an order, once a day | 6.9 ms | 1.3 ms |
 
-An order takes 12 ms (longest 24), about once a second. Sending a day off and taking it back, 63 ms once a day on 29 December, now take 0.04 and 1.1 ms,
-at most 11 and 1.7.
+The stops of this measurement lie anywhere in the city, so that the search for the way between them is a long one. The road network grows anew after an
+order for signs in ten pieces, one in a frame; a piece takes 2 to 5 ms, and on a crowded machine up to 14.
+
+**Random orders in flight.** `pace … wild=SEED each=MS` gives any order a player can give, near the camera, every MS milliseconds (usually 1000), and names the
+slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 20 s each, three seeds at one order a second and five at four:
+
+| Orders | State | Load | Frames | Over 16.7 ms | Over 50 ms | Longest |
+|---|---|---|---|---|---|---|
+| one a second | before 0.3.0 | 8 | 3,440 | 61 (1.8 %) | 2 | 144 ms |
+| four a second | before 0.3.0 | 15 to 28 | 4,424 | 442 (10 %) | 9 | 175 ms |
+| one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
+
+The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
+4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
+48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
+from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
+
+**Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
+places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
+
+| Order | Whole order before | Now | of it for undo, before | Now |
+|---|---|---|---|---|
+| raise | 11.1 ms | 1.5 ms | 7.3 ms | 0.03 ms |
+| lower | 8.7 ms | 2.2 ms | 6.3 ms | 0.04 ms |
+| level | 11.1 ms | 1.8 ms | 6.9 ms | 0.03 ms |
+| smooth | 9.8 ms | 1.6 ms | 7.5 ms | 0.03 ms |
+| plant | 7.4 ms | 0.6 ms | 6.9 ms | 0.01 ms |
+| clear | 7.9 ms | 0.6 ms | 7.0 ms | 0.02 ms |
+| ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
+
+**At a shore** the water of the whole map is worked out anew. 1 January, load about 25, both versions twice in turn, nine orders of each sort within three
+tiles of water; the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all:
+
+| | Before | Since the map is looked at twice, not four times |
+|---|---|---|
+| an order | 31 to 39 ms, worst 68 | 22 to 28 ms, worst 35 |
+| taking it back | 31 to 40 ms, worst 63 | 22 to 31 ms, worst 53 |
+
+What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
+
+## Blood 0.0.28 against 0.0.26
+
+30 December and 1 January, the same sources built with both versions, in turns. Digests were identical: three cities of 200,000 people after four
+days, one of 60,000 after ten, and all eight old saves after three.
+
+**A usual day at a million residents**, median of ten rounds in ms, on a quiet machine of GitHub with four cores, `BLOOD_THREADS` not set:
+
+| Machine | 0.0.26 | 0.0.28 | 0.0.28, number of threads fixed |
+|---|---|---|---|
+| nothing else runs | 149.8 | 149.4 | 149.2 |
+| half the cores busy | 261.6 | 262.2 | 261.4 |
+| all cores busy | 400.8 | 391.3 | 405.6 |
+
+Since 0.0.27 Blood adds threads while long tasks hold all of them, unless `BLOOD_THREADS` is set. That costs nothing here, and a fixed
+number gains nothing: a program that started itself again with a fixed number was tried and dropped.
+
+**A frame** in a generated city of a million at 1600x900, level High, in ten pairs at a load of 22 to 42. Median of the work and of the card's time;
+the ratio is the median of the ratios new to old, so it need not be the quotient of the two medians beside it:
+
+| View, in ms | Work 0.0.26 | Work 0.0.28 | Ratio | Slower in | Card 0.0.26 | Card 0.0.28 | Ratio | Slower in |
+|---|---|---|---|---|---|---|---|---|
+| near, day | 8.5 | 8.1 | 0.97 | 4 of 10 | 4.4 | 4.3 | 0.98 | 3 of 10 |
+| near, night | 16.7 | 16.2 | 0.96 | 2 of 10 | 5.0 | 4.7 | 0.96 | 3 of 10 |
+| middle, day | 16.7 | 15.8 | 0.92 | 3 of 9 | 7.0 | 5.3 | 0.80 | 1 of 9 |
+| middle, night | 16.8 | 16.3 | 0.97 | 4 of 10 | 7.1 | 6.6 | 0.95 | 2 of 10 |
+| far, day | 12.7 | 13.0 | 1.01 | 5 of 10 | 6.4 | 6.2 | 0.95 | 3 of 10 |
+| far, night | 13.0 | 13.1 | 1.06 | 7 of 10 | 7.0 | 7.0 | 0.99 | 3 of 10 |
+| all six, per pair | | | 0.98 | 2 of 10 | | | 0.93 | 2 of 10 |
+
+At this load a single ratio is uncertain by several percent. Only the far view at night points to more work for the processor.
+
+**The compiler's options for speed**, 1 January, the simulation on a quiet machine of GitHub with four cores, twelve rounds in turns, a usual day at a
+million residents. All builds give the same two cities of 60,000 to the bit after five days. The ratio is the median of the twelve ratios to today's build:
+
+| Options of `blood build --release` | Day in ms | Ratio | Faster in | Build in s | Size in MB |
+|---|---|---|---|---|---|
+| none, as today | 143.0 | 1 | | 31 | 3.50 |
+| `--opt 3` | 143.3 | 1.00 | 4 of 12 | 1, so apparently the same program as today | 3.50 |
+| `--lto thin` | 137.0 | 0.96 | 12 of 12 | 39 | 3.80 |
+| `--pgo`, guided by a recorded run | 140.4 | 0.98 | 11 of 12 | 27 and 23 | 3.27 |
+| `--pgo` and `--lto thin` | 136.0 | 0.96 | 12 of 12 | 27 and 38 | 3.70 |
+
+They are not used: we had agreed on a gain of at least 5 %, and the best of them stay just below. `--lto thin` is the one to try again first, in the packed game
+only. What it does for the time of a frame was not measured.
+
+**Measurements of what players get run without `BLOOD_THREADS`**, because players never set it. With it, compare only programs that were
+both started with the same number. Rented machines cannot show a few percent: the same program took between 107 and 264 ms on them.
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
@@ -175,6 +289,7 @@ four people in five.
     blood build millionfold.roam.main -o roam --release
     ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
     ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
+    ./roam one SEED FRAMES PEOPLE times from=FILE     in a saved city, with a table of what the frames waited for
 
 | Run | Cities | Frames at most | Crashes of the game | Contradictions |
 |---|---|---|---|---|
