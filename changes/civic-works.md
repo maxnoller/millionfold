@@ -1,0 +1,2 @@
+- Works look like works: chimneys of brick, concrete and steel, tanks and silos of many sizes with ladders and stairs, bridges of pipes, a mixing plant, a steel yard with its crane, a depot for gas and a builder's yard. Pallets, drums, skips and rolls of cable stand about in the yards, and containers have the dull colours of years at sea
+- Flags wave in the wind's folds instead of standing like boards
