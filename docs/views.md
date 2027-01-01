@@ -7,7 +7,7 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 ## Taking them
 
-    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--pictures] [--film] [--hidden]
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--pictures] [--film] [--window]
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
