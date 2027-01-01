@@ -59,6 +59,7 @@ if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
   if [ -z "${MILLIONFOLD_CARD_OWN:-}" ] && newest; then
     says "${blob:0:8}, main"
     shopt -s execfail
+    # shellcheck disable=SC2093 # with execfail it goes on with its own if that fails
     CARD_SCRIPT=$script exec "$script" "$@"
     shopt -u execfail
   fi
