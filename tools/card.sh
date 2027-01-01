@@ -215,10 +215,21 @@ take_card_after() {
 }
 # An urgent run stands in `urgent` until it is the first, then at the card like all others. Meanwhile it looks for an invitation into the
 # turn of another one, see `more`.
+# Of several runs of one script the one that was started first goes first, for A B A B is to stay A B A B.
+eldest() {
+  local f what rest began own
+  own=$(cut -d' ' -f22 "/proc/$$/stat")
+  for f in "$g".who/[0-9]*; do
+    read -r what _ rest 2> /dev/null < "$f" || continue
+    [ "$what" = waits ] && [[ "$rest" == "measure, urgent,"* ]] && [ "$(session "${f##*/}")" = "$mine" ] || continue
+    began=$(cut -d' ' -f22 "/proc/${f##*/}/stat" 2> /dev/null) && [ "$began" -lt "$own" ] && return 1
+  done
+  return 0
+}
 invited() {
   local name
   for name in "$mine" $first; do
-    [ -e "$g.invite.$name" ] || continue
+    [ -e "$g.invite.$name" ] && { [ "$name" != "$mine" ] || eldest; } || continue
     exec 3> "$g.guest"
     if flock -n 3 && mv "$g.invite.$name" "$g.came.$$" 2> /dev/null; then return 0; fi
     exec 3>&-
@@ -347,6 +358,8 @@ if [ "$asks" ]; then
       m=$((m + 1))
     fi
     if [ $state = builds ] && [ -e "$turn/ask.$n" ]; then
+      # It may have been stopped in the moment in which it got ready, and would have the card asleep.
+      go_on
       if [ ! "$keeps" ]; then
         note waits
         waited=$((waited - SECONDS))
@@ -465,7 +478,10 @@ if [ "$kind" = measure ]; then
   ! was_full "$@" || [ $code != 0 ] || code=75
   once_more "$@"
   # Whoever was let in himself leaves that to the one who did.
-  [ "$line" != urgent ] || [ "${guest:-}" ] || CARD_SCRIPT=$0 setsid "$0" more "$(session $$)" "$since" < /dev/null > /dev/null 2>&1 6>&- &
+  # Without `||` before it, for that would leave a shell in the background which keeps the output open, and who reads it waits for the whole turn.
+  if [ "$line" = urgent ] && [ -z "${guest:-}" ]; then
+    CARD_SCRIPT=$0 setsid "$0" more "$(session $$)" "$since" < /dev/null > /dev/null 2>&1 6>&- &
+  fi
   exit $code
 fi
 exec 4>&-
