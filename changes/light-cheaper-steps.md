@@ -1,0 +1,1 @@
+- **Faster at Middle and High**: smoothing, glow and the shade between near things take less of the graphics card's time
