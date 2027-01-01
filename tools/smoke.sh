@@ -1,8 +1,8 @@
 #!/bin/sh
 # usage: tools/smoke.sh ARCHIVE [town]
 # Unpacks a packed game, lets it run for half a minute without a real screen, a graphics card or sound, and draws a few
-# pictures of the interface into pictures/. With `town` also one of a town, which takes the software drawing of Ubuntu 22.04 many
-# minutes and that of 24.04 seconds.
+# pictures of the interface into pictures/. With `town` it runs for ten seconds, for this is the second system it starts on, and
+# draws a town too, which takes the software drawing of Ubuntu 22.04 many minutes and that of 24.04 seconds.
 set -eu
 archive=$(readlink -f "$1")
 cd "$(dirname "$0")/.."
@@ -16,7 +16,7 @@ export HOME="$d" XDG_DATA_HOME="$d/data" XDG_CONFIG_HOME="$d/config" MILLIONFOLD
 screen() { xvfb-run -a -s "-screen 0 1280x720x24" "$@"; }
 
 code=0
-screen timeout 30 ./play.sh > "$d/log" 2>&1 || code=$?
+screen timeout "$([ "${2:-}" = town ] && echo 10 || echo 30)" ./play.sh > "$d/log" 2>&1 || code=$?
 if [ "$code" -ne 124 ]; then
     echo "the game ended by itself with $code:"
     cat "$d/log"
