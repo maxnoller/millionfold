@@ -1,0 +1,1 @@
+- Plastered houses of one design no longer have the same walls: each owner has chosen a colour, from cream and sand to pale grey.
