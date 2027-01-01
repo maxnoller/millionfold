@@ -196,20 +196,21 @@ from threads of street life, most likely waiting for a processor, for they were 
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
-slowest, in a grown city of 447,000 people with 1,045 pieces of road, and in a generated one of a million with 6,565:
+slowest, in a grown city of 447,000 people with 1,045 pieces of road (the worse of two runs, in turn), and in a generated one of a million with 6,565. Before, each
+try made an index for the whole map, twice; now it covers the surroundings of the order, so a larger map costs nothing more:
 
-| Order | 447,000: shown | refused | laid | A million: shown | refused | laid |
-|---|---|---|---|---|---|---|
-| roundabout | 3.8, 9.7 | 2.4, 6.0 | 4.0, 8.7 | 3.7, 6.3 | 2.4, 3.8 | 4.0, 4.6 |
-| interchange | 4.6, 7.7 | 3.5, 25.4 | 15.8 | none | 4.4, 39.6 | none |
-| ramps alone | none | 3.3, 7.2 | none | 6.4, 7.5 | 2.9, 4.4 | 7.4, 10.1 |
-| cloverleaf | 3.7, 3.9 | 3.3, 6.6 | 4.3 | none | 5.4, 25.8 | none |
-| moving a joint | 7.1, 11.9 | 2.0, 2.7 | 7.8, 9.8 | 6.6, 10.5 | 2.4, 3.9 | 8.0, 11.2 |
-| street | 0.03, 0.08 | 0.02, 0.05 | 0.2, 0.8 | 0.03, 0.2 | 0.02, 0.04 | 0.6, 0.9 |
-| another kind of road | 0.00, 0.06 | none | 0.1, 0.4 | 0.03, 0.2 | none | 0.4, 0.5 |
+| Order | 447,000: before | Now | A million: before | Now |
+|---|---|---|---|---|
+| roundabout, fits | 3.4, 4.5 | 1.4, 1.8 | 3.7, 5.8 | 1.6, 2.1 |
+| roundabout, refused | 2.1, 3.3 | 0.2, 0.3 | 2.4, 4.2 | 0.2, 2.7 |
+| interchange, refused | 3.4, 18.6 | 0.8, 2.7 | 4.0, 35.2 | 1.6, 10.9 |
+| ramps alone, fit | none | none | 6.5, 11.5 | 4.2, 6.5 |
+| cloverleaf, refused | 3.1, 13.3 | 0.9, 1.7 | 4.4, 19.4 | 2.0, 5.4 |
+| moving a joint, fits | 7.2, 10.6 | 4.9, 12.0 | 6.4, 10.3 | 4.1, 7.5 |
+| street | 0.03, 0.08 | 0.03, 0.08 | 0.02, 0.04 | 0.02, 0.03 |
 
-The size of the city does not matter, for only the surroundings are tried. None takes 50 ms. The slowest are interchanges that are refused: their ramps are tried
-at up to eight more places along the road before the game says no. Together with the rest of a frame such a try can still go past 50 ms.
+One of the tries before took 121 ms, a joint that was moved, in one of two runs; it did not come again and is left out. The slowest are interchanges that are refused:
+their ramps are tried at up to eight more places along the road before the game says no, now without dividing the land beside them.
 
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
