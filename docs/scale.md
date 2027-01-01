@@ -194,6 +194,24 @@ The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a s
 48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
 from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
 
+**Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
+does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
+slowest, in a grown city of 447,000 people with 1,045 pieces of road (the worse of two runs, in turn), and in a generated one of a million with 6,565. Before, each
+try made an index for the whole map, twice; now it covers the surroundings of the order, so a larger map costs nothing more:
+
+| Order | 447,000: before | Now | A million: before | Now |
+|---|---|---|---|---|
+| roundabout, fits | 3.4, 4.5 | 1.4, 1.8 | 3.7, 5.8 | 1.6, 2.1 |
+| roundabout, refused | 2.1, 3.3 | 0.2, 0.3 | 2.4, 4.2 | 0.2, 2.7 |
+| interchange, refused | 3.4, 18.6 | 0.8, 2.7 | 4.0, 35.2 | 1.6, 10.9 |
+| ramps alone, fit | none | none | 6.5, 11.5 | 4.2, 6.5 |
+| cloverleaf, refused | 3.1, 13.3 | 0.9, 1.7 | 4.4, 19.4 | 2.0, 5.4 |
+| moving a joint, fits | 7.2, 10.6 | 4.9, 12.0 | 6.4, 10.3 | 4.1, 7.5 |
+| street | 0.03, 0.08 | 0.03, 0.08 | 0.02, 0.04 | 0.02, 0.03 |
+
+One of the tries before took 121 ms, a joint that was moved, in one of two runs; it did not come again and is left out. The slowest are interchanges that are refused:
+their ramps are tried at up to eight more places along the road before the game says no, now without dividing the land beside them.
+
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
 
@@ -304,5 +322,6 @@ each with the line that plays it again.
 | second, 60,000 people | 40 | 6,000 | 0 | 2, and one end that was the program's own fault |
 
 There were up to 624 vehicles and 10,214 people on foot near the camera at once. Nearly all contradictions of the first run came right after an undo: roads that came
-back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. Seven of the nine left come from
-laying an interchange or a roundabout, where lots at the edge of its surroundings may overlap others.
+back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. What later runs found in
+the roads (land beside a roundabout, at corners and at the rim of the map, crumbs of footpath) is repaired as well, each with a test in
+`roadplan`, `roadwork` or `roadstamp`.
