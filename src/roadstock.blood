@@ -6,7 +6,7 @@
 namespace millionfold.roadstock
 
 /// Distances in tiles at which the next coarser level takes over, and past which nothing is drawn.
-pub const FAR: [f32; 3] = [34.0, 95.0, 700.0]
+pub const FAR: [f32; 3] = [26.0, 95.0, 700.0]
 /// How far the lit lenses of signals are seen, and from where they are drawn larger so as not to get lost.
 const LIT: f32 = 40.0
 const SWELL: f32 = 7.0
@@ -26,14 +26,19 @@ pub struct Feed {
     lens: u32
     /// Chunks whose trees are new, for `sow`.
     plants: Vec<(u64, Vec<millionfold.flora.Tree>)> = []
+    /// The tables of what roads look like across, on the card, and which ones it has.
+    looks: u32, told: u64 = 0
     /// Nanoseconds spent on modelling and on handing over, for measurements.
     modelled: u64 = 0, sent: u64 = 0
+    /// Counts the frames. Every second one is quiet, so whose turn it is changes with every second pair.
+    turn: u64 = 0
 }
 
 pub fn Feed.new(mut s: millionfold.render.Stock) -> Feed needs { millionfold.gl.G } {
     Feed {
         layer: s.layer([FAR[0], FAR[1], FAR[2]], true)
         held: Vec.filled<u64>(millionfold.render.CHUNKS * 3, 0), lit: Vec.filled<u64>(millionfold.render.CHUNKS, 0)
+        looks: millionfold.gl.buffer(0)
         heads: [[] for _ in 0..millionfold.render.CHUNKS], lens: s.model([(millionfold.roadmesh.lens(), LIT * 1.5)])
     }
 }
@@ -44,7 +49,7 @@ pub fn Feed.new(mut s: millionfold.render.Stock) -> Feed needs { millionfold.gl.
 pub fn Feed.step(
     mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.roadmesh.Works, r: millionfold.roads.Roads, land: [f32], eye: [f32; 3], coarse: f32, budget: u64
 ) -> u64 needs { millionfold.gl.G, std.tasks.Tasks } {
-    let wanted = f.wants(mut s, w, eye, coarse)
+    let wanted = f.wants(mut s, w, eye, coarse, true).0
     let now = std.num.min(wanted.len(), budget)
     let list: Vec<(u32, u64)> = [(q.1, q.2) for q in wanted.view_of()[0..now]]
     let t0 = std.perf.now_ns()
@@ -52,10 +57,22 @@ pub fn Feed.step(
     wanted.len() - now
 }
 
-/// The chunk levels that are out of date, as (distance, chunk, level), the nearest first. What is not wanted any more goes.
-priv fn Feed.wants(mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.roadmesh.Works, eye: [f32; 3], coarse: f32) -> Vec<(f32, u32, u64)> needs { millionfold.gl.G } {
+/// The chunk levels that are out of date, as (distance, chunk, level), the nearest first. What is not wanted any more goes. Those
+/// that only show an older wear or miss a new plot beside the road are in the list if `all` is set; otherwise one of them comes on its own: the nearest and the one
+/// that has waited longest take turns.
+priv fn Feed.wants(mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.roadmesh.Works, eye: [f32; 3], coarse: f32, all: bool) -> (Vec<(f32, u32, u64)>, Option<(f32, u32, u64)>) needs { millionfold.gl.G } {
+    if f.told != w.looks.sum {
+        f.told = w.looks.sum
+        millionfold.gl.G.bind_buffer(0x90D2, f.looks)
+        millionfold.gl.G.buffer_data(0x90D2, (w.looks.data.len() * 4).to_i64(), w.looks.data, 0x88E4)
+    }
+    // A scene without roads leaves the tables of whoever draws some beside it.
+    if w.looks.data.len() > 0 { millionfold.gl.G.bind_base(0x90D2, 4, f.looks) }
     let size = millionfold.render.SIDE.to_f32()
     let wanted: Vec<(f32, u32, u64)> = []
+    let worn: Option<(f32, u32, u64)> = .None
+    let least = std.f32.INFINITY
+    f.turn += 1
     let nothing = millionfold.mesh.Mesh.new()
     for c in 0..w.blocks.len() {
         let empty = w.blocks[c].segments.len() == 0 && w.blocks[c].joints.len() == 0
@@ -70,7 +87,15 @@ priv fn Feed.wants(mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.
             let near = if k == 0 { 0.0 } else { FAR[k - 1] / SLACK }
             let want = !empty && d + s.deep(c) * coarse >= near && d < FAR[k] * SLACK + size
             let has = f.held[c * 3 + k]
-            if want && has != w.blocks[c].rev { wanted.push((d, c.to_u32(), k)) }
+            if want && has != w.blocks[c].rev {
+                if all || has < w.blocks[c].shaped { wanted.push((d, c.to_u32(), k)) } else {
+                    let worth = if f.turn / 2 % 2 == 0 { d } else { has.to_f32() }
+                    if worth < least {
+                        least = worth
+                        worn = .Some((d, c.to_u32(), k))
+                    }
+                }
+            }
             if !want && has != 0 && (empty || has != w.blocks[c].rev || d < near / STAY - size || d >= FAR[k] * SLACK * STAY + size) {
                 s.put(f.layer, c, k, nothing)
                 f.held[c * 3 + k] = 0
@@ -84,16 +109,16 @@ priv fn Feed.wants(mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.
         }
     }
     wanted.sort_by { (a: (f32, u32, u64), b: (f32, u32, u64)) -> std.Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
-    wanted
+    (wanted, worn)
 }
 
 /// The same between two frames: the nearest, one after the other on this thread, until `time` nanoseconds have passed, or a
-/// little more when many wait. With the other threads at work on the city, waiting for them would take longer than building.
+/// little more when many wait. Wear and new plots have their turn in `quiet` frames when nothing else does, a chunk at a time. With the other threads at work on the city, waiting for them would take longer than building.
 pub fn Feed.hurry(
-    mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.roadmesh.Works, r: millionfold.roads.Roads, land: [f32], eye: [f32; 3], coarse: f32, time: u64
+    mut f: Feed, mut s: millionfold.render.Stock, w: millionfold.roadmesh.Works, r: millionfold.roads.Roads, land: [f32], eye: [f32; 3], coarse: f32, time: u64, quiet: bool = true
 ) -> u64 needs { millionfold.gl.G } {
     let begun = std.perf.now_ns()
-    let wanted = f.wants(mut s, w, eye, coarse)
+    let (wanted, worn) = f.wants(mut s, w, eye, coarse, false)
     let limit = time * (1 + std.num.min(wanted.len() / 24, 2))
     let done: u64 = 0
     while done < wanted.len() && std.perf.now_ns() - begun < limit {
@@ -101,6 +126,7 @@ pub fn Feed.hurry(
         f.take(mut s, [w.build(r, land, wanted[done].1, wanted[done].2)], t0)
         done += 1
     }
+    if quiet && wanted.len() == 0 && worn is .Some(q) { f.take(mut s, [w.build(r, land, q.1, q.2)], begun) }
     wanted.len() - done
 }
 

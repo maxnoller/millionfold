@@ -1,0 +1,131 @@
+/// Pictures of what the player places and of industry, each on level ground at a street, by the game's own renderer:
+/// `civic PREFIX [eye|play|both] [HOUR] [KIND[:FAMILY] | works:SIZE:LEVEL ...] [--hidden]`. KIND is a name of `world.Kind` in lower
+/// case, FAMILY 0 to 3; without any, one of each kind is taken. `PREFIX KIND FAMILY eye.ppm` is as somebody sees it from the
+/// other pavement, `play.ppm` from the height at which people play.
+namespace millionfold.civicview
+
+const W: i32 = 1280
+const H: i32 = 720
+/// Tiles from one lot to the next along the street, more than the widest lot.
+const STEP: u64 = 9
+const ROW: u64 = 40
+
+struct Stand { name: str, id: u32, size: u64, x: u64, z: u64 }
+
+/// Every kind with a design of its own that stands on dry land.
+pub fn shown() -> Vec<millionfold.world.Kind> { [k for k in millionfold.architecture.services() if !(k is .RiverDam | .SeaWind)] }
+
+pub fn name(k: millionfold.world.Kind) -> str { "$k".replace("Kind.", "").replace(".", "").lower() }
+
+/// A seed with which a building the player places gets the design of the family wanted.
+priv fn seed_for(family: u64) -> u32 {
+    for s in 0u32..4000 { if (millionfold.architecture.hash(s, 5) >> 4).to_u64() % 4 == family { return s } }
+    0
+}
+
+/// Level land without trees, with streets along it.
+priv fn level(mut c: millionfold.city.City, x0: u64, x1: u64, z0: u64, z1: u64) {
+    for z in z0..z1 {
+        for x in x0..x1 {
+            let i = millionfold.world.at(x, z)
+            c.w.height[i] = millionfold.world.SEA + 6.0
+            if i < c.w.water.len() { c.w.water[i] = -1000.0 }
+            c.w.trees[i] = 0
+        }
+    }
+}
+
+/// Stands up what is asked for, eight to a street.
+priv fn lay(mut c: millionfold.city.City, wishes: Vec<str>) -> Vec<Stand> fails { std.Malformed, std.Overflow } {
+    c.w.unlimited = true
+    c.prog.everything = true
+    let rows = (wishes.len() + 7) / 8
+    let x0 = millionfold.world.N / 2 - 40
+    let z0 = millionfold.world.N / 2 - 60
+    level(mut c, x0 - 12, x0 + 8 * STEP + 12, z0 - 12, z0 + rows * ROW + 12)
+    let out: Vec<Stand> = []
+    for r in 0..rows { let _ = try c.w.lay_line(x0 - 6, z0 + r * ROW + 6, x0 + 8 * STEP + 4, z0 + r * ROW + 6, .Street) }
+    for i in 0..wishes.len() {
+        let part = std.text.split(wishes[i], ":")
+        let works = part[0] == "works"
+        let size: u64 = 1
+        let b: Option<millionfold.world.Building> = .None
+        let x = x0 + i % 8 * STEP
+        let street = z0 + i / 8 * ROW + 6
+        if works {
+            size = if part.len() > 1 { std.num.parse_u64(part[1])? } else { 2 }
+            let level = if part.len() > 2 { std.num.parse_u64(part[2])? } else { 2 }
+            b = .Some(millionfold.world.Building { x: x.to_u16(), y: (street - size).to_u16(), kind: .Works, zone: .Industry, size: size.to_u8(), level: level.to_u8(), cap: 40, used: 40, flags: 7, seed: millionfold.world.mix(i.to_u32() * 77 + 5) })
+        } else {
+            for k in millionfold.world.Kind.values() {
+                if name(k) != part[0] { continue }
+                size = k.footprint()
+                let family = if part.len() > 1 { std.num.parse_u64(part[1])? } else { 0 }
+                b = .Some(millionfold.world.Building { x: x.to_u16(), y: (street - size).to_u16(), kind: k, zone: .None, size: size.to_u8(), level: 1, cap: 40, used: 40, flags: 7, seed: seed_for(family) })
+            }
+        }
+        if b is .Some(q) {
+            let id = c.w.raise(q)
+            out.push(Stand { name: wishes[i].replace(":", "-"), id, size, x, z: street - size })
+        }
+    }
+    out
+}
+
+/// From the other pavement, 1.7 m above it, or from the air. A wind turbine is seen whole.
+priv fn camera(s: Stand, eye: bool, ground: f32) -> millionfold.scene.Camera {
+    let n = s.size.to_f32()
+    let (x, z) = (s.x.to_f32() + n / 2.0, s.z.to_f32() + n / 2.0)
+    let high = std.text.starts_with(s.name, "windfarm")
+    if !eye { return millionfold.scene.Camera { x, z, y: ground + if high { 2.4 } else { 0.2 }, turn: -0.5, tilt: 0.6, dist: if high { 9.0 } else { 1.9 + n * 1.5 } } }
+    let dist = if high { 7.0 } else { (n / 2.0 + 1.05) / 0.91 }
+    let y = ground + if high { 2.4 } else { 0.12 + 0.13 * n }
+    // The eye stands lower than what it looks at.
+    let tilt = std.f32.asin((ground + 0.106 - y) / dist)
+    millionfold.scene.Camera { x, z, y, turn: -0.42, tilt, dist, fov: 0.95 }
+}
+
+pub fn run(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } {
+    let args = all.clone()
+    let hidden = millionfold.gl.wants_hidden(mut args)
+    try {
+        let prefix = args.get(1)?
+        let from = if args.len() > 2 { args[2] } else { "both" }
+        let hour = if args.len() > 3 { std.num.parse_f64(args[3])?.to_f32() } else { 15.0 }
+        let wishes: Vec<str> = [args[i].clone() for i in 4..args.len()]
+        if wishes.is_empty() {
+            let list = shown()
+            for i in 0..list.len() { wishes.push("${name(list[i])}:${i % 4}") }
+            for w in ["works:1:1", "works:2:2", "works:2:2", "works:2:4", "works:3:2", "works:3:3", "works:4:2"] { wishes.push(w.clone()) }
+        }
+        let win = millionfold.gl.Window.make(hidden, W, H)?
+        let c = millionfold.city.City.new(7)
+        let stands = lay(mut c, wishes)?
+        let _ = millionfold.roadcity.adopt(mut c)
+        let scene = millionfold.scene.Scene.new(std.sys.Fs.read(millionfold.glyphs.FILE)?)?
+        let life = millionfold.streetlife.town.Life.new(mut scene, 7)
+        for s in stands {
+            for eye in [true, false] {
+                if from == (if eye { "play" } else { "eye" }) { continue }
+                let ground = (millionfold.world.SEA + 6.0) / 16.0
+                let v = millionfold.scene.View {
+                    camera: camera(s, eye, ground), hour, overlay: .None, zones: false, cursor: .None, width: W, height: H, fresh: true, whole: true, names: false, still: true
+                }
+                life.settle(mut scene, c, v, 3.0)
+                for k in 0u64..3 {
+                    v.fresh = k == 0
+                    v.whole = k == 0
+                    life.play(mut scene, c, v, 0.1)
+                    scene.draw(c, v, 0.1)
+                }
+                millionfold.shot.save(W, H, "$prefix${s.name}-${if eye { "eye" } else { "play" }}.ppm")?
+            }
+        }
+        std.sys.Stdio.eprintln("${stands.len()} stand, gl error ${millionfold.gl.G.error()} display ${!win.hidden}")
+        0
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: millionfold civic PREFIX [eye|play|both] [HOUR] [KIND[:FAMILY] | works:SIZE:LEVEL ...] [--hidden]"); 1 }
+    }
+}
