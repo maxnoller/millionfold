@@ -209,8 +209,9 @@ pub fn History.begin(mut h: History, w: millionfold.world.World) {
     h.brief = false
 }
 
-/// The same as `begin_city` for an order that changes the world only through the commands of `roadcity`: roads, zones and
-/// pulling down. Nothing is copied, for the roads write down what they change, so it takes no longer in a large city.
+/// The same as `begin_city` for an order that changes the world only through the commands of `roadcity` (roads, zones and
+/// pulling down) or those of the brush and the ramp in `terraform`. Nothing is copied, for both write down what they change, so it
+/// takes no longer in a large city.
 pub fn History.begin_roads(mut h: History, mut c: millionfold.city.City) {
     millionfold.roadcity.ensure(mut c.w)
     if !c.w.roads.keep_trail() {
@@ -238,6 +239,19 @@ pub fn History.finish_roads(mut h: History, mut c: millionfold.city.City, label:
     t.trees.sort_by_key { q => q.0 }
     t.felled.sort_by_key { q => q.id }
     let tiles: Vec<Change<Ground>> = []
+    // Earth was moved before roads and lots followed it, so its notes say what was there first.
+    for q in t.soil {
+        let old = Ground { height: q.1, trees: q.2, sown: q.3, old: q.4 }
+        let now = soil_of(c.w.height, c.w.trees, c.w.woods.sown, c.w.woods.old, q.0.to_u64())
+        tiles.push(Change<Ground> { slot: q.0, old, new: now })
+    }
+    if tiles.len() > 0 {
+        let worked: Set<u32> = Set.new()
+        tiles.retain { q => worked.insert(q.slot) }
+        t.trees.retain { q => !worked.contains(q.0) }
+        tiles.retain { q => q.old.height != q.new.height || q.old.trees != q.new.trees }
+    }
+    let earth = tiles.len()
     for q in t.trees {
         let i = q.0.to_u64()
         if (tiles.len() > 0 && tiles[tiles.len() - 1].slot == q.0) || c.w.trees[i] == q.1 { continue }
@@ -245,6 +259,7 @@ pub fn History.finish_roads(mut h: History, mut c: millionfold.city.City, label:
         let now = soil_of(c.w.height, c.w.trees, c.w.woods.sown, c.w.woods.old, i)
         tiles.push(Change<Ground> { slot: q.0, old: Ground { trees: q.1, ..now }, new: now })
     }
+    if earth > 0 { tiles.sort_by_key { q => q.slot } }
     let s = Step {
         plan: h.plan.compare(c.w.roads, c.travel.plan), label: label.clone(), stroke, cost: h.money - c.w.money, tiles: move tiles
         joints: noted(std.mem.take(mut t.joints), c.w.roads.joints, t.old_joints) { (mut j: millionfold.roads.Joint) -> () => j.alive = false }
@@ -603,16 +618,21 @@ pub fn History.undo_city(mut h: History, mut c: millionfold.city.City) -> Outcom
     let quarters: Vec<Change<u8>> = if top > 0 { h.past[top - 1].quarters.clone() } else { [] }
     let lodes: Vec<Change<millionfold.mapedit.Lode>> = if top > 0 { h.past[top - 1].lodes.clone() } else { [] }
     let crafts: Vec<Change<millionfold.economy.Craft>> = if top > 0 { h.past[top - 1].crafts.clone() } else { [] }
+    if top > 0 && !afford(c, h.past[top - 1].memos, true) { fail millionfold.world.Refusal.NoMoney }
+    let before: Option<millionfold.works.Before> = .None
     if top > 0 && h.past[top - 1].deeds.len() > 0 {
         if !c.w.unlimited && c.w.money + h.past[top - 1].cost < 0 { fail millionfold.world.Refusal.NoMoney }
         let back: Vec<millionfold.works.Works> = []
         for k in 0..h.past[top - 1].deeds.len() { back.append_copy(h.past[top - 1].deeds[h.past[top - 1].deeds.len() - 1 - k].back) }
         // Networks first: what lies on the ground keeps it from going back to its old height.
-        let _ = millionfold.works.perform_free(mut c, back) catch { why => fail millionfold.works.plainly(why) }
+        before = .Some(millionfold.works.perform_free(mut c, back) catch { why => fail millionfold.works.plainly(why) })
     }
-    if top > 0 && !afford(c, h.past[top - 1].memos, true) { fail millionfold.world.Refusal.NoMoney }
     let waiting = h.future.len()
-    let o = h.step_city(mut c, true)?
+    let o = h.step_city(mut c, true) catch { why => {
+        // The networks are not taken back alone.
+        if before is .Some(b) { b.restore(mut c) }
+        fail why
+    } }
     redraw(mut c, quarters, true, mut o)
     relay(mut c, lodes, true, mut o)
     remark(mut c, crafts, true, mut o)
@@ -641,15 +661,14 @@ pub fn History.redo_city(mut h: History, mut c: millionfold.city.City) -> Outcom
     let acts = [d.forth for d in h.future[top - 1].deeds]
     let label = h.future[top - 1].label.clone()
     let money = c.w.money
+    let before = millionfold.works.Before.of(mut c)
     h.begin_city(c)
     for act in acts {
         match try millionfold.works.perform(mut c, act) {
             .Ok(back) => h.note(millionfold.works.Deed { forth: act, back: move back })
             .Err(why) => {
-                // Whatever went before goes back, and the step waits on for a better day.
-                let done = [d.back.clone() for d in h.deeds]
-                for k in 0..done.len() { let _ = try millionfold.works.perform_free(mut c, done[done.len() - 1 - k]) }
-                c.w.money = money
+                // The city is again what it was, and the step waits on for a better day.
+                before.restore(mut c)
                 h.open = false
                 fail millionfold.works.plainly(why)
             }
@@ -998,9 +1017,15 @@ priv fn roads(mut w: millionfold.world.World, s: Step, back: bool, mut o: Outcom
         let home = w.roads.home(l.building)
         if home != millionfold.roads.NONE && home != slot && !lots.any({ q => q.0 == home }) { w.roads.occupy(home, 0) }
     }
+    let newcomers = settlers(w, s, back, [q.0 for q in segments])
     w.roads.rewrite(joints, segments, lots)
     let y = w.roads.make_way([q.0 for q in segments], [q.0 for q in lots])
     y.faded.append_copy(faded)
+    for (house, was) in newcomers {
+        if w.roads.home(house) != millionfold.roads.NONE || y.homeless.contains(house - 1) { continue }
+        y.homeless.push(house - 1)
+        y.near.push(was)
+    }
     // Land that was divided anew since, around a house that grew there, is known by its place.
     for c in changed {
         let some = false
@@ -1017,6 +1042,21 @@ priv fn roads(mut w: millionfold.world.World, s: Step, back: bool, mut o: Outcom
     // Whoever had to make way shows that something has happened since.
     if y.near.len() > 0 { plain = false }
     (move y, plain)
+}
+
+/// Houses (plus one) that moved in along some roads of a step after it, and where their lots lie. They lose their address if the road
+/// goes, and no note of the step names them.
+priv fn settlers(w: millionfold.world.World, s: Step, back: bool, segments: [u32]) -> Vec<(u32, millionfold.roads.Bounds)> {
+    let out: Vec<(u32, millionfold.roads.Bounds)> = []
+    let known: Set<(u32, u32)> = Set.new()
+    for c in s.lots { let _ = known.insert((c.slot, (if back { c.new } else { c.old }).building)) }
+    for id in segments {
+        for l in w.roads.index.fronts[id] {
+            let house = w.roads.lots[l].building
+            if standing(w, house) && !known.contains((l, house)) { out.push((house, w.roads.lots[l].bounds().grown(0.3))) }
+        }
+    }
+    move out
 }
 
 /// Ground that a railway, harbour or works gave back has been divided at once. Where the step knows better how it

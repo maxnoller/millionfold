@@ -1,6 +1,6 @@
 #!/bin/sh
-# What a change should pass before it is pushed: types, errors of the linter, and the tests of the changed sources. It waits its
-# turn, says little, keeps the whole output in a file, and ends with 0 only if everything passed.
+# What a change should pass before it is pushed: types, errors and warnings of the linter, and the tests of the changed sources. It
+# waits its turn, says little, keeps the whole output in a file, and ends with 0 only if everything passed.
 #   tools/check.sh                  the sources that differ from origin/main, committed or not, each with its NAME_tests.blood
 #   tools/check.sh NAME...          only the tests of these: tools/check.sh land save
 #   tools/check.sh -k TEXT NAME...  only the tests with TEXT in their title
@@ -15,24 +15,30 @@ unset DISPLAY WAYLAND_DISPLAY
 logs=$(mktemp -d /var/tmp/millionfold-check.XXXXXX) || exit 2
 find /var/tmp -maxdepth 1 -user "$(id -un)" -name 'millionfold-check.??????' -mmin +1440 -exec rm -r {} + 2> /dev/null
 
+# How much of the time went by before it was our turn.
+waited() {
+    said=$logs/$1
+    [ "$1" != lint ] || said=$logs/findings
+    sed -n 's/^waited \([0-9]* s\) for the turn$/(\1 of them waiting) /p' "$said" | tail -n 1
+}
+
 # run NAME LINES COMMAND...: one line if it passed, the lines that matter if not.
 run() {
     name=$1 lines=$2
     shift 2
     start=$(date +%s)
     if "$@" > "$logs/$name" 2>&1; then
-        printf 'ok    %-6s %3ss  %s\n' "$name" $(($(date +%s) - start)) "$(tail -n 1 "$logs/$name" | cut -c1-110)"
+        printf 'ok    %-6s %3ss  %s%s\n' "$name" $(($(date +%s) - start)) "$(waited "$name")" "$(tail -n 1 "$logs/$name" | cut -c1-110)"
     else
-        printf 'FAIL  %-6s %3ss  all of it: %s\n' "$name" $(($(date +%s) - start)) "$logs/$name"
-        grep -vE '^ *pass|^query-v2|^waiting for a turn|dbg_in_release|\(depth [0-9]+, ' "$logs/$name" | head -n "$lines" | cut -c1-400
+        printf 'FAIL  %-6s %3ss  %sall of it: %s\n' "$name" $(($(date +%s) - start)) "$(waited "$name")" "$logs/$name"
+        grep -vE '^ *pass|^query-v2|^wait(ing|ed) |dbg_in_release|\(depth [0-9]+, ' "$logs/$name" | head -n "$lines" | cut -c1-400
         exit 1
     fi
 }
 lint() {
-    tools/turn.sh blood lint > "$logs/findings" 2>&1
-    if grep ': error' "$logs/findings"; then return 1; fi
-    # Advice on the files of this change, for the reader; it stops nothing.
-    echo "no errors, $(grep -E ' (warning|advice) lint' "$logs/findings" | grep -cF "${files:-none}") pieces of advice on these files: $logs/findings"
+    # Errors and warnings stop a change, here as on GitHub. Advice on the files of this change is for the reader.
+    tools/turn.sh blood lint > "$logs/findings" 2>&1 || { grep -v ': advice lint' "$logs/findings"; return 1; }
+    echo "no warnings, $(grep ' advice lint' "$logs/findings" | grep -cF "${files:-none}") pieces of advice on these files: $logs/findings"
 }
 
 if [ "${1:-}" = long ]; then
