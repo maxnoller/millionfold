@@ -19,9 +19,52 @@
 # is DISTURBED, and its times may be too long. `PROGRAM views …` then measures once more by itself if that took less than a minute.
 # Called without this script, a program of the game that draws without a window refuses where the lock file exists (exit code 77).
 # An old one does not know that; a measurement beside it names it and its folder, so that whoever measures can write to its owner.
+# All stand in one queue, so in every checkout the card.sh of `origin/main`, as last fetched, takes over, and the first line of a run says
+# so. Only a branch that changes it runs its own, or MILLIONFOLD_CARD_OWN=1 for a trial, best with CARD=/var/tmp/… for a queue of its own.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
 kind=${1:-}
+# The script takes over by `exec`, with the process, its group and what it was called with. Runs wait for hours, so older and newer ones always
+# stand side by side: what the files of the queue are called and mean must stay as it is, or the new has to understand the old as well.
+# It lies with all of its tools/ in a folder with the name of that tree, which is complete and read by bash before it gets the name.
+newest() {
+  local here top tree to new old
+  why="there is no origin/main here"
+  here=$(dirname "$0")
+  top=$(git -C "$here" rev-parse --show-toplevel 2> /dev/null) && tree=$(git -C "$top" rev-parse -q --verify origin/main:tools 2> /dev/null) &&
+    blob=$(git -C "$top" rev-parse -q --verify "$tree:card.sh" 2> /dev/null) || return 1
+  why="this branch changes it"
+  # With what is not committed. The other two are those that it calls.
+  GIT_OPTIONAL_LOCKS=0 git -C "$here" diff --quiet "$(git -C "$top" merge-base HEAD origin/main 2> /dev/null || echo none)" -- card.sh card_others.py bench.sh 2> /dev/null || return 1
+  why="that of origin/main cannot be used"
+  to=$g.tools/$tree
+  if [ ! -x "$to/card.sh" ]; then
+    mkdir -p "$g.tools" && new=$(mktemp -d "$g.tools/new.XXXXXX") || return 1
+    # Somebody else may be quicker with the same one, and then it is theirs.
+    git -C "$top" archive "$tree" 2> /dev/null | tar -x -C "$new" 2> /dev/null && bash -n "$new/card.sh" 2> /dev/null && mv -T "$new" "$to" 2> /dev/null
+    rm -rf "$new"
+    for old in "$g.tools"/*; do
+      # Three days after its last use, and if nobody runs it: bash keeps its script open.
+      [ "$old" != "$to" ] && [ "$(find "$old" -maxdepth 0 -mmin +4320 2> /dev/null)" ] || continue
+      find /proc/[0-9]*/fd -lname "$old/*" 2> /dev/null | grep -q . || rm -rf "$old"
+    done
+  fi
+  [ -x "$to/card.sh" ] && [ -O "$to/card.sh" ] && touch "$to" || return 1
+  script=$to/card.sh
+}
+says() { case "$kind" in picture | measure) echo "card.sh: script $1" >&2 ;; esac; }
+# Who has taken over, or starts itself again, stays what it is. The file counts, for bash makes a whole path of a short one.
+if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
+  blob="" script="" why="MILLIONFOLD_CARD_OWN is set"
+  if [ -z "${MILLIONFOLD_CARD_OWN:-}" ] && newest; then
+    says "${blob:0:8}, main"
+    shopt -s execfail
+    CARD_SCRIPT=$script exec "$script" "$@"
+    shopt -u execfail
+  fi
+  says "$(git hash-object "$0" 2> /dev/null | cut -c1-8), own: $why"
+fi
+unset CARD_SCRIPT
 [ $# -ge 2 ] || [ "$kind" = queue ] || kind=help
 # The checkout in which somebody stands, or the folder if it is none.
 checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
@@ -116,7 +159,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,21p "$0"; exit 2 ;;
+*) sed -n 2,23p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -245,7 +288,7 @@ once_more() {
   # Who gets ready beside others gives the card back for that, and stays the one that is ready.
   [ -z "${turn:-}" ] || { exec 8>&-; rm -rf "$turn"; }
   [ "$line" != urgent ] || export URGENT=1
-  AGAIN="$since ${guest:-}" exec "$0" "$kind" "$@"
+  CARD_SCRIPT=$0 AGAIN="$since ${guest:-}" exec "$0" "$kind" "$@"
 }
 room() { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1; } # megabytes
 
@@ -421,7 +464,7 @@ if [ "$kind" = measure ]; then
   ! was_full "$@" || [ $code != 0 ] || code=75
   once_more "$@"
   # Whoever was let in himself leaves that to the one who did.
-  [ "$line" != urgent ] || [ "${guest:-}" ] || setsid "$0" more "$(session $$)" "$since" < /dev/null > /dev/null 2>&1 6>&- &
+  [ "$line" != urgent ] || [ "${guest:-}" ] || CARD_SCRIPT=$0 setsid "$0" more "$(session $$)" "$since" < /dev/null > /dev/null 2>&1 6>&- &
   exit $code
 fi
 exec 4>&-
