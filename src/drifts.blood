@@ -1,0 +1,150 @@
+/// Smoke, noise and sewage on their way over the map. Most of a map has none of them, so a day looks only where there may be some.
+/// The numbers are those of a look at every tile, to the last bit.
+namespace millionfold.drifts
+
+/// Rows given to one task at a time.
+const BAND: u64 = 32
+
+/// Tiles looked at together. The side of a map is a multiple of it.
+pub const LOOK: u64 = 32
+
+/// Columns of a row outside of which it holds nothing: from `a` up to `b`, both 0 for an empty row.
+@derive(Copy, Eq, Show)
+pub struct Span { a: u64 = 0, b: u64 = 0 }
+
+/// True where there is nothing at all.
+@inline
+pub fn empty(part: [f32]) -> bool {
+    let any: u32 = 0
+    for v in part { any |= std.f32.to_bits(v) }
+    any == 0
+}
+
+/// True where every number is `NONE`: no road, no building.
+@inline
+pub fn nobody(part: [u32]) -> bool {
+    let all: u32 = millionfold.traffic.NONE
+    for v in part { all &= v }
+    all == millionfold.traffic.NONE
+}
+
+priv fn span_of(row: [f32]) -> Span {
+    let a: u64 = 0
+    while a < row.len() && empty(row[a..(a + LOOK)]) { a += LOOK }
+    if a >= row.len() { return Span {} }
+    let b = row.len()
+    while empty(row[(b - LOOK)..b]) { b -= LOOK }
+    Span { a, b }
+}
+
+/// Where a field holds something, row by row.
+pub fn spans(field: Vec<f32>) -> Vec<Span> needs { std.tasks.Tasks } {
+    let n = millionfold.world.N
+    std.tasks.par_map_dynamic([y for y in 0..n], BAND) { y => span_of(field[(y * n)..((y + 1) * n)]) }
+}
+
+/// Where it may hold something once everything has gone up to `tiles` tiles in every direction.
+pub fn grown(spans: [Span], tiles: u64) -> Vec<Span> {
+    let n = spans.len()
+    let out = Vec.with_capacity<Span>(n)
+    for y in 0..n {
+        let a = n
+        let b: u64 = 0
+        for s in spans[(y - std.num.min(y, tiles))..std.num.min(y + tiles + 1, n)] {
+            if s.a >= s.b { continue }
+            a = std.num.min(a, s.a)
+            b = std.num.max(b, s.b)
+        }
+        out.push(if a >= b { Span {} } else { Span { a: a - std.num.min(a, tiles), b: std.num.min(b + tiles, n) } })
+    }
+    out
+}
+
+/// How a field spreads in one step: `keep` of it stays in the air, of which full leaves take the share `lost`; `dx` and `dz`
+/// (-0.15..0.15) push it downwind.
+@derive(Copy)
+struct Air { keep: f32, lost: f32, dx: f32, dz: f32 }
+
+/// One step of blur and decay, for the tiles in `spans` only. The rim repeats itself outwards.
+priv fn step(field: Vec<f32>, mut out: Vec<f32>, spans: Vec<Span>, leaves: Vec<u8>, air: Air) needs { std.tasks.Tasks } {
+    let n = millionfold.world.N
+    let (l, r, u, d) = (0.15 + air.dx, 0.15 - air.dx, 0.15 + air.dz, 0.15 - air.dz)
+    std.tasks.par_for_chunks_mut(mut out, n * BAND) { ci, mut part =>
+        std.slice.chunks_mut_each(mut part, n) { j, mut line =>
+            let y = ci * BAND + j
+            let s = spans[y]
+            if s.a >= s.b { return }
+            let here = field[(y * n)..((y + 1) * n)]
+            let above = if y > 0 { field[((y - 1) * n)..(y * n)] } else { here }
+            let below = if y + 1 < n { field[((y + 1) * n)..((y + 2) * n)] } else { here }
+            let green = leaves[(y * n)..((y + 1) * n)]
+            let last = n - 1
+            if s.a == 0 { line[0] = (here[0] * 0.4 + here[0] * l + here[1] * r + above[0] * u + below[0] * d) * (air.keep - green[0].to_f32() * air.lost) }
+            for x in std.num.max(s.a, 1)..std.num.min(s.b, last) {
+                line[x] = (here[x] * 0.4 + here[x - 1] * l + here[x + 1] * r + above[x] * u + below[x] * d) * (air.keep - green[x].to_f32() * air.lost)
+            }
+            if s.b == n { line[last] = (here[last] * 0.4 + here[last - 1] * l + here[last] * r + above[last] * u + below[last] * d) * (air.keep - green[last].to_f32() * air.lost) }
+        }
+    }
+}
+
+/// Two steps of blur and decay. Trees hold back up to the share `held` of what passes over them, and the walls in `shade` what
+/// comes from their roads; see `millionfold.quiet`.
+///
+/// `spare` keeps what it held outside the tiles of the first step. That does no harm as long as the first step goes further than
+/// the second one looks: a step carries things one tile on, a wall another one, so two steps look four tiles ahead and the
+/// first must be right for five, and one more for what a wall brings in from outside.
+pub fn spread(mut field: Vec<f32>, mut spare: Vec<f32>, leaves: Vec<u8>, held: f32, keep: f32, dx: f32, dz: f32, shade: [(u32, u32)]) needs { std.tasks.Tasks } {
+    let air = Air { keep, lost: keep * held / 255.0, dx, dz }
+    let at = spans(field)
+    step(field, mut spare, grown(at, 6), leaves, air)
+    millionfold.quiet.hush(shade, mut spare)
+    step(spare, mut field, grown(at, 4), leaves, air)
+    millionfold.quiet.hush(shade, mut field)
+}
+
+/// One step of the river, for the tiles in `spans` only.
+priv fn flow(w: millionfold.world.World, murk: Vec<f32>, mut out: Vec<f32>, spans: Vec<Span>) needs { std.tasks.Tasks } {
+    let n = millionfold.world.N
+    std.tasks.par_for_chunks_mut(mut out, n * BAND) { ci, mut part =>
+        std.slice.chunks_mut_each(mut part, n) { j, mut line =>
+            let y = ci * BAND + j
+            for x in spans[y].a..spans[y].b {
+                let i = y * n + x
+                if !w.wet(i) {
+                    line[x] = 0.0
+                    continue
+                }
+                let l = if x > 0 { murk[i - 1] } else { 0.0 }
+                let r = if x + 1 < n { murk[i + 1] } else { 0.0 }
+                let u = if y > 0 { murk[i - n] } else { 0.0 }
+                let d = if y + 1 < n { murk[i + n] } else { 0.0 }
+                let sum = (murk[i] * 0.42 + u * 0.34 + (l + r) * 0.11 + d * 0.02) * 0.985
+                line[x] = if sum < 0.0005 { 0.0 } else { sum }
+            }
+        }
+    }
+}
+
+/// Sewage drifts south with the river, mixes and slowly clears: two steps.
+pub fn drift(w: millionfold.world.World, mut murk: Vec<f32>, mut spare: Vec<f32>) needs { std.tasks.Tasks } {
+    let at = spans(murk)
+    flow(w, murk, mut spare, grown(at, 3))
+    flow(w, spare, mut murk, grown(at, 2))
+}
+
+/// Adds to a field what the traffic of the day leaves along the roads.
+pub fn dust(net: millionfold.traffic.Net, mut field: Vec<f32>, share: Vec<f32>) needs { std.tasks.Tasks } {
+    let part = millionfold.world.N * BAND
+    std.tasks.par_for_chunks_mut(mut field, part) { ci, mut out =>
+        for from in 0..out.len() / LOOK {
+            let a = from * LOOK
+            let roads = net.edge_of[(ci * part + a)..(ci * part + a + LOOK)]
+            if nobody(roads) { continue }
+            for k in 0..LOOK {
+                let e = roads[k]
+                if e != millionfold.traffic.NONE { out[a + k] += net.edges[e].flow / 4000.0 * share[e] }
+            }
+        }
+    }
+}

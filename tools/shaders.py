@@ -26,7 +26,8 @@ if not ok: sys.exit('no context')
 cs=fn('glCreateShader',I,I); ss=fn('glShaderSource',None,I,I,C.POINTER(C.c_char_p),V); cc=fn('glCompileShader',None,I); gi=fn('glGetShaderiv',None,I,I,C.POINTER(I)); gl=fn('glGetShaderInfoLog',None,I,I,V,C.c_char_p)
 cp=fn('glCreateProgram',I); at=fn('glAttachShader',None,I,I); lk=fn('glLinkProgram',None,I); pi=fn('glGetProgramiv',None,I,I,C.POINTER(I)); pl=fn('glGetProgramInfoLog',None,I,I,V,C.c_char_p)
 N=re.search(r'const N: u64 = (\d+)',open('src/world.blood').read())[1]
-def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+define+sh('FRAME')+(sh('LIGHT')+const('surfaces','SURFACES') if light else '')+body
+AIR='#define AIR_FAR 5200.0\n'
+def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+AIR+define+sh('FRAME')+(const('sky','READ')+sh('LIGHT')+const('scans','GLSL')+const('surfaces','SURFACES') if light else '')+body
 bad=0
 def prog(name,v,f):
     global bad; p=cp(); r=I(); b=C.create_string_buffer(6000)
@@ -41,12 +42,15 @@ COV,SUR,PLA=(const('decor_draw',n) for n in('COVERS','SURFACE','PLACE'))
 M='#define MELT 0.25\n'; F='#define FAR\n'
 arch=''.join(re.findall(r'= r#"(.*?)"#',open('src/arch_glsl.blood').read(),re.S))
 arch='const vec3 ARCH_PAL[256]=vec3[256]('+','.join(['vec3(0.5)']*256)+');\nconst vec4 ARCH_OPEN[64]=vec4[64]('+','.join(['vec4(0.5)']*64)+');\n'+arch
-houses=arch+COV+SUR+sh('MESH_F'); st=PLA+sh('MESH_V')
+houses=arch+COV+SUR+const('roadglsl','STREET')+sh('MESH_F'); st=PLA+sh('MESH_V')
 prog('land',full('',0,sh('LAND_V')),full('',1,COV+const('ground_draw','PAINTED')+sh('LAND_F')))
 prog('water',full('',0,sh('WATER_V')),full('',1,sh('WATER')+sh('WATER_F')))
 prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
 prog('mesh',full('',0,st),full('',1,houses))
 prog('mesh_melt',full(M,0,st),full(M,1,houses))
+P='#define PLAIN\n'
+prog('mesh_plain',full(P,0,st),full(P,1,houses))
+prog('mesh_plain_melt',full(P+M,0,st),full(P+M,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
 FL=lambda *n:''.join(const('flora_glsl',k) for k in n); T=M+'#define THIN 260.0\n#define PICTURES 22\n#define VIEWS 99\n'; K='#define CAST\n'
 prog('trees',full(T,0,FL('TREE','NEAR_V')),full(T,1,FL('YEAR','GREEN','NEAR_F')))
@@ -56,6 +60,13 @@ prog('tree_pictures_cast',full(T+K,0,FL('TREE','FAR_V')),full(T+K,0,FL('YEAR','F
 prog('tree_portrait',FL('TAKE_V'),FL('TAKE_F')); prog('tree_copy',FL('COPY_V'),FL('COPY_F')); prog('leaf_sheet',const('leafsheet','LEAF_V'),const('leafsheet','LEAF_F'))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
+HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define AIR_HIGH 8.0\n#define DUST_HIGH 1.2\n#define DUST_KEEPS 0.9\n#define DUST_G 0.7\n'
+for n in ('AROUND_F','BETWEEN_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
 prog('post',full('',0,sh('FULL_V')),full('',0,sh('FILM')+sh('POST_F')))
 prog('photo',const('post','FULL'),const('post','SHARED')+sh('FILM')+const('post','FINISH'))
+prog('meter',full('',0,sh('FULL_V')),full('',0,sh('METER_F')))
+prog('nearby',full('',0,sh('FULL_V')),full('',0,const('nearby','NEARBY_F')))
+prog('smooth',full('',0,sh('FULL_V')),full('',0,const('nearby','SMOOTH_F')))
+prog('widen',full('',0,sh('FULL_V')),full('',0,const('nearby','WIDEN_F')))
+prog('steady',full('',0,sh('FULL_V')),full('',0,const('steady','STEADY_F')))
 print('errors',bad); sys.exit(bad>0)

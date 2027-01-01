@@ -49,6 +49,7 @@ a new city set to "Build freely": all land, everything unlocked, unlimited money
 | `arc KIND X Z RADIUS FROM TO` | part of a circle |
 | `spokes KIND X Z INNER OUTER FIRST STEP COUNT` | from ring to ring |
 | `comb KIND X Z LENGTH ANGLE STEP COUNT` | side by side, each `STEP` to the right of the one before |
+| `pier X Z X Z` | a pier on posts, from the shore nearest to one place out over the water to the other |
 | `promenade X Z X Z` | a walk along the water, from the shore nearest to one place to that nearest to the other |
 | `stamp roundabout\|circle\|diamond\|cloverleaf X Z DX DZ [OX OZ] radius= spread= main= cross= ramps onto` | a ready junction |
 | `control signals\|stop\|give-way\|roundabout\|auto X Z` | who waits at a crossing |
@@ -93,7 +94,7 @@ X Z ... area radius= soft=`, `name place\|building\|street X Z : TEXT`.
 
 ## City hall, time and the flight
 
-`taxes HOMES SHOPS WORKS OFFICES` in percent, `budget SERVICE PERCENT`, `rule N`, `style N`, `disasters on\|off`,
+`taxes HOMES SHOPS WORKS OFFICES` in percent, `budget SERVICE PERCENT`, `rule N`, `style N`, `disasters off\|rare\|normal\|often`,
 `level Gentle\|Fair\|Harsh free open wide`, `days N`, and `stop X Z TURN TILT DISTANCE seconds=` for each stop of the flight
 that shows the city; the first is also where the visitor stands at the end.
 

@@ -245,6 +245,11 @@ pub struct Tally {
     hard: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
     /// The cell of the services each of them lives in.
     sick: Vec<u32>
+    /// Somebody who turns a hundred today, plus one.
+    hundred: u32 = 0
+    /// Who has lived longest here, plus one, and their age.
+    eldest: u32 = 0
+    oldest: u16 = 0
     dead: Vec<u32>
     done: Vec<u32>
     leavers: Vec<u32>
@@ -264,6 +269,12 @@ priv fn spare(b: millionfold.world.Building, luck: u32) -> bool {
     b.used > b.cap && b.kind != .Homes && b.zone != .None && (luck >> 4) % b.used.to_u32() >= b.cap.to_u32()
 }
 
+/// The chance that somebody of this age in days dies within a day, by the rule in `count`, when they are not in poor health.
+pub fn mortal(age: u64) -> f32 {
+    let pension: f32 = if age > millionfold.world.PENSION.to_u64() { 4.0 / 1024.0 } else { 0.0 }
+    if age > 1320 { 1.0 } else if age > 1100 { 1.0 - 0.95 * (1.0 - pension) } else { pension }
+}
+
 /// Reads one chunk of residents and writes nothing, so chunks can be counted side by side.
 priv fn City.count(c: City, from: u64) -> Tally {
     let t = Tally {
@@ -276,12 +287,18 @@ priv fn City.count(c: City, from: u64) -> Tally {
         if !p.alive { continue }
         let who = i.to_u32()
         let luck = millionfold.world.mix(who ^ day.wrapping_mul(668265263))
-        if p.age_days > 1100 || (p.age_days > millionfold.world.PENSION && (luck & 1023) < 4)
+        // From ninety-one on one in twenty dies each month, so that a few see their hundredth birthday; nobody passes a hundred and ten.
+        if (p.age_days > 1100 && ((luck >> 15) % 20 == 0 || p.age_days > 1320)) || (p.age_days > millionfold.world.PENSION && (luck & 1023) < 4)
             || (p.health < 25 && (luck >> 10 & 31) < 26 - p.health.to_u32()) {
             t.dead.push(who)
             continue
         }
         t.people += 1
+        if p.age_days == 1200 && p.home != 0 { t.hundred = who + 1 }
+        if p.age_days > t.oldest && p.home != 0 {
+            t.eldest = who + 1
+            t.oldest = p.age_days
+        }
         t.mood += p.mood.to_u64()
         t.health += p.health.to_u64()
         if p.ill && p.home != 0 { t.sick.push(who) }
@@ -516,6 +533,9 @@ pub fn City.count_part(mut c: City, slice: u64) needs { std.tasks.Tasks } {
     if slice == 0 { c.tallies = move parts } else { c.tallies.append_move(move parts) }
 }
 
+/// The district a building stands in, or 0.
+priv fn City.quarter_of(c: City, i: u64) -> u64 { if i < c.dist.building.len() { c.dist.building[i].to_u64() } else { 0 } }
+
 /// Adds the counts up, buries the dead, sees off those who leave and welcomes the newborn.
 pub fn City.census(mut c: City) {
     let parts = std.mem.take(mut c.tallies)
@@ -544,7 +564,11 @@ pub fn City.census(mut c: City) {
     std.slice.fill(mut c.grid.sick, 0.0)
     c.calls.clear()
     let todo = Todo.new()
+    let eldest: (u32, u16) = (0, 0)
+    for p in parts { if p.oldest > eldest.1 { eldest = (p.eldest, p.oldest) } }
+    c.almanac.eldest = eldest.0
     for p in parts {
+        if p.hundred > 0 && c.almanac.hundred == 0 { c.almanac.hundred = p.hundred }
         s.people += p.people
         s.kids += p.kids
         s.seniors += p.seniors
@@ -614,6 +638,7 @@ pub fn City.census(mut c: City) {
             let baby = c.settle(r.home - 1, 0, 0)
             c.w.residents[baby].cash = 0
             c.unite(i, baby)
+            c.almanac.born(c.quarter_of(r.home.to_u64() - 1), baby)
             s.births += 1
             s.kids += 1
         }
@@ -858,6 +883,7 @@ pub fn City.rehouse(mut c: City) needs { std.tasks.Tasks } {
             let baby = c.settle(to, 0, 0)
             c.w.residents[baby].cash = 0
             c.unite(s.who, baby)
+            c.almanac.born(c.quarter_of(to.to_u64()), baby)
             c.stats.births += 1
             c.stats.people += 1
             c.stats.kids += 1
@@ -902,7 +928,52 @@ pub fn City.rehouse(mut c: City) needs { std.tasks.Tasks } {
     c.todo = move todo
 }
 
-/// Newcomers: singles, couples, families, pensioners and students, as many as the city appeals to.
+/// Residents from which on a town draws people of all ages alike.
+const SETTLED: u64 = 20_000
+
+/// Who moves to a city together.
+@derive(Copy, Eq)
+enum Newcomers { Single, Couple, Family, Pensioners }
+
+/// Newcomers are as old as the people of a town that has stood for long: one in five is a pensioner and a little more than
+/// one in five a child, and every working age is as common as the next. A town that fills in a few months would otherwise
+/// retire in a few, some years later, and its taxes would go down with it and up again. So parents fill the ages in which
+/// people have children and older couples those after them, and singles are what is missing in between.
+///
+/// Nobody retires to a building site, though: the smaller a town, the more of them come to work. These first few thousand
+/// hardly show in a city later.
+priv fn newcomers(people: u64, mut rng: std.rand.Rng) -> Newcomers {
+    let luck = rng.below(100)
+    if rng.below(SETTLED) >= people { return if luck < 70 { .Single } else if luck < 92 { .Family } else { .Pensioners } }
+    if luck < 38 { .Single } else if luck < 54 { .Couple } else if luck < 76 { .Family } else { .Pensioners }
+}
+
+fn Newcomers.size(k: Newcomers, mut rng: std.rand.Rng) -> u64 {
+    match k { .Single => 1, .Couple => 2, .Family => 3 + rng.below(3), .Pensioners => if rng.below(10) < 6 { 2 } else { 1 } }
+}
+
+/// About how many days old the grown-ups are; the oldest pensioners come at 1,093, shortly before the age
+/// from which one in twenty dies each month.
+fn Newcomers.age(k: Newcomers, mut rng: std.rand.Rng) -> u64 {
+    match k {
+        .Single => if rng.below(5) > 0 { 217 + rng.below(363) } else { 580 + rng.below(200) }
+        .Couple => 580 + rng.below(200)
+        .Family => 245 + rng.below(340)
+        // Fewer of every year than of the one before: as many as `count` lets live.
+        .Pensioners => millionfold.world.PENSION.to_u64() + (-256.0 * std.f32.ln(1.0 - 0.00067 * rng.below(1000).to_f32())).to_u64()
+    }
+}
+
+/// How old the `k`th of a household is whose grown-ups are `about` so old.
+fn Newcomers.member(n: Newcomers, k: u64, about: u64, mut rng: std.rand.Rng) -> u64 {
+    match n {
+        .Single => about
+        .Pensioners => about + rng.below(30)
+        _ => if n == .Family && k >= 2 { rng.below(millionfold.world.ADULT.to_u64() - 2) } else { about - 25 + rng.below(50) }
+    }
+}
+
+/// Newcomers, as many as the city appeals to.
 pub fn City.arrive(mut c: City) {
     let beds: u64 = 0
     for b in c.w.buildings {
@@ -918,21 +989,16 @@ pub fn City.arrive(mut c: City) {
     let tries: u64 = 0
     while came < wave && tries < wave && rooms.len() > 0 {
         tries += 1
-        let luck = c.rng.below(100)
-        let size: u64 = if luck < 34 { 1 } else if luck < 60 { 2 } else if luck < 90 { 3 + c.rng.below(3) } else { 1 + c.rng.below(2) }
+        let kind = newcomers(c.stats.people + came, mut c.rng)
+        let size = kind.size(mut c.rng)
         let to = c.find_room(mut rooms, size, 9, false, 3)
         if to == NOWHERE { continue }
         let first = NOWHERE
-        // Grown-ups of every working age come, so that a town which fills in a few months does not retire in a few. Couples are
-        // about as old as each other, and those with children are young enough for them.
-        let about = if luck < 34 { 218 + c.rng.below(400) } else { 250 + c.rng.below(if luck < 60 { 480 } else { 300 }) }
+        let about = kind.age(mut c.rng)
         for k in 0..size {
-            let age = if luck >= 90 { 790 + c.rng.below(100) }
-                else if luck >= 60 && k >= 2 { c.rng.below(200) }
-                else if luck < 34 { about }
-                else { about - 25 + c.rng.below(50) }
+            let age = kind.member(k, about, mut c.rng)
             let r = c.rng.below(20)
-            let learned: u8 = if age < 216 { 0 } else if luck < 34 && age < 300 && college > 0 { 1 }
+            let learned: u8 = if age < 216 { 0 } else if kind == .Single && age < 300 && college > 0 { 1 }
                 else if r < 5 { 0 } else if r < 14 { 1 } else if r < 18 { 2 } else { 3 }
             let i = c.settle(to, age.to_u16(), learned)
             if first == NOWHERE { first = i } else { c.unite(first, i) }
@@ -954,22 +1020,26 @@ pub fn City.classrooms(c: City, i: u64) -> u16 {
 
 /// A school, college or university with free places.
 @derive(Copy)
-struct School { id: u32, x: i64, y: i64, free: u16, college: bool, limited: bool }
+struct School {
+    id: u32, x: i64, y: i64, free: u16, college: bool, limited: bool
+    /// Tiles from which pupils come at most.
+    reach: i64
+}
 
 /// Finds the nearest of a few schools with a free place, as a position in the list; its length when there is none.
-priv fn City.school_for(c: City, who: u32, schools: Vec<School>, reach: i64, mut luck: std.rand.Rng) -> u64 {
+priv fn City.school_for(c: City, who: u32, schools: Vec<School>, mut luck: std.rand.Rng) -> u64 {
     let p = c.w.residents[who]
     let best = schools.len()
     // The slot may have passed to somebody else since the count.
     if !p.alive || p.home == 0 || p.work != 0 { return best }
     let h = c.w.buildings[p.home - 1]
-    let near = reach
+    let near = std.i64.MAX
     for look in 0..std.num.min(schools.len(), 10) {
         let k = if schools.len() <= 10 { look } else { luck.below(schools.len()) }
         let s = schools[k]
         if s.free == 0 || p.learned == 2 && s.college { continue }
         let d = (s.x - h.x.to_i64()).abs() + (s.y - h.y.to_i64()).abs()
-        if d >= near || s.limited && !c.bureau.facilities.covers(s.id.to_u64(), c.dist.of[millionfold.ground.centre(h)]) { continue }
+        if d >= near || d >= s.reach || s.limited && !c.bureau.facilities.covers(s.id.to_u64(), c.dist.of[millionfold.ground.centre(h)]) { continue }
         near = d
         best = k
     }
@@ -978,7 +1048,7 @@ priv fn City.school_for(c: City, who: u32, schools: Vec<School>, reach: i64, mut
 
 /// Sends those on the list to schools, as long as there are places, and answers who went. They look side by side
 /// and are taken in one after the other.
-priv fn City.enrol(mut c: City, list: Vec<u32>, mut schools: Vec<School>, mut places: u64, reach: i64) -> Vec<u32> needs { std.tasks.Tasks } {
+priv fn City.enrol(mut c: City, list: Vec<u32>, mut schools: Vec<School>, mut places: u64) -> Vec<u32> needs { std.tasks.Tasks } {
     let gone: Vec<u32> = []
     if places == 0 { return gone }
     let starts: Vec<u64> = [k * SEARCHERS for k in 0..(list.len() + SEARCHERS - 1) / SEARCHERS]
@@ -986,7 +1056,7 @@ priv fn City.enrol(mut c: City, list: Vec<u32>, mut schools: Vec<School>, mut pl
         let out: Vec<(u32, u32)> = []
         for i in from..std.num.min(from + SEARCHERS, list.len()) {
             let luck = std.rand.seeded(std.rand.splitmix_mix(c.w.seed ^ (c.w.day << 34 | 1u64 << 33 | list[i].to_u64())))
-            let k = c.school_for(list[i], schools, reach, mut luck)
+            let k = c.school_for(list[i], schools, mut luck)
             if k < schools.len() { out.push((list[i], k.to_u32())) }
         }
         out
@@ -998,7 +1068,7 @@ priv fn City.enrol(mut c: City, list: Vec<u32>, mut schools: Vec<School>, mut pl
             // Others may have taken the last place there.
             if schools[k].free == 0 {
                 let luck = std.rand.seeded(c.rng.next())
-                k = c.school_for(f.0, schools, reach, mut luck)
+                k = c.school_for(f.0, schools, mut luck)
                 if k == schools.len() { continue }
             }
             let id = schools[k].id
@@ -1027,6 +1097,7 @@ pub fn City.teach(mut c: City) needs { std.tasks.Tasks } {
         if rooms <= b.guests { continue }
         let s = School {
             id: i.to_u32(), x: b.x.to_i64(), y: b.y.to_i64(), free: rooms - b.guests, college: b.kind == .College, limited: c.bureau.facilities.limited(i)
+            reach: std.f32.round((if b.kind == .School { 90.0 } else { 400.0 }) * c.bureau.facilities.tuned(i, b).reach).to_i64()
         }
         if b.kind == .School {
             schools.push(s)
@@ -1039,7 +1110,7 @@ pub fn City.teach(mut c: City) needs { std.tasks.Tasks } {
     let pupils = std.mem.take(mut c.todo.pupils)
     // Whoever has come of age since the count goes to work or to college.
     pupils.retain({ who => c.w.residents[who].age_days >= millionfold.world.SCHOOL_AGE && c.w.residents[who].age_days < millionfold.world.ADULT })
-    let went = c.enrol(pupils, mut schools, mut desks, 90).len()
+    let went = c.enrol(pupils, mut schools, mut desks).len()
     c.stats.students += went
     c.stats.unschooled -= std.num.min(c.stats.unschooled, went)
     let scholars = std.mem.take(mut c.todo.scholars)
@@ -1047,7 +1118,7 @@ pub fn City.teach(mut c: City) needs { std.tasks.Tasks } {
         let p = c.w.residents[who]
         p.age_days >= millionfold.world.ADULT && p.age_days < 340 && (p.learned == 1 || p.learned == 2)
     })
-    let studying = c.enrol(scholars, mut colleges, mut seats, 400)
+    let studying = c.enrol(scholars, mut colleges, mut seats)
     c.stats.students += studying.len()
     c.stats.workers -= std.num.min(c.stats.workers, studying.len())
     for who in studying {

@@ -129,6 +129,20 @@ pub fn Mask.has(m: Mask, x: u64, y: u64) -> bool {
     x >= m.x0 && y >= m.y0 && x < m.x1 && y < m.y1 && m.set[(y - m.y0) * (m.x1 - m.x0) + x - m.x0]
 }
 
+/// The smallest rectangle around some tiles, as `built` and `leeway` take it. Looking at the whole map takes longer than two frames.
+pub fn frame_of(tiles: [u32]) -> (u64, u64, u64, u64) {
+    let n = millionfold.world.N
+    let (x0, y0, x1, y1) = (n, n, 0u64, 0u64)
+    for t in tiles {
+        let (x, y) = (t.to_u64() % n, t.to_u64() / n)
+        x0 = std.num.min(x0, x)
+        y0 = std.num.min(y0, y)
+        x1 = std.num.max(x1, x + 1)
+        y1 = std.num.max(y1, y + 1)
+    }
+    if tiles.len == 0 { (0, 0, 0, 0) } else { (x0, y0, x1, y1) }
+}
+
 priv fn Mask.tile(m: Mask, i: u64) -> bool { m.has(i % millionfold.world.N, i / millionfold.world.N) }
 
 /// How high the ground may rise and how deep it may sink beside roads, on each tile of a rectangle.
@@ -497,45 +511,48 @@ pub fn pour(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Re
     let first = w.water.len() == 0
     let stirred = first
     for p in plan { if !stirred { stirred = stirs(w, p.0.to_u64(), p.1) } }
-    let was: Vec<bool> = []
+    // Tiles that were dry and are wet now, or the other way round. Every look at the whole map takes one to three milliseconds.
+    let turned: Vec<u32> = []
     if stirred {
-        was = Vec.filled<bool>(millionfold.world.TILES, false)
-        for i in 0..millionfold.world.TILES { was[i] = w.wet(i) }
+        let was: Vec<bool> = [w.wet(i) for i in 0..millionfold.world.TILES]
         swap(mut w, mut plan)
         let water = settle(w.height)
-        let n = millionfold.world.N
-        // What stands anywhere matters only if water reaches new ground.
-        let spreads = false
-        for i in 0..millionfold.world.TILES { if water[i] > w.height[i] && !was[i] { spreads = true } }
-        if spreads {
-            let m = built(w, 0, 0, n, n)
-            for i in 0..millionfold.world.TILES {
-                if water[i] > w.height[i] && !was[i] && m.set[i] {
+        // What stands anywhere matters only where water reaches new ground, and roads where it rises.
+        let rises = false
+        for i in 0..millionfold.world.TILES {
+            let wet = water[i] > w.height[i]
+            if wet != was[i] { turned.push(i.to_u32()) } else if wet && water[i] > (if first { millionfold.world.SEA } else { w.water[i] }) { rises = true }
+        }
+        let fresh: Vec<u32> = [i for i in turned if !was[i]]
+        if fresh.len() > 0 {
+            let (x0, y0, x1, y1) = frame_of(fresh)
+            let m = built(w, x0, y0, x1, y1)
+            for i in fresh {
+                if m.tile(i.to_u64()) {
                     swap(mut w, mut plan)
                     fail millionfold.world.Refusal.Water
                 }
             }
         }
-        if drowns(w, w.water, was, water) {
+        if (rises || fresh.len() > 0) && drowns(w, w.water, was, water) {
             swap(mut w, mut plan)
             fail millionfold.world.Refusal.Water
         }
         let before = std.mem.replace(mut w.water, move water)
         millionfold.rivers.recast(mut w, before, was)
-        for i in 0..millionfold.world.TILES {
-            if w.wet(i) == was[i] { continue }
-            if was[i] { r.dried += 1 } else {
-                r.flooded += 1
-                w.trees[i] = 0
-                w.zone[i] = .None
-            }
+        r.dried += turned.len() - fresh.len()
+        r.flooded += fresh.len()
+        for i in fresh {
+            mark(mut w, i.to_u64())
+            w.trees[i] = 0
+            w.zone[i] = .None
         }
     } else {
         swap(mut w, mut plan)
         for p in plan { w.water[p.0] = resting(w, p.0.to_u64()) }
     }
     let moved: Vec<u32> = [p.0 for p in plan]
-    if stirred { for i in 0..millionfold.world.TILES { if w.wet(i) != was[i] { moved.push(i.to_u32()) } } }
+    moved.append_move(turned)
     millionfold.roadcity.renew(mut w, moved)
     w.build_rev += 1
 }
@@ -546,14 +563,14 @@ pub fn pour(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Re
 /// Nothing is done to the roads and their lots; see `roadcity.undermine` and `renew`.
 pub fn sink(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>, mut r: Report, segments: [millionfold.roads.Segment]) -> (Vec<u32>, Vec<u32>)
     fails { millionfold.world.Refusal } {
-    let n = millionfold.world.N
     let was: Vec<bool> = [w.wet(i) for i in 0..millionfold.world.TILES]
     // While the ground moves the world knows of no road, only of the lots with a building.
     let shadow = std.mem.replace(mut w.road, Vec.filled<millionfold.world.Road>(millionfold.world.TILES, .None))
     let bare = millionfold.roads.Roads.new()
     bare.lots = w.roads.lots.clone()
     let roads = std.mem.replace(mut w.roads, move bare)
-    let taken = built(w, 0, 0, n, n)
+    let (x0, y0, x1, y1) = frame_of([p.0 for p in plan])
+    let taken = built(w, x0, y0, x1, y1)
     // The outermost rim of a bank may end before a house.
     plan.retain { p => !taken.tile(p.0.to_u64()) || std.f32.abs(p.1 - w.height[p.0]) > 0.3 }
     let done: Result<Vec<u32>, millionfold.world.Refusal> = .Ok([])
@@ -633,8 +650,16 @@ priv fn resting(w: millionfold.world.World, i: u64) -> f32 {
     level
 }
 
+/// Notes a tile for the undo before its ground or its woods change.
+priv fn mark(mut w: millionfold.world.World, i: u64) {
+    if !w.roads.index.trail.on { return }
+    let known = w.woods.sown.len() > 0
+    w.roads.index.trail.soil.push((i.to_u32(), w.height[i], w.trees[i], if known { w.woods.sown[i] } else { 0 }, if known { w.woods.old[i] } else { 0 }))
+}
+
 priv fn swap(mut w: millionfold.world.World, mut plan: Vec<(u32, f32)>) {
     for k in 0..plan.len() {
+        mark(mut w, plan[k].0.to_u64())
         let old = w.height[plan[k].0]
         w.height[plan[k].0] = plan[k].1
         plan[k].1 = old
@@ -661,6 +686,7 @@ priv fn garden(mut w: millionfold.world.World, x: u64, y: u64, brush: Brush) -> 
     let (plan, r) = beds(w, x, y, brush)?
     if !w.unlimited { w.money -= r.cost }
     for p in plan {
+        mark(mut w, p.0.to_u64())
         if p.1 > w.trees[p.0] { w.woods.plant(p.0.to_u64(), w.trees[p.0], w.day) }
         w.trees[p.0] = p.1
     }
