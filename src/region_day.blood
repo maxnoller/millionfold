@@ -17,19 +17,60 @@ const PEOPLE_A_LANE: f32 = 8.0
 /// Moves trains, ships and planes through one of the city's phases.
 pub fn move_on(mut c: millionfold.city.City) { c.province.advance((millionfold.regional.DAY * 1000.0).to_u32() / millionfold.city.PHASES.to_u32()) }
 
-/// Counts the lanes over the map edge towards each town. Only roads joined to the biggest network count.
+/// A town without a road over the edge gets everything over country lanes up to so many people, and nothing from so many on.
+pub const LANES_FULL: u64 = 10_000
+pub const LANES_NONE: u64 = 30_000
+
+/// Towns from saves that know nothing of this come to what their size allows over so many days: those that had a road or the
+/// motorway from all of their goods, the others from nothing, or their shops would fill in one day and prices fall.
+const GRACE: f32 = 28.0
+
+/// Travellers a day whom country lanes take each way, for every resident. That is more than ever set out.
+const LANE_SEATS: f32 = 0.2
+
+/// Room on country lanes for what is asked of them while they still carry everything: they are not full then.
+const LANE_SLACK: f64 = 1.3
+
+/// The part of what a town of so many people orders and sends that country lanes carry, 1 to 0, when none of its streets
+/// leads over the edge of the map. What they carry today is `Region.lanes`: this, or for some weeks
+/// more or less in a town from an older save.
+pub fn over_lanes(people: u64) -> f32 { 1.0 - std.f32.smoothstep(LANES_FULL.to_f32(), LANES_NONE.to_f32(), people.to_f32()) }
+
+/// What a town that was saved before there were lanes begins with. Land where nobody lives yet needs none.
+pub fn grace_of(lived_in: bool, had_road: bool) -> f32 { if !lived_in { 0.0 } else if had_road { 1.0 } else { -1.0 } }
+
+/// Whether the town has a road over the edge of the map to a neighbour, as of its last day of trade.
+pub fn is_joined(c: millionfold.city.City) -> bool { c.province.towns.any { t => t.road_open } }
+
+/// The connected piece of road on which most people live, or `NONE` without any road. Where nobody lives yet it is the one
+/// with the most junctions. Of equals the first counts.
+pub fn town_piece(c: millionfold.city.City) -> u32 {
+    if c.net.pieces == 0 { return millionfold.traffic.NONE }
+    let people = Vec.filled<u64>(c.net.pieces, 0)
+    let size = Vec.filled<u64>(c.net.pieces, 0)
+    for p in c.net.piece { size[p] += 1 }
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || b.kind != .Homes || b.used == 0 { continue }
+        let p = c.piece_of(i)
+        if p != millionfold.traffic.NONE { people[p] += b.used.to_u64() }
+    }
+    let best: u64 = 0
+    for k in 1..size.len() { if (people[k], size[k]) > (people[best], size[best]) { best = k } }
+    best.to_u32()
+}
+
+/// Counts the lanes over the map edge towards each town. Only roads joined to the piece where most people live count: the
+/// motorway of the map is no road of a town whose streets do not reach it.
 pub fn find_gates(mut c: millionfold.city.City) {
     c.province.open_gates(c.w)
     let n = millionfold.world.N
     let lanes = Vec.filled<f32>(c.province.towns.len(), 0.0)
-    let size = Vec.filled<u32>(c.net.pieces, 0)
-    for p in c.net.piece { size[p] += 1 }
-    let main: u64 = 0
-    for k in 1..size.len() { if size[k] > size[main] { main = k } }
+    let main = town_piece(c)
     // On a map with several towns to a side, each of them is reached by all of its roads.
-    if c.w.roads.live && size.len() > 0 {
+    if c.w.roads.live {
         for v in 0..c.net.spots.len() {
-            if !c.net.spots[v].outside || c.net.piece[v].to_u64() != main { continue }
+            if !c.net.spots[v].outside || c.net.piece[v] != main { continue }
             let .Some(e) = c.w.roads.exit(c.net.spots[v].key) else { continue }
             let side: millionfold.regional.Side = match e.rim { .North => .North, .East => .East, .South => .South, .West => .West }
             for t in 0..lanes.len() { if c.province.towns[t].side == side { lanes[t] += e.capacity() } }
@@ -37,13 +78,13 @@ pub fn find_gates(mut c: millionfold.city.City) {
     }
     for t in 0..c.province.towns.len() {
         let side = c.province.towns[t].side
-        if side == .Beyond || size.len() == 0 || c.w.roads.live { continue }
+        if side == .Beyond || main == millionfold.traffic.NONE || c.w.roads.live { continue }
         for k in 0..n {
             // Each corner belongs to one edge, or its lanes would count twice.
             if (side is .West | .East) && (k == 0 || k == n - 1) { continue }
             let i = match side { .West => k * n, .East => k * n + n - 1, .South => (n - 1) * n + k, _ => k }
             let v = c.net.node_of[i]
-            if v != millionfold.traffic.NONE && c.net.piece[v].to_u64() == main { lanes[t] += c.w.road[i].capacity() }
+            if v != millionfold.traffic.NONE && c.net.piece[v] == main { lanes[t] += c.w.road[i].capacity() }
         }
     }
     let most = millionfold.siting.HEAP.to_f32()
@@ -51,6 +92,26 @@ pub fn find_gates(mut c: millionfold.city.City) {
         c.province.towns[t].road_open = lanes[t] > 0.0
         c.province.towns[t].road_goods = std.f32.min(lanes[t] * FREIGHT_A_LANE * c.prog.perks.crossing, most).to_u32()
         c.province.towns[t].road_people = std.f32.min(lanes[t] * PEOPLE_A_LANE, most).to_u32()
+    }
+}
+
+/// Lets country lanes carry their part of `orders` units of goods, and travellers, if no road leads out. They reach every
+/// neighbour on this side of the horizon alike.
+priv fn open_lanes(mut c: millionfold.city.City, orders: f64) {
+    c.province.lanes = std.f32.clamp(over_lanes(c.stats.people) + c.province.grace, 0.0, 1.0)
+    let goods: f32 = 0.0
+    let joined = is_joined(c)
+    if !joined {
+        goods = (orders * (if c.province.lanes < 1.0 { c.province.lanes.to_f64() } else { LANE_SLACK })).to_f32()
+    }
+    let near: f32 = 0.0
+    for t in c.province.towns { if t.side != .Beyond { near += 1.0 } }
+    let most = millionfold.siting.HEAP.to_f32()
+    for t in mut c.province.towns {
+        t.lane_goods = if t.side == .Beyond { 0 } else { std.f32.min(goods / near, most).to_u32() }
+        // Whoever is still away gets home, however large the town has become.
+        let open = !joined && t.side != .Beyond && (c.province.lanes > 0.0 || t.here + t.away > 0)
+        t.lane_people = if open { std.f32.min(c.stats.people.to_f32() * LANE_SEATS / near, most).to_u32() + 1 } else { 0 }
     }
 }
 
@@ -78,7 +139,6 @@ const DUES_OUT: [f64; 4] = [10.0, 7.0, 5.0, 20.0]
 /// Tells the economy what may cross the map edge today and what carriage costs. Call it right before the trade.
 pub fn open_border(mut c: millionfold.city.City) {
     find_gates(mut c)
-    let room = c.province.room()
     let ids = [g for g in 0..c.eco.goods.len() if c.eco.goods[g].physical]
     // The hold carriers have on the border today, as `economy.handling` will find it: they serve yesterday's crossings.
     let crossed: i64 = 0
@@ -97,6 +157,8 @@ pub fn open_border(mut c: millionfold.city.City) {
         urgent.push(std.num.clamp(c.eco.sum.need[g] + others - offer, 0, lack).to_f64() / hold)
         away.push(std.num.min(over, millionfold.economy.depth(c.eco.goods[g], c.stats.people)).to_f64() / hold)
     }
+    open_lanes(mut c, total(into) + total(away))
+    let room = c.province.room()
     // Roads and post serve both ways together; of them each side gets what the other modes leave it to carry.
     let own_in = (room.into[1] + room.into[2] + room.into[3]).to_f64()
     let own_out = (room.out[1] + room.out[2] + room.out[3]).to_f64()
@@ -148,6 +210,9 @@ pub fn settle(mut c: millionfold.city.City) {
         day.buy[g] = std.num.clamp(c.eco.border.moved_in[g], 0, millionfold.siting.HEAP.to_i64()).to_u32()
     }
     let o = c.province.day(day)
+    // What is left after the last day is only the error of the sums.
+    let left = std.f32.abs(c.province.grace) - 1.0 / GRACE
+    c.province.grace = if left < 0.001 { 0.0 } else if c.province.grace > 0.0 { left } else { 0.0 - left }
     weigh_terminals(mut c)
     // Residents pay for their half of the seats; visitors, and the freight, bring money from outside. Three fifths of the
     // running costs are wages of people who live here, as with every service.
