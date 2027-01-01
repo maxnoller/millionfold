@@ -1,0 +1,1 @@
+- **The label leaves the building in sight**: what a building in hand costs and reaches now stands beside it, no longer over it.
