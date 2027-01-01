@@ -7,7 +7,7 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 ## Taking them
 
-    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--pictures] [--film] [--window]
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--sharp 70..100] [--pictures] [--film] [--window]
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
@@ -50,7 +50,8 @@ Each sheet has before on the left and after on the right: above the whole pictur
 - **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
   `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
-  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other.
+  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other, and twelve each of
+  a quick turn, of the first moments after a jump of the camera, and of a street that goes on before a camera that stands.
 
 ## The time a frame may take
 
@@ -62,6 +63,10 @@ of these twelve lines is over its limit. One command measures them:
 
 Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+Middle and High draw 0.8 and 0.85 of the points along each side in a frame, and smoothing over time gathers the rest from the frames before.
+The last line of the table is `million` at High with all of them (`--sharp 100`). It has no limit, but it shows whether the passes
+themselves get cheaper; whoever makes it dearer says why.
 
 Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
 shop; `pavement` looks along the same street from its pavement, six metres beside it.

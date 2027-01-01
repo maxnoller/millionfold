@@ -26,6 +26,11 @@ What we keep: a million residents in a picture, levels of detail for everything,
 | Best | 16 ms | everything |
 | Cinema | 40 ms | new; for pictures, films and cards of today |
 
+The times of Middle and High count with 0.8 and 0.85 of the points along each side drawn in each frame; the frames before fill in the
+rest, and the player can choose another share (`Settings.sharp`). That was a step taken once, not a way to pay for new effects: the
+shares stay where they are, `million` at High is also measured with all points ([the last line](views.md#the-time-a-frame-may-take)),
+and that line has to fall as well. Best draws all of them.
+
 Best is split up like this: shadows 2.5 ms, opaque surfaces 5.5, occlusion and indirect light 2, reflections 1, sky, clouds and air 1.5,
 water and glass 1, smoothing and finishing 1.3, interface 0.3; the rest is reserve. On the card together at most 3.5 GB: surfaces 700 MB,
 meshes 1 GB, shadows 300 MB, pictures of the frame 500 MB. A start takes at most two seconds longer than in 0.3.0, once the prepared
