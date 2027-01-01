@@ -1,7 +1,8 @@
 #!/bin/sh
 # What a change should pass before it is pushed: types, errors and warnings of the linter, and the tests of the changed sources. It
 # waits its turn, says little, keeps the whole output in a file, and ends with 0 only if everything passed.
-#   tools/check.sh                  the sources that differ from origin/main, committed or not, each with its NAME_tests.blood
+#   tools/check.sh                  the sources that differ from origin/main, committed or not, each with its NAME_tests.blood and
+#                                   those of `also` below
 #   tools/check.sh NAME...          only the tests of these: tools/check.sh land save
 #   tools/check.sh -k TEXT NAME...  only the tests with TEXT in their title
 #   tools/check.sh long [save]      a soak, the same city on 1, 4 and 12 threads, and a benchmark against tools/baseline.txt;
@@ -38,7 +39,18 @@ run() {
 lint() {
     # Errors and warnings stop a change, here as on GitHub. Advice on the files of this change is for the reader.
     tools/turn.sh blood lint > "$logs/findings" 2>&1 || { grep -v ': advice lint' "$logs/findings"; return 1; }
+    # One piece of advice stops it too: a new field that the tests of saved games do not name may be missing in them.
+    if grep ': advice lint\[omitted_default_field\]' "$logs/findings"; then return 1; fi
     echo "no warnings, $(grep ' advice lint' "$logs/findings" | grep -cF "${files:-none}") pieces of advice on these files: $logs/findings"
+}
+
+# also FILE: tests that bear another name than the source whose mistakes they find.
+also() {
+    case "${1#src/}" in
+    # Whatever the game names needs a text in both languages, and a page of the handbook.
+    world.blood | words.blood | *_words.blood | text.blood | names.blood | catalogue.blood | scene.blood | handbook.blood | book.blood | *_pages.blood)
+        echo src/text_tests.blood src/handbook_tests.blood ;;
+    esac
 }
 
 if [ "${1:-}" = long ]; then
@@ -58,7 +70,7 @@ if [ $# -gt 0 ]; then
 else
     files=$({ git diff --name-only --diff-filter=d "$(git merge-base HEAD origin/main)" -- 'src/*.blood'; git ls-files -o --exclude-standard -- 'src/*.blood'; } | sort -u)
 fi
-tests=$(for f in $files; do t=${f%_tests.blood}; t=${t%.blood}_tests.blood; [ -f "$t" ] && echo "$t"; done | sort -u)
+tests=$(for f in $files; do t=${f%_tests.blood}; t=${t%.blood}_tests.blood; [ -f "$t" ] && echo "$t"; [ $# -gt 0 ] || also "$f" | tr ' ' '\n'; done | sort -u)
 run check 60 tools/turn.sh blood check
 [ $# -gt 0 ] || run lint 20 lint
 [ -n "$tests" ] || { echo "no test file belongs to ${files:-this change}"; exit 0; }
