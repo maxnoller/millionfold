@@ -49,7 +49,7 @@ prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
 prog('mesh',full('',0,st),full('',1,houses))
 prog('mesh_melt',full(M,0,st),full(M,1,houses))
 P='#define PLAIN\n'
-prog('live',full('',0,st),full('#define LIVE\n'+P,1,houses))
+prog('live',full('',0,st),full('#define LIVE\n',1,sh('LIVE_F')))
 prog('mesh_plain',full(P,0,st),full(P,1,houses))
 prog('mesh_plain_melt',full(P+M,0,st),full(P+M,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
