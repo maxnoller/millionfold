@@ -1,7 +1,7 @@
 # The reference views
 
-Twenty places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
-looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: eleven views at eye level in the
+Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
 street, seven from the height at which people play, one of a whole town, one of a city of a million.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
@@ -18,8 +18,8 @@ only that, without a window. With `--pictures` nothing is measured, so that it c
 Two programs side by side, for a pull request:
 
     git worktree add /tmp/main origin/main     # and build it there: that is "before"
-    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets avenue rain
-    tools/pictures.sh TOPIC /tmp/sheets/avenue.jpg /tmp/sheets/rain.jpg
+    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets pavement rain
+    tools/pictures.sh TOPIC /tmp/sheets/pavement.jpg /tmp/sheets/rain.jpg
 
 Each program loads its town once, builds what a view shows while others draw, and has the card only for the pictures themselves, one to
 three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
@@ -46,13 +46,16 @@ Each sheet has before on the left and after on the right: above the whole pictur
 ## The time a frame may take
 
 On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
-Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `avenue` at eye level. No release goes out while one
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
 of these twelve lines is over its limit. One command measures them:
 
     tools/budget.py BEFORE AFTER
 
-Both programs take turns, every view is measured twice, and the exit code is 1 if AFTER is over a limit in any round. It takes eight turns
-at the card of about a minute and a half. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
+each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
+shop; `pavement` looks along the same street from its pavement, six metres beside it.
 
 On 1 January 2027, 0.3.0 against `main` with #72 (3b93ec1), one round, load 20 to 24:
 
