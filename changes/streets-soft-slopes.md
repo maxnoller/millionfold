@@ -1,1 +1,1 @@
-- **Paving ends in an edging stone at street corners**, and the light on the grass beside it no longer changes along hard lines.
+- **Paving ends in an edging stone at street corners**, and light falls evenly on the grass beside it.
