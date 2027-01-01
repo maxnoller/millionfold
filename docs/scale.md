@@ -154,7 +154,22 @@ starts for the first time, the card's driver has to translate all shaders, and k
 | First start before, with five copies of the game | 11.5, 11.2 s | 13.5, 13.2 s | 15.0, 14.8 s |
 
 A later start spends 0.6 s on the scene without its programs, 0.2 s on the programs, 0.6 s on loading and 1.6 s on the first frame. The scans are on the card 0.1 s after it.
-All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well.
+All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well. With them, a single first start at High took 15.7 s
+to the end of the first frame, with 8 of 12 processors busy and the first frame already on many threads.
+
+**The first frame of a large city** takes in the whole map. Since January 2027 many threads work out its land, houses and plants, and the card gets them in the same order as
+before. Four starts of each version in turn, no new builds meanwhile, but other programs kept 4.6 to 7.7 of the 12 processors busy. From the lowest to the highest:
+
+| Saved city of a million, later start | One thread | Many threads |
+|---|---|---|
+| From the start of the program to the end of the first frame | 3.45 to 3.67 s | 2.62 to 2.94 s |
+| News of the city in that frame | 1.44 to 1.58 s | 0.91 to 1.02 s |
+| of it, land and houses | 0.52 to 0.62 s | 0.14 to 0.17 s |
+| of it, plants | 0.25 to 0.32 s | 0.13 to 0.18 s |
+| of it, roads, which had many threads already | 0.33 to 0.39 s | 0.32 to 0.39 s |
+
+The desktop used up to 10 % of the card meanwhile. What is left beside the roads: cutting the land, on many threads already, 0.11 to 0.14 s, and its shores and heights, where
+each point needs its neighbour, 0.10 to 0.12 s. `pace ... start` prints this split.
 
 Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
