@@ -26,6 +26,13 @@ NO_BUILD = re.compile(rf"{APART}|tools/shard\.py|src/\w+_tests\.blood")
 PROGRAM, COMPILING, AT_ONCE = 512, 55, 3.3
 # One machine does everything when it answers in this time; it is about what building, packing and starting the game takes beside it.
 PATIENCE = 240
+# The limit for one test, in seconds alone on one thread. Beside others a test takes up to 2.3 times as long, so whoever takes more than
+# ASKED there is run again alone, and only that counts: a slow machine makes no test fail. The exceptions stand in LONG with their reasons.
+LIMIT, ASKED, LONG = 3, 5, Path("tools/long-tests.txt")
+
+
+# A line of the compiler's list of the slowest tests.
+SLOW = r"^\s*(\d+) ms\s+(.*?)\s*$"
 
 
 def out(*command):
@@ -100,6 +107,28 @@ def changed(base):
     return [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", base, "HEAD").splitlines()]
 
 
+def long_ones():
+    """The tests that may take longer, by name."""
+    return [line.split("  # ")[0].strip() for line in LONG.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+
+
+def too_long(each):
+    """Which of these tests, given with their milliseconds beside others, take longer than one test may."""
+    allowed = set(long_ones())
+    asked = [name for ms, name in each if int(ms) > ASKED * 1000 and name not in allowed]
+    if not asked:
+        return []
+    print(f"alone once more, for they took more than {ASKED} s beside others:", *asked, sep="\n  ", flush=True)
+    os.environ |= {"BLOOD_JOBS": "1", "BLOOD_THREADS": "1", "BLOOD_NO_VERDICT_CACHE": "1"}
+    code, text = blood("--release", "--timeout", "600", "--slowest", "100000", *asked)
+    alone = {name: int(ms) / 1000 for ms, name in re.findall(SLOW, text, re.M)}
+    if code or any(name not in alone for name in asked):
+        sys.exit(f"they passed beside others and not alone (exit {code}):\n{text[-4000:]}")
+    for name in asked:
+        print(f"{alone[name]:7.1f} s  {name}")
+    return [name for name in asked if alone[name] > LIMIT]
+
+
 def duration(seconds, tests):
     return seconds / AT_ONCE + COMPILING * -(-tests // PROGRAM)
 
@@ -132,6 +161,9 @@ def main():
     every = sorted(f for f, n in tests.items() if n)
     seconds = {path: int(s) for s, path in (line.split() for line in open("tools/test-times.txt"))}
     if sys.argv[1] == "plan":
+        titles = {t for f in every for t in re.findall(r'^\s*test "(.*)" \{', Path(f).read_text(encoding="utf-8"), re.M)}
+        if gone := [n for n in long_ones() if not any(n.endswith("." + t) for t in titles)]:
+            sys.exit(f"{LONG} names tests that are gone: " + ", ".join(gone))
         files = reached(changed(sys.argv[2]), every) if len(sys.argv) == 3 else every
         work = sum(seconds.get(f, 1) for f in files), sum(tests[f] for f in files)
         parts = 0 if not files else 1 if duration(*work) <= PATIENCE else 2
@@ -148,7 +180,7 @@ def main():
     code, text = blood("--release", "--timeout", "600", "--slowest", "100000", *mine)
     head, _, slow = text.partition("slowest tests")
     print(head)
-    each = re.findall(r"^\s*(\d+) ms\s+(.*?)\s*$", slow, re.M)
+    each = re.findall(SLOW, slow, re.M)
     print("slowest tests:", *(f"{int(ms) / 1000:7.1f} s  {name}" for ms, name in each[:5]), sep="\n")
     if code == 0:
         paths, sums = listed(mine), defaultdict(int)
@@ -163,6 +195,8 @@ def main():
         for f, ms in sorted(sums.items()):
             if f and ms >= 1500:
                 print(f"took {round(ms / 1000)} s {f}")
+        if slow := too_long(each):
+            sys.exit(f"longer than {LIMIT} s alone on one thread (docs/tests.md says how to write a quick test, {LONG} holds the exceptions): " + ", ".join(slow))
     return code
 
 
