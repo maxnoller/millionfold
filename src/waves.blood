@@ -1,0 +1,123 @@
+/// The water as the graphics card draws it: rivers, lakes, the sea, and floods over land.
+///
+/// The surface is a sum of plain waves from 50 metres down to a hand's breadth. Each runs at the speed that waves of its
+/// length have on deep water, most of them roughly with the wind, and how tall they are follows from the wind and from how
+/// open the water is, see `Land.fetch`. A wave that is too short for a pixel is not drawn; how steep it was goes into
+/// the roughness of the surface instead. So the sun glitters close by and lies as a broad path farther out, nothing
+/// flickers, and no pattern comes back anywhere.
+namespace millionfold.waves
+
+pub const CORNERS: str = r#"
+// The same patches as the land, blended at the same distances, so that both meet at the same banks.
+layout(location=0) in vec4 a; layout(location=1) in vec4 g; out vec3 pos;
+void main(){ vec2 p=a.xy+g.xy*a.z; float d=distance(eye.xyz+drift.yzw,vec3(p.x,rise(p),p.y));
+  p-=fract(g.xy*0.5)*2.0*a.z*smoothstep(a.w*4.3,a.w*5.7,d); pos=vec3(p.x,sea(p),p.y); gl_Position=behind(pos); }"#
+
+/// Needs `LIGHT` of `millionfold.shaders`. `open_water` draws a place of the water; floods use it with mud in it.
+pub const SURFACE: str = r#"
+float depth_at(vec2 uv){ float z=texture(scene_depth,uv).r*2.0-1.0; return ray_z.w/(z-ray_y.w); } // distance along the view
+// Walks along a reflected ray over the picture drawn so far, in steps of a few pixels. Alpha tells how surely it met
+// anything: it fades towards the rims of the picture and where the ray may have passed behind something thin.
+vec4 mirror(vec3 p,vec3 d,float fine){ vec4 a=view*vec4(p,1); float len=min(90.0,2.0+a.w*1.2); vec4 b=view*vec4(p+d*len,1); if(b.w<0.05) return vec4(0); vec3 s=vec3(a.xy/a.w,1.0/a.w),e=vec3(b.xy/b.w,1.0/b.w);
+  vec2 way=(e.xy-s.xy)*0.5; vec2 rim=(sign(way)*0.5+0.5-(s.xy*0.5+0.5))/(way+vec2(1e-6)); float most=clamp(min(rim.x,rim.y),0.0,1.0); // where the ray leaves the picture
+  float pixels=length(way*most*vec2(textureSize(scene_depth,0))); int steps=int(clamp(pixels/mix(8.0,3.5,fine),6.0,mix(30.0,80.0,fine))); float last=0.0,off=fine*hash(gl_FragCoord.xy);
+  for(int i=1;i<=steps;i++){ float k=most*(float(i)-off)/float(steps); vec3 q=mix(s,e,k); vec2 uv=q.xy*0.5+0.5; float w=1.0/q.z, z=depth_at(uv), thick=2.0+w*0.06;
+    if(w>z&&w-z<thick){ for(int j=0;j<5;j++){ float m=(last+k)*0.5; q=mix(s,e,m); uv=q.xy*0.5+0.5; if(1.0/q.z>depth_at(uv)) k=m; else last=m; }
+      q=mix(s,e,k); uv=q.xy*0.5+0.5; float over=1.0/q.z-depth_at(uv); vec2 f=min(uv,1.0-uv); return vec4(min(texture(scene_color,uv).rgb,vec3(6.0)),smoothstep(0.0,0.08,min(f.x,f.y))*(1.0-smoothstep(0.4,1.0,over/thick))); } last=k; }
+  return vec4(0); }
+// Rings of raindrops: how far they tilt the surface.
+vec2 rings(vec2 p,float t){ vec2 sum=vec2(0); for(int k=0;k<2;k++){ vec2 q=p*(k==0?17.0:26.0)+float(k)*7.3; vec2 i=floor(q); float r=hash(i+float(k)*31.0); float age=t*(1.3+0.5*r)+r*9.0; float turn=floor(age); age-=turn;
+    vec2 c=vec2(hash(i+turn*1.7),hash(i.yx+turn*2.3+5.0))*0.5+0.25; vec2 d=q-i-c; float l=length(d)+1e-4; float o=l-age*0.42; sum+=d/l*sin(o*55.0)*exp(-o*o*700.0)*(1.0-age)*step(r,0.35+0.65*air.y); } return sum; }
+// Twigs, leaves and splinters that drift together: colour, and how much of the spot they cover.
+vec4 flotsam(vec2 p,float much,float px){ vec4 o=vec4(0); for(int k=0;k<2;k++){ float s=k==0?11.0:19.0; vec2 q=p*s+float(k)*3.7; vec2 i=floor(q); float r=hash(i+3.1),u=hash(i.yx+17.0); if(r>much) continue;
+    float a=u*6.2832; vec2 d=q-i-0.5-(vec2(hash(i+41.0),hash(i+59.0))-0.5)*0.4; d=vec2(cos(a)*d.x+sin(a)*d.y,cos(a)*d.y-sin(a)*d.x); vec2 half_=u<0.3?vec2(0.10,0.06):vec2(0.16+0.18*hash(i+71.0),0.030+0.03*u);
+    float w=px*s; vec2 e=smoothstep(half_+w*0.6+0.012,half_-w*0.6,abs(d)); float on=e.x*e.y*min(1.0,0.07/max(w,1e-4)); vec3 c=u<0.3?vec3(0.10,0.085,0.022):mix(vec3(0.045,0.030,0.018),vec3(0.21,0.155,0.095),step(0.82,u)); o=mix(o,vec4(c,1),on*(1.0-o.a)); } return o; }
+
+// How the water stands at a place: its fall, that without what is only a few pixels long, how steep the waves are that are too small to see (squared, along one way), its height
+// in tiles, and how far it is about to break, 0..1.
+struct Sea { vec2 fall; vec2 calm; float rough; float high; float breaks; };
+// `open` is how far away the shore is, in tiles; `wind` 0..1.
+Sea waves(vec2 p,float open,float wind,float t){
+  Sea s=Sea(vec2(0),vec2(0),0.0,0.0,0.0); vec2 ax=dFdx(p), ay=dFdy(p); vec2 q=p;
+  int many=pool.w>1.5?14:pool.w>0.5?16:20; float step_=pow(0.0021,1.0/float(many-1));
+  float u=2.0+13.0*wind; // metres a second
+  float steep=(0.0025+0.0046*u)*mix(0.30,1.0,smoothstep(0.0,14.0,open))/float(many); // squared, of each wave
+  // The longest waves the wind raises on the way over so much water, in tiles.
+  float longest=0.045*pow(max(open,0.4),0.62)*(0.5+0.09*u); float full=0.0; vec4 g=vec4(0.5); float len=3.4;
+  // The way across a pixel in the direction in which it is shortest: waves that are lost there are lost in every direction.
+  float fine=min(length(ax),length(ay)); fine=min(fine,abs(ax.x*ay.y-ax.y*ay.x)/max(max(length(ax),length(ay)),1e-6));
+  for(int i=0;i<many;i++,len*=step_){ float k=6.2832/len; if(k*fine>3.5){ s.rough+=steep*0.5*float(many-i); break; } float x=len/longest; float much=exp(-0.55*x*x)+0.16*exp(-pow(3.2/max(open*0.12,0.01),2.0))*smoothstep(0.7,1.6,len); if(much<0.004) continue;
+    // Shorter waves run in more directions.
+    float side=(fract(float(i)*0.618+0.31)*2.0-1.0)*mix(1.25,0.35,smoothstep(0.02,2.5,len)); vec2 d=vec2(cos(side+0.45),sin(side+0.45));
+    float wx=k*dot(d,ax), wy=k*dot(d,ay); float seen=exp(-0.30*(wx*wx+wy*wy)); float v=steep*much; s.rough+=v*0.5*(1.0-seen*seen); full+=v/(k*k);
+    if(seen<0.03) continue;
+    // Real waves come in groups and their crests are short: noise a few waves across shifts and weighs each.
+    int c=i%3; if(c==0||i<3) g=textureLod(grain,vec2(q.x*0.8-q.y*0.6,q.x*0.6+q.y*0.8)/(len*17.0)+float(i)*0.173-t*0.004/len,0.0);
+    float swing=c==0?g.r*7.0+g.g*6.0:c==1?g.g*8.0-g.r*6.0:g.b*4.0+g.r*9.0; float group=0.35+1.3*(c==0?g.g:c==1?g.r:1.0-g.r);
+    float a=sqrt(2.0*v)*seen*group; float at=k*dot(d,q)-sqrt(0.613*k+0.0000178*k*k*k)*t+swing; float si=sin(at),co=cos(at);
+    s.fall-=d*a*si; s.calm-=d*a*si*exp(-1.8*(wx*wx+wy*wy)); s.high+=a/k*co; q+=d*a/k*si; } // what stands on a long wave moves with it, which sharpens its crests
+  s.breaks=s.high/sqrt(max(full,1e-9)); return s; }
+// Foam as a net of threads, 0..1; how much of it shows is decided by who asks.
+float lace(vec2 p,float t){ vec2 a=texture(grain,p*1.1+t*0.006).bg, b=texture(grain,vec2(p.y,-p.x)*3.1-t*0.008).bg; float c=texture(grain,p.yx*7.3).b; float n=1.0-abs(a.x*2.0-1.0)*1.6, m=1.0-abs(b.x*2.0-1.0)*1.6, k=1.0-abs(c*2.0-1.0)*1.6; return clamp(n*0.46+m*0.32+k*0.22+0.25*(a.y-0.5),0.0,1.0); }
+// `depth` in tiles, `lean` the fall of running water, and `murk` how much mud there is in it: 0 in a river, 1 in a flooded street.
+vec4 open_water(vec3 pos,float depth,vec2 lean,float murk){ vec2 p=pos.xz; float t=zenith.w; float rush=smoothstep(0.015,0.12,length(lean));
+  float l=distance(pos,eye.xyz); vec3 e=(eye.xyz-pos)/l; float px=length(fwidth(p)); vec3 plenty=texture(levels,(clamp(p,0.0,MAP)+0.5)/(MAP+1.0)).rgb; float open=murk>0.5?0.5:plenty.z; float sea_=smoothstep(4.0,22.0,open);
+  // Gusts roughen the water in patches and streaks.
+  float gust=wide(p-t*vec2(0.21,0.10),150.0).r*0.8+texture(grain,(vec2(p.x*0.9+p.y*0.43,(p.y*0.9-p.x*0.43)*3.0)-t*vec2(0.3,0.0))/75.0).g*0.5; float wind=size.z*(0.55+0.7*gust)+0.04*gust;
+  Sea s=waves(p,open,wind,t); float shallow=smoothstep(0.0,0.10-0.07*murk,depth)*0.8+0.2; vec2 w=s.fall*shallow*(1.0-0.5*murk), calm_=s.calm*shallow*(1.0-0.5*murk); float rough=s.rough*shallow*(1.0-0.5*murk)+0.00012+0.0025*air.y;
+  if(air.y>0.02&&px<0.03) w+=rings(p,t)*0.16*min(air.y*1.5,1.0)*(1.0-smoothstep(0.010,0.03,px));
+  vec3 n=normalize(vec3(lean.x-w.x,1.0,lean.y-w.y)); float cv=dot(e,n);
+  // A wave that leans away hides behind the one before it: what shows there is the edge of that.
+  if(cv<0.06){ n=normalize(n+e*(0.06-cv)); cv=dot(e,n); } cv=0.5*(cv+sqrt(cv*cv+0.03)); float sigma=sqrt(rough);
+  // Of a rough surface the eye sees the sides that lean towards it, so it mirrors less, and a higher part of the sky.
+  float fr=0.02+0.98*pow(max(1.0-cv,0.0),5.0*exp(-2.69*sigma))/(1.0+22.7*pow(sigma,1.5));
+  vec3 rf=reflect(-e,n); rf.y=sqrt(rf.y*rf.y+2.6*rough); rf=normalize(rf);
+  float clouds=cloud_shadow(p), direct=shadow(pos,vec3(0,1,0)), sh=direct*clouds; vec3 light=beam.rgb*max(lamp.y,0.0)*mix(direct,1.0,0.25)*mix(clouds,1.0,0.5)+mix(zenith.rgb,rim.rgb,0.5)*1.1;
+  // What the water itself throws back, and how fast each colour is lost in it, for each tile of the way.
+  vec3 body=mix(vec3(0.030,0.043,0.027),vec3(0.008,0.034,0.041),sea_), loss=mix(vec3(18.0,12.0,17.0),vec3(18.0,10.0,9.4),sea_);
+  // From far above no wave is seen, but where the gusts run the water is darker or paler, in streaks along the wind.
+  body*=mix(1.0,clamp(0.25+1.25*gust,0.55,1.7),smoothstep(0.02,0.35,px));
+  if(murk>0.0){ body=mix(body,vec3(0.105,0.082,0.049)*(0.8+0.4*texture(grain,p/23.0-t*0.0006).r),murk); loss=mix(loss,vec3(42.0,50.0,66.0),murk); }
+  // The bed, bent by the waves.
+  vec2 uv=gl_FragCoord.xy/vec2(textureSize(scene_depth,0)); vec3 into=refract(-e,n,0.75); float way=depth/max(-into.y,0.3); vec3 clear=exp(-loss*(way+depth)); vec3 bed=vec3(0);
+  float gap=max(depth_at(uv)*gl_FragCoord.w-1.0,0.0)*l; // how far the eye sees on behind the surface
+  if(clear.g>0.004||gap<0.6){ vec2 to=uv; if(pool.w<1.5){ vec3 calm=refract(-e,vec3(0,1,0),0.75); vec4 b=view*vec4(pos-e*min(gap,1.0)+(into-calm)*min(way,0.5),1); vec2 there=b.xy/b.w*0.5+0.5; if(b.w>0.05&&depth_at(there)*gl_FragCoord.w>1.0) to=clamp(there,0.001,0.999); }
+    float behind_=max(depth_at(to)*gl_FragCoord.w-1.0,0.0)*l; vec3 left=exp(-loss*min(way+depth,behind_*1.4)); bed=min(texture(scene_color,to).rgb,vec3(6.0));
+    // Light that the waves gather on it.
+    if(px<0.05&&pool.w<1.5){ vec2 k=p+into.xz*way; float a=1.0-abs(texture(grain,k*0.55+t*vec2(0.007,0.004)).b*2.0-1.0), b=1.0-abs(texture(grain,k.yx*0.71-t*vec2(0.005,0.008)).b*2.0-1.0); bed*=1.0+(pow(min(a,b),4.0)*2.0-0.30)*lamp.w*sh*smoothstep(0.0,0.05,depth)*(1.0-smoothstep(0.02,0.05,px)); }
+    bed*=left; clear=left; }
+  vec3 c=body*light*(1.0-clear)+bed; if(murk>0.0) c+=body*lamps(pos)*1.3*murk*(1.0-clear);
+  vec3 seen=heaven(rf); if(mode.y<0.5&&pool.w<0.5&&fr>0.03-0.03*murk){ vec3 rm=reflect(-e,normalize(vec3(lean.x-calm_.x,1.0,lean.y-calm_.y))); rm.y=max(rm.y,0.015); vec4 m=mirror(pos,normalize(rm),murk); seen=mix(seen,m.rgb,m.a*exp(-rough*40.0)); }
+  // The sun: how many of the small sides of the water lean just so that they show it.
+  vec3 h=normalize(e+lamp.xyz+vec3(0,1e-5,0)); float spread=rough+0.00022; vec2 off=h.xz/max(h.y,0.05)-n.xz/max(n.y,0.05); float hit=exp(-dot(off,off)/(2.0*spread))/(6.2832*spread);
+  float mirrors=0.02+0.98*pow(1.0-clamp(dot(e,h),0.0,1.0),5.0); vec3 glint=beam.rgb*sh*0.65*min(3.1416*mirrors*hit/(4.0*max(cv,0.12)*pow(max(h.y,0.2),4.0)),40.0)*step(0.0,lamp.y)*mix(0.35,1.0,lamp.w)*(1.0-0.85*sun.w*sun.w);
+  // Lamps on the far bank draw columns towards the eye. Their place follows from the line of sight alone, and the waves only make them glitter: were they to push each sample about, no column would be left.
+  vec2 toward=-normalize(e.xz+1e-5); vec3 lit=vec3(0); if(beam.w>0.0){ float grid=float(textureSize(lamps_far,0).x)/MAP; for(int i=1;i<19;i++) lit+=textureLod(lamps_far,(p+toward*float(i*i)*0.20)/MAP,log2(max(0.09*float(i)*grid,1.0))).rgb/(1.0+0.19*float(i));
+    glint+=lit*clamp(1.0+12.0*dot(w,toward),0.05,3.0)*beam.w*(0.005-0.004*murk+fr*0.24); }
+  // Foam: where waves run up the shore, where they break in the open, where water rushes, and around what stands in it.
+  float edge=smoothstep(0.075,0.0,depth), cover=0.0;
+  if(murk>0.0){ const float g=0.4; vec2 fall=vec2(ground(p+vec2(g,0))-ground(p-vec2(g,0)),ground(p+vec2(0,g))-ground(p-vec2(0,g)))/(2.0*g); edge=mix(edge,smoothstep(0.11,0.0,depth/max(length(fall),0.004)),murk); }
+  if(edge>0.0){ float n1=texture(grain,p*0.045).r, n2=texture(grain,p*0.21+t*0.002).g; float roll=fract(depth*mix(40.0,16.0,sea_)+t*mix(0.05,0.13,sea_)+n1*3.0); // one line of surf after the other, coming in
+    cover=edge*mix(0.10,1.0,sea_)*(0.25+0.75*smoothstep(0.55,1.0,roll)*smoothstep(0.25,0.6,n2)+0.6*smoothstep(0.012,0.0,depth)); }
+  if(wind>0.30&&sea_>0.0) cover+=0.62*smoothstep(2.65-0.5*wind,3.9-0.5*wind,s.breaks+0.6*texture(grain,p*0.31+t*0.003).g+1.3*texture(grain,vec2(p.x*0.6+p.y*1.4,p.y*0.7-p.x*0.3)*0.7).b)*smoothstep(0.30,0.8,wind)*sea_;
+  cover+=rush*smoothstep(0.35,0.75,texture(grain,p*1.3-lean/max(length(lean),1e-3)*t*0.09).g); vec4 junk=vec4(0); float drift=0.0,wall=0.0; float flat_=length(e.xz);
+  if((pool.w<1.5||murk>0.0)&&gap<0.5){ // How far behind the surface the eye meets anything. A wall, a trunk or a hull is one where that grows towards the eye.
+    vec4 q=view*vec4(pos+vec3(e.x,0,e.z)/max(flat_,1e-3)*0.06,1); float more=max(depth_at(q.xy/q.w*0.5+0.5)/q.w-1.0,0.0)*l-gap;
+    wall=smoothstep(0.075,0.0,gap*flat_)*smoothstep(0.004,0.02,depth)*smoothstep(0.15,0.6,flat_)*smoothstep(0.015,0.045,more*flat_); cover+=wall*mix(0.30,0.6,sea_)*(1.0-murk); }
+  if(murk>0.0){ float froth=wide(p+vec2(t*0.005,-t*0.003),1.3).b; cover+=murk*wall*smoothstep(0.42,0.62,froth)*0.75; float line=1.0-smoothstep(0.0,0.035,abs(texture(grain,p*0.09+t*vec2(0.0011,0.0007)).g-0.5)); drift=line*smoothstep(0.45,0.7,texture(grain,p*0.31).r);
+    cover+=murk*drift*smoothstep(0.5,0.75,froth)*0.45*exp(-l*0.03); if(px<0.06) junk=flotsam(p-t*vec2(0.006,0.004),murk*(0.02+0.62*wall+0.5*drift+0.35*edge*smoothstep(0.5,0.7,wide(p,6.0).b)),px); }
+  cover=clamp(cover,0.0,1.0); float foam=0.0; if(cover>0.004){ float net=lace(p,t); foam=mix(smoothstep(1.02-cover*0.85,1.5-cover*0.85,net),cover*cover*0.5,smoothstep(0.012,0.10,px)); }
+  vec3 white=mix(vec3(0.74,0.78,0.78),vec3(0.50,0.46,0.37),murk)*(light*0.8+lamps(pos));
+  c=mix(c,vec3(0.16,0.27,0.26)*light,0.35*cover*(1.0-murk)*smoothstep(0.02,0.08,depth)); c=c*(1.0-fr)+seen*fr+glint; c=mix(c,white,foam); if(junk.a>0.0) c=mix(c,junk.rgb*(light*0.8+lamps(pos)),junk.a);
+  if(mode.y>0.5) c=mix(c,vec3(0.10,0.16,0.20),0.7); return vec4(haze(c,pos),1); }
+"#
+
+/// Open water: `SURFACE` over the ground of the map.
+pub const FRAGMENT: str = r#"
+in vec3 pos; out vec4 o;
+void main(){ vec2 p=pos.xz; float depth=pos.y-ground(p); if(depth<-0.2) discard; depth=max(depth,0.0);
+  // Running water leans with its bed.
+  vec2 lean=vec2(0); if(fwidth(pos.y)>1e-5*(1.0+pos.y)){ const float e=0.5; lean=clamp(vec2(sea(p-vec2(e,0))-sea(p+vec2(e,0)),sea(p-vec2(0,e))-sea(p+vec2(0,e))),-0.4,0.4); }
+  // Waves run up the beach and back.
+  float open=texture(levels,(clamp(p,0.0,MAP)+0.5)/(MAP+1.0)).b; float up=0.011*smoothstep(3.0,24.0,open)*(0.4+size.z); depth=max(depth-up*(0.5+0.5*sin(zenith.w*0.7+texture(grain,p*0.06).r*14.0)),0.0);
+  o=open_water(pos,depth,lean,0.0); o.a*=smoothstep(0.0,0.006,depth); }"#
