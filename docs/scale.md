@@ -180,6 +180,20 @@ random player 5 to 15 ms (load 5). Now what the undo needs is written down in 0.
 The stops of this measurement lie anywhere in the city, so that the search for the way between them is a long one. The road network grows anew after an
 order for signs in ten pieces, one in a frame; a piece takes 2 to 5 ms, and on a crowded machine up to 14.
 
+**Random orders in flight.** `pace … wild=SEED each=MS` gives any order a player can give, near the camera, every MS milliseconds (usually 1000), and names the
+slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 20 s each, three seeds at one order a second and five at four:
+
+| Orders | State | Load | Frames | Over 16.7 ms | Over 50 ms | Longest |
+|---|---|---|---|---|---|---|
+| one a second | before 0.3.0 | 8 | 3,440 | 61 (1.8 %) | 2 | 144 ms |
+| four a second | before 0.3.0 | 15 to 28 | 4,424 | 442 (10 %) | 9 | 175 ms |
+| one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
+
+The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
+4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
+48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
+from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
+
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
 
@@ -193,8 +207,15 @@ places near streets. Before, undo copied the city and compared all of it; now wh
 | clear | 7.9 ms | 0.6 ms | 7.0 ms | 0.02 ms |
 | ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
 
-The worst of nine is an order at a shore, where the water of the whole map is worked out anew: lower 60 ms (78 before), ramp 64 (70), level 29 (34).
-Together with the quicker search for drowned houses and roads (measured later, load 19): lower 39, ramp 36, smooth 23, level 21.
+**At a shore** the water of the whole map is worked out anew. 1 January, load about 25, both versions twice in turn, nine orders of each sort within three
+tiles of water; the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all:
+
+| | Before | Since the map is looked at twice, not four times |
+|---|---|---|
+| an order | 31 to 39 ms, worst 68 | 22 to 28 ms, worst 35 |
+| taking it back | 31 to 40 ms, worst 63 | 22 to 31 ms, worst 53 |
+
+What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
 
 ## Blood 0.0.28 against 0.0.26
 
