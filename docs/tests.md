@@ -32,8 +32,8 @@ Tried on 1 January 2027 with Blood 0.0.28, so that nobody has to try it again:
 
 What would help is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
 
-## No test takes longer than 3 s
-Alone on one thread of a machine of GitHub. Whoever takes more than 5 s beside the others is run once more alone by `tools/shard.py`, and only
+## No test takes longer than 5 s
+Alone on one thread of a machine of GitHub, and these differ by half: aim at 3 s at most. Whoever takes more than 8 s beside the others is run once more alone by `tools/shard.py`, and only
 that time counts, so a busy machine makes no test fail. The few that may take longer stand in `tools/long-tests.txt`, each with its reason.
 A long run that looks for the unexpected belongs into `soak.yml`, with a short test here that finds the same mistakes.
 

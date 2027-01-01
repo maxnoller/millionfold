@@ -27,8 +27,9 @@ PROGRAM, COMPILING, AT_ONCE = 512, 55, 3.3
 # One machine does everything when it answers in this time; it is about what building, packing and starting the game takes beside it.
 PATIENCE = 240
 # The limit for one test, in seconds alone on one thread. Beside others a test takes up to 2.3 times as long, so whoever takes more than
-# ASKED there is run again alone, and only that counts: a slow machine makes no test fail. The exceptions stand in LONG with their reasons.
-LIMIT, ASKED, LONG = 3, 5, Path("tools/long-tests.txt")
+# ASKED there is run again alone, and only that counts. The machines of GitHub differ by half, so 5 s on a slow one are 3.3 s on a fast
+# one: a test of 3 s never fails by chance. The exceptions stand in LONG with their reasons.
+LIMIT, ASKED, LONG = 5, 8, Path("tools/long-tests.txt")
 
 
 # A line of the compiler's list of the slowest tests.
