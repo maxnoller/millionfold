@@ -194,6 +194,23 @@ The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a s
 48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
 from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
 
+**Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
+does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
+slowest, in a grown city of 447,000 people with 1,045 pieces of road, and in a generated one of a million with 6,565:
+
+| Order | 447,000: shown | refused | laid | A million: shown | refused | laid |
+|---|---|---|---|---|---|---|
+| roundabout | 3.8, 9.7 | 2.4, 6.0 | 4.0, 8.7 | 3.7, 6.3 | 2.4, 3.8 | 4.0, 4.6 |
+| interchange | 4.6, 7.7 | 3.5, 25.4 | 15.8 | none | 4.4, 39.6 | none |
+| ramps alone | none | 3.3, 7.2 | none | 6.4, 7.5 | 2.9, 4.4 | 7.4, 10.1 |
+| cloverleaf | 3.7, 3.9 | 3.3, 6.6 | 4.3 | none | 5.4, 25.8 | none |
+| moving a joint | 7.1, 11.9 | 2.0, 2.7 | 7.8, 9.8 | 6.6, 10.5 | 2.4, 3.9 | 8.0, 11.2 |
+| street | 0.03, 0.08 | 0.02, 0.05 | 0.2, 0.8 | 0.03, 0.2 | 0.02, 0.04 | 0.6, 0.9 |
+| another kind of road | 0.00, 0.06 | none | 0.1, 0.4 | 0.03, 0.2 | none | 0.4, 0.5 |
+
+The size of the city does not matter, for only the surroundings are tried. None takes 50 ms. The slowest are interchanges that are refused: their ramps are tried
+at up to eight more places along the road before the game says no. Together with the rest of a frame such a try can still go past 50 ms.
+
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
 
