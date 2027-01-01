@@ -203,6 +203,54 @@ tiles of water; the range of the middle ones of raise, lower, level, smooth and 
 
 What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
 
+## Blood 0.0.28 against 0.0.26
+
+30 December and 1 January, the same sources built with both versions, in turns. Digests were identical: three cities of 200,000 people after four
+days, one of 60,000 after ten, and all eight old saves after three.
+
+**A usual day at a million residents**, median of ten rounds in ms, on a quiet machine of GitHub with four cores, `BLOOD_THREADS` not set:
+
+| Machine | 0.0.26 | 0.0.28 | 0.0.28, number of threads fixed |
+|---|---|---|---|
+| nothing else runs | 149.8 | 149.4 | 149.2 |
+| half the cores busy | 261.6 | 262.2 | 261.4 |
+| all cores busy | 400.8 | 391.3 | 405.6 |
+
+Since 0.0.27 Blood adds threads while long tasks hold all of them, unless `BLOOD_THREADS` is set. That costs nothing here, and a fixed
+number gains nothing: a program that started itself again with a fixed number was tried and dropped.
+
+**A frame** in a generated city of a million at 1600x900, level High, in ten pairs at a load of 22 to 42. Median of the work and of the card's time;
+the ratio is the median of the ratios new to old, so it need not be the quotient of the two medians beside it:
+
+| View, in ms | Work 0.0.26 | Work 0.0.28 | Ratio | Slower in | Card 0.0.26 | Card 0.0.28 | Ratio | Slower in |
+|---|---|---|---|---|---|---|---|---|
+| near, day | 8.5 | 8.1 | 0.97 | 4 of 10 | 4.4 | 4.3 | 0.98 | 3 of 10 |
+| near, night | 16.7 | 16.2 | 0.96 | 2 of 10 | 5.0 | 4.7 | 0.96 | 3 of 10 |
+| middle, day | 16.7 | 15.8 | 0.92 | 3 of 9 | 7.0 | 5.3 | 0.80 | 1 of 9 |
+| middle, night | 16.8 | 16.3 | 0.97 | 4 of 10 | 7.1 | 6.6 | 0.95 | 2 of 10 |
+| far, day | 12.7 | 13.0 | 1.01 | 5 of 10 | 6.4 | 6.2 | 0.95 | 3 of 10 |
+| far, night | 13.0 | 13.1 | 1.06 | 7 of 10 | 7.0 | 7.0 | 0.99 | 3 of 10 |
+| all six, per pair | | | 0.98 | 2 of 10 | | | 0.93 | 2 of 10 |
+
+At this load a single ratio is uncertain by several percent. Only the far view at night points to more work for the processor.
+
+**The compiler's options for speed**, 1 January, the simulation on a quiet machine of GitHub with four cores, twelve rounds in turns, a usual day at a
+million residents. All builds give the same two cities of 60,000 to the bit after five days. The ratio is the median of the twelve ratios to today's build:
+
+| Options of `blood build --release` | Day in ms | Ratio | Faster in | Build in s | Size in MB |
+|---|---|---|---|---|---|
+| none, as today | 143.0 | 1 | | 31 | 3.50 |
+| `--opt 3` | 143.3 | 1.00 | 4 of 12 | 1, so apparently the same program as today | 3.50 |
+| `--lto thin` | 137.0 | 0.96 | 12 of 12 | 39 | 3.80 |
+| `--pgo`, guided by a recorded run | 140.4 | 0.98 | 11 of 12 | 27 and 23 | 3.27 |
+| `--pgo` and `--lto thin` | 136.0 | 0.96 | 12 of 12 | 27 and 38 | 3.70 |
+
+They are not used: we had agreed on a gain of at least 5 %, and the best of them stay just below. `--lto thin` is the one to try again first, in the packed game
+only. What it does for the time of a frame was not measured.
+
+**Measurements of what players get run without `BLOOD_THREADS`**, because players never set it. With it, compare only programs that were
+both started with the same number. Rented machines cannot show a few percent: the same program took between 107 and 264 ms on them.
+
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
 100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
