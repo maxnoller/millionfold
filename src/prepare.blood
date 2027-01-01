@@ -1,0 +1,268 @@
+/// The first start of a version, before the title.
+///
+/// The driver of the graphics card makes the code of the card for each program when that first draws, one program after the other,
+/// and the process it does this for stands still meanwhile, whatever it draws (`docs/scale.md`, "Starting"). So another process
+/// does it: a helper, the game itself called as `millionfold prepare`, which draws with every program once, unseen. The driver
+/// keeps what it made in a store. A process reads that store when it draws for the first time and never again, which is why the game
+/// paints its page with the processor until the helper has ended.
+///
+/// The helper ends with the game, however that ends, and of two helpers the second waits for the first. Whatever goes wrong here,
+/// the game goes on and translates its programs itself, as `opening` always did; also when the helper makes no program for a minute.
+namespace millionfold.prepare
+
+const PICTURE: str = "assets/opening.jpg"
+/// No helper may take longer than this, in nanoseconds.
+const PATIENCE: u64 = 240_000_000_000
+/// A helper that has made no program for so many seconds hangs, and the game goes on without it. The longest takes about 7.
+pub const STILL: f32 = 60.0
+/// So long the page says that, in seconds.
+const TOLD: f32 = 2.5
+
+/// How far the helper is: programs, and shares of the whole work that are done and that will be after the next program.
+@derive(Copy, Eq, Show)
+pub struct Count { pid: u32, made: u64 = 0, all: u64 = 0, done: f32 = 0.0, next: f32 = 0.0 }
+
+pub fn Count.write(c: Count) -> str { "${c.pid} ${c.made} ${c.all} ${(c.done * 10000.0).to_u64()} ${(c.next * 10000.0).to_u64()}" }
+
+/// Nothing if the file is only half written.
+pub fn read(s: str) -> Option<Count> {
+    let w: Vec<u64> = []
+    for p in s.split(" ") {
+        w.push(std.num.parse_u64(p) catch { std.Overflow { .. } => { return .None }, std.Malformed { .. } => { return .None } })
+    }
+    if w.len() != 5 || w[0] == 0 || w[0] > 0xFFFF_FFFF || w[1] > w[2] || w[3] > w[4] || w[4] > 10000 { return .None }
+    .Some(Count { pid: w[0].to_u32(), made: w[1], all: w[2], done: w[3].to_f32() / 10000.0, next: w[4].to_f32() / 10000.0 })
+}
+
+/// Moves the bar by `dt` seconds: quickly to what is done, then ever more slowly towards the end of the next program. It never goes
+/// back and never claims more than that.
+pub fn creep(at: f32, c: Count, dt: f32) -> f32 {
+    let now = at
+    if now < c.done { now += (c.done - now) * (1.0 - std.f32.exp(-dt * 5.0)) }
+    if now < c.next { now += (c.next - now) * (1.0 - std.f32.exp(-dt / 5.0)) }
+    now
+}
+
+/// How long the helper has told nothing new, in seconds, `dt` seconds after it was `still`. A computer that slept in between, or a game
+/// that was held, has not waited.
+pub fn waited(still: f32, was: Count, now: Count, dt: f32) -> f32 { if was == now { still + std.f32.min(dt, 1.0) } else { 0.0 } }
+
+/// The folder for notes of this kind, or nothing if nobody knows a place.
+priv fn folder() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if set.starts_with("/") { return std.path.join(set, "millionfold") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { std.path.join(home, ".cache/millionfold") } else { "" }
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return "" } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// What the store was filled for: this program and this driver.
+priv fn label() -> str needs { millionfold.gl.G, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat(std.sys.Process.self_path()?)?
+    "${s.len} ${s.modified.ns} ${millionfold.gl.card()}"
+}
+
+/// The driver keeps nothing if the player has told it so.
+priv fn forgetful() -> bool needs { std.sys.Env } {
+    let off = std.sys.Env.var("MESA_SHADER_CACHE_DISABLE") ?? ""
+    (std.sys.Env.var("__GL_SHADER_DISK_CACHE") ?? "") == "0" || off == "1" || off == "true"
+}
+
+/// Removes the notes of games that were killed.
+priv fn sweep(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let list = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for e in list {
+        if !e.name.starts_with("preparing-") { continue }
+        let pid = std.num.parse_u64(e.name["preparing-".len()..e.name.len()]) ?? 0
+        if pid != 0 && (try std.sys.Process.kill(pid, 0)).err() is .Some(_) { let _ = try std.sys.Fs.remove(std.path.join(dir, e.name)) }
+    }
+}
+
+/// Shows the page until the store is filled, if this version has not done that yet. False if the player has closed the window.
+/// `always` does it with any driver and whatever has been done, for tests.
+pub fn wait(mut w: millionfold.gl.Window, font: [u8], german: bool, always: bool = false) -> bool
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, millionfold.gl.X, millionfold.gl.G } {
+    let dir = folder()
+    if dir == "" { return true }
+    let now = label() catch { std.sys.IoError { .. } => { return true } }
+    let mark = std.path.join(dir, "prepared")
+    if !always {
+        let was = text_of(mark)
+        if was == now || was == "$now, in vain" || millionfold.scene.in_software() || forgetful() { return true }
+    }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return true } }
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => { return true } }
+    let pid = std.sys.Process.pid()
+    let notes = std.path.join(dir, "preparing-$pid")
+    sweep(dir)
+    let cmd = std.sys.command(own)
+    for a in ["prepare", notes.clone(), "$pid"] { std.sys.arg(mut cmd, a) }
+    if w.hidden { std.sys.arg(mut cmd, "--hidden") }
+    if always { std.sys.arg(mut cmd, "always") }
+    cmd.timeout_ns = PATIENCE
+    let (closed, well) = (false, false)
+    scope {
+        let work = fork {
+            match try std.sys.Process.run_status(cmd) { .Ok(o) => o.status == .Code { code: 0 }, .Err(_) => false }
+        }
+        let page = Page.new(w, font, german)
+        let bar: f32 = 0.0
+        let count = Count { pid: 0 }
+        let news: Vec<millionfold.gl.Input> = []
+        let last = std.perf.now_ns()
+        let (still, told) = (0.0f32, 0.0f32)
+        while !work.is_finished() || page.given_up && told < TOLD && !closed {
+            let was = count
+            if read(text_of(notes)) is .Some(c) { count = c }
+            w.inputs(mut news)
+            for i in news {
+                match i { .Close => closed = true, .Key { sym: 0xFF1B, down: true, .. } => closed = true, _ => {} }
+            }
+            let t = std.perf.now_ns()
+            let dt = (t - last).to_f32() / 1.0e9
+            last = t
+            still = waited(still, was, count, dt)
+            if still > STILL { page.given_up = true }
+            if page.given_up { told += dt } else { bar = creep(bar, count, dt) }
+            // The helper tells its number before it does anything else. Once it has ended, the number may belong to somebody else.
+            if (closed || page.given_up) && count.pid != 0 && !work.is_finished() { let _ = try std.sys.Process.kill(count.pid.to_u64(), 9) }
+            page.show(w, count, bar)
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        well = std.tasks.Task.join_ok(move work)
+    }
+    let _ = try std.sys.Fs.remove(notes)
+    // Once is enough to find out that it does not work here.
+    if !closed && !well { let _ = try std.sys.Fs.write_atomic(mark, std.bytes.of_str("$now, in vain")) }
+    !closed
+}
+
+/// The page, as large as the window.
+struct Page { easel: millionfold.easel.Easel, font: millionfold.glyphs.Font, rgba: Vec<u8>, wide: u64, high: u64, words: [str; 5], sent: u64 = 0, given_up: bool = false }
+
+/// The height of the strip at the foot, in points at a window of 720.
+const STRIP: f32 = 150.0
+
+pub fn words(german: bool) -> [str; 5] {
+    let list: [str; 5] = ["Preparing the graphics for this version, once: {} of {}", "Preparing the graphics for this version, once", "After this the game starts at once.", "Esc leaves the game", "This takes too long here, so the game starts without it."]
+    if german {
+        for row in millionfold.words.german() {
+            for k in 0u64..5 { if list[k] == row.0 { list[k] = row.1.clone() } }
+        }
+    }
+    list
+}
+
+/// Puts numbers into the gaps of a sentence.
+pub fn filled(s: str, numbers: [u64]) -> str {
+    let out = ""
+    let parts = s.split("{}")
+    for k in 0..parts.len() {
+        out = "$out${parts[k]}"
+        if k + 1 < parts.len() && k < numbers.len { out = "$out${numbers[k]}" }
+    }
+    out
+}
+
+priv fn Page.new(w: millionfold.gl.Window, font: [u8], german: bool) -> Page needs { std.sys.Fs } {
+    let letters = millionfold.glyphs.Font.read(font) catch { std.Malformed { .. } => millionfold.glyphs.Font.even() }
+    let p = Page { easel: millionfold.easel.Easel.new(1, 1), font: move letters, rgba: [], wide: 0, high: 0, words: words(german) }
+    if !w.hidden { p.fetch(millionfold.app.beside(PICTURE) ?? PICTURE) }
+    p
+}
+
+/// Without its picture the page is plain.
+fn Page.fetch(mut p: Page, path: str) needs { std.sys.Fs } {
+    let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return } }
+    let i = image.jpeg_decode(file, image.Caps { max_pixels: 8_000_000 }, 8) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { return } }
+    p.wide = i.w.to_u64()
+    p.high = i.h.to_u64()
+    p.rgba = i.pixels
+}
+
+priv fn Page.show(mut p: Page, w: millionfold.gl.Window, c: Count, bar: f32) needs { millionfold.gl.X } {
+    if w.hidden { return }
+    let (wide, high) = (w.width.to_u64(), w.height.to_u64())
+    let s = high.to_f32() / 720.0
+    let strip = std.num.min((STRIP * s).to_u64(), high)
+    let top = (high - strip).to_f32()
+    if p.easel.width != wide || p.easel.height != high {
+        p.easel = millionfold.easel.Easel.new(wide, high)
+        p.easel.fill(0.0, 0.0, wide.to_f32(), high.to_f32(), millionfold.ui.TEAL)
+        p.easel.hang(p.rgba, p.wide, p.high)
+        p.sent = 0
+    }
+    let x = wide.to_f32() / 2.0
+    p.easel.fill(0.0, top, wide.to_f32(), strip.to_f32(), millionfold.ui.PAPER)
+    p.easel.middle(p.font, .Bold, x, top + 44.0 * s, 32.0 * s, millionfold.ui.TEAL, "Millionfold")
+    let line = if p.given_up { p.words[4].clone() } else if c.all == 0 { p.words[1].clone() } else { filled(p.words[0], [std.num.min(c.made + 1, c.all), c.all]) }
+    p.easel.middle(p.font, .Plain, x, top + 74.0 * s, 17.0 * s, millionfold.ui.INK, line)
+    p.easel.fill(x - 210.0 * s, top + 90.0 * s, 420.0 * s, 8.0 * s, millionfold.ui.RULE)
+    p.easel.fill(x - 210.0 * s, top + 90.0 * s, 420.0 * s * std.f32.clamp(bar, 0.0, 1.0), 8.0 * s, millionfold.ui.TEAL)
+    p.easel.middle(p.font, .Plain, x, top + 126.0 * s, 14.0 * s, millionfold.ui.FADED, if p.given_up { "${p.words[3]}." } else { "${p.words[2]} ${p.words[3]}." })
+    // All of it now and then: another window may have lain on top.
+    let now = std.perf.now_ns()
+    let whole = now - p.sent > 400_000_000
+    if whole { p.sent = now }
+    w.put(p.easel.dots, wide, high, if whole { 0 } else { high - strip })
+}
+
+/// The helper: `prepare NOTES PID [--hidden] [always]`, where PID is the game that called it.
+pub fn run(all: Vec<str>) -> u8 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, millionfold.gl.X, millionfold.gl.G } {
+    let args = all.clone()
+    let hidden = args.contains("--hidden")
+    let always = args.contains("always")
+    if args.len() < 3 { return 2 }
+    let game = std.num.parse_u64(args[2]) ?? 0
+    // The game may have ended just now.
+    if millionfold.gl.tie_to_parent() != game { return 1 }
+    let c = Count { pid: std.sys.Process.pid() }
+    try {
+        std.sys.Fs.write_atomic(args[1], std.bytes.of_str(c.write()))?
+        let dir = folder()
+        // Two at once would keep separate stores, of which the driver reads one.
+        let alone = std.sys.Fs.lock_path(std.path.join(dir, "preparing.lock"))?
+        defer std.sys.Fs.Lock.release(move alone)
+        let _w = if hidden { millionfold.gl.Window.hidden(64, 64)? } else { millionfold.gl.Window.open(64, 64, false)? }
+        let mark = std.path.join(dir, "prepared")
+        let now = label()?
+        if !always && text_of(mark) == now { return 0 }
+        let s = millionfold.scene.Scene.begin(millionfold.app.atlas()?)?
+        s.guests.push(millionfold.regionlink.Link.begin())
+        let list = millionfold.opening.missing(s)
+        list.push(s.screen)
+        let sizes: Vec<f32> = [millionfold.gl.length_of(p).to_f32() for p in list]
+        let sum = 0.0f32
+        for n in sizes { sum += n }
+        let (of, done, told) = (list.len(), 0.0f32, list.len())
+        let helped = millionfold.gl.side_by_side(millionfold.opening.HELPERS)
+        if helped { for p in list { millionfold.gl.begin(p) } }
+        while list.len() > 0 {
+            let last = list.len() - 1
+            if told != last { std.sys.Fs.write_atomic(args[1], std.bytes.of_str(Count { pid: c.pid, made: of - last - 1, all: of, done: done / sum, next: (done + sizes[last]) / sum }.write()))? }
+            told = last
+            // The shortest that the driver has understood, or the shortest of all.
+            let i = list.len()
+            while i > 0 && helped && !millionfold.gl.done(list[i - 1]) { i -= 1 }
+            if i == 0 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            }
+            millionfold.gl.make(list[i - 1])?
+            millionfold.scene.rehearse(list[i - 1])
+            done += sizes[i - 1]
+            let _ = try list.remove(i - 1)
+            let _ = try sizes.remove(i - 1)
+        }
+        millionfold.gl.G.finish()
+        std.sys.Fs.write_atomic(mark, std.bytes.of_str(now))?
+        0
+    } catch {
+        millionfold.gl.Failure { what } => { std.sys.Stdio.eprintln(what); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 }
+    }
+}
