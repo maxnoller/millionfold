@@ -58,7 +58,8 @@ a new city set to "Build freely": all land, everything unlocked, unlimited money
 | `verges X Z X Z ... trees` | sides of roads that are there |
 
 Options: `one-way clear foot over free`, `lift=` metres of the places in between and `from= to=` of the ends for a bridge,
-`snap=` how far an end looks for a road (3), sides `trees tracks bus-lane cycle parking wide-walk walkers walls`, and
+`snap=` how far an end looks for a road (3), sides `trees tracks bus-lane cycle parking wide-walk walkers walls`, `bare`
+for a road without building land, which makes a one-way lane the ramp of a motorway, and
 `zone= reach=` to zone along the new road.
 
 ## What stands there
