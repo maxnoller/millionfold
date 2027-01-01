@@ -26,5 +26,8 @@ are darker. Grain, holes and the tone of each slab are as they were.
 | `pavers` | [PavingStones108](https://ambientcg.com/a/PavingStones108) | 2.4 × 2.4 m | 2.3 mm |
 | `setts` | [PavingStones151](https://ambientcg.com/a/PavingStones151) | 5.4 × 5.4 m | 5.3 mm |
 | `clinker` | [PavingStones118](https://ambientcg.com/a/PavingStones118) | 1.75 × 1.75 m | 1.7 mm |
+| `grass` | [Grass004](https://ambientcg.com/a/Grass004) | 1.4 × 1.4 m | 1.4 mm |
+| `earth` | [Ground048](https://ambientcg.com/a/Ground048) | 1.4 × 1.4 m | 1.4 mm |
+| `sand` | [Ground054](https://ambientcg.com/a/Ground054) | 3.5 × 3.5 m | 3.4 mm |
 
 Before a scan goes in, somebody looks at it at full size: no brands, no readable text, no shadows of a sun in the colour.
