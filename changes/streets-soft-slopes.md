@@ -1,1 +1,1 @@
-- **Paving ends in an edging stone at street corners**, and the grass beside it falls off softly instead of in hard folds.
+- **Paving ends in an edging stone at street corners**, and the light on the grass beside it no longer changes along hard lines.
