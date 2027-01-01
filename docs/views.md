@@ -1,7 +1,7 @@
 # The reference views
 
-Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
-looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
+Twenty places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: eleven views at eye level in the
 street, seven from the height at which people play, one of a whole town, one of a city of a million.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
