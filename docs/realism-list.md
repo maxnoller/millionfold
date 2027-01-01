@@ -50,7 +50,6 @@ a million residents 15 %, in snow 18 %.** There it is the first thing that gives
 Plain mistakes, seen while looking. Each spoils a view by itself, and none needs new technique.
 
 - Doors of shops and offices reach barely half the height of the shop window and have no handle, glass or frame: `avenue`, `shops`, `junction`, `evening`. `buildings`
-- A dark road beside the pavement that leads nowhere, and grass between a pavement and the shops it serves: `avenue`, `junction`, `quarter`. `streets`
 - A ridge of bare earth and grass sticks out through paving: `old-town`, `shops`, `evening`. `land`
 - Meadow and beach poke through the quay, and sand lies in front of its wall: `harbour`. `land`
 - The stools of a cafe are black boxes larger than the table: `rain`. `streets`
