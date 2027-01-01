@@ -290,6 +290,11 @@ four people in five.
     ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
     ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
     ./roam one SEED FRAMES PEOPLE times from=FILE     in a saved city, with a table of what the frames waited for
+    blood build millionfold.roamkill.main -o roam_kill --release
+    ./roam_kill soak FIRST SEEDS TIMES PEOPLE DIR     games that are killed at any moment: what is left on the disk, and how much play is lost
+
+Both run twice a week on GitHub with other seeds each time (`.github/workflows/soak.yml`). Seeds that end with a fault stand in the summary of the run,
+each with the line that plays it again.
 
 | Run | Cities | Frames at most | Crashes of the game | Contradictions |
 |---|---|---|---|---|
