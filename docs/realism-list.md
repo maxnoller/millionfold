@@ -55,7 +55,6 @@ Plain mistakes, seen while looking. Each spoils a view by itself, and none needs
 - A white bright line at the upper edge of windows, where the wall is not closed: `avenue`, `old-town`. `buildings`
 - The edge of a shadow runs in steps along the kerb: `shops`. `light`
 - Far hedges glow yellow-green, brighter than anything near them: `quarter`. `plants`
-- Ramps of the motorway have no edge line, no barrier, no bank, and are pale beside the black road: `country`. `streets`
 - Bridges of `million` meet each other in the middle of the river. This is the builder of the test city, not the game. `views`
 
 ## What to do first
