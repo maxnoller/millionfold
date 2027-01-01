@@ -16,7 +16,8 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
-| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, and for about how long. `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it |
+| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, for about how long, and in its last line how many runs of each workspace wait. In each line the agents take turns, so many runs at once bring nobody forward. `tools/card.sh drop TEXT` ends your waiting runs of a state that no longer matters. `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it. In every checkout the `card.sh` of `origin/main` runs, unless the branch changes it |
+| `tools/ab.py VIEW[,VIEW...] OLD NEW...` | compares programs by the time of their frames, in turns, and prints the table; never write a script for it |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
 | `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
@@ -27,8 +28,8 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - `blood test --all-reaching src/land.blood --list`: the tests that a change of this file can reach (a minute; GitHub does it for you)
 - [docs/blood.md](docs/blood.md): what everybody got wrong in Blood at first, and what works. `blood guide list` has the rest,
   for the version that `package.blood` names: `blood` runs that one in each checkout. Signatures: `blood map --sig std.Vec.push`
-- Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
-  without a graphics card does. Whatever is drawn fills a `Surface` (`surface(...)` in `src/surfaces.blood`) and ends in
+- Shaders: `python3 tools/shaders.py` translates them all in seconds without a build, as a computer without a graphics card does;
+  `tools/card.sh picture python3 tools/shaders.py card` does it on the card. Whatever is drawn fills a `Surface` (`surface(...)` in `src/surfaces.blood`) and ends in
   `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
 - `src/app.blood` is the game with its window, `scene` the picture, `city` a day of the simulation, `world` the map, `save` the files,
   `words` all texts in both languages. What is measured stands in [docs/scale.md](docs/scale.md)
@@ -96,6 +97,7 @@ is green. Nobody pushes to `main`.
   computer or keys in files, messages, branch names and pull requests. `tools/private.sh` checks every push and every pull request.
 - Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there), never a line in `CHANGELOG.md`.
 - `.github/workflows/ci.yml` runs check, lint, the packed game without a screen and the tests that a pull request can reach.
+  What a test costs there, and how to write a quick one: [docs/tests.md](docs/tests.md). Grow a town once and `clone()` it for each case.
   `hourly.yml` runs all tests on the newest `main`, a tag does so too, and `soak.yml` the long runs twice a week. Try a workflow with
   `actionlint`.
 - A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:

@@ -1,11 +1,16 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
-#        tools/card.sh queue                      who has the card and since when, who waits in which line, and for how long about
+#        tools/card.sh queue                      who has the card and since when, who waits in which line, and for how long about;
+#                                                 OLD: at least thirty merges went into main since that program was built
+#        tools/card.sh drop TEXT                  ends the runs of this checkout that still wait and have TEXT in their line
 #   picture   up to three side by side, while 3 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  a line of its own, for measurements of the large town (`million` in the command) that an open pull request waits for
-# The lines take turns, one of each: urgent, measure, up to three pictures, and a program that got ready while others drew.
+# The lines take turns, one of each: urgent, measure, up to three pictures. In each line the agents take turns, whatever number of runs they
+# have there, each with its oldest. An urgent turn goes on with further urgent runs until a minute is used, first with the next one
+# of the same script, and with those for two minutes, so that A and B stand together. A program that got ready while others drew goes
+# before all of them at the next change, for it needs seconds.
 # Everything that draws goes through this script. `tools/card.sh picture PROGRAM views …` (or measure), without a script of your own in
 # between, gets ready while others draw and has the card only for its pictures, a second or two for each.
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
@@ -15,34 +20,141 @@
 # is DISTURBED, and its times may be too long. `PROGRAM views …` then measures once more by itself if that took less than a minute.
 # Called without this script, a program of the game that draws without a window refuses where the lock file exists (exit code 77).
 # An old one does not know that; a measurement beside it names it and its folder, so that whoever measures can write to its owner.
+# All stand in one queue, so in every checkout the card.sh of `origin/main`, as last fetched, takes over, and the first line of a run says
+# so. Only a branch that changes it runs its own, or MILLIONFOLD_CARD_OWN=1 for a trial, best with CARD=/var/tmp/… for a queue of its own.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
 kind=${1:-}
-[ $# -ge 2 ] || [ "$kind" = queue ] || kind=help
+# The script takes over by `exec`, with the process, its group and what it was called with. Runs wait for hours, so older and newer ones always
+# stand side by side: what the files of the queue are called and mean must stay as it is, or the new has to understand the old as well.
+# It lies with all of its tools/ in a folder with the name of that tree, which is complete and read by bash before it gets the name.
+newest() {
+  local here top tree to new old last
+  why="there is no origin/main here"
+  here=$(dirname "$0")
+  top=$(git -C "$here" rev-parse --show-toplevel 2> /dev/null) && tree=$(git -C "$top" rev-parse -q --verify origin/main:tools 2> /dev/null) &&
+    blob=$(git -C "$top" rev-parse -q --verify "$tree:card.sh" 2> /dev/null) || return 1
+  why="this branch changes it"
+  # With what is not committed. The other two are those that it calls.
+  GIT_OPTIONAL_LOCKS=0 git -C "$here" diff --quiet "$(git -C "$top" merge-base HEAD origin/main 2> /dev/null || echo none)" -- card.sh card_others.py bench.sh 2> /dev/null || return 1
+  why="that of origin/main cannot be used"
+  to=$g.tools/$tree
+  if [ ! -x "$to/card.sh" ]; then
+    mkdir -p "$g.tools" && new=$(mktemp -d "$g.tools/new.XXXXXX") || return 1
+    # Somebody else may be quicker with the same one, and then it is theirs.
+    git -C "$top" archive "$tree" 2> /dev/null | tar -x -C "$new" 2> /dev/null && bash -n "$new/card.sh" 2> /dev/null && mv -T "$new" "$to" 2> /dev/null
+    rm -rf "$new"
+    for old in "$g.tools"/*; do
+      # Three days after its last use, and if nobody runs it: bash keeps its script open.
+      [ "$old" != "$to" ] && [ "$(find "$old" -maxdepth 0 -mmin +4320 2> /dev/null)" ] || continue
+      find /proc/[0-9]*/fd -lname "$old/*" 2> /dev/null | grep -q . || rm -rf "$old"
+    done
+  fi
+  if [ ! -x "$to/card.sh" ]; then
+    # Better the last one that all others use than that of each checkout.
+    last=""
+    for old in "$g.tools"/[0-9a-f]*; do
+      [ -x "$old/card.sh" ] && { [ -z "$last" ] || [ "$old" -nt "$last" ]; } && last=$old
+    done
+    [ -z "$last" ] || to=$last blob=$(git hash-object "$last/card.sh") what="main before, for the newest cannot be used"
+  fi
+  [ -x "$to/card.sh" ] && [ -O "$to/card.sh" ] && touch "$to" || return 1
+  script=$to/card.sh
+}
+says() { case "$kind" in picture | measure) echo "card.sh: script $1" >&2 ;; esac; }
+# Who has taken over, or starts itself again, stays what it is. The file counts, for bash makes a whole path of a short one.
+if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
+  blob="" script="" what=main why="MILLIONFOLD_CARD_OWN is set"
+  if [ -z "${MILLIONFOLD_CARD_OWN:-}" ] && newest; then
+    says "${blob:0:8}, $what"
+    shopt -s execfail
+    # shellcheck disable=SC2093 # with execfail it goes on with its own if that fails
+    CARD_SCRIPT=$script exec "$script" "$@"
+    shopt -u execfail
+  fi
+  says "$(git hash-object "$0" 2> /dev/null | cut -c1-8), own: $why"
+fi
+unset CARD_SCRIPT
+[ $# -ge 2 ] || [ "$kind" = queue ] || [ "$kind" = hold ] || kind=help
+# The checkout in which somebody stands, or the folder if it is none.
+checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
+# Who waits: each agent has a group of processes of its own, whatever folder it works in and whatever it leaves running. Without one, the checkout.
+owner() {
+  local group
+  group=$(sed -n 's|^0::.*/||p' "/proc/$1/cgroup" 2> /dev/null)
+  case "$group" in *.scope) echo "${group%.scope}" ;; *) checkout "$(readlink "/proc/$1/cwd")" | tr -c 'A-Za-z0-9.\n' - ;; esac
+}
+workspace() { # the folder in /var/tmp or /tmp, or the checkout
+  local folder
+  folder=$(readlink "/proc/$1/cwd")
+  case "$folder" in /var/tmp/*) folder=${folder#/var/tmp/} ;; /tmp/*) folder=${folder#/tmp/} ;; *) folder=$(checkout "$folder"); folder=${folder##*/} ;; esac
+  echo "${folder%%/*}"
+}
+if [ "$kind" = drop ]; then
+  mine=$(checkout "$PWD") n=0
+  [ "$2" ] || { echo "card.sh: drop needs a text" >&2; exit 2; }
+  for f in "$g".who/*; do
+    [ -e "$f" ] && ! flock -n "$f" true || continue
+    read -r what _ doing < "$f"
+    [ "$what" = waits ] && [[ "$doing" == *"$2"* ]] && [ "$(checkout "$(readlink "/proc/${f##*/}/cwd")")" = "$mine" ] || continue
+    # Its children too, for they wait at the locks. A program that got ready is ended by the script itself.
+    waiting=$(pgrep -P "${f##*/}" -x flock)
+    # shellcheck disable=SC2086 # one word for each process
+    kill "${f##*/}" $waiting 2> /dev/null && n=$((n + 1)) && echo "dropped: $doing"
+  done
+  echo "$n dropped. A script that started one goes on with its next."
+  [ $n -gt 0 ]; exit
+fi
 if [ "$kind" = queue ]; then
+  # How many merges went into main since the program in a line was built, if they are at least thirty, about an hour of a busy day. With
+  # five nearly every line would say so, for that many come while it waits. A script is no program.
+  merged=$(git log --first-parent --since="3 days ago" --format=%ct origin/main 2> /dev/null)
+  old() { # PID TEXT
+    local program=${2#*: } merges
+    program=${program%% *}
+    case "$program" in /*) ;; *) program=$(readlink "/proc/$1/cwd")/$program ;; esac
+    [ -f "$program" ] && [ "$(head -c 4 "$program" | tr -d '\0')" = $'\x7fELF' ] || return 0
+    merges=$(awk -v built="$(stat -c %Y "$program")" '$1 > built { n++ } END { print n + 0 }' <<< "$merged")
+    [ "$merges" -lt 30 ] || echo "OLD($merges)"
+  }
   # Everybody has a file with what they do and since when, and a lock on it for as long as they live. How long a turn took stands in
   # `turns`, so the time until somebody's own is the turns of all lines that are not empty, as often as others are before it in its own.
   for f in "$g".who/*; do
     [ -e "$f" ] || continue
     if flock -n "$f" true; then rm -f "$f"; continue; fi
-    read -r what since rest < "$f" && echo "$what $since $rest"
-  done | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
-    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "ready" : text ~ /^picture/ ? "picture" : "measure" }
-    function more(l, at) { return l == "ready" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : at) * round }
+    read -r what since rest < "$f" || continue
+    if [ "$what" = waits ]; then
+      rest="$rest $(old "${f##*/}" "$rest")"
+      # They wait for others, see `loads` below.
+      [[ "$(readlink "/proc/${f##*/}/fd/7")" != *.line ]] || rest=${rest/ready before/ready before (older card.sh)}
+      echo "${f##*/}" >&9
+    fi
+    echo "$what $since $rest"
+  done 9> "$g.who/.$$" | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
+    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before \(/ ? "ready" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
+    function more(l, at) { return l == "ready" || l == "loads" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
     BEGIN {
-      took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["ready"] = 40
+      took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["ready"] = 400; took["loads"] = 40
       while ((getline row < turns) > 0) { split(row, t, " "); sum[t[1]] += t[2]; n[t[1]]++ }
       for (l in n) if (n[l] >= 5) took[l] = sum[l] / n[l]
+      # So many urgent runs share a turn.
+      share = int(60 / took["urgent"]) + 1; took["urgent"] *= share
     }
     { what[NR] = $1; age[NR] = now - $2; sub(/^[^ ]+ [^ ]+ /, ""); text[NR] = $0; of[NR] = line($0)
       if (what[NR] == "waits") place[NR] = ++many[of[NR]] }
     END {
-      for (l in many) round += l == "ready" ? 20 : took[l]
+      for (l in many) round += l == "ready" || l == "loads" ? 20 : took[l]
       for (i = 1; i <= NR; i++) if (what[i] != "waits") printf "%-7s %4d s               %s\n", what[i], age[i], text[i]
-      split("urgent ready picture measure", order, " ")
-      for (k = 1; k <= 4; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
+      split("urgent loads ready picture measure", order, " ")
+      for (k = 1; k <= 5; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
         printf "%-7s %4d s, %3d min more  %s\n", "waits", age[i], more(order[k], place[i]) / 60 + 0.5, text[i]
     }'
+  # Whose they are, whatever folder they stand in, so that everybody sees what he asks of the others.
+  while read -r p; do echo "$(owner "$p") $(workspace "$p")"; done < "$g.who/.$$" | sort | uniq -c | sort -rn |
+    awk '{ n[$2] += $1; all += $1; if (!($2 in name)) { name[$2] = $3; order[++k] = $2 } else if (index(" " name[$2] " ", " " $3 " ") == 0) name[$2] = name[$2] " " $3 }
+      END { if (!all) exit; for (i = 1; i <= k; i++) { b = 0; for (o in n) if (!(o in done) && (!b || n[o] > n[b])) b = o; done[b] = 1; text = text (i > 1 ? ", " : "") n[b] " " name[b] }
+        print all " wait, by workspace: " text }'
+  rm -f "$g.who/.$$"
   if ! flock -n "$g.lock" true && ! grep -qs '^has' "$g".who/*; then
     echo "has            somebody with flock or an older card.sh. Who has opened the lock, and the age of each program, waiting included:"
     # shellcheck disable=SC2046 # one word for each process
@@ -50,10 +162,57 @@ if [ "$kind" = queue ]; then
   fi
   exit 0
 fi
+# Whoever is ready holds `first` until it has the card.
+nobody_ready() { flock -n -s "$g.first" true; }
+session() { ps -o sid= -p "$1" 2> /dev/null | tr -d ' '; }
+if [ "$kind" = more ]; then
+  # Keeps the card, which it has from the run that called it, while others follow in the same turn. An urgent run takes seconds, and a round
+  # of all lines takes minutes. Nobody is ended for it: the minute only decides whether one more begins.
+  # An invitation is a file with the session of the guest or `first` in its name, and the guest takes it by renaming it. It holds `guest`
+  # instead of the card, as long as its program lives.
+  mine=$2 since=$3
+  rm -f "$g".invite.* "$g".came.*
+  let_in() { # WHOM TENTHS
+    : > "$g.invite.$1"
+    for _ in $(seq "$2"); do
+      compgen -G "$g.came.*" > /dev/null && break
+      sleep 0.1
+    done
+    rm -f "$g.invite.$1"
+    came=$(compgen -G "$g.came.*") || return 1
+  }
+  used() { echo $(($(date +%s) - since)); }
+  while [ "$(used)" -lt 120 ]; do
+    # A script needs a moment until it starts its next run.
+    { pgrep -s "$mine" > /dev/null && let_in "$mine" 15; } || { [ "$(used)" -lt 60 ] && nobody_ready && ! flock -n "$g.urgent" true && let_in first 12; } || break
+    mine=$(session "${came##*.}")
+    flock "$g.guest" rm -f "$came"
+  done
+  exit 0
+fi
+# In each line stands one run of each agent, the oldest. The others wait behind it, in the order they came, and the next one joins the end
+# of the line when that one has its turn. So whoever has one short run waits for one turn of every other agent, not for all of their runs.
+mkdir -p "$g.who" "$g.of"
+of() { echo "$g.of/$1.$(owner $$)"; }
+if [ "$kind" = hold ]; then
+  # For tools/budget.py: has the line of those who get ready until its input ends, and says so. Its runs get CARD_LINE=held meanwhile.
+  exec 6> "$g.who/$$"
+  flock 6
+  trap 'rm -f "$g.who/$$"' EXIT
+  echo "waits $(date +%s) measure, ready before, in ${PWD##*/}: a comparison" > "$g.who/$$"
+  exec 9> "$(of loads)" 7> "$g.loads"
+  flock 9 6>&-
+  flock 7 6>&-
+  exec 9>&-
+  echo "holds $(date +%s) the line for a comparison in ${PWD##*/}" > "$g.who/$$"
+  echo yours
+  cat > /dev/null
+  exit 0
+fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,17p "$0"; exit 2 ;;
+*) sed -n 2,24p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -65,7 +224,6 @@ again=${AGAIN:-} disturbed="" waited=0
 unset AGAIN
 # Tells the program that it is its turn, see `refusal` in src/gl.blood.
 export MILLIONFOLD_TURN=1
-mkdir -p "$g.who"
 exec 6> "$g.who/$$"
 flock 6
 trap 'rm -f "$g.who/$$"' EXIT
@@ -77,13 +235,14 @@ case "${URGENT:+.sh }${1##*/} ${2:-}" in
 *) asks="" ;;
 esac
 
-line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=ready
+line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=loads
 doing="$kind${URGENT:+, urgent,}${asks:+, ready before,} in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' ' | cut -c1-120)"
 note() { echo "$1 $(date +%s) $doing" > "$g.who/$$"; }
 note waits
 
 # The locks: `lock` is the card itself, and the kernel serves those who wait for it in the order they came. One of each line stands
-# there at a time, so the lines take turns: one from `urgent`, one that is ready (see `line` below), and whoever holds `next`. For that
+# there at a time, so the lines take turns: one from `urgent` and whoever holds `next`. Both give the card on at once if somebody is ready
+# (`first`, see `line` below), and nobody of them is ended for it. For `next`
 # one from `long`, a measurement, takes turns with the pictures, which hold it together. They share the card too and could slip in
 # again and again, so they let those who hold `front` go first, for ten seconds at most. `gate` is the line of an older card.sh.
 share=-x; [ "$kind" = measure ] || share=-s
@@ -95,14 +254,76 @@ take_card() { # waits beside `flock`, so that a signal is heard at once
   wait $lock
   exec 5>&-
 }
+# For those who may have to let somebody go first.
+take_card_after() {
+  while :; do
+    flock -s "$g.first" true 6>&-
+    exec 8>> "$g.lock"
+    flock $share 8 6>&-
+    ! nobody_ready || return 0
+    exec 8>&-
+  done
+}
+# An urgent run stands in `urgent` until it is the first, then at the card like all others. Meanwhile it looks for an invitation into the
+# turn of another one, see `more`.
+# Of several runs of one script the one that was started first goes first, for A B A B is to stay A B A B.
+eldest() {
+  local f what rest began own
+  own=$(cut -d' ' -f22 "/proc/$$/stat")
+  for f in "$g".who/[0-9]*; do
+    read -r what _ rest 2> /dev/null < "$f" || continue
+    [ "$what" = waits ] && [[ "$rest" == "measure, urgent,"* ]] && [ "$(session "${f##*/}")" = "$mine" ] || continue
+    began=$(cut -d' ' -f22 "/proc/${f##*/}/stat" 2> /dev/null) && [ "$began" -lt "$own" ] && return 1
+  done
+  return 0
+}
+invited() {
+  local name
+  for name in "$mine" $first; do
+    [ -e "$g.invite.$name" ] && { [ "$name" != "$mine" ] || eldest; } || continue
+    exec 3> "$g.guest"
+    if flock -n 3 && mv "$g.invite.$name" "$g.came.$$" 2> /dev/null; then return 0; fi
+    exec 3>&-
+  done
+  return 1
+}
+urgent_turn() {
+  mine=$(session $$) first="" guest=""
+  exec 4<> <(:) # never says anything, so reading from it is a pause without a program
+  exec 9> "$(of urgent)" 7> "$g.urgent"
+  for l in 9 7; do
+    flock $l 6>&- 4>&- & lock=$!
+    while kill -0 $lock 2> /dev/null; do ! invited || { guest=yes; break 2; }; read -rt 0.3 -u 4; done
+  done
+  exec 9>&-
+  if [ ! "$guest" ]; then
+    first=first
+    exec 5> "$g.front"
+    flock -s 5 6>&- 4>&-
+    until [ "$guest" ]; do
+      if nobody_ready; then
+        exec 8>> "$g.lock"
+        flock 8 6>&- 4>&- & lock=$!
+        while kill -0 $lock 2> /dev/null; do ! invited || { guest=yes; break 2; }; read -rt 0.3 -u 4; done
+        ! nobody_ready || break
+        exec 8>&-
+      fi
+      ! invited || guest=yes
+      read -rt 0.3 -u 4
+    done
+    exec 5>&-
+  fi
+  [ ! "$guest" ] || { kill $lock 2> /dev/null; wait $lock 2> /dev/null; exec 8>&3 3>&-; }
+  exec 4>&-
+}
 # Is its memory full, the driver moves parts of every program out, and they stay out. So it is read twice a second while somebody
 # measures; that somebody is told at the end, and not in a line that gets overlooked, but with an exit code of its own.
 watch_room() {
   rooms=$g.who/.$$
-  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 4>&- 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
   # Which other programs the card worked for: the desktop, or one that somebody started without this queue.
-  "$(dirname "$0")/card_others.py" "$g.who/$$" $$ > "$rooms.others" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  "$(dirname "$0")/card_others.py" "$g.who/$$" $$ > "$rooms.others" 2> /dev/null 4>&- 6>&- 7>&- 8>&- 9>&- &
   meter=$!
 }
 was_full() {
@@ -130,10 +351,10 @@ once_more() {
   [ "$disturbed" ] && [ $code = 0 ] && [ -z "$again" ] && [ "${2:-}" = views ] && [ $((SECONDS - start - waited)) -lt 60 ] || return 0
   case "$1" in *.sh | *.py) return 0 ;; esac
   echo "card.sh: measures once more" >&2
-  # Who gets ready beside others gives the card back for that, and keeps its place in `line`.
+  # Who gets ready beside others gives the card back for that, and stays the one that is ready.
   [ -z "${turn:-}" ] || { exec 8>&-; rm -rf "$turn"; }
   [ "$line" != urgent ] || export URGENT=1
-  AGAIN=yes exec "$0" "$kind" "$@"
+  CARD_SCRIPT=$0 AGAIN="$since ${guest:-}" exec "$0" "$kind" "$@"
 }
 room() { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1; } # megabytes
 
@@ -141,16 +362,40 @@ start=$SECONDS
 ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; }
 
 if [ "$asks" ]; then
-  # One gets ready at a time, and holds `line` until it ends. A program takes about 2.4 of the card's eight gigabytes with its town,
-  # and beside it there has to be room for the desktop and for one of the others.
+  # One loads its town at a time, and holds `line` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
+  # two have a town on the card at most. A program takes about 2.4 of the card's eight gigabytes with its town, with `million` up to 4.2,
+  # and beside it there has to be room for the desktop and for one of the others. Whoever loads as the second looks for its room
+  # only when the one who has the card has taken his.
+  # `line` is that of older scripts, before #223 until they end, and hours long. So the newer ones have `loads`. An older one with its town on
+  # the card counts as one of the two: who loads takes `line` as well, so that none of them begins meanwhile, or is beside one
+  # and waits until nobody else is ready.
+  older=""
+  second() { ! flock -n "$g.ready" true || { [ "$older" ] && ! flock -n "$g.line" true; }; }
   if [ -z "$again" ]; then
-    exec 7> "$g.line"
-    flock 7 6>&-
+    # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
+    if [ "${CARD_LINE:-}" != held ]; then
+      exec 9> "$(of loads)" 7> "$g.loads"
+      flock 9 6>&-
+      flock 7 6>&-
+      exec 9>&-
+    fi
+    exec 4> "$g.line"
+    until flock -n 4; do
+      older=yes
+      ! flock -n "$g.ready" true || break
+      sleep 0.3 6>&-
+      older=""
+    done
   fi
   start=$SECONDS
   for _ in $(seq 600); do
+    need=3000 young=""
+    if [ -z "$again" ] && second; then
+      case " $* " in *million*) need=4500 ;; esac
+      young=$(cat "$g".who/* 2> /dev/null | awk -v now="$(date +%s)" '$1 == "has" && now - $2 < 15')
+    fi
     free=$(room)
-    [ "${free:-9999}" -lt 3000 ] || break
+    [ "${free:-9999}" -lt $need ] || [ "$young" ] || break
     sleep 1 6>&-
   done
   turn=$(mktemp -d "$g.turn.XXXXXX")
@@ -167,7 +412,7 @@ if [ "$asks" ]; then
   fi
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
-  timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- <&0 &
+  timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 7>&- 8>&- 9>&- <&0 &
   run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
   trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
@@ -185,7 +430,20 @@ if [ "$asks" ]; then
       if [ ! "$keeps" ]; then
         note waits
         waited=$((waited - SECONDS))
+        if [ "$n" = 1 ]; then
+          # Loaded: the next one may begin, and the card is ours at the next change. Later views stand in line like all others.
+          if [ -z "$again" ]; then
+            exec 9> "$g.ready"
+            flock 9 6>&- & lock=$!
+            wait $lock
+            exec 7>&- 4>&-
+          fi
+          exec 3> "$g.first"
+          flock 3 6>&- & lock=$!
+          wait $lock
+        fi
         take_card
+        exec 3>&-
         waited=$((waited + SECONDS))
         keeps=yes since=$SECONDS
         weigh 10000
@@ -209,7 +467,7 @@ if [ "$asks" ]; then
     elif [ $state = builds ] && [ $((SECONDS - ready)) -ge 600 ]; then
       code=124 why="ended, for it has not become ready in ten minutes"; break
     fi
-    sleep 0.03 6>&- 7>&- 8>&-
+    sleep 0.03 6>&- 7>&- 8>&- 9>&-
   done
   if [ $code = 124 ]; then
     [ "$kind" != measure ] || was_full "$@" 2> /dev/null
@@ -228,19 +486,20 @@ fi
 if [ "$again" ]; then
   : # has the card still
 elif [ "$line" = urgent ]; then
-  exec 7> "$g.urgent"
-  flock 7 6>&-
-  take_card
+  urgent_turn
 elif [ "$line" = measure ]; then
-  exec 7> "$g.long"
+  exec 9> "$(of long)" 7> "$g.long"
+  flock 9 6>&-
   flock 7 6>&-
+  exec 9>&-
   exec 4> "$g.next"
   flock 4 6>&- 7>&-
-  exec 8>> "$g.lock"
-  flock 8 6>&-
+  take_card_after
 else
-  exec 7> "$g.pictures"
+  exec 9> "$(of pictures)" 7> "$g.pictures"
+  flock 9 6>&-
   flock 7 6>&-
+  exec 9>&-
   while :; do
     for k in 1 2 3; do exec 9> "$g.slot$k"; flock -n 9 && break 2; done
     sleep 0.3 6>&-
@@ -256,10 +515,11 @@ else
     [ "${free:-9999}" -lt 3000 ] || break
     sleep 1 6>&-
   done
-  exec 8>> "$g.lock"
-  flock -s 8 6>&-
+  take_card_after
 fi
 start=$SECONDS
+since=$(date +%s)
+[ -z "$again" ] || read -r since guest <<< "$again"
 if [ "$kind" = measure ]; then
   note has
   exec 4>&- 7>&-
@@ -273,6 +533,11 @@ if [ "$kind" = measure ]; then
   ended
   ! was_full "$@" || [ $code != 0 ] || code=75
   once_more "$@"
+  # Whoever was let in himself leaves that to the one who did.
+  # Without `||` before it, for that would leave a shell in the background which keeps the output open, and who reads it waits for the whole turn.
+  if [ "$line" = urgent ] && [ -z "${guest:-}" ]; then
+    CARD_SCRIPT=$0 setsid "$0" more "$(session $$)" "$since" < /dev/null > /dev/null 2>&1 6>&- &
+  fi
   exit $code
 fi
 exec 4>&-

@@ -1,0 +1,1 @@
+- **No crash at the edge of the map**: holding a power station or a pump over the southern edge no longer ends the game

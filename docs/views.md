@@ -63,8 +63,17 @@ of these twelve lines is over its limit. One command measures them:
 Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
 
+While you work, compare two or more programs of your own, in the views that the change can touch:
+
+    tools/ab.py quarter,night OLD NEW [NEWER...] --level high
+
+They run in turns (A B A B), one right after the other, and the table for the pull request comes out: each round, the fastest, the
+difference, what others used of the card, and the passes that changed. It says "no difference shown" where the same program varies by
+as much from round to round. No script of your own can do that in the line of those that get ready beside others.
+
 Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
-shop; `pavement` looks along the same street from its pavement, six metres beside it.
+shop; `pavement` looks along the same street from its pavement, six metres beside it. #141 made `pavement` 0.4 ms dearer at Best
+(12.26 to 12.64 ms): the price of shop fronts that stand where they belong, up to 4 m nearer. `quarter` became 0.1 ms cheaper.
 
 On 1 January 2027, 0.3.0 against `main` with #72 (3b93ec1), one round, load 20 to 24:
 
