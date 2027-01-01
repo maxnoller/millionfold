@@ -29,7 +29,7 @@ kind=${1:-}
 # stand side by side: what the files of the queue are called and mean must stay as it is, or the new has to understand the old as well.
 # It lies with all of its tools/ in a folder with the name of that tree, which is complete and read by bash before it gets the name.
 newest() {
-  local here top tree to new old
+  local here top tree to new old last
   why="there is no origin/main here"
   here=$(dirname "$0")
   top=$(git -C "$here" rev-parse --show-toplevel 2> /dev/null) && tree=$(git -C "$top" rev-parse -q --verify origin/main:tools 2> /dev/null) &&
@@ -50,15 +50,23 @@ newest() {
       find /proc/[0-9]*/fd -lname "$old/*" 2> /dev/null | grep -q . || rm -rf "$old"
     done
   fi
+  if [ ! -x "$to/card.sh" ]; then
+    # Better the last one that all others use than that of each checkout.
+    last=""
+    for old in "$g.tools"/[0-9a-f]*; do
+      [ -x "$old/card.sh" ] && { [ -z "$last" ] || [ "$old" -nt "$last" ]; } && last=$old
+    done
+    [ -z "$last" ] || to=$last blob=$(git hash-object "$last/card.sh") what="main before, for the newest cannot be used"
+  fi
   [ -x "$to/card.sh" ] && [ -O "$to/card.sh" ] && touch "$to" || return 1
   script=$to/card.sh
 }
 says() { case "$kind" in picture | measure) echo "card.sh: script $1" >&2 ;; esac; }
 # Who has taken over, or starts itself again, stays what it is. The file counts, for bash makes a whole path of a short one.
 if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
-  blob="" script="" why="MILLIONFOLD_CARD_OWN is set"
+  blob="" script="" what=main why="MILLIONFOLD_CARD_OWN is set"
   if [ -z "${MILLIONFOLD_CARD_OWN:-}" ] && newest; then
-    says "${blob:0:8}, main"
+    says "${blob:0:8}, $what"
     shopt -s execfail
     # shellcheck disable=SC2093 # with execfail it goes on with its own if that fails
     CARD_SCRIPT=$script exec "$script" "$@"
