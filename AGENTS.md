@@ -98,5 +98,10 @@ is green. Nobody pushes to `main`.
   `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
   before it goes in. Nothing else belongs into that pull request.
 
-For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), `tools/notes.sh join 0.4.0` before a release, tags, and
+For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
+
+Before every release, in this order:
+1. `tools/medals.sh` (two minutes on rented machines): can gold in the scenarios still be won, and is it still not free? The economy
+   moves these days, and gold lies right at the quickest games. Its first lines say what is right; the days stand in `Scenario.rules`.
+2. `tools/notes.sh join 0.4.0`, then the tag.
