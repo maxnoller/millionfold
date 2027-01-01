@@ -127,18 +127,31 @@ people). At three million one frame in eight is still too long; before, on a mac
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26); at three million a day takes 1.3 s behind the frames, and 19 days passed in 20 s.
 
-**Starting.** From the start of the program to the saved city of a million on the screen (`pace from=FILE programs=DIR`), with 90 frames drawn: 4 to 5 s. When a
-version starts for the first time, the card's driver has to translate all shaders:
+**Starting.** From the start of the program to the saved city of a million (`pace 1 1 1920 1080 from=FILE start`, which prints this split), load 14 to 18. When a version
+starts for the first time, the card's driver has to translate all shaders, and keeps the result in a store of its own:
 
-| First start | Load | The city runs after | With 90 frames |
+| | The city is loaded after | Its first picture is there after | With 90 frames |
 |---|---|---|---|
-| one after the other, as before | 14 to 19 | 8.9, 9.5 s | 11.5, 12.3 s |
-| with five copies of the game that translate side by side | 13 to 18 | 5.7, 6.0, 6.1, 8.2, 9.6 s | 7.9, 8.2, 8.6, 11.1, 12.3 s |
-| the same | 24 | 11.0 s | 14.2 s |
+| Later start | 1.5, 1.5 s | 3.1, 3.1 s | 4.6, 4.6 s |
+| First start, the driver translates side by side | 8.1, 9.3 s | 9.8, 10.9 s | 11.3, 12.5 s |
+| First start, one program after the other, for drivers that cannot do that | 14.9 s | 16.8 s | 18.4 s |
+| First start before, with five copies of the game | 11.5, 11.2 s | 13.5, 13.2 s | 15.0, 14.8 s |
 
-What the copies made is kept in `~/.cache/millionfold/programs`. That saves only half of the work: the driver finishes each program itself when it is first drawn with,
-one at a time, so the game does that while the window says that the graphics card is getting ready (`opening.blood`). To be faster still, the shaders would have to
-become cheaper to translate: land, solids and the three kinds of meshes take three quarters of the time. Forbidding the driver to unroll loops did not help reliably.
+A later start spends 0.6 s on the scene without its programs, 0.2 s on the programs, 0.6 s on loading and 1.6 s on the first frame. The scans are on the card 0.1 s after it.
+All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well.
+
+Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
+Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
+the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Nor can another process do it, because the driver's store takes the work of only
+one process at a time. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+
+| Program | Instructions | Both halves, alone | Code of the card |
+|---|---|---|---|
+| houses (`mesh`) | 12,000 | 6.0 s | 2.4 s |
+| houses that fade (`mesh_melt`) | 12,000 | 6.6 s | 2.8 s |
+| distant houses (`mesh_far`) | 5,400 | 2.8 s | 1.1 s |
+| land | 5,600 | 2.1 s | 1.3 s |
+| solids | 3,600 | 1.0 s | 0.3 s |
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
@@ -180,6 +193,38 @@ random player 5 to 15 ms (load 5). Now what the undo needs is written down in 0.
 The stops of this measurement lie anywhere in the city, so that the search for the way between them is a long one. The road network grows anew after an
 order for signs in ten pieces, one in a frame; a piece takes 2 to 5 ms, and on a crowded machine up to 14.
 
+**Random orders in flight.** `pace … wild=SEED each=MS` gives any order a player can give, near the camera, every MS milliseconds (usually 1000), and names the
+slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 20 s each, three seeds at one order a second and five at four:
+
+| Orders | State | Load | Frames | Over 16.7 ms | Over 50 ms | Longest |
+|---|---|---|---|---|---|---|
+| one a second | before 0.3.0 | 8 | 3,440 | 61 (1.8 %) | 2 | 144 ms |
+| four a second | before 0.3.0 | 15 to 28 | 4,424 | 442 (10 %) | 9 | 175 ms |
+| one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
+
+The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
+4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
+48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
+from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
+
+**Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
+does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
+slowest, in a grown city of 447,000 people with 1,045 pieces of road (the worse of two runs, in turn), and in a generated one of a million with 6,565. Before, each
+try made an index for the whole map, twice; now it covers the surroundings of the order, so a larger map costs nothing more:
+
+| Order | 447,000: before | Now | A million: before | Now |
+|---|---|---|---|---|
+| roundabout, fits | 3.4, 4.5 | 1.4, 1.8 | 3.7, 5.8 | 1.6, 2.1 |
+| roundabout, refused | 2.1, 3.3 | 0.2, 0.3 | 2.4, 4.2 | 0.2, 2.7 |
+| interchange, refused | 3.4, 18.6 | 0.8, 2.7 | 4.0, 35.2 | 1.6, 10.9 |
+| ramps alone, fit | none | none | 6.5, 11.5 | 4.2, 6.5 |
+| cloverleaf, refused | 3.1, 13.3 | 0.9, 1.7 | 4.4, 19.4 | 2.0, 5.4 |
+| moving a joint, fits | 7.2, 10.6 | 4.9, 12.0 | 6.4, 10.3 | 4.1, 7.5 |
+| street | 0.03, 0.08 | 0.03, 0.08 | 0.02, 0.04 | 0.02, 0.03 |
+
+One of the tries before took 121 ms, a joint that was moved, in one of two runs; it did not come again and is left out. The slowest are interchanges that are refused:
+their ramps are tried at up to eight more places along the road before the game says no, now without dividing the land beside them.
+
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
 
@@ -193,23 +238,81 @@ places near streets. Before, undo copied the city and compared all of it; now wh
 | clear | 7.9 ms | 0.6 ms | 7.0 ms | 0.02 ms |
 | ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
 
-The worst of nine is an order at a shore, where the water of the whole map is worked out anew: lower 60 ms (78 before), ramp 64 (70), level 29 (34).
-Together with the quicker search for drowned houses and roads (measured later, load 19): lower 39, ramp 36, smooth 23, level 21.
+**At a shore** the water of the whole map is worked out anew. 1 January, load about 25, both versions twice in turn, nine orders of each sort within three
+tiles of water; the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all:
+
+| | Before | Since the map is looked at twice, not four times |
+|---|---|---|
+| an order | 31 to 39 ms, worst 68 | 22 to 28 ms, worst 35 |
+| taking it back | 31 to 40 ms, worst 63 | 22 to 31 ms, worst 53 |
+
+What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
+
+## Blood 0.0.28 against 0.0.26
+
+30 December and 1 January, the same sources built with both versions, in turns. Digests were identical: three cities of 200,000 people after four
+days, one of 60,000 after ten, and all eight old saves after three.
+
+**A usual day at a million residents**, median of ten rounds in ms, on a quiet machine of GitHub with four cores, `BLOOD_THREADS` not set:
+
+| Machine | 0.0.26 | 0.0.28 | 0.0.28, number of threads fixed |
+|---|---|---|---|
+| nothing else runs | 149.8 | 149.4 | 149.2 |
+| half the cores busy | 261.6 | 262.2 | 261.4 |
+| all cores busy | 400.8 | 391.3 | 405.6 |
+
+Since 0.0.27 Blood adds threads while long tasks hold all of them, unless `BLOOD_THREADS` is set. That costs nothing here, and a fixed
+number gains nothing: a program that started itself again with a fixed number was tried and dropped.
+
+**A frame** in a generated city of a million at 1600x900, level High, in ten pairs at a load of 22 to 42. Median of the work and of the card's time;
+the ratio is the median of the ratios new to old, so it need not be the quotient of the two medians beside it:
+
+| View, in ms | Work 0.0.26 | Work 0.0.28 | Ratio | Slower in | Card 0.0.26 | Card 0.0.28 | Ratio | Slower in |
+|---|---|---|---|---|---|---|---|---|
+| near, day | 8.5 | 8.1 | 0.97 | 4 of 10 | 4.4 | 4.3 | 0.98 | 3 of 10 |
+| near, night | 16.7 | 16.2 | 0.96 | 2 of 10 | 5.0 | 4.7 | 0.96 | 3 of 10 |
+| middle, day | 16.7 | 15.8 | 0.92 | 3 of 9 | 7.0 | 5.3 | 0.80 | 1 of 9 |
+| middle, night | 16.8 | 16.3 | 0.97 | 4 of 10 | 7.1 | 6.6 | 0.95 | 2 of 10 |
+| far, day | 12.7 | 13.0 | 1.01 | 5 of 10 | 6.4 | 6.2 | 0.95 | 3 of 10 |
+| far, night | 13.0 | 13.1 | 1.06 | 7 of 10 | 7.0 | 7.0 | 0.99 | 3 of 10 |
+| all six, per pair | | | 0.98 | 2 of 10 | | | 0.93 | 2 of 10 |
+
+At this load a single ratio is uncertain by several percent. Only the far view at night points to more work for the processor.
+
+**The compiler's options for speed**, 1 January, the simulation on a quiet machine of GitHub with four cores, twelve rounds in turns, a usual day at a
+million residents. All builds give the same two cities of 60,000 to the bit after five days. The ratio is the median of the twelve ratios to today's build:
+
+| Options of `blood build --release` | Day in ms | Ratio | Faster in | Build in s | Size in MB |
+|---|---|---|---|---|---|
+| none, as today | 143.0 | 1 | | 31 | 3.50 |
+| `--opt 3` | 143.3 | 1.00 | 4 of 12 | 1, so apparently the same program as today | 3.50 |
+| `--lto thin` | 137.0 | 0.96 | 12 of 12 | 39 | 3.80 |
+| `--pgo`, guided by a recorded run | 140.4 | 0.98 | 11 of 12 | 27 and 23 | 3.27 |
+| `--pgo` and `--lto thin` | 136.0 | 0.96 | 12 of 12 | 27 and 38 | 3.70 |
+
+They are not used: we had agreed on a gain of at least 5 %, and the best of them stay just below. `--lto thin` is the one to try again first, in the packed game
+only. What it does for the time of a frame was not measured.
+
+**Measurements of what players get run without `BLOOD_THREADS`**, because players never set it. With it, compare only programs that were
+both started with the same number. Rented machines cannot show a few percent: the same program took between 107 and 264 ms on them.
 
 ## Traffic near the camera
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
 100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
 
-**10,000 steps**, twice (state of 29 December, 15:00):
+**10,000 steps** with 24,200 to 26,200 vehicles at first and up to 36,900 at most. Counted is every step in which two vehicles overlap by more than 2 cm each:
 
-| Seed | Vehicles at first / at the end | Overlaps | Off the road | Through a red light | Longest wait |
+| State | Seeds | Overlaps | Off the road | Through a red light | Longest wait |
 |---|---|---|---|---|---|
-| 9 | 24,576 / 35,470 | 11 | 0 | 0 | 992 s |
-| 4 | 24,209 / 32,335 | 11 | 0 | 0 | 971 s |
+| 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
+| bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
+| nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
+| the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
+| bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 
-**Not reached yet:** the aim is no overlap at all. Three things cause those that remain: a lorry just round a corner touches a bicycle beside it by 4 to
-12 cm (most of them), a car still changing lanes at the stop line meets a turning lorry, up to 32 cm, and single cases with a bicycle. The long waits
-are cars that want to the kerb and stand beside a cycle lane in which bicycles stand as well.
+**Not reached yet:** the aim is no overlap at all. In seed 1 somebody on a bicycle turned into a drive out of which a van came. Both orders of that are
+repaired since (#113, and the cycle lane counts when somebody wants to come out), and the twenty-four seeds have yet to show it. Some vehicles stand for
+more than ten minutes.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
@@ -221,6 +324,11 @@ four people in five.
     ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
     ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
     ./roam one SEED FRAMES PEOPLE times from=FILE     in a saved city, with a table of what the frames waited for
+    blood build millionfold.roamkill.main -o roam_kill --release
+    ./roam_kill soak FIRST SEEDS TIMES PEOPLE DIR     games that are killed at any moment: what is left on the disk, and how much play is lost
+
+Both run twice a week on GitHub with other seeds each time (`.github/workflows/soak.yml`). Seeds that end with a fault stand in the summary of the run,
+each with the line that plays it again.
 
 | Run | Cities | Frames at most | Crashes of the game | Contradictions |
 |---|---|---|---|---|
@@ -230,5 +338,6 @@ four people in five.
 | second, 60,000 people | 40 | 6,000 | 0 | 2, and one end that was the program's own fault |
 
 There were up to 624 vehicles and 10,214 people on foot near the camera at once. Nearly all contradictions of the first run came right after an undo: roads that came
-back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. Seven of the nine left come from
-laying an interchange or a roundabout, where lots at the edge of its surroundings may overlap others.
+back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. What later runs found in
+the roads (land beside a roundabout, at corners and at the rim of the map, crumbs of footpath) is repaired as well, each with a test in
+`roadplan`, `roadwork` or `roadstamp`.
