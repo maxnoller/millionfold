@@ -67,16 +67,16 @@ def main(args):
     subprocess.run([after, "views", "--grow", *views], check=True)
     with tempfile.TemporaryDirectory() as work:
         # All ask at once, in the order of the rounds: others get their turn between two views.
-        waiting = [subprocess.Popen(["tools/card.sh", "measure", sys.executable, "tools/budget.py", "--turn", before, after, v, f"{work}/{r}"])
+        waiting = [subprocess.Popen(["tools/card.sh", "measure", sys.executable, "tools/budget.py", "--turn", before, after, v, f"{work}/{r}/{v}"])
                    for r in range(rounds) for v in views]
         if any([w.wait() for w in waiting]):
             sys.exit("a measurement failed, see above")
-        loads = [float(x) for p in Path(work).glob("*/load") for x in p.read_text().split()]
+        loads = [float(x) for p in Path(work).glob("*/*/load") for x in p.read_text().split()]
         print("| View | Level | Limit, ms | Before | After | Fits | Near meshes after |\n|---|---|---|---|---|---|---|")
         good = True
         for v in views:
             for level in LIMITS:
-                got = [[read(Path(work, str(r), w, level, "times.txt").read_text(), v) for r in range(rounds)] for w in ("before", "after")]
+                got = [[read(Path(work, str(r), v, w, level, "times.txt").read_text(), v) for r in range(rounds)] for w in ("before", "after")]
                 line, fits = row(v, level, *got)
                 good = good and fits
                 print(line)
