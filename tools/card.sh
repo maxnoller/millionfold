@@ -365,7 +365,7 @@ if [ "$asks" ]; then
   # One loads its town at a time, and holds `line` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
   # two have a town on the card at most. A program takes about 2.4 of the card's eight gigabytes with its town, with `million` up to 4.2,
   # and beside it there has to be room for the desktop and for one of the others. Whoever loads as the second looks for its room
-  # only when the one who has the card has taken his, and stands still while somebody measures.
+  # only when the one who has the card has taken his.
   # `line` is that of older scripts, before #223 until they end, and hours long. So the newer ones have `loads`. An older one with its town on
   # the card counts as one of the two: who loads takes `line` as well, so that none of them begins meanwhile, or is beside one
   # and waits until nobody else is ready.
@@ -413,10 +413,9 @@ if [ "$asks" ]; then
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
   timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 7>&- 8>&- 9>&- <&0 &
-  run=$! lock="" still="" looked=0
-  go_on() { [ ! "$still" ] || { kill -CONT -- "-$run"; kill "$still"; } 2> /dev/null; still=""; }
+  run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
-  trap 'go_on; kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
+  trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
   [ "$kind" != measure ] || watch_room
   n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0
   while kill -0 "$run" 2> /dev/null; do
@@ -428,8 +427,6 @@ if [ "$asks" ]; then
       m=$((m + 1))
     fi
     if [ $state = builds ] && [ -e "$turn/ask.$n" ]; then
-      # It may have been stopped in the moment in which it got ready, and would have the card asleep.
-      go_on
       if [ ! "$keeps" ]; then
         note waits
         waited=$((waited - SECONDS))
@@ -470,25 +467,10 @@ if [ "$asks" ]; then
     elif [ $state = builds ] && [ $((SECONDS - ready)) -ge 600 ]; then
       code=124 why="ended, for it has not become ready in ten minutes"; break
     fi
-    # Loading uses the card a little, and two beside a measurement are one too many.
-    if [ $state = builds ] && [ "$n" = 1 ] && [ -z "$again" ] && [ "$SECONDS" != $looked ]; then
-      looked=$SECONDS
-      if second && grep -qsE '^has [0-9]+ measure' "$g".who/*; then
-        if [ ! "$still" ] && kill -STOP -- "-$run" 2> /dev/null; then
-          # If this script is killed by force meanwhile, somebody has to wake the program, which then ends at the limit above.
-          (read -rt 600 <> <(:); kill -CONT -- "-$run") > /dev/null 2>&1 4>&- 6>&- 7>&- 8>&- 9>&- &
-          still=$!
-        fi
-        ready=$SECONDS
-      else
-        go_on
-      fi
-    fi
     sleep 0.03 6>&- 7>&- 8>&- 9>&-
   done
   if [ $code = 124 ]; then
     [ "$kind" != measure ] || was_full "$@" 2> /dev/null
-    go_on
     kill "$run"
     wait "$run" 2> /dev/null
     echo "card.sh: $why: $(printf '%s ' "$@" | cut -c1-200)" >&2
