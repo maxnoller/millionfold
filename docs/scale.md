@@ -98,8 +98,17 @@ In no view was a frame longer than 31 ms, and at "high" 0.7 to 4.3 % of the undi
 | day | 1.0 / 2.7 / 2.9 / 4.0 ms | 1.4 / 3.5 / 5.3 / 6.7 ms | 4.4 / 5.9 / 6.3 / 7.4 ms |
 | night | 1.9 / 4.5 / 5.0 / 7.0 ms | 1.8 / 3.9 / 5.9 / 6.6 ms | 5.2 / 5.8 / 5.3 / 7.2 ms |
 
-Each step down spares the card work, but for "high" to "middle" from far away at night. The processor's part stays the same, so the whole frame does
-not always get shorter: in the generated city, near by day, "low" (8.1 ms) was no faster than "middle" (7.7 ms). All four qualities can
+Each step down spared the card work then, but for "high" to "middle" from far away at night. The whole frame gets shorter with each step, there too.
+In a city of 1,000,000 (`smooth steps 1000000`, 1920x1080, all four in turns in one run, the time that a quarter of 80 frames kept to),
+best / high / middle / low, two runs by day and one at night:
+
+| | Day | Day again | Night, newer version |
+|---|---|---|---|
+| street | 18.8 / 17.5 / 11.5 / 6.3 ms | 19.2 / 17.8 / 11.9 / 6.4 ms | 20.1 / 18.2 / 11.3 / 6.5 ms |
+| quarter | 20.7 / 18.5 / 11.6 / 5.2 ms | 21.7 / 19.2 / 12.0 / 5.2 ms | 19.1 / 17.0 / 10.1 / 4.8 ms |
+| city | 12.6 / 12.4 / 10.8 / 5.4 ms | 13.2 / 12.8 / 11.5 / 6.1 ms | 12.2 / 11.5 / 10.0 / 5.5 ms |
+
+From far away "best" and "high" are close together, 0.2 to 0.8 ms. All four qualities can
 be changed while the game runs (`tour=3210` in one go).
 
 **With everything counted.** Here the work between two frames is in as well, that is, sending a day off and taking it back, and so is every
@@ -313,6 +322,36 @@ both started with the same number. Rented machines cannot show a few percent: th
 
 **Not reached yet:** the aim is no overlap at all. In seed 14 a taxi touched a car that left the same lane more slowly on a long fork, in seed 22 a lorry that
 left a roundabout touched a bicycle. Both are repaired since, and the twenty-four seeds have yet to show it. Some vehicles stand for more than ten minutes.
+
+**Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
+pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after
+10,000 steps (before #142):
+
+| Trips an hour | Seeds | Vehicles | Standing over five minutes | Over ten |
+|---|---|---|---|---|
+| 1,000,000 | 17, 9, 15, 2, 5, 12 | 33,900 to 36,400 | 636 to 1,022 | 0 to 93 |
+| 500,000 | 17, 9, 2 | 44,400 to 45,000 | 400 to 686 | 7 to 15 |
+| 200,000 | 17 | 33,700 | 206 | 0 |
+| 100,000 | 17, 9, 2 | 20,300 to 21,200 | 4, 2, 0 | 0 |
+| 50,000 | 17, 9 | 10,300 | 0 | 0 |
+
+So waits are judged at 100,000 trips, which still keeps more than 20,000 vehicles on the road; overlaps are looked for at 1,000,000.
+
+**In saved cities** it is the same: the street near the camera is sent more cars than its lanes can take. The traffic model counts each car three times,
+since the map is about a third as wide as a real city (`Purpose.rush` in `src/travel.blood`), and the street takes that number as it is. Ten minutes, one
+seed each, `jams 6000 CITY.city X Z RULE SHARE`:
+
+| Streets around | Cars sent | Vehicles at the end | Standing over a minute | Longest wait |
+|---|---|---|---|---|
+| million city, 512.5 512.5 | all | 3,941 | 500 | 286 s |
+| | a third | 1,482 | 62 | 172 s |
+| | a third, lights where the model has them | 1,431 | 99 | 160 s |
+| Velmouth, 470 437.5 | all | 919 | 24 | 273 s |
+| | a third | 261 | 15 | 76 s |
+| | a third, lights where the model has them | 223 | 0 | 49 s |
+
+With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
+roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
