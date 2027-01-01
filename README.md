@@ -105,7 +105,7 @@ build/millionfold
 ```
 
 - `blood check` and `blood test --release` must pass. `tools/shard.py 1 8` runs an eighth of the tests, of which there are
-  more than 1,300. CI runs them all, and starts the packed game on a machine without a screen.
+  more than 1,800. CI runs them all, and starts the packed game on a machine without a screen.
 - [docs/features.md](docs/features.md) names every ability, the tests that prove it, and the gaps that are left.
 - [AGENTS.md](AGENTS.md) has the rules for working on the code. Most of the game was written by AI agents that follow them.
 
