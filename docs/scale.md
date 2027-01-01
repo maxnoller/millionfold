@@ -304,5 +304,6 @@ each with the line that plays it again.
 | second, 60,000 people | 40 | 6,000 | 0 | 2, and one end that was the program's own fault |
 
 There were up to 624 vehicles and 10,214 people on foot near the camera at once. Nearly all contradictions of the first run came right after an undo: roads that came
-back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. Seven of the nine left come from
-laying an interchange or a roundabout, where lots at the edge of its surroundings may overlap others.
+back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. What later runs found in
+the roads (land beside a roundabout, at corners and at the rim of the map, crumbs of footpath) is repaired as well, each with a test in
+`roadplan`, `roadwork` or `roadstamp`.
