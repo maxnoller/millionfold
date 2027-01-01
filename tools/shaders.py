@@ -31,7 +31,7 @@ if not ok: sys.exit('no context')
 cs=fn('glCreateShader',I,I); ss=fn('glShaderSource',None,I,I,C.POINTER(C.c_char_p),V); cc=fn('glCompileShader',None,I); gi=fn('glGetShaderiv',None,I,I,C.POINTER(I)); gl=fn('glGetShaderInfoLog',None,I,I,V,C.c_char_p)
 cp=fn('glCreateProgram',I); at=fn('glAttachShader',None,I,I); lk=fn('glLinkProgram',None,I); pi=fn('glGetProgramiv',None,I,I,C.POINTER(I)); pl=fn('glGetProgramInfoLog',None,I,I,V,C.c_char_p)
 N=re.search(r'const N: u64 = (\d+)',open('src/world.blood').read())[1]
-AIR='#define AIR_FAR 5200.0\n'
+AIR='#define AIR_FAR 5200.0\n#define CLOUDS_REACH 800.0\n'
 def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+AIR+define+sh('FRAME')+(const('sky','READ')+sh('LIGHT')+const('scans','GLSL')+const('surfaces','SURFACES') if light else '')+body
 bad=0
 def prog(name,v,f):
@@ -71,6 +71,9 @@ prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
 HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define AIR_HIGH 8.0\n#define DUST_HIGH 1.2\n#define DUST_KEEPS 0.9\n#define DUST_G 0.7\n'
 for n in ('AROUND_F','BETWEEN_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
+cl=lambda n:const('clouds',n)
+prog('clouds noise',full('',0,sh('FULL_V')),'#version 430 core\n'+cl('NOISE_F'))
+for n,b in (('march',const('sky','READ')+cl('FIELD')+cl('CLOUD_F')),('mend',cl('MEND_F')),('shade',cl('FIELD')+cl('SHADE_F')),('flat',cl('FLAT_F'))): prog('clouds '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+b))
 prog('post',full('',0,sh('FULL_V')),full('',0,sh('FILM')+sh('POST_F')))
 prog('photo',const('post','FULL'),const('post','SHARED')+sh('FILM')+const('post','FINISH'))
 prog('meter',full('',0,sh('FULL_V')),full('',0,sh('METER_F')))

@@ -306,15 +306,18 @@ places near streets. Before, undo copied the city and compared all of it; now wh
 | clear | 7.9 ms | 0.6 ms | 7.0 ms | 0.02 ms |
 | ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
 
-**At a shore** the water of the whole map is worked out anew. 1 January, load about 25, both versions twice in turn, nine orders of each sort within three
-tiles of water; the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all:
+**At a shore** the water has to find its level anew. Nine orders of each sort within three tiles of water, both versions twice in turn;
+the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all. 2 January, load about 27:
 
-| | Before | Since the map is looked at twice, not four times |
+| | The whole map every time | A look around |
 |---|---|---|
-| an order | 31 to 39 ms, worst 68 | 22 to 28 ms, worst 35 |
-| taking it back | 31 to 40 ms, worst 63 | 22 to 31 ms, worst 53 |
+| an order that moves the waterline | 20 to 29 ms, worst 103 | 7.4 to 8.9 ms, worst 10.1 |
+| taking it back | 21 to 28 ms, worst 30 | 7.7 to 8.9 ms, worst 11.8 |
+| smoothing, which here leaves the waterline | 20 to 22 ms, worst 25 | 1.3 ms, worst 9.4 |
 
-What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
+Where all water stands as high as the sea, as on every map the game makes, it changes only where the ground crosses that level.
+`terraform.follow` finds the same as `terraform.settle`, to the last bit. The whole map is searched only with lakes and streams, and where
+a dam may have cut off a part. What is left is finding the rivers' reaches (4 ms) and looking at the map.
 
 ## Blood 0.0.28 against 0.0.26
 
@@ -379,10 +382,13 @@ both started with the same number. Rented machines cannot show a few percent: th
 | bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 | the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
 | long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
-| **lorries out of a bend, short pieces of a ring, where bicycles wait (#170)** | 1 to 24 | **0** | 0 | 0 | 834 s |
+| lorries out of a bend, short pieces of a ring, where bicycles wait (#170) | 1 to 24 | 0 | 0 | 0 | 834 s |
+| the same with the lights of #175, as it came to `main` | 1 to 24 | 2, in 1 meeting | 0 | 0 | 885 s |
+| **bicycles wait clear of lorries that cut a corner out of a roundabout (#238)** | 1 to 24 | **0** | 0 | 0 | 885 s |
 
-**No overlap in twenty-four cities**, 24,130 to 37,471 vehicles. This is no promise for every city: two versions on the way to this one were clean in 23 of 24,
-each with another seed, for any change of the rules gives every city another course. So these seeds run again after each change of how vehicles drive.
+**No overlap in twenty-four cities**, 24,130 to 37,589 vehicles. This is no promise for every city: any change of the rules gives every city another course, and
+three versions on the way to this one were clean in 23 of 24, each with another seed. So these seeds run again after each change of how vehicles drive, on the
+state that goes to `main`.
 **Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
 not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
 `streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
