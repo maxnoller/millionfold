@@ -194,6 +194,23 @@ The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a s
 48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
 from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
 
+**Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
+does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
+slowest, in a grown city of 447,000 people with 1,045 pieces of road, and in a generated one of a million with 6,565:
+
+| Order | 447,000: shown | refused | laid | A million: shown | refused | laid |
+|---|---|---|---|---|---|---|
+| roundabout | 3.8, 9.7 | 2.4, 6.0 | 4.0, 8.7 | 3.7, 6.3 | 2.4, 3.8 | 4.0, 4.6 |
+| interchange | 4.6, 7.7 | 3.5, 25.4 | 15.8 | none | 4.4, 39.6 | none |
+| ramps alone | none | 3.3, 7.2 | none | 6.4, 7.5 | 2.9, 4.4 | 7.4, 10.1 |
+| cloverleaf | 3.7, 3.9 | 3.3, 6.6 | 4.3 | none | 5.4, 25.8 | none |
+| moving a joint | 7.1, 11.9 | 2.0, 2.7 | 7.8, 9.8 | 6.6, 10.5 | 2.4, 3.9 | 8.0, 11.2 |
+| street | 0.03, 0.08 | 0.02, 0.05 | 0.2, 0.8 | 0.03, 0.2 | 0.02, 0.04 | 0.6, 0.9 |
+| another kind of road | 0.00, 0.06 | none | 0.1, 0.4 | 0.03, 0.2 | none | 0.4, 0.5 |
+
+The size of the city does not matter, for only the surroundings are tried. None takes 50 ms. The slowest are interchanges that are refused: their ramps are tried
+at up to eight more places along the road before the game says no. Together with the rest of a frame such a try can still go past 50 ms.
+
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
 
@@ -269,16 +286,16 @@ both started with the same number. Rented machines cannot show a few percent: th
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
 100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
 
-**10,000 steps**, twice (state of 29 December, 15:00):
+**10,000 steps** with 24,200 to 26,200 vehicles at first and up to 36,900 at most. Counted is every step in which two vehicles overlap by more than 2 cm each:
 
-| Seed | Vehicles at first / at the end | Overlaps | Off the road | Through a red light | Longest wait |
+| State | Seeds | Overlaps | Off the road | Through a red light | Longest wait |
 |---|---|---|---|---|---|
-| 9 | 24,576 / 35,470 | 11 | 0 | 0 | 992 s |
-| 4 | 24,209 / 32,335 | 11 | 0 | 0 | 971 s |
+| 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
+| bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
+| nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
 
-**Not reached yet:** the aim is no overlap at all. Three things cause those that remain: a lorry just round a corner touches a bicycle beside it by 4 to
-12 cm (most of them), a car still changing lanes at the stop line meets a turning lorry, up to 32 cm, and single cases with a bicycle. The long waits
-are cars that want to the kerb and stand beside a cycle lane in which bicycles stand as well.
+**Not reached yet:** the aim is no overlap at all. Seed 9 still has a lorry that turns right and touches a bicycle at the line by 4 cm, seed 4 two tippers that turn
+side by side, 7 cm. Some vehicles stand for a quarter of an hour.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
@@ -290,6 +307,11 @@ four people in five.
     ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
     ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
     ./roam one SEED FRAMES PEOPLE times from=FILE     in a saved city, with a table of what the frames waited for
+    blood build millionfold.roamkill.main -o roam_kill --release
+    ./roam_kill soak FIRST SEEDS TIMES PEOPLE DIR     games that are killed at any moment: what is left on the disk, and how much play is lost
+
+Both run twice a week on GitHub with other seeds each time (`.github/workflows/soak.yml`). Seeds that end with a fault stand in the summary of the run,
+each with the line that plays it again.
 
 | Run | Cities | Frames at most | Crashes of the game | Contradictions |
 |---|---|---|---|---|
@@ -299,5 +321,6 @@ four people in five.
 | second, 60,000 people | 40 | 6,000 | 0 | 2, and one end that was the program's own fault |
 
 There were up to 624 vehicles and 10,214 people on foot near the camera at once. Nearly all contradictions of the first run came right after an undo: roads that came
-back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. Seven of the nine left come from
-laying an interchange or a roundabout, where lots at the edge of its surroundings may overlap others.
+back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. What later runs found in
+the roads (land beside a roundabout, at corners and at the rim of the map, crumbs of footpath) is repaired as well, each with a test in
+`roadplan`, `roadwork` or `roadstamp`.

@@ -328,7 +328,7 @@ pub struct Session {
     dist: f32 = 90.0
     /// Identifiers of the mods the city was played with.
     mods: Vec<str> = []
-    /// Only a map to found cities on, see `export_map`.
+    /// Only a map to found cities on, see `store_map`.
     land: bool = false
     /// The city's own name, where the save goes by another title.
     name: str = ""
@@ -695,16 +695,33 @@ priv fn Pipe.start(mut p: Pipe, id: u16, width: u8, count: u64) -> u64 {
     from
 }
 
+/// Items worked on together. Most of a map is nothing but zeros, and a lot of these is passed over in one go.
+const LOT: u64 = 256
+
 /// The heart of it: every field is a column of numbers.
 pub fn Pipe.column<T>(
     mut p: Pipe, id: u16, width: u8, mut v: Vec<T>, get: T -> u64 from { get }, set: (mut T, u64) -> () from { set }
 ) {
     let n = v.len()
+    let lot: [u64; 256] = [0; 256]
+    let at: u64 = 0
     if p.saving {
+        // All of it is zero to begin with.
         let from = p.start(id, width, n)
-        for b in 0..width.to_u64() {
-            let out = p.data.items.slice_mut(from + b * n, from + (b + 1) * n)
-            for i in 0..n { out[i] = (get(v[i]) >> (b * 8)).to_u8() }
+        while at < n {
+            let m = std.num.min(n - at, LOT)
+            let any: u64 = 0
+            for i in 0..m {
+                let x = get(v[at + i])
+                lot[i] = x
+                any |= x
+            }
+            for b in 0..width.to_u64() {
+                if (any >> (b * 8) & 255) == 0 { continue }
+                let out = p.data.items.slice_mut(from + b * n + at, from + b * n + at + m)
+                for i in 0..m { out[i] = (lot[i] >> (b * 8)).to_u8() }
+            }
+            at += m
         }
         return
     }
@@ -714,11 +731,24 @@ pub fn Pipe.column<T>(
         return
     }
     let src = p.data.view_of()[s.from..(s.from + n * width.to_u64())]
-    for i in 0..n {
-        let x: u64 = 0
-        for b in 0..width.to_u64() { x |= src[b * n + i].to_u64() << (b * 8) }
-        set(mut v[i], x)
+    while at < n {
+        let m = std.num.min(n - at, LOT)
+        for i in 0..m { lot[i] = 0 }
+        for b in 0..width.to_u64() {
+            let line = src[(b * n + at)..(b * n + at + m)]
+            if blank(line) { continue }
+            for i in 0..m { lot[i] |= line[i].to_u64() << (b * 8) }
+        }
+        for i in 0..m { set(mut v[at + i], lot[i]) }
+        at += m
     }
+}
+
+/// True for nothing but zeros.
+priv fn blank(part: [u8]) -> bool {
+    let any: u8 = 0
+    for x in part { any |= x }
+    any == 0
 }
 
 /// How many rows the table of a section has. The columns after it fill them in.
@@ -855,28 +885,45 @@ pub fn Pipe.names<T, E: std.Variants + std.Show + std.Copy + std.Eq>(
     }
 }
 
-/// A city as the bytes of a file.
-pub fn encode(mut c: millionfold.city.City, mut s: Session, date: std.time.Timestamp) -> Vec<u8> needs { std.tasks.Tasks } {
+/// The sections of a file before they are packed, each with its name. Those with nothing in them are left out.
+priv fn written(mut c: millionfold.city.City, mut s: Session) -> Vec<(str, Vec<u8>)> needs { std.tasks.Tasks } {
     // Only roads that have left their tiles are written.
     let _ = millionfold.roadcity.adopt(mut c)
     millionfold.travel.finish(mut c)
-    let blocks: Vec<Vec<u8>> = []
-    let tables: Vec<(str, u64)> = []
+    let raw: Vec<(str, Vec<u8>)> = []
     for name in SECTIONS {
         let p = Pipe.writer()
         section(mut p, name, mut c, mut s)
-        if p.data.len() == 0 { continue }
-        let at: u64 = 0
-        let n: u64 = 0
-        while at < p.data.len() {
-            let to = std.num.min(at + BLOCK, p.data.len())
-            blocks.push(p.data.view_of()[at..to].to_vec())
-            at = to
-            n += 1
-        }
-        tables.push((name.clone(), n))
+        if p.data.len() > 0 { raw.push((name.clone(), move p.data)) }
     }
-    let packed: Vec<Vec<u8>> = std.tasks.par_map_dynamic(blocks, 1) { b => std.compress.zstd.compress(b) }
+    raw
+}
+
+/// Takes one section over into a city.
+priv fn taken(mut c: millionfold.city.City, mut s: Session, name: str, move raw: Vec<u8>) fails { Trouble } {
+    let p = Pipe.reader(move raw)
+    if p.wrong is .None { section(mut p, name, mut c, mut s) }
+    if p.wrong is .Some(what) { fail Trouble.Damaged { what: "$name, $what" } }
+}
+
+/// A city as the bytes of a file.
+pub fn encode(mut c: millionfold.city.City, mut s: Session, date: std.time.Timestamp) -> Vec<u8> needs { std.tasks.Tasks } {
+    let raw = written(mut c, mut s)
+    // The blocks the sections are cut into: which section, from where, to where.
+    let blocks: Vec<(u64, u64, u64)> = []
+    let tables: Vec<(str, u64)> = []
+    for i in 0..raw.len() {
+        let size = raw[i].1.len()
+        let n = (size + BLOCK - 1) / BLOCK
+        for k in 0..n { blocks.push((i, k * BLOCK, std.num.min((k + 1) * BLOCK, size))) }
+        tables.push((raw[i].0.clone(), n))
+    }
+    // Many blocks hold nothing but zeros and look the same when packed.
+    let nothing = std.compress.zstd.compress(Vec.filled<u8>(BLOCK, 0))
+    let packed: Vec<Vec<u8>> = std.tasks.par_map_dynamic(blocks, 1) { b =>
+        let bytes = raw[b.0].1.view_of()[b.1..b.2]
+        if bytes.len() == BLOCK && blank(bytes) { nothing.clone() } else { std.compress.zstd.compress(bytes) }
+    }
     let h = Pipe.writer()
     let head = Listing { title: s.title.clone(), map: s.map.clone(), date, residents: c.stats.people, money: c.w.money, day: c.w.day, mods: s.mods.clone(), land: s.land, about: s.about.clone() }
     header(mut h, mut head)
@@ -891,7 +938,7 @@ pub fn encode(mut c: millionfold.city.City, mut s: Session, date: std.time.Times
         out.push_bytes(t.0)
         out.push_u32_le(t.1.to_u32())
         for i in 0..t.1 {
-            out.push_u32_le(blocks[k].len().to_u32())
+            out.push_u32_le((blocks[k].2 - blocks[k].1).to_u32())
             out.push_u32_le(packed[k].len().to_u32())
             out.push_bytes(packed[k])
             k += 1
@@ -929,11 +976,15 @@ pub fn decode(data: [u8]) -> (millionfold.city.City, Session) needs { std.tasks.
             blocks.push((names.len() - 1, from, len.to_u64(), raw.to_u64()))
         }
     }
+    // Most blocks hold nothing but zeros, and look alike when packed.
+    let nothing = std.compress.zstd.compress(Vec.filled<u8>(BLOCK, 0))
+    let empty: Vec<bool> = [b.3 == BLOCK && nothing == body[b.1..(b.1 + b.2)] for b in blocks]
     let parts: Vec<Vec<u8>> = std.tasks.par_map_dynamic(blocks, 1) { b =>
-        std.compress.zstd.decompress(body[b.1..(b.1 + b.2)], b.3) ?? []
+        let bytes = body[b.1..(b.1 + b.2)]
+        if b.3 == BLOCK && nothing == bytes { [] } else { std.compress.zstd.decompress(bytes, b.3) ?? [] }
     }
     for i in 0..blocks.len() {
-        if parts[i].len() != blocks[i].3 { fail Trouble.Damaged { what: names[blocks[i].0].clone() } }
+        if !empty[i] && parts[i].len() != blocks[i].3 { fail Trouble.Damaged { what: names[blocks[i].0].clone() } }
     }
     let c = millionfold.city.City.new(0)
     // A city that does not say how long its wells may lift as before is from the time when they all did.
@@ -945,11 +996,16 @@ pub fn decode(data: [u8]) -> (millionfold.city.City, Session) needs { std.tasks.
         for name in SECTIONS { if name == names[k] { known = true } }
         if !known { continue }
         if names[k] == "PROV" { province = true }
-        let raw: Vec<u8> = []
-        for i in 0..blocks.len() { if blocks[i].0 == k { raw.push_bytes(parts[i]) } }
-        let p = Pipe.reader(move raw)
-        if p.wrong is .None { section(mut p, names[k], mut c, mut s) }
-        if p.wrong is .Some(what) { fail Trouble.Damaged { what: "${names[k]}, $what" } }
+        let size: u64 = 0
+        for b in blocks { if b.0 == k { size += b.3 } }
+        let raw = Vec.filled<u8>(size, 0)
+        let to: u64 = 0
+        for i in 0..blocks.len() {
+            if blocks[i].0 != k { continue }
+            if !empty[i] { let _ = std.slice.copy_bytes(mut raw.items.slice_mut(to, to + blocks[i].3), parts[i]) }
+            to += blocks[i].3
+        }
+        taken(mut c, mut s, names[k], move raw)?
     }
     // A city from before there was an economy: its firms move in tomorrow.
     if !names.contains("ECON") { millionfold.economy.settle_in(mut c) }
@@ -1082,14 +1138,8 @@ pub fn export(mut c: millionfold.city.City, mut s: Session, path: str) -> u64
     data.len()
 }
 
-/// Writes only the land of a city: ground and what lies in it, water, trees and roads, without zones, buildings or people.
-pub fn export_map(c: millionfold.city.City, title: str, path: str) -> u64
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let (land, s) = bare(c, title)
-    export(mut land, mut s, path)?
-}
-
-/// Puts a map into the player's own folder, where `list_maps` finds it.
+/// Puts a map into the player's own folder, where `list_maps` finds it: only the land of a city, its ground and what lies in
+/// it, water, trees and roads, without zones, buildings or people.
 pub fn store_map(c: millionfold.city.City, title: str, dir: str, about: str = "") -> u64
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let (land, s) = bare(c, title)
@@ -1122,7 +1172,7 @@ pub fn bare(from: millionfold.city.City, title: str) -> (millionfold.city.City, 
     (move c, Session { title: title.clone(), map: title.clone(), land: true })
 }
 
-/// A new city on a map from `export_map` or `store_map`.
+/// A new city on a map from `store_map`.
 pub fn found(path: str, title: str) -> (millionfold.city.City, Session)
     needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
     let (c, s) = load(path)?
