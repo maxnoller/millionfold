@@ -35,6 +35,8 @@ compiled with the version in `package.blood`, except where it says "noted". Foun
 - Unsigned `3 - 5` compiles and stops the program. Compare first, or count in `i64`.
 - Names are shared by all files of a namespace, tests included: a helper `town()` in two test files collides, often only after a merge.
   Give helpers a name with their module in it.
+- `let Town { name, people } = t` without `..` is refused when `Town` has one more field, but not when that field has a default value. Only
+  `blood lint` tells (`omitted_default_field`), and here it stops a change, because the tests of saved games rely on it.
 - Noted: `dbg` prints nothing in a release build.
 
 - C code that fills a buffer does not know its length. Compare the size with an `assert` in the wrapper, before the call. For pictures use
