@@ -4,6 +4,8 @@ Everything else in this game was made for it. What is listed here comes from oth
 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/): no rights reserved, for any purpose, without naming them. We name
 them anyway. Nothing under another licence belongs in this folder.
 
+`opening.jpg`, behind the page of the first start, is a picture of the game itself.
+
 ## Scanned surfaces, `surfaces/`
 
 From [ambientCG](https://ambientcg.com). Its [licence page](https://docs.ambientcg.com/license/), read on 30 December 2026: "All
