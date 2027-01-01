@@ -4,6 +4,8 @@
 ///     blood run --release millionfold.roadbench.main -- time
 ///     blood run --release millionfold.roadbench.main -- city 1000000
 ///     blood run --release millionfold.roadbench.main -- edit 1000000
+///     blood run --release millionfold.roadbench.main -- hover CITY.city | 1000000
+///     blood run --release millionfold.roadbench.main -- fronts CITY.city
 namespace millionfold.roadbench
 
 priv fn point(x: f32, z: f32) -> millionfold.roads.Point { millionfold.roads.Point { x, z } }
@@ -379,6 +381,90 @@ priv fn order(people: u64) needs { std.sys.Stdio } fails { millionfold.world.Ref
     std.sys.Stdio.eprintln("a copy of the history: ${twin / 1000} us; ${c.w.buildings.len()} buildings, ${c.w.roads.lots.len()} lots")
 }
 
+/// What a frame pays while the pointer carries a road, an interchange or a joint over a town, and then the order itself. The pointer
+/// stays near roads, as a player's does, and goes on a little from one frame to the next.
+priv fn hover(what: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let c = if what.ends_with(".city") { match (try millionfold.save.load(what)).ok() { .Some(q) => q.0, .None => return false } } else {
+        let q = match try millionfold.synth.sketch(3, std.num.parse_u64(what) ?? 1000000) { .Ok(q) => q, .Err(_) => return false }
+        let _ = millionfold.roadcity.adopt(mut q)
+        q
+    }
+    c.w.unlimited = true
+    c.w.roads.refresh()
+    let (segments, lots) = live(c.w.roads)
+    std.sys.Stdio.eprintln("$segments segments, $lots lots; quickest / median / slowest")
+    let names = ["roundabout", "interchange", "its ramps alone", "cloverleaf", "street", "avenue of 40 tiles", "quarter of 30 by 24", "move a joint", "wider road"]
+    for kind in 0..names.len() {
+        let rng = std.rand.seeded(11 + kind)
+        let (fits, no, laid): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+        let worst: (u64, str) = (0, "")
+        for spot in 0u64..12 {
+            // A joint that is there.
+            let j = rng.below(c.w.roads.joints.len())
+            while !c.w.roads.joints[j].alive || c.w.roads.index.links[j].len() == 0 { j = rng.below(c.w.roads.joints.len()) }
+            let from = c.w.roads.joints[j].at
+            let arm = c.w.roads.index.links[j][0]
+            let best: Option<millionfold.roadtool.Deed> = .None
+            for k in 0u64..8 {
+                let at = point(from.x + k.to_f32() * 0.4, from.z + k.to_f32() * 0.25)
+                let stamp = millionfold.roads.Stamp { shape: .Roundabout, at, radius: 2.2, clear: true }
+                let d: millionfold.roadtool.Deed = match kind {
+                    0 => .Stamp(stamp)
+                    1 => .Stamp(millionfold.roads.Stamp { shape: .Diamond, kind: .Highway, ..stamp })
+                    2 => .Stamp(millionfold.roads.Stamp { shape: .Diamond, kind: .Highway, whole: false, ..stamp })
+                    3 => .Stamp(millionfold.roads.Stamp { shape: .Cloverleaf, kind: .Highway, radius: 5.0, ..stamp })
+                    4 => .Lay { order: millionfold.roads.Order { paths: [millionfold.roads.ruler(from, point(at.x + 6.0, at.z + 1.0))], kind: .Street, clear: true }, over: false }
+                    5 => .Lay { order: millionfold.roads.Order { paths: [millionfold.roads.ruler(from, point(at.x + 40.0, at.z + 3.0))], kind: .Avenue, clear: true }, over: false }
+                    6 => .Lay { order: millionfold.roads.Order { paths: millionfold.roads.lattice_paths(from, point(at.x + 30.0, at.z), point(at.x, at.z + 24.0), 6.0, 6.0), kind: .Street, clear: true }, over: false }
+                    7 => .Shift(millionfold.roads.Shift { grip: .Joint(j.to_u32()), to: at, clear: true })
+                    _ => .Upgrade { roads: [arm], to: millionfold.roads.Upgrade { kind: .Avenue, clear: true } }
+                }
+                let t = std.perf.now_ns()
+                let sketch = millionfold.roadtool.rehearse(c.w, d)
+                let took = std.perf.now_ns() - t
+                if took > worst.0 { worst = (took, "${at.x} ${at.z}${if sketch.refusal is .Some(why) { ", refused: ${why.0}" } else { "" }}") }
+                if sketch.refusal is .Some(_) { no.push(took) } else {
+                    fits.push(took)
+                    best = .Some(move d)
+                }
+            }
+            if best is .Some(d) {
+                let t = std.perf.now_ns()
+                if (try millionfold.roadtool.perform(mut c.w, d)).is_ok() { laid.push(std.perf.now_ns() - t) }
+                c.w.roads.refresh()
+            }
+        }
+        std.sys.Stdio.eprintln("${names[kind]}: shown ${fits.len()} times ${sum_up(move fits)}; refused ${no.len()} times ${sum_up(move no)}; laid ${laid.len()} times ${sum_up(move laid)}; worst at ${worst.1}")
+    }
+    true
+}
+
+/// How far houses stand from the edge of their road, as their lots lie and as they are drawn, in metres.
+priv fn fronts(path: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let c = match (try millionfold.save.load(path)).ok() { .Some(q) => q.0, .None => return false }
+    c.w.roads.refresh()
+    let (land, drawn) = (Vec.filled<u64>(12, 0), Vec.filled<u64>(12, 0))
+    let squares: u64 = 0
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        let lot = c.w.roads.home(i.to_u32() + 1)
+        if !b.alive || lot == millionfold.roads.NONE { continue }
+        let l = c.w.roads.lots[lot]
+        let half = c.w.roads.segments[l.segment].half()
+        let s = millionfold.roadcity.stance(c.w, i.to_u32())
+        if s.square { squares += 1 }
+        let (sin, cos) = std.f32.sin_cos(s.turn)
+        let door = point(s.x + sin * s.depth / 2.0, s.z + cos * s.depth / 2.0)
+        let a = (c.w.roads.index.tracks[l.segment].near(l.at).1 - half) * 16.0
+        let d = (c.w.roads.index.tracks[l.segment].near(door).1 - half) * 16.0
+        land[std.f32.clamp(a + 3.0, 0.0, 11.0).to_u64()] += 1
+        drawn[std.f32.clamp(d + 3.0, 0.0, 11.0).to_u64()] += 1
+    }
+    std.sys.Stdio.eprintln("$squares on squares; metres from the road, from under -2 to over 8")
+    for k in 0u64..12 { std.sys.Stdio.eprintln("${k.to_i64() - 3}: ${land[k]} as land, ${drawn[k]} as drawn") }
+    true
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -412,7 +498,13 @@ pub fn main() -> u8 {
             }
             return 0
         }
-        std.sys.Stdio.eprintln("usage: view OUT.svg | stamps OUT.svg | time [LINES] | city [PEOPLE] | edit [PEOPLE] | order [PEOPLE]")
+        if args.len() == 2 && args[0] == "hover" {
+            provide { std.tasks.PoolTasks } { return if hover(args[1]) { 0 } else { 1 } }
+        }
+        if args.len() == 2 && args[0] == "fronts" {
+            provide { std.tasks.PoolTasks } { return if fronts(args[1]) { 0 } else { 1 } }
+        }
+        std.sys.Stdio.eprintln("usage: view OUT.svg | stamps OUT.svg | time [LINES] | city [PEOPLE] | edit [PEOPLE] | order [PEOPLE] | hover CITY.city or PEOPLE | fronts CITY.city")
     }
     2
 }
