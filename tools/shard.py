@@ -3,11 +3,12 @@
 usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2,3], files,
                                                and build, whether the game is to be built, packed and started
        tools/shard.py PART PARTS [FILE...]     runs one part of these test files, or of all
+       tools/shard.py times [RUN]              writes tools/test-times.txt anew, from the last complete run on main or from this one
 With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
 read the sources as text. Whatever else has changed (assets, mods, the package, CI itself) brings all tests, and so does no BASE;
 texts and the tools for people bring none.
-The files are dealt out by the seconds in tools/test-times.txt, which may be old: they only decide who runs what. New ones:
-    gh run view RUN --log | grep -oE 'took [0-9]+ s src/.*' | sort -k4 | awk '{print $2, $4}' > tools/test-times.txt"""
+The files are dealt out by the seconds in tools/test-times.txt. They decide how many machines there are and who runs what, never
+whether a test runs. When the tests have become much faster or slower, `times` brings new ones."""
 import json, os, re, subprocess, sys, tempfile, time
 from collections import defaultdict
 from pathlib import Path
@@ -63,7 +64,34 @@ def reached(changes, every):
     return [f for f in every if f in found]
 
 
+def times(run):
+    """Reads what each test file took from the logs of a complete run."""
+    def jobs(number):
+        return json.loads(out("gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs/{number}/jobs?per_page=100"))["jobs"]
+    if not run:
+        # Most runs of hourly.yml only looked whether one was due.
+        runs = json.loads(out("gh", "run", "list", "--workflow", "hourly.yml", "--branch", "main", "--limit", "60", "--json", "databaseId"))
+        run = next((r["databaseId"] for r in runs if any(j["name"] == "all / CI passed" and j["conclusion"] == "success" for j in jobs(r["databaseId"]))), None)
+        if not run:
+            sys.exit("no complete run that was green among the last ones")
+    took = {}
+    for job in jobs(run):
+        if re.search(r"Tests \d+$", job["name"]):
+            if job["conclusion"] != "success":
+                sys.exit(f"{job['name']} of run {run} was not green, so its times are missing")
+            log = out("gh", "api", "--allow-escape-sequences", f"repos/{{owner}}/{{repo}}/actions/jobs/{job['id']}/logs")
+            took |= {path: int(s) for s, path in re.findall(r"took (\d+) s (src/\S+)", log)}
+    if not took:
+        sys.exit(f"run {run} has no times")
+    path = Path("tools/test-times.txt")
+    before = sum(int(line.split()[0]) for line in open(path))
+    path.write_text("".join(f"{s} {f}\n" for f, s in sorted(took.items())))
+    print(f"run {run}: {sum(took.values())} s in {len(took)} files, {before} s before. Only from a run of all tests!")
+
+
 def main():
+    if sys.argv[1:2] == ["times"]:
+        return times(sys.argv[2] if len(sys.argv) > 2 else None)
     if len(sys.argv) < 2 or sys.argv[1] != "plan" and len(sys.argv) < 3:
         sys.exit(__doc__)
     every = sorted(str(p) for p in Path("src").glob("*.blood") if re.search(r"^\s*test ", p.read_text(encoding="utf-8"), re.M))
@@ -96,11 +124,11 @@ def main():
     code, text = blood("--release", "--timeout", "600", "--slowest", "100000", *mine)
     head, _, slow = text.partition("slowest tests")
     print(head)
-    times = re.findall(r"^\s*(\d+) ms\s+(.*?)\s*$", slow, re.M)
-    print("slowest tests:", *(f"{int(ms) / 1000:7.1f} s  {name}" for ms, name in times[:5]), sep="\n")
+    each = re.findall(r"^\s*(\d+) ms\s+(.*?)\s*$", slow, re.M)
+    print("slowest tests:", *(f"{int(ms) / 1000:7.1f} s  {name}" for ms, name in each[:5]), sep="\n")
     if code == 0:
         paths, sums = listed(mine), defaultdict(int)
-        for ms, name in times:
+        for ms, name in each:
             name = name if name in paths else re.sub(r" \[.*\]$| \(.*\)$", "", name)
             sums[paths.get(name, "")] += int(ms)
         for f, ms in sorted(sums.items()):
