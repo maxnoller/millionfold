@@ -5,9 +5,6 @@ buildings, policies, maps, scenarios and balance values, and it can bring script
 of simple solids, so no other program is needed. `mods/tidewater`, `mods/quiet_streets` and `mods/town_steward` are
 complete examples.
 
-**Not working yet.** Three things on this page are read and checked, but the game does not use them: models
-(`[[building.part]]`), looks for grown buildings (`[[style]]`), and `reach` and `strength` of a building. Each is marked below.
-
 ```sh
 millionfold check-mods mods                      # every mistake, with file and line
 millionfold run-script test.lua --days 100       # play without a window
@@ -41,7 +38,9 @@ earlier one in `needs` or `after`.
 **Names.** What your mod adds is called `your_mod:thing`. Within your own mod, `thing` is enough. In scripts, always write
 the full name. The game's own buildings have no prefix: `wind_farm`, `gas_plant`, `solar_field`, `pump`, `treatment`,
 `clinic`, `hospital`, `fire_house`, `police`, `school`, `college`, `university`, `park`, `plaza`, `landfill`, `recycler`,
-`cemetery`, `bus_depot`, `metro_stop`, `town_hall`.
+`cemetery`, `crematorium`, `bus_depot`, `metro_stop`, `town_hall`, `museum`, `arena`, `hotel`, `post_office`, `phone_mast`,
+`shelter`, `reactor`, `battery`, `oil_plant`, `wood_plant`, `refuse_plant`, `river_dam`, `heat_well`, `sea_wind`, `outfall`,
+`road_yard`, `winter_yard`, `tow_post`, `car_park`, `garage`, `deep_garage`, `welfare_office`, `night_shelter`.
 
 ## Adding and changing
 
@@ -69,14 +68,14 @@ price = 9000              # all that is not mentioned stays as it was
 | `upkeep` | Cost a day; the usual is a ninetieth of the price |
 | `size` | Tiles along one side, 1 to 8; a tile is 16 m |
 | `jobs` | 0 to 5000 |
-| `reach`, `strength` | Radius of its service in tiles (1 to 400), and how good it is (0 to 1). **Not working yet:** they stay those of the building in `like` |
-| `[[building.part]]` | Its model; without parts it looks like the building in `like`. **Not working yet:** it always does |
+| `reach`, `strength` | Radius of its service in tiles (1 to 400), and how good it is: 1 is as good as the building in `like`, 0.5 does half of it. Bus depots have 0.35 to begin with. Vehicles of the house go further or less far in the same proportion. Of no use to buildings that serve no surroundings, such as power stations |
+| `[[building.part]]` | Its model; without parts it looks like the building in `like` |
 
 ### Models: `part`
 
-**Not working yet:** models are checked as described here, but not drawn.
-
-Lengths are in metres. x runs east, y up and z south, and the origin is the middle of the plot on the ground.
+Lengths are in metres. x runs east, y up and z south, and the origin is the middle of the plot on the ground. The model turns
+with its plot: the south side is the front and looks to the street. Ground that slopes lies lower than the origin on one side, so
+let walls begin a metre or two below it.
 
 | Field | Meaning |
 | --- | --- |
@@ -86,20 +85,25 @@ Lengths are in metres. x runs east, y up and z south, and the origin is the midd
 | `turn` | Degrees clockwise, seen from above |
 | `material` | `plaster`, `brick`, `concrete`, `timber`, `metal`, `glass`, `roof_tile`, `roof_flat`, `asphalt`, `paving`, `marking`, `grass`, `leaf`, `bark`, `soil`, `paint`, `lamp`, `water` |
 | `tint` | 0 to 1, picks one of the material's colours |
-| `glow` | 0 to 1, light at night |
+| `glow` | 0 to 1, light at night. `glass` shines only where people are still up, `lamp` always |
 | `sides` | Corners of a cylinder or dome, 3 to 48 |
 | `top` | Width of a cylinder's top as a share of its foot; 0 makes a cone |
 | `count`, `step` | Copies along x, y and z, and the distance between them: `count = [4, 2, 1]`, `step = [2.8, 1.8, 0]` |
 
-A model may have 200 parts and 20,000 triangles, and must stay on its plot.
+A model may have 200 parts and 20,000 triangles, and must stay on its plot and below 400 m. From 14,000 triangles on,
+`check-mods` warns that it is heavy. The game makes simpler versions for the distance by itself: from about 400 m on the largest
+parts remain, from about 1,800 m on no more than a few solids. What is thinner than 25 cm is left out first. So let large
+parts give the outline, and do not build walls out of many small ones.
+
+A building of the game that comes with lamps, smoke, a turning rotor or visible add-ons loses them when it gets a model of its own.
+While it is being built, the building in `like` shows as a shell.
 
 ### Looks for grown buildings: `[[style]]`
 
-**Not working yet:** looks are checked as described here, but no building grows with them.
-
-`name`; `zones`, a list of `homes_low`, `homes_mid`, `homes_high`, `shops_low`, `shops_high`, `industry` and `offices`;
-`size`, 1 to 3 tiles; `levels = [1, 3]`, the building levels it suits; `weight`, its chance against the game's own look,
-which counts as 1; and `[[style.part]]`.
+`name`; `zones`, a list of `homes_low`, `homes_mid`, `homes_high`, `terrace`, `low_cost`, `mixed`, `shops_low`, `shops_high`,
+`industry` and `offices`; `size`, 1 to 3 tiles; `levels = [1, 3]`, the building levels it suits; `weight`, its chance against the game's own look,
+which counts as 1; and `[[style.part]]`. Houses that stand already take the look as well, and lose it when the mod is switched off.
+Beside a bend, where lots are narrower, the model is made smaller to fit.
 
 ### Policies: `[[policy]]`
 
@@ -114,7 +118,8 @@ upkeep = -0.05            # 5 percent less
 
 ### Balance: `[balance]`
 
-The same names as `effects`, always in force, and `start_money`.
+The same names as `effects`, always in force, and `start_money`, what a new city begins with at every difficulty. Scenarios have a
+purse of their own.
 
 ### German: `[german]`
 
@@ -134,7 +139,7 @@ pointed out and left aside; the mod runs all the same.
 
 ### Maps: `[[map]]`
 
-`name`, `text`, `seed`, `base` (metres of level land above the sea), `hills` (their height), `rim` (how much the land
+`name`, `text`, `seed` (the land number it is offered with), `base` (metres of level land above the sea), `hills` (their height), `rim` (how much the land
 rises towards the edge), `trees` (0 to 1), `climate`, features and roads. Positions are shares of the map from north-west
 to south-east, so a map fits any map size:
 
