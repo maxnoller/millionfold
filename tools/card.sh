@@ -1,6 +1,8 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
-#        tools/card.sh queue                      who has the card and since when, who waits in which line, and for how long about
+#        tools/card.sh queue                      who has the card and since when, who waits in which line, and for how long about;
+#                                                 OLD: at least thirty merges went into main since that program was built
+#        tools/card.sh drop TEXT                  ends the runs of this checkout that still wait and have TEXT in their line
 #   picture   up to three side by side, while 3 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
@@ -20,13 +22,43 @@ set -u
 g=${CARD:-/tmp/millionfold-gpu}
 kind=${1:-}
 [ $# -ge 2 ] || [ "$kind" = queue ] || kind=help
+# The checkout in which somebody stands, or the folder if it is none.
+checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
+if [ "$kind" = drop ]; then
+  mine=$(checkout "$PWD") n=0
+  [ "$2" ] || { echo "card.sh: drop needs a text" >&2; exit 2; }
+  for f in "$g".who/*; do
+    [ -e "$f" ] && ! flock -n "$f" true || continue
+    read -r what _ doing < "$f"
+    [ "$what" = waits ] && [[ "$doing" == *"$2"* ]] && [ "$(checkout "$(readlink "/proc/${f##*/}/cwd")")" = "$mine" ] || continue
+    # Its children too, for they wait at the locks. A program that got ready is ended by the script itself.
+    waiting=$(pgrep -P "${f##*/}" -x flock)
+    # shellcheck disable=SC2086 # one word for each process
+    kill "${f##*/}" $waiting 2> /dev/null && n=$((n + 1)) && echo "dropped: $doing"
+  done
+  echo "$n dropped. A script that started one goes on with its next."
+  [ $n -gt 0 ]; exit
+fi
 if [ "$kind" = queue ]; then
+  # How many merges went into main since the program in a line was built, if they are at least thirty, about an hour of a busy day. With
+  # five nearly every line would say so, for that many come while it waits. A script is no program.
+  merged=$(git log --first-parent --since="3 days ago" --format=%ct origin/main 2> /dev/null)
+  old() { # PID TEXT
+    local program=${2#*: } merges
+    program=${program%% *}
+    case "$program" in /*) ;; *) program=$(readlink "/proc/$1/cwd")/$program ;; esac
+    [ -f "$program" ] && [ "$(head -c 4 "$program" | tr -d '\0')" = $'\x7fELF' ] || return 0
+    merges=$(awk -v built="$(stat -c %Y "$program")" '$1 > built { n++ } END { print n + 0 }' <<< "$merged")
+    [ "$merges" -lt 30 ] || echo "OLD($merges)"
+  }
   # Everybody has a file with what they do and since when, and a lock on it for as long as they live. How long a turn took stands in
   # `turns`, so the time until somebody's own is the turns of all lines that are not empty, as often as others are before it in its own.
   for f in "$g".who/*; do
     [ -e "$f" ] || continue
     if flock -n "$f" true; then rm -f "$f"; continue; fi
-    read -r what since rest < "$f" && echo "$what $since $rest"
+    read -r what since rest < "$f" || continue
+    [ "$what" != waits ] || rest="$rest $(old "${f##*/}" "$rest")"
+    echo "$what $since $rest"
   done | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
     function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "ready" : text ~ /^picture/ ? "picture" : "measure" }
     function more(l, at) { return l == "ready" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
@@ -81,7 +113,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,18p "$0"; exit 2 ;;
+*) sed -n 2,20p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
