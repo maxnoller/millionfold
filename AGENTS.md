@@ -84,7 +84,8 @@ is green. Nobody pushes to `main`.
 5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
-   check fails, repair it in the same branch: `gh pr checks`, `gh run view --log-failed`.
+   check fails, repair it in the same branch. Ask with `tools/pulls.py NUMBER...`, not with `gh pr checks` or `gh pr view`, and
+   never in a loop: GitHub answers all of us together 5,000 such questions an hour, and without them nothing merges.
 7. **Do not wait** for the review or the checks: start the next topic from `origin/main`. After the merge the branch is gone. If
    you went on from an unmerged branch: `git rebase --onto origin/main OLD_HEAD`, where `OLD_HEAD` is the last commit that was merged.
 
