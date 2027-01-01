@@ -15,16 +15,23 @@ unset DISPLAY WAYLAND_DISPLAY
 logs=$(mktemp -d /var/tmp/millionfold-check.XXXXXX) || exit 2
 find /var/tmp -maxdepth 1 -user "$(id -un)" -name 'millionfold-check.??????' -mmin +1440 -exec rm -r {} + 2> /dev/null
 
+# How much of the time went by before it was our turn.
+waited() {
+    said=$logs/$1
+    [ "$1" != lint ] || said=$logs/findings
+    sed -n 's/^waited \([0-9]* s\) for the turn$/(\1 of them waiting) /p' "$said" | tail -n 1
+}
+
 # run NAME LINES COMMAND...: one line if it passed, the lines that matter if not.
 run() {
     name=$1 lines=$2
     shift 2
     start=$(date +%s)
     if "$@" > "$logs/$name" 2>&1; then
-        printf 'ok    %-6s %3ss  %s\n' "$name" $(($(date +%s) - start)) "$(tail -n 1 "$logs/$name" | cut -c1-110)"
+        printf 'ok    %-6s %3ss  %s%s\n' "$name" $(($(date +%s) - start)) "$(waited "$name")" "$(tail -n 1 "$logs/$name" | cut -c1-110)"
     else
-        printf 'FAIL  %-6s %3ss  all of it: %s\n' "$name" $(($(date +%s) - start)) "$logs/$name"
-        grep -vE '^ *pass|^query-v2|^waiting for a turn|dbg_in_release|\(depth [0-9]+, ' "$logs/$name" | head -n "$lines" | cut -c1-400
+        printf 'FAIL  %-6s %3ss  %sall of it: %s\n' "$name" $(($(date +%s) - start)) "$(waited "$name")" "$logs/$name"
+        grep -vE '^ *pass|^query-v2|^wait(ing|ed) |dbg_in_release|\(depth [0-9]+, ' "$logs/$name" | head -n "$lines" | cut -c1-400
         exit 1
     fi
 }
