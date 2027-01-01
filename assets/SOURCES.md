@@ -26,5 +26,11 @@ the joints are darker.
 | `pavers` | [PavingStones108](https://ambientcg.com/a/PavingStones108) | 2.4 × 2.4 m | 2.3 mm |
 | `setts` | [PavingStones151](https://ambientcg.com/a/PavingStones151) | 5.4 × 5.4 m | 5.3 mm |
 | `clinker` | [PavingStones118](https://ambientcg.com/a/PavingStones118) | 1.75 × 1.75 m | 1.7 mm |
+| `plaster` | [Plaster001](https://ambientcg.com/a/Plaster001) | 2.0 × 2.0 m (estimated) | 2.0 mm |
+| `plaster-old` | [Plaster005](https://ambientcg.com/a/Plaster005) | 2.5 × 2.5 m (estimated) | 2.4 mm |
+| `concrete` | [Concrete046](https://ambientcg.com/a/Concrete046) | 2.4 × 2.4 m | 2.3 mm |
+| `boards` | [Planks023A](https://ambientcg.com/a/Planks023A) | 1.7 × 1.7 m (estimated) | 1.7 mm |
+| `tiles` | [RoofingTiles014A](https://ambientcg.com/a/RoofingTiles014A) | 2.9 × 2.9 m | 2.8 mm |
+| `slate` | [RoofingTiles003](https://ambientcg.com/a/RoofingTiles003) | 3.0 × 3.0 m (estimated) | 2.9 mm |
 
 Before a scan goes in, somebody looks at it at full size: no brands, no readable text, no shadows of a sun in the colour.
