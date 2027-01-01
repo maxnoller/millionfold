@@ -161,7 +161,7 @@ pub struct StandIns { buildings: bool = false }
 
 struct Programs {
     land: u32, water: u32, solid: u32, solid_cast: u32, mesh: u32, mesh_melt: u32, mesh_melt_cast: u32, mesh_far: u32, mesh_far_cast: u32, mesh_cast: u32, flora: u32, flora_cast: u32
-    smoke: u32, lamp: u32, sky: u32, fall: u32, down: u32, up: u32, post: u32, nearby: u32, smooth: u32, widen: u32, steady: u32
+    smoke: u32, lamp: u32, sky: u32, fall: u32, down: u32, up: u32, post: u32, nearby: u32, smooth: u32, widen: u32, steady: u32, meter: u32
 }
 
 pub struct Scene {
@@ -209,6 +209,10 @@ pub struct Scene {
     quality: Quality = .High
     /// Without a graphics card every picture is drawn on the lowest level.
     software: bool = false
+    /// The exposure as measured, in two pictures of one pixel that take turns, and the one in use; see `shaders.METER_F`.
+    meter: [(u32, u32); 2], metered: u64 = 0
+    /// The same as a number, which only pictures for photo mode need.
+    gain: f32 = 1.0
     /// The view of the frame before, and whether it left something behind; see `once` in `shaders.FRAME`.
     last: [f32; 20] = [0.0; 20]
     /// The view of the frame before without its shift, and which of `stage.past` holds what was shown, if one does.
@@ -328,6 +332,7 @@ fn Programs.order(bakes: bool) -> Programs needs { millionfold.gl.G } {
         sky: order(millionfold.shaders.FULL_V, millionfold.shaders.SKY_F, true)
         fall: order(millionfold.shaders.FULL_V, millionfold.shaders.FALL_F, false)
         down: order(millionfold.shaders.FULL_V, millionfold.shaders.DOWN_F, false)
+        meter: order(millionfold.shaders.FULL_V, millionfold.shaders.METER_F, false)
         nearby: order(millionfold.shaders.FULL_V, millionfold.nearby.NEARBY_F, false)
         smooth: order(millionfold.shaders.FULL_V, millionfold.nearby.SMOOTH_F, false)
         widen: order(millionfold.shaders.FULL_V, millionfold.nearby.WIDEN_F, false)
@@ -378,7 +383,7 @@ pub fn rehearse(p: u32) needs { millionfold.gl.G } {
 
 fn Programs.all(p: Programs) -> Vec<u32> {
     let list: Vec<u32> = [
-        p.land, p.water, p.solid, p.solid_cast, p.mesh, p.mesh_melt, p.mesh_melt_cast, p.mesh_cast, p.flora, p.flora_cast, p.smoke, p.lamp, p.sky, p.fall, p.down, p.up, p.post, p.nearby, p.smooth, p.widen, p.steady
+        p.land, p.water, p.solid, p.solid_cast, p.mesh, p.mesh_melt, p.mesh_melt_cast, p.mesh_cast, p.flora, p.flora_cast, p.smoke, p.lamp, p.sky, p.fall, p.down, p.up, p.post, p.nearby, p.smooth, p.widen, p.steady, p.meter
     ]
     if p.mesh_far != 0 { list.append_copy([p.mesh_far, p.mesh_far_cast]) }
     list
@@ -446,6 +451,7 @@ pub fn Scene.begin(font: Vec<u8>) -> Scene needs { millionfold.gl.G, std.tasks.T
         ground, orders: [], orders_buffer: orders, frame_buffer
         ui: millionfold.gl.Batch.new(2, false), shining: lamp_batch()
         shadow_frame, font: glyphs, grain: grain(), pool, pool_frame, town, town_frame
+        meter: [light_picture(1, 1), light_picture(1, 1)]
         shade: [none, none, none], shade_at: [nowhere, nowhere, nowhere]
         stage: Stage { glow: [], glow_frame: [] }, glyphs: move letters, laps: [], library: millionfold.scans.Library.new(), guests: []
         software: in_software()
@@ -1400,13 +1406,24 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
         millionfold.gl.G.draw(4, 0, 3)
         s.lap("rain")
     }
+    // How far the exposure goes in this frame towards what the picture asks for.
+    let at_once = first || v.still || s.metered == 0
+    let pace = if at_once { 1.0 } else if held { 0.0 } else { 1.0 - std.f32.exp(- std.f32.clamp(dt, 0.0, 0.2) / 0.6) }
     millionfold.gl.G.disable(0x0BE2)
     s.mood = Mood { exposure: if plain { 0.62 } else { l.exposure }, day: l.day, sun: l.sun, beam: a.beam, rim: a.rim }
     if v.raw {
         millionfold.gl.G.bind_frame(0x8CA8, s.stage.frame)
         millionfold.gl.G.bind_frame(0x8CA9, s.stage.flat_frame)
         millionfold.gl.G.blit(0, 0, v.width, v.height, 0, 0, v.width, v.height, 0x4100, 0x2600)
-    } else { s.develop(v.width, v.height, shown_from) }
+        // A picture made of several pieces has one exposure, that of the last whole one.
+        if !plain {
+            if v.part[2] >= 1.0 && v.part[3] >= 1.0 {
+                s.measure(s.stage.flat, pace)
+                s.gain = s.measured()
+            }
+            s.mood.exposure *= s.gain
+        }
+    } else { s.develop(v.width, v.height, shown_from, if plain { 0.0 } else { pace }) }
     s.lap("glow and tone")
     millionfold.gl.G.write_depth(1)
     millionfold.gl.G.enable(0x0BE2)
@@ -1512,10 +1529,27 @@ priv fn Scene.bind_pictures(s: Scene) needs { millionfold.gl.G } {
     }
 }
 
+/// Takes the exposure of the finished picture in `stage.flat`, and goes `pace` of the way there, 0 to 1.
+priv fn Scene.measure(mut s: Scene, from: u32, pace: f32) needs { millionfold.gl.G } {
+    if pace <= 0.0 { return }
+    millionfold.gl.G.active(0x84C1)
+    millionfold.gl.G.bind_texture(0x0DE1, s.meter[s.metered % 2].0)
+    s.metered += 1
+    full_screen(s, s.meter[s.metered % 2].1, 1, 1, from, s.p.meter, pace, 0.0, 0.0, 0.0)
+}
+
+/// Asks the card for the exposure, which waits until it has drawn everything.
+priv fn Scene.measured(s: Scene) -> f32 needs { millionfold.gl.G } {
+    millionfold.gl.G.bind_frame(0x8CA8, s.meter[s.metered % 2].1)
+    let out: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    millionfold.gl.G.read_floats(0, 0, 1, 1, 0x1908, 0x1406, mut out)
+    std.f32.clamp(out[0], 0.4, 2.0)
+}
+
 /// From the smooth-edged picture to the window: glow around lights, then the tone curve. `stage.flat` holds the
 /// finished picture in linear colour and `stage.deep` its depth without water. `ready` is the picture where another pass has left
 /// it already, or 0.
-priv fn Scene.develop(s: Scene, w: i32, h: i32, ready: u32) needs { millionfold.gl.G } {
+priv fn Scene.develop(mut s: Scene, w: i32, h: i32, ready: u32, pace: f32) needs { millionfold.gl.G } {
     let fw = s.stage.width
     let fh = s.stage.height
     if ready == 0 {
@@ -1525,6 +1559,7 @@ priv fn Scene.develop(s: Scene, w: i32, h: i32, ready: u32) needs { millionfold.
     }
     let whole = if ready == 0 { s.stage.flat } else { ready }
     let from = whole
+    s.measure(whole, pace)
     for k in 0..GLOWS {
         let tw = std.num.max(fw / 2, 1)
         let th = std.num.max(fh / 2, 1)
@@ -1545,5 +1580,7 @@ priv fn Scene.develop(s: Scene, w: i32, h: i32, ready: u32) needs { millionfold.
     millionfold.gl.G.disable(0x0BE2)
     millionfold.gl.G.active(0x84C1)
     millionfold.gl.G.bind_texture(0x0DE1, s.stage.glow[0])
+    millionfold.gl.G.active(0x84DE)
+    millionfold.gl.G.bind_texture(0x0DE1, s.meter[s.metered % 2].0)
     full_screen(s, 0, w, h, whole, s.p.post, 0.0, 0.0, 0.0, 0.0)
 }
