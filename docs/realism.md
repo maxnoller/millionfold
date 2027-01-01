@@ -57,7 +57,9 @@ after `shaders.LIGHT`. `python3 tools/shaders.py` translates all shaders in seco
 **3. Vertices stay twelve floats** (`mesh.blood`): place and material, normal and glow, `u` and `v` in metres, tint, and the twelfth, which was 0:
 **variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. In the
 meshes of houses and decoration it already holds the pattern of windows and covers; there variety comes from the copy, `fract(plan.y)`. For
-`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. Tangents are derived in the shader.
+`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. The one exception are
+carriageways, `Asphalt` and `Marking` with a tint of 1 and more: tint, glow and variety tell there which road it is, how old it is, where one
+stands on it and which line is painted (`roadwear.blood`). Tangents are derived in the shader.
 
 **4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
 

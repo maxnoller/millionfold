@@ -23,6 +23,9 @@ pub const FRAME: str = r#"layout(std140,binding=0) uniform Frame {
   vec4 focus;    // what the camera looks at, and how many tiles around it the finest shadow picture counts
   vec4 strip;    // houses are low from xy to zw
   vec4 low;      // how far to either side, and how low, 0..1; the shares of offices and shops with light
+  vec4 dome;     // light of the whole sky on level ground
+  mat4 last;     // the view of the frame before
+  vec4 once;     // x is 1 if `nearby` belongs to that frame, the rest is free
 };
 layout(binding=0) uniform sampler2D heights;
 layout(binding=1) uniform sampler2D tiles;
@@ -40,6 +43,7 @@ layout(binding=13) uniform sampler2D levels;     // height of the water surface,
 // Units above these: 14 colour of surfaces, 15 their relief, roughness and openness, 16 leaves, 17 the sky around the camera,
 // 18 its light by roughness, 19 air, 20 occlusion and indirect light of the picture, 21 its reflections, 22 shadow of clouds, 23 a
 // coarse volume of the city, 24 districts, 25 painted ground, 26 yards, 27 quarters, 28 trees from many directions. 29 to 31 are free.
+layout(binding=20) uniform sampler2D nearby;     // light between near things in the frame before, see millionfold.nearby
 float sea(vec2 p){ return textureLod(levels,(clamp(p,0.0,MAP)+0.5)/(MAP+1.0),0.0).r; }
 // Ground height anywhere, with the hills that surround the map.
 float rise(vec2 p){ float h=textureLod(heights,(clamp(p,0.0,MAP)+0.5)/(MAP+1.0),0.0).r; vec2 o=max(max(-p,p-MAP),0.0); float far=max(o.x,o.y);
@@ -87,17 +91,8 @@ float shadow(vec3 p,vec3 n){ vec3 v=p-focus.xyz; float lit=0.0,left=1.0,reach=fo
   for(int i=0;i<3;i++,reach*=3.0){ if(shade[i][3][0]>8.0) continue; mat3 m=mat3(shade[i]); vec2 a=abs((m*v).xy)/length(vec3(m[0][0],m[1][0],m[2][0])); float take=1.0-smoothstep(0.7,1.0,max(a.x,a.y)/min(reach,MAP*0.72));
     if(take<=0.0) continue; float s=shadow_in(i,p,n); if(s<0.0) continue; lit+=left*take*s; left*=1.0-take; if(left<0.004) break; }
   return lit+left; }
-// The sky without sun, moon or stars, used for haze and reflections too.
-vec3 heaven(vec3 d){ float h=max(d.y,0.0),u=max(1.0-h,0.0);
-  vec3 c=mix(rim.rgb,zenith.rgb,1.0-u*u*u*sqrt(u));
-  float low=smoothstep(0.35,-0.02,sun.y)*smoothstep(-0.25,0.0,sun.y); if(low<=0.0&&lamp.w<=0.0) return c;
-  float s=max(dot(d,sun.xyz),0.0),s2=s*s; if(low>0.0){ float t=max(dot(d.xz+1e-5,sun.xz),0.0); c+=vec3(1.0,0.40,0.12)*low*(0.90*s2*s2*s+0.40*t*t/(dot(d.xz,d.xz)*dot(sun.xz,sun.xz)+1e-6))*(1.0-0.8*h)*exp(-h*4.0)+vec3(0.26,0.12,0.10)*low*(0.15+0.85*lamp.w)*exp(-h*7.0); }
-  s2*=s2; s2*=s2; s2*=s2; s2*=s2; s2*=s2; c+=vec3(1.0,0.93,0.8)*lamp.w*0.35*s2;
-  return c; }
 float cloud_shadow(vec2 p){ if(mode.y>0.5) return 1.0; float k=texture(grain,p/420.0+blown()*0.0016).r;
   return 1.0-0.55*smoothstep(0.62-0.35*sun.w,0.92-0.3*sun.w,k)*lamp.w; }
-vec3 haze(vec3 c,vec3 p){ vec3 v=p-eye.xyz; float l=length(v); float d=l-eye.w*1.05; if(d<=0.0) return c;
-  float f=1.0-exp(-pow(d*rim.w,1.35)); f*=mix(1.0,0.55,smoothstep(0.0,14.0,p.y)); return mix(c,heaven(normalize(vec3(v.x,abs(v.y)*0.15,v.z))),f); }
 // What glass shows: the sky, or below the horizon the streets and walls across, which are duller and darker.
 vec3 mirror(vec3 r){ vec3 across=(bounce.rgb*0.75+rim.rgb*0.16+beam.rgb*0.05)*vec3(0.60,0.60,0.57); if(r.y<=-0.12) return across; return mix(across,heaven(normalize(vec3(r.x,abs(r.y),r.z))),smoothstep(-0.12,0.10,r.y)); }
 // A point of any surface, before light falls on it. This is the one way to be drawn: `surface` in millionfold.surfaces or a
@@ -116,15 +111,29 @@ Surface plain(vec3 base,vec3 n){ return Surface(base,n,n,1.0,0.0,1.0,vec3(0),0.0
 // `gloss` is how the older shaders say it: 0 dull to 1 like glass.
 float roughness(float gloss){ return 1.0-0.96*gloss; }
 float glossy(Surface s){ return clamp((1.0-s.rough)/0.96,0.0,1.0); }
-// Sun or moon, sky, reflections and the air between: nobody else reckons these.
+// What millionfold.nearby found out about this place in the frame before: light thrown back by its surroundings, and how much of the sky
+// they leave open. One look only, for from far away many surfaces lie over each other in every pixel. What was hidden a frame ago
+// borrows the shade of what was there.
+vec4 closeness(vec3 p){ if(once.x<0.5) return vec4(0,0,0,1); vec4 q=last*vec4(p,1); vec2 uv=q.xy/q.w*0.5+0.5; if(q.w<=0.0||any(greaterThan(abs(uv-0.5),vec2(0.4975)))) return vec4(0,0,0,1); return textureLod(nearby,uv,0.0); }
+// Sun or moon, sky, reflections and the air between: nobody else reckons these. What a surface mirrors it does not scatter as well.
 vec3 lit(Surface s,vec3 p){ if(any(isnan(s.n))) s.n=vec3(0,1,0); if(any(isnan(s.flat_n))) s.flat_n=s.n; vec3 n=s.n;
-  float clouds=cloud_shadow(p.xz),sunny=shadow(p,s.flat_n)*clouds; vec3 dull=s.base*(1.0-s.metal);
-  vec3 amb=mix(bounce.rgb,mix(zenith.rgb,rim.rgb,0.45)*1.15+0.04*lamp.w,n.y*0.5+0.5)*s.open;
-  vec3 c=dull*(beam.rgb*max(dot(n,lamp.xyz),0.0)*sunny+amb)+s.glow;
+  float clouds=cloud_shadow(p.xz),sunny=shadow(p,s.flat_n)*clouds; vec3 amb=mix(bounce.rgb,dome.rgb,n.y*0.5+0.5);
+  vec4 by=closeness(p); vec3 round=amb*s.open*by.a+by.rgb; float nl=max(dot(n,lamp.xyz),0.0); vec3 sun_=beam.rgb*sunny*nl,dull=s.base*(1.0-s.metal),c;
+  if(mode.y>0.5||((s.rough>0.97||(pool.w>1.5&&s.rough>0.5))&&s.metal<0.5)) c=dull*(sun_+round); // On maps, and for dull things without a card.
+  else { vec3 e=normalize(eye.xyz-p); float nv=clamp(abs(dot(n,e)),0.02,1.0),smooth_=1.0-s.rough;
+    // A pane has several faces, so it throws back more than one face of plastic or paint.
+    vec3 f0=mix(vec3(0.04+0.08*smoothstep(0.85,0.93,smooth_)),s.base,s.metal);
+    // Share of the light from all around that goes back towards the eye (a fit by B. Karis to the integral over the microfacets).
+    vec4 k=s.rough*vec4(-1.0,-0.0275,-0.572,0.022)+vec4(1.0,0.0425,1.04,-0.04); float a4=min(k.x*k.x,exp2(-9.28*nv))*k.x+k.y; vec2 ab=vec2(-1.04,1.04)*a4+k.zw; vec3 back=f0*ab.x+ab.y;
+    // The sun's disc is wider than a point, and small panes far away must not flash.
+    vec3 h=normalize(e+lamp.xyz); float a=max(s.rough*s.rough,0.03),nh=max(dot(n,h),0.0),d=nh*nh*(a*a-1.0)+1.0,vis=0.5/max(mix(2.0*nl*nv,nl+nv,a),1e-3); vec3 f=f0+(1.0-f0)*pow(1.0-max(dot(e,h),0.0),5.0);
+    vec3 r=reflect(-e,n); vec3 around=s.rough>0.6?round:mix(mirror(r),round,smoothstep(0.1,0.6,s.rough));
+    c=dull*(1.0-back)*(sun_+round)+back*around*clamp(s.open*by.a*1.3,0.0,1.0)+min(f*(a*a/(d*d)*vis),vec3(40.0))*sun_; }
   if(s.through>0.0) c+=dull*beam.rgb*s.through*max(-dot(n,lamp.xyz),0.0)*shadow(p,-s.flat_n)*clouds;
-  float gloss=glossy(s); if(gloss>0.0||s.metal>0.0){ gloss=max(gloss,0.15*s.metal); vec3 e=normalize(eye.xyz-p),h=normalize(e+lamp.xyz); vec3 f0=mix(vec3(0.04),s.base,s.metal),f=f0+(1.0-f0)*pow(1.0-max(dot(n,e),0.0),5.0);
-    c+=mix(vec3(1),s.base,s.metal)*beam.rgb*sunny*pow(max(dot(n,h),0.0),mix(20.0,180.0,gloss))*gloss*1.4; c=mix(c,heaven(reflect(-e,n)),clamp(f*gloss,0.0,1.0)); }
-  return haze(c,p); }
+  return haze(c+s.glow,p); }
+// How rough each material of `surface` is while it is dry. Materials after the last one here say it themselves, by their gloss.
+const float DRY[18]=float[18](0.9,0.85,0.8,0.8,0.4,0.05,0.75,0.9,0.82,0.75,0.6,1.0,0.7,1.0,1.0,0.3,0.4,0.1);
+float dry(int m){ return m>=0&&m<18?DRY[m]:1.0; }
 // The older way to ask for the same; new code fills a `Surface`.
 vec3 finish(vec3 base,vec3 n,vec3 p,vec3 glow,float open,float gloss){ Surface s=plain(base,n); s.glow=glow; s.open=open; s.rough=roughness(gloss); return lit(s,p); }
 // What the map says at a place. Maps of buildings and quarters (1.3 to 1.5) end where those end; see millionfold.quarters.painted.
@@ -417,24 +426,33 @@ void thin(){ float d=distance(eye.xyz+drift.yzw,spot)*melt.z; vec2 veil=vec2(mel
 void main(){
 #ifdef MELT
   thin();
+#elif !defined(FAR)
+  gl_SampleMask[0]=-1; // `street` may take some away.
 #endif
-  vec3 n=normalize(nor); if(!gl_FrontFacing) n=-n; int m=int(info.x+0.5); float t=info.y; float holds=0.95; vec3 at=pos,e=normalize(eye.xyz-pos); bool house=plan.y>0.5;
+  vec3 n=normalize(nor); if(!gl_FrontFacing) n=-n; int m=int(info.x+0.5); float t=info.y; float holds=0.95; vec3 at=pos,e=normalize(eye.xyz-pos); bool house=plan.y>0.5,way=!house&&(m==8||m==10)&&t>=1.0;
   float w=max(length(dFdx(uv)),length(dFdy(uv)))+1e-5; Surface s;
-  if(house){ s=plain(vec3(0),n); float gloss=0.0; arch_surface(m,t,uv,plan.x,shine.x,face,fract(plan.y)/0.99,info.z,shine.y*vec3(bounce.w,low.z,low.w*min(1.7,1.0/max(shine.y,0.1))),floor(plan.y)-1.0,beam.w,s.base,s.glow,gloss); s.glow*=m==16?4.0:mix(0.6,1.25,smoothstep(20.0,140.0,eye.w));
-    if(gloss>0.95){ float fres=0.10+0.90*pow(1.0-max(dot(n,e),0.0),4.0); s.base*=1.0-0.6*beam.w; s.glow=s.glow*(1.0-0.5*fres)+mirror(reflect(-e,n))*(0.10+0.16*beam.w+0.6*fres)*(mode.y>0.5?0.0:1.0); gloss=0.0; holds=0.5; }
+  if(house){ s=plain(vec3(0),n); float gloss=0.0,pane=0.0; vec3 side=normalize(vec3(n.z,1e-5,-n.x)),up=cross(n,side),bend=vec3(0,0,1);
+    arch_surface(m,t,uv,plan.x,shine.x,face,fract(plan.y)/0.99,info.z,shine.y*vec3(bounce.w,low.z,low.w*min(1.7,1.0/max(shine.y,0.1))),floor(plan.y)-1.0,beam.w,
+      vec3(dot(e,side),dot(e,up),dot(e,n)),vec4(dot(lamp.xyz,side),dot(lamp.xyz,up),dot(lamp.xyz,n),0.62*lamp.w*(1.0-0.75*sun.w)),s.base,s.glow,gloss,bend,pane,s.open); s.glow*=m==16?4.0:mix(0.6,1.25,smoothstep(20.0,140.0,eye.w));
+    if(bend.z<0.99999) s.n=normalize(side*bend.x+up*bend.y+n*bend.z);
+    if(pane>0.01){ float fres=0.10+0.90*pow(1.0-max(dot(s.n,e),0.0),4.0); s.base*=1.0-0.6*beam.w*pane; s.glow=s.glow*(1.0-0.5*fres*pane)+mirror(reflect(-e,s.n))*(0.10+0.16*beam.w+0.6*fres)*pane*(mode.y>0.5?0.0:1.0); gloss*=1.0-pane; holds=mix(holds,0.5,pane); }
     s.base=lin(s.base); s.rough=roughness(gloss); }
   else if(plan.y<-0.5||m>19){ s=plain(vec3(0),n); float gloss=0.0; decor_surface(m,t,uv,plan.x,pos,plan.y,info.w,w,n,s.base,s.glow,gloss,s.open,holds,at); s.base=lin(s.base); s.n=s.flat_n=n; s.rough=roughness(gloss); }
+#ifndef FAR
+  else if(way) s=street(m==10,t,plan.x,shine.x,uv,pos.xz*16.0,n,holds);
+  else if(m==18) s=distant(int(t+0.5),plan.x,shine.x,pos.xz,w,n,holds);
+#endif
   else { s=surface(m,uv,n,pos,t,fract(plan.x+info.z)); holds=snowed(m,uv,t);
-    if(m==5){ float fres=0.10+0.90*pow(1.0-max(dot(n,e),0.0),4.0); s.glow+=mirror(reflect(-e,n))*(0.16+0.6*fres)*(mode.y>0.5?0.0:1.0); s.base=lin(mix(vec3(.09,.13,.16),vec3(.16,.26,.29),t)*(1.0-0.5*fres)); s.rough=1.0; }
+    if(m==5){ float fres=0.10+0.90*pow(1.0-max(dot(n,e),0.0),4.0); s.base*=1.0-0.5*fres; }
     else if(m==15&&info.z>=1.0&&t<0.01){ int q=int(info.z-0.5); s.base=lin(vec3(q>>16&255,q>>8&255,q&255)/255.0); } // Paint of a chosen colour.
     else if(m==16&&t>1.5){ float k=t+info.z-2.0; bool on=k<2.5; k=on?k:k-3.0; vec3 c=k<0.5?vec3(1.0,.14,.08):k<1.5?vec3(1.0,.64,.08):vec3(.12,.95,.50); if(on) s.glow=lin(c)*3.0; else c=c*0.17+0.03; s.base=lin(c); } } // Signal lenses.
   // What shines: lamps always, windows by how many people are still up.
-  if(!house&&shine.x>0.0&&beam.w>0.0){ float on=1.0; vec3 hue=vec3(1.0,.74,.44); if(m==15) hue=s.base*2.0; else if(m==5){ float r=hash(vec2(t*61.0+info.w*17.0,info.w*91.0+floor(uv.x/3.0)*7.0+floor(uv.y/3.2)*31.0)); float far=smoothstep(1.2,4.0,w); on=mix(step(r,bounce.w*1.05)*(0.6+0.7*fract(r*31.0)),bounce.w*0.85,far); hue=mix(vec3(1.0,.68,.36),vec3(.95,.93,.98),step(0.72,fract(r*57.0))*(1.0-far)); }
+  if(!house&&!way&&m!=18&&shine.x>0.0&&beam.w>0.0){ float on=1.0; vec3 hue=vec3(1.0,.74,.44); if(m==15) hue=s.base*2.0; else if(m==5){ float r=hash(vec2(t*61.0+info.w*17.0,info.w*91.0+floor(uv.x/3.0)*7.0+floor(uv.y/3.2)*31.0)); float far=smoothstep(1.2,4.0,w); on=mix(step(r,bounce.w*1.05)*(0.6+0.7*fract(r*31.0)),bounce.w*0.85,far); hue=mix(vec3(1.0,.68,.36),vec3(.95,.93,.98),step(0.72,fract(r*57.0))*(1.0-far)); }
     s.glow=s.glow*(1.0-0.6*on)+hue*shine.x*shine.y*on*beam.w*(m==16?2.6:0.6); }
   // Worn asphalt, seen from the side, throws back more of a lamp than its colour by day lets one expect.
-  s.glow+=s.base*lamps(pos)*(0.72+0.28*max(n.y,0.0))*(m==8?1.5:1.0); bool turf=m==11&&t==0.5; if(turf) s.base*=(1.0-0.35*air.y)/(1.0-0.3*air.y); dress(s,pos,holds,m==11||m==12);
-  if(turf) s.rough=1.0; // Wet grass does not shine, neither here nor in the land around.
-  if(mode.y>0.5&&mode.y<1.5&&!(mode.y>1.3&&mode.y<1.34)&&!house&&m>7&&m<11){ // Roads show the map's value, as wide as they are; refuse lies at doors, not on them.
+  s.glow+=s.base*lamps(pos)*(0.72+0.28*max(n.y,0.0))*(m==8||m==10||m==18?1.5:1.0); bool turf=m==11&&t==0.5; if(turf) s.base*=(1.0-0.35*air.y)/(1.0-0.3*air.y); dress(s,pos,holds,m==11||m==12);
+  if(turf) s.rough=1.0; else if(house&&s.rough>0.99) s.rough=0.8; // Wet grass does not shine, neither here nor in the land around.
+  if(mode.y>0.5&&mode.y<1.5&&!(mode.y>1.3&&mode.y<1.34)&&!house&&(m>7&&m<11||m==18)){ // Roads show the map's value, as wide as they are; refuse lies at doors, not on them.
     float k=0.0; for(int i=0;i<5;i++){ vec2 d=i==0?vec2(0.0):vec2(i<3?1.0:-1.0,(i&1)==0?1.0:-1.0)*0.4; k=max(k,told(pos.xz+d)); }
     s.base=mix(s.base*0.6,ramp(k)*0.62,smoothstep(0.004,0.02,k)); }
   o=vec4(lit(s,at),1); }"#
@@ -642,12 +660,13 @@ out vec2 uv; void main(){ uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position
 pub const SKY_F: str = r#"
 in vec2 uv; out vec4 o;
 void main(){ vec2 s=uv*2.0-1.0; vec3 d=normalize(ray_z.xyz+ray_x.xyz*s.x+ray_y.xyz*s.y); vec3 c=heaven(d);
-  float a=dot(d,sun.xyz); float disc=smoothstep(0.99985,0.99992,a); c+=vec3(1.0,0.9,0.7)*disc*30.0*smoothstep(-0.02,0.02,d.y);
+  float a=dot(d,sun.xyz); float disc=smoothstep(0.999980,0.999984,a); c+=min(beam.rgb*lamp.w*400.0,vec3(60.0))*disc*(1.0-sun.w*sun.w)*smoothstep(-0.004,0.002,d.y);
   vec3 q=d-moon.xyz; float m=smoothstep(0.022,0.0205,length(q)); if(m>0.0){ vec2 e=q.xy*30.0; c+=vec3(0.80,0.86,1.0)*m*moon.w*1.3*(0.65+0.5*texture(grain,e*0.21).g); } c+=vec3(0.25,0.32,0.5)*moon.w*0.10*pow(max(dot(d,moon.xyz),0.0),90.0);
-  if(moon.w>0.0&&d.y>0.0){ vec3 k=d*170.0; vec3 i=floor(k); float h=hash(i.xy+i.z*57.0); vec3 w=fract(k)-0.5; c+=vec3(0.9,0.95,1.0)*step(0.985,h)*smoothstep(0.22,0.0,length(w))*moon.w*smoothstep(0.0,0.35,d.y)*(0.3+2.0*fract(h*871.0)); }
+  float dark=moon.w*smoothstep(0.050,0.012,dot(zenith.rgb,vec3(0.3333))); if(dark>0.0&&d.y>0.0){ vec3 k=d*170.0; vec3 i=floor(k); float h=hash(i.xy+i.z*57.0); vec3 w=fract(k)-0.5; c+=vec3(0.9,0.95,1.0)*step(0.985,h)*smoothstep(0.22,0.0,length(w))*dark*smoothstep(0.0,0.35,d.y)*(0.3+2.0*fract(h*871.0)); }
   if(d.y>0.01){ vec2 p=d.xz/(d.y+0.09)*0.11+blown()*0.0011; float k=texture(grain,p*0.5).r*0.62+texture(grain,p*1.9+3.1).g*0.27+texture(grain,p*6.0).b*0.11; float cover=smoothstep(0.66-0.42*sun.w,0.88-0.30*sun.w,k);
-    float thick=smoothstep(0.6-0.4*sun.w,1.05-0.3*sun.w,k); vec3 light=beam.rgb*(0.42+0.25*pow(max(a,0.0),8.0))+zenith.rgb*0.55+rim.rgb*0.35; vec3 body=mix(light,light*0.52+rim.rgb*0.1,thick); body+=vec3(1.0,.55,.28)*0.035*beam.w; c=mix(c,body,cover*0.9*smoothstep(0.01,0.16,d.y)); }
-  o=vec4(c,1); }"#
+    float thick=smoothstep(0.6-0.4*sun.w,1.05-0.3*sun.w,k); vec3 light=beam.rgb*(0.42+0.25*pow(max(a,0.0),8.0))+zenith.rgb*0.55+rim.rgb*0.35; vec3 body=mix(light,light*0.52+rim.rgb*0.1,thick); body+=vec3(1.0,.62,.38)*0.014*beam.w; c=mix(c,body,cover*0.9*smoothstep(0.01,0.16,d.y)); }
+  // Broken up a little: the picture has few steps of blue.
+  o=vec4(c*(1.0+0.03*(hash(gl_FragCoord.xy)-0.5)),1); }"#
 
 /// Halves a picture; the first time it also keeps only what is bright.
 pub const DOWN_F: str = r#"
