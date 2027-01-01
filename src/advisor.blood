@@ -175,7 +175,7 @@ pub const ALARM: u64 = 60
 /// Points of mood that people lose in a town without money, where nobody can replace a power station. A loss that does not
 /// pass weighs as much once the money lasts for no more than twenty years, and less the longer it lasts.
 const BROKE: f32 = 12.0
-const AHEAD: u64 = 240
+pub const AHEAD: u64 = 240
 
 /// Days until the money is gone, or `None` while the city earns or cannot run out.
 pub fn days_left(f: millionfold.facts.Facts) -> Option<u64> {
@@ -203,6 +203,55 @@ pub fn advise(f: millionfold.facts.Facts) -> Vec<Advice> {
         if a.1.weight > b.1.weight { .Less } else if a.1.weight < b.1.weight { .Greater } else { a.0.cmp(b.0) }
     })
     [k.1 for k in keyed]
+}
+
+/// Lines of advice that a player reads at once.
+pub const TOLD: u64 = 3
+/// Advice from this weight on is pressing: it keeps its place until it is followed.
+pub const PRESSING: f32 = 6.0
+/// Days after which advice that changes nothing makes room, and for how long: a year each.
+const PATIENCE: u64 = 12
+
+/// How long an advice has stood among the first ones, and how many more days it lets others go first.
+@derive(Copy)
+pub struct Said { rule: Rule, days: u64 = 0, rest: u64 = 0, count: u64 = 0 }
+
+/// Troubles that end a city, or cannot be made up for later, whatever they cost today.
+priv fn presses(a: Advice) -> bool {
+    a.weight >= PRESSING || a.rule is .Roadless | .PowerMissing | .PowerShort | .WaterMissing | .WaterShort | .WellsEbb | .FireUnanswered
+        | .DebtTaxes | .DebtServices | .DebtRoads | .LossTaxes | .LossServices | .LossRoads | .ShelvesSoon
+}
+
+/// The advice of a new day, in the order in which it is told. What has stood in front for a year while its trouble grew no smaller
+/// steps back for a year, if something else waits to be told.
+pub fn in_turn(advice: Vec<Advice>, mut said: Vec<Said>) -> Vec<Advice> {
+    let now: Vec<Said> = []
+    for a in advice {
+        let s = Said { rule: a.rule, count: a.count }
+        for old in said { if old.rule == a.rule { s = old } }
+        s.rest -= std.num.min(s.rest, 1)
+        // A tenth less: somebody is at work on it.
+        if a.count * 10 < s.count * 9 { s.days = 0; s.count = a.count }
+        now.push(s)
+    }
+    let out = behind(advice, now)
+    for k in 0..std.num.min(out.len(), TOLD) {
+        for s in mut now {
+            if s.rule != out[k].rule || s.rest > 0 || presses(out[k]) { continue }
+            s.days += 1
+            if s.days > PATIENCE && advice.len() > TOLD { s.days = 0; s.rest = PATIENCE; s.count = out[k].count }
+        }
+    }
+    said = move now
+    behind(advice, said)
+}
+
+/// The same advice with what rests at the end.
+pub fn behind(advice: Vec<Advice>, said: Vec<Said>) -> Vec<Advice> {
+    let (first, last): (Vec<Advice>, Vec<Advice>) = ([], [])
+    for a in advice { if said.any({ s => s.rule == a.rule && s.rest > 0 }) && !presses(a) { last.push(a) } else { first.push(a) } }
+    first.append_copy(last)
+    first
 }
 
 priv fn order(r: Rule) -> u64 {
@@ -321,7 +370,9 @@ priv fn work(f: millionfold.facts.Facts, mut out: Vec<Advice>) {
     if s.people > 0 && s.beds <= s.people + s.people / 40 && f.demand.homes > 0.3 && f.home_free < std.num.max(s.people / 60, 6) {
         out.push(Advice { rule: .HomesFull, weight: 5.0 * f.demand.homes, count: s.people })
     }
-    let extra = (f.taxes.homes - 0.10) * 120.0
+    // What it costs in mood, and what it costs a town in people who go where it is lower.
+    let over = std.f32.max(f.taxes.homes - DEAR, 0.0) / millionfold.city.DEAREST
+    let extra = over * over * SEEKERS - millionfold.ledger.tax_mood(f.taxes.homes)
     if s.people > 100 && f.taxes.homes > 0.125 { out.push(Advice { rule: .HomeTaxHigh, weight: extra, count: std.f32.round(f.taxes.homes * 100.0).to_u64() }) }
 }
 
@@ -336,10 +387,12 @@ priv fn roads(f: millionfold.facts.Facts, mut out: Vec<Advice>) {
         out.push(at_gap(at_worst(.LessonsCutOff, 1.0 + 13.0 * f.unreached.to_f32() / people, f.unreached, if f.remote.buildings > 0 { f.remote } else { f.apart }), f.gaps[0]))
     }
     let j = f.jam
+    // A quarter of a point for each minute on the way, of which jams take their part. One more stands for goods and crews that
+    // wait in them too.
     if j.load > 1.15 && s.people > 200 {
         let wide = millionfold.world.Road.Avenue.capacity()
         let a = Advice {
-            rule: if j.capacity < wide { .JamNarrow } else { .JamFull }, weight: 2.0 + std.f32.min((j.load - 1.0) * 4.0, 12.0)
+            rule: if j.capacity < wide { .JamNarrow } else { .JamFull }, weight: 1.0 + 0.25 * std.f32.min(s.commute, 90.0) * s.employed.to_f32() / people * j.lost
             count: (j.load * 100.0).to_u64(), placed: true, x: j.x, y: j.y, road: j.segment
         }
         out.push(if a.rule == .JamFull { at_gap(a, f.beside.gap) } else { a })
@@ -411,9 +464,10 @@ priv fn services(f: millionfold.facts.Facts, mut out: Vec<Advice>) {
             out.push(at_worst(.WasteSlow, 10.0 * heaps, f.piled.people, f.piled))
         }
     }
-    // Six points of mood, and some of health, where funerals wait.
+    // Six points of mood and four of grief at most where funerals wait. Every night brings new dead to other streets, so on an
+    // average day it is less than half of that for those who are counted here.
     let share = f.mourning.people.to_f32() / std.f32.max(f.stats.people.to_f32(), 1.0)
-    if f.stats.people > 500 && f.unburied > 4 && share > 0.2 { out.push(at_worst(.Unburied, 8.0 * share, f.unburied, f.mourning)) }
+    if f.stats.people > 500 && f.unburied > 4 && share > 0.2 { out.push(at_worst(.Unburied, 4.0 * share, f.unburied, f.mourning)) }
 }
 
 /// Posts for graduates below which a city does without a university of its own.
@@ -446,7 +500,11 @@ pub fn quarter(f: millionfold.facts.Facts, x: f32, y: f32) -> str {
 }
 
 /// No tax beyond this on the word of the advisor, who would call it too high the next day.
-pub const DEAR: f32 = 0.12
+pub const DEAR: f32 = millionfold.ledger.BEARABLE
+
+/// Points that a tax weighs more under which nobody moves here any more. Beyond that it grows fast: at two points more a third
+/// of the town leaves within a year.
+const SEEKERS: f32 = 4.0
 
 /// The points by which every tax may go up against a loss as long as that is bearable, also where it closes only a part of it.
 pub fn bearable(f: millionfold.facts.Facts) -> Option<millionfold.reckoning.Levy> {
