@@ -316,7 +316,7 @@ left a roundabout touched a bicycle. Both are repaired since, and the twenty-fou
 
 **Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
 pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after
-10,000 steps:
+10,000 steps (before #142):
 
 | Trips an hour | Seeds | Vehicles | Standing over five minutes | Over ten |
 |---|---|---|---|---|
@@ -342,7 +342,7 @@ seed each, `jams 6000 CITY.city X Z RULE SHARE`:
 | | a third, lights where the model has them | 223 | 0 | 49 s |
 
 With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
-roads give way, 617 with roundabouts. Nor does a green of its own for every arm (1,254).
+roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
