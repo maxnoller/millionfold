@@ -129,6 +129,13 @@ frame, also those in which other programs held the processor. Work of the proces
 | grown, middle view | high | 4.9 ms | 21.8 ms | 39.8 ms | 21 of 823 (3 %) | | 29 |
 | generated 1M, middle view, three times | high | 9.1 to 9.8 ms | 22.1 to 26.3 ms | 100.5 ms | 199 of 2,732 (7 %) | | 14 to 26 |
 | generated 3M, middle view, three times | high | 11.3 to 12.1 ms | 28.8 to 30.6 ms | 60.4 ms | 365 of 2,088 (17 %) | | 12 to 26 |
+| *0.0.28 and the work of 1 January (advisor in small pieces), with the version of the morning in turn, A B A B, 20 s each:* | | | | | | | |
+| grown, middle view, morning | high | 5.7 to 5.9 ms | 18.1 to 21.1 ms | 806.6 ms | 36 of 2,214 (1.6 %) | | 14 to 25 |
+| grown, middle view, now | high | 5.9 to 6.3 ms | 14.5 to 15.5 ms | 30.2 ms | 18 of 2,295 (0.8 %) | | 14 to 25 |
+| generated 1M, middle view, morning | high | 9.6 to 10.1 ms | 21.0 to 25.5 ms | 42.9 ms | 161 of 2,095 (7.7 %) | | 14 to 25 |
+| generated 1M, middle view, now | high | 10.4 to 10.5 ms | 22.2 to 23.1 ms | 45.0 ms | 212 of 2,125 (10 %) | | 14 to 25 |
+| generated 3M, middle view, morning | high | 12.1 to 13.0 ms | 28.0 to 32.1 ms | 45.9 ms | 408 of 1,920 (21 %) | | 14 to 25 |
+| generated 3M, middle view, now | high | 12.2 to 13.3 ms | 28.3 to 32.5 ms | 143.2 ms | 451 of 1,805 (25 %) | | 14 to 25 |
 
 On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
 0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
@@ -147,7 +154,22 @@ starts for the first time, the card's driver has to translate all shaders, and k
 | First start before, with five copies of the game | 11.5, 11.2 s | 13.5, 13.2 s | 15.0, 14.8 s |
 
 A later start spends 0.6 s on the scene without its programs, 0.2 s on the programs, 0.6 s on loading and 1.6 s on the first frame. The scans are on the card 0.1 s after it.
-All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well.
+All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well. With them, a single first start at High took 15.7 s
+to the end of the first frame, with 8 of 12 processors busy and the first frame already on many threads.
+
+**The first frame of a large city** takes in the whole map. Since January 2027 many threads work out its land, houses and plants, and the card gets them in the same order as
+before. Four starts of each version in turn, no new builds meanwhile, but other programs kept 4.6 to 7.7 of the 12 processors busy. From the lowest to the highest:
+
+| Saved city of a million, later start | One thread | Many threads |
+|---|---|---|
+| From the start of the program to the end of the first frame | 3.45 to 3.67 s | 2.62 to 2.94 s |
+| News of the city in that frame | 1.44 to 1.58 s | 0.91 to 1.02 s |
+| of it, land and houses | 0.52 to 0.62 s | 0.14 to 0.17 s |
+| of it, plants | 0.25 to 0.32 s | 0.13 to 0.18 s |
+| of it, roads, which had many threads already | 0.33 to 0.39 s | 0.32 to 0.39 s |
+
+The desktop used up to 10 % of the card meanwhile. What is left beside the roads: cutting the land, on many threads already, 0.11 to 0.14 s, and its shores and heights, where
+each point needs its neighbour, 0.10 to 0.12 s. `pace ... start` prints this split.
 
 Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
@@ -211,10 +233,31 @@ slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 
 | four a second | before 0.3.0 | 15 to 28 | 4,424 | 442 (10 %) | 9 | 175 ms |
 | one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
 
-The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
-4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
-48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
-from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
+**Ten minutes.** The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. Flown on 1 January, a minute for each of the
+seeds 31 to 40 at one order a second, on a computer that others kept busy (load 22 to 37):
+
+| | |
+|---|---|
+| frames | 29,771 |
+| over 16.7 ms | 3,395 (11 %) |
+| over 50 ms | 28 (0.09 %), none to six in a minute |
+| a step of the city | 1.0 to 1.5 ms (median), 2.6 to 3.9 ms in one frame of a hundred, longest 18.0 ms |
+| slowest orders | undo of a lane 67 ms, undo of cleared land 52 ms, a ramp 36 ms, a brush by the water 31 ms |
+
+It is not met. In one of the ten minutes the computer ran out of memory, and a single frame stood still for 4.2 s. Since then `pace` tells of every slow part of a
+frame how long its thread ran, waited for a processor, or slept. Two of the seeds flown again show which frames were the game's own work:
+
+| Work of one frame | Time | Of that the thread ran | What became of it |
+|---|---|---|---|
+| cutting the land for roads after a ramp or a brush | 63 ms | 53 ms | a few chunks a frame, `Land.cut_some` |
+| a road mesh with a large junction | 43 ms | 49 ms, with what is drawn after it | goes on in the next frame, `Feed.hurry` |
+| a ramp | 39 ms | 39 ms | open |
+| undoing an even slope | 32 ms | 32 ms | open |
+| undoing a lane | 67 ms | not slow when flown again | had probably waited |
+
+`news_bench` gives the same orders without a picture and times what follows them. Before and after in turn, alone on the computer (`tools/bench.sh`), two seeds, for
+one frame in a hundred: layout and cuttings 10.2 and 8.5 ms before, 4.9 and 6.6 ms now; the longest piece of a road mesh 8.4 and 11.4 ms before, 2.5 and 4.2 ms now.
+The land under a wide ramp takes up to eight frames to follow instead of one.
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
@@ -319,9 +362,14 @@ both started with the same number. Rented machines cannot show a few percent: th
 | the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
 | bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 | the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
+| long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
+| **lorries out of a bend, short pieces of a ring, where bicycles wait (#170)** | 1 to 24 | **0** | 0 | 0 | 834 s |
 
-**Not reached yet:** the aim is no overlap at all. In seed 14 a taxi touched a car that left the same lane more slowly on a long fork, in seed 22 a lorry that
-left a roundabout touched a bicycle. Both are repaired since, and the twenty-four seeds have yet to show it. Some vehicles stand for more than ten minutes.
+**No overlap in twenty-four cities**, 24,130 to 37,471 vehicles. This is no promise for every city: two versions on the way to this one were clean in 23 of 24,
+each with another seed, for any change of the rules gives every city another course. So these seeds run again after each change of how vehicles drive.
+**Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
+not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
+`streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
 
 **Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
 pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after
