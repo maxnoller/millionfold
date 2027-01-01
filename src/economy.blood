@@ -188,6 +188,8 @@ pub struct Firm {
     out: i32 = 0
     /// Raw goods still in the ground that this firm has leave to dig.
     pit: i32 = 0
+    /// Hundredths of the staff who are still in training, since posts here ask for more than they have learned.
+    green: u8 = 0
     /// What is left for the one hand that opens and closes firms: the bits `CLOSE` to `LOOK`.
     todo: u8 = 0
     /// The premises stand empty.
@@ -371,7 +373,7 @@ pub struct Market {
     earned: [i64; 40]
     bought: [i64; 40]
     spent: [i64; 40]
-    /// Thrown away when firms closed.
+    /// Thrown away when firms closed, and trips that nobody ordered.
     scrapped: [i64; 40]
     /// Share of demand that went unmet, smoothed over about a week.
     short: [f32; 40]
@@ -817,6 +819,13 @@ const ANSWER: f32 = 0.6
 /// ninth, and in small towns, where one shop is a whole trade, the prices of what was short fell to the bottom.
 fn next_price(now: f32, press: f32, last: f32) -> f32 { now * std.f32.exp(DRIFT * press + ANSWER * (press - last)) }
 
+/// How much more is needed of a good than offered, from -1 to 1, by the lists for the next market day.
+pub fn press_of(c: millionfold.city.City, g: u64) -> f32 {
+    let need = c.eco.sum.need[g] + c.eco.market.others_want[g]
+    let offer = c.eco.sum.offer[g]
+    (need - offer).to_f32() / (need + offer + 100).to_f32()
+}
+
 /// Matches offers with orders, lets the outside world fill the gaps, and moves the prices.
 priv fn clear(mut c: millionfold.city.City) {
     outside_orders(mut c)
@@ -839,7 +848,7 @@ priv fn clear(mut c: millionfold.city.City) {
         c.eco.market.earned[g] = here * p + away * px
         c.eco.market.bought[g] = here + into
         c.eco.market.spent[g] = here * p + into * pi
-        c.eco.market.scrapped[g] = 0
+        c.eco.market.scrapped[g] = if g == HAULAGE { s - here - away } else { 0 }
         // Importers pay the outside world, and duty to the city.
         c.eco.abroad += into * landed - away * px
         c.books.book_cents(millionfold.ledger.DUTY, into * (pi - landed))
@@ -852,7 +861,7 @@ priv fn clear(mut c: millionfold.city.City) {
         let need = c.eco.sum.need[g] + c.eco.market.others_want[g]
         let missing = if need > 0 { std.num.max(need - here - into, 0).to_f32() / need.to_f32() } else { 0.0 }
         c.eco.market.short[g] += (missing - c.eco.market.short[g]) * 0.15
-        let press = (need - s).to_f32() / (need + s + 100).to_f32()
+        let press = press_of(c, g)
         let moved = next_price(c.eco.market.price[g], press, c.eco.market.press[g])
         c.eco.market.press[g] = press
         let base = good.base.to_f32()
@@ -1003,7 +1012,9 @@ priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, k: Climate, 
     f.spent = 0
     if f.offer > 0 {
         let (units, cents) = s.sell(r.out.to_u64(), f.offer.to_i64())
-        f.out -= units.to_i32()
+        // A lorry that drove nowhere today cannot drive twice tomorrow. In a store, the trips nobody ordered would pile up to
+        // days of work, and the smallest surplus would bring the price down from the highest to the lowest.
+        f.out -= if r.out.to_u64() == HAULAGE { f.offer } else { units.to_i32() }
         f.earned = cents
     }
     // A damaged save may hold an order for something the trade does not use.
@@ -1022,7 +1033,8 @@ priv fn work(mut f: Firm, r: Recipe, b: millionfold.world.Building, k: Climate, 
     let staff = if open { b.used } else { 0u16 }
     f.staff = staff
     let hands = staff.to_f32()
-    let eff = contact * k.skill[sector] * (0.94 + 0.06 * b.level.to_f32())
+    if f.green > 0 { f.green -= 1 }
+    let eff = contact * k.skill[sector] * (0.94 + 0.06 * b.level.to_f32()) * in_training(f)
         * (if (b.flags & 1) != 0 { 1.0 } else { 0.25 }) * (if (b.flags & 2) != 0 { 1.0 } else { 0.6 })
         * (if (b.flags & 8) != 0 { 0.0 } else { 1.0 })
         * (match sector { 0 => fx.custom, 1 => fx.output, _ => 1.0 })
@@ -1500,6 +1512,41 @@ priv fn attend(mut c: millionfold.city.City, i: u64, mut score: [f32; 48], mut h
         c.w.buildings[i].flags = b.flags | 16
     }
 }
+
+/// What training costs a firm while its whole staff is in it: a little more than what one more level of the building brings.
+const TRAINING: f32 = 0.08
+
+/// What a firm gets done while some of its staff are still in training, 1 for a firm where everybody knows the work.
+pub fn in_training(f: Firm) -> f32 { 1.0 - TRAINING * f.green.to_f32() / 100.0 }
+
+/// Posts in these buildings ask for more learning from today on: (building, schooling). Nobody has to go for it, but whoever
+/// has not learned as much is trained at work, one in a hundred of the staff each day, and until then the firm gets less done.
+/// That is no schooling: with the next firm it does not count.
+pub fn train(mut c: millionfold.city.City, risen: Vec<(u32, u8)>) needs { std.tasks.Tasks } {
+    if risen.len() == 0 { return }
+    let asks: Vec<u8> = Vec.filled(c.w.buildings.len(), 0)
+    for r in risen { asks[r.0] = r.1 }
+    let starts: Vec<u64> = [k * CROWD for k in 0..(c.w.residents.len() + CROWD - 1) / CROWD]
+    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let out: Vec<u32> = []
+        for i in from..std.num.min(from + CROWD, c.w.residents.len()) {
+            let p = c.w.residents[i]
+            if p.alive && p.work != 0 && p.learned < asks[p.work - 1] { out.push(p.work - 1) }
+        }
+        out
+    }
+    let count: Vec<u32> = Vec.filled(c.w.buildings.len(), 0)
+    for part in parts { for b in part { count[b] += 1 } }
+    for r in risen {
+        let i = r.0.to_u64()
+        if i >= c.eco.firms.len() || c.eco.firms[i].trade == NIL { continue }
+        let share = (count[i] * 100 / std.num.max(c.w.buildings[i].used.to_u32(), 1)).to_u8()
+        c.eco.firms[i].green = std.num.max(c.eco.firms[i].green, std.num.min(share, 100))
+    }
+}
+
+/// Residents that one thread looks through at a time.
+const CROWD: u64 = 16_384
 
 /// What `Firm.bad` says of a yard that packs up because its ground is empty. Trouble with money never counts so far.
 pub const DUG_OUT: u8 = 200
