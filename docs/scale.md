@@ -269,16 +269,16 @@ both started with the same number. Rented machines cannot show a few percent: th
 `trials crowd STEPS SEED VEHICLES` fills a town with about 24,900 vehicles at once and looks for overlaps, vehicles off the road and red lights run.
 100 steps: none. The test "twenty thousand vehicles keep apart and on the road" takes 40 steps.
 
-**10,000 steps**, twice (state of 29 December, 15:00):
+**10,000 steps** with 24,200 to 26,200 vehicles at first and up to 36,900 at most. Counted is every step in which two vehicles overlap by more than 2 cm each:
 
-| Seed | Vehicles at first / at the end | Overlaps | Off the road | Through a red light | Longest wait |
+| State | Seeds | Overlaps | Off the road | Through a red light | Longest wait |
 |---|---|---|---|---|---|
-| 9 | 24,576 / 35,470 | 11 | 0 | 0 | 992 s |
-| 4 | 24,209 / 32,335 | 11 | 0 | 0 | 971 s |
+| 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
+| bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
+| nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
 
-**Not reached yet:** the aim is no overlap at all. Three things cause those that remain: a lorry just round a corner touches a bicycle beside it by 4 to
-12 cm (most of them), a car still changing lanes at the stop line meets a turning lorry, up to 32 cm, and single cases with a bicycle. The long waits
-are cars that want to the kerb and stand beside a cycle lane in which bicycles stand as well.
+**Not reached yet:** the aim is no overlap at all. Seed 9 still has a lorry that turns right and touches a bicycle at the line by 4 cm, seed 4 two tippers that turn
+side by side, 7 cm. Some vehicles stand for a quarter of an hour.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
