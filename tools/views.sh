@@ -46,7 +46,7 @@ once() {
 if [ -f "$after" ] && grep -q "views --grow" "$after"; then "$(realpath "$after")" views --grow "$@"; fi
 if [ -f "$after" ]; then program=$(realpath "$after"); elif [ -f "$before" ]; then program=$(realpath "$before"); fi
 [ -n "$program" ] || { echo "one of the two has to be a program" >&2; exit 2; }
-# Both at once: each gets ready while the other draws, and the same view of both is measured within seconds.
+# Both ask at once, so that they come one right after the other.
 (take before "$before" "$@") & first=$!
 (take after "$after" "$@") & second=$!
 trap 'pkill -P "$first,$second"; kill $first $second 2> /dev/null; wait; rm -rf "$work"; exit 143' TERM INT HUP

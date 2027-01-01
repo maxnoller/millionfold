@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
 #        tools/card.sh queue                      who has the card and since when, and who waits (`ps` shows both alike)
-#   picture   up to three side by side, while 2.2 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
+#   picture   up to three side by side, while 3 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  goes before all others, for measurements of the large town only: a view or a file with `million` in its name
@@ -64,7 +64,7 @@ take_card() { # waits beside `flock`, so that a signal is heard at once
 # measures; that somebody is told at the end, and not in a line that gets overlooked, but with an exit code of its own.
 watch_room() {
   rooms=$g.who/.$$
-  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 4>&- 6>&- 7>&- 8>&- 9>&- &
+  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
 }
 was_full() {
@@ -87,26 +87,15 @@ case "${URGENT:+.sh }${1##*/} ${2:-}" in
 esac
 
 if [ "$asks" ]; then
-  # Two get ready at a time, or one if it builds the large town. Each holds up to 1.8 of the card's eight gigabytes, the large town
-  # 2.4, and beside them there has to be room for the desktop and for one of the line.
+  # One gets ready at a time, and holds `line` until it ends. A program takes about 2.4 of the card's eight gigabytes with its town,
+  # and beside it there has to be room for the desktop and for one of the others.
   exec 7> "$g.line"
   flock 7 6>&-
-  exec 9> "$g.place-1" 4> "$g.place-2"
-  if [[ " $* " == *" million "* ]] || [[ "${4:---}" == --* ]]; then # no name means all views
-    flock 9 6>&-
-    flock 4 6>&-
-  else
-    while ! flock -n 9; do
-      if flock -n 4; then break; fi
-      sleep 0.2 6>&-
-    done
-  fi
   for _ in $(seq 600); do
     free=$(room)
     [ "${free:-9999}" -lt 3000 ] || break
     sleep 1 6>&-
   done
-  exec 7>&-
   turn=$(mktemp -d "$g.turn.XXXXXX")
   trap 'rm -rf "$g.who/$$" "$turn"' EXIT
   note builds
@@ -121,20 +110,12 @@ if [ "$asks" ]; then
   fi
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
-  timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 8>&- 9>&- <&0 &
+  timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- <&0 &
   run=$! lock=""
-  rest() { [ "$(cat "$g.quiet" 2> /dev/null)" != $$ ] || rm -f "$g.quiet"; }
   # shellcheck disable=SC2086 # nothing, when nobody waits
-  trap 'rest; kill $run $lock ${watcher:-} 2> /dev/null; rm -f "$g.who/.$$"; wait $run 2> /dev/null; exit 143' TERM INT HUP
-  # While one of them measures, the others stand still: that is a matter of seconds, and the times are those of a program alone.
-  # `timeout` itself goes on, so that nobody stands still for ever.
+  trap 'kill $run $lock ${watcher:-} 2> /dev/null; rm -f "$g.who/.$$"; wait $run 2> /dev/null; exit 143' TERM INT HUP
   [ "$kind" != measure ] || watch_room
-  quiet=$g.quiet still=""
-  hold() { # hold STOP|CONT
-    pgrep -g "$run" | grep -vx "$run" | xargs -r kill -"$1" 2> /dev/null
-    still=$([ "$1" = CONT ] || echo yes)
-  }
-  n=1 m=1 state=builds since=$SECONDS code=0
+  n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0
   while kill -0 "$run" 2> /dev/null; do
     if [ -e "$turn/weigh.$m" ]; then
       # What this program alone has of the card's memory, in megabytes.
@@ -143,38 +124,34 @@ if [ "$asks" ]; then
       mv "$turn/memory" "$turn/memory.$m"
       m=$((m + 1))
     fi
-    other=""
-    [ $state = has ] || { read -r other < "$quiet"; } 2> /dev/null
-    if [ -n "$other" ] && [ "$other" != $$ ] && kill -0 "$other" 2> /dev/null; then
-      [ "$still" ] || hold STOP
-    elif [ "$still" ]; then
-      hold CONT
-    fi
     if [ $state = builds ] && [ -e "$turn/ask.$n" ]; then
-      note waits
-      take_card
-      if [ "$kind" = measure ]; then
-        echo $$ > "$quiet"
-        sleep 0.2 4>&- 6>&- 8>&- 9>&-
+      if [ ! "$keeps" ]; then
+        note waits
+        take_card
+        keeps=yes since=$SECONDS
+        weigh 10000
+        note has
       fi
-      weigh 10000
-      note has
-      state=has since=$SECONDS
+      state=has
       : > "$turn/go.$n"
     elif [ $state = has ] && [ -e "$turn/done.$n" ]; then
-      [ "$kind" != measure ] || rm -f "$quiet"
+      state=builds n=$((n + 1)) ready=$SECONDS
+    fi
+    # It gives the card back after each view. Only if somebody stands at the gate, whose turn takes a minute or more, does it go on
+    # with the next view for half a minute: then it needs fewer turns, and others get ready sooner.
+    if [ "$keeps" ] && [ $state = builds ] && { [ $((SECONDS - since)) -ge 30 ] || flock -n "$g.gate" true; }; then
       exec 8>&-
+      keeps=""
       weigh 100
       note builds
-      state=builds since=$SECONDS n=$((n + 1))
-    elif [ $state = has ] && [ $((SECONDS - since)) -ge "$limit" ]; then
+    fi
+    if [ "$keeps" ] && [ $((SECONDS - since)) -ge "$limit" ]; then
       code=124 why="ended after $limit s on the card"; break
-    elif [ $state = builds ] && [ $((SECONDS - since)) -ge 600 ]; then
+    elif [ $state = builds ] && [ $((SECONDS - ready)) -ge 600 ]; then
       code=124 why="ended, for it has not become ready in ten minutes"; break
     fi
-    sleep 0.03 4>&- 6>&- 8>&- 9>&-
+    sleep 0.03 6>&- 7>&- 8>&-
   done
-  rest
   if [ $code = 124 ]; then
     [ "$kind" != measure ] || was_full "$@" 2> /dev/null
     kill "$run"
@@ -203,7 +180,7 @@ else
     # Before they take the card, so that whoever is ready goes on meanwhile and gives its memory back.
     for _ in $(seq 60); do
       free=$(room)
-      [ "${free:-9999}" -lt 2200 ] || break
+      [ "${free:-9999}" -lt 3000 ] || break
       sleep 1 6>&-
     done
   fi
@@ -232,7 +209,7 @@ trap 'kill "$run" 2> /dev/null' TERM INT HUP
 start=$SECONDS
 note has
 # shellcheck disable=SC2016 # for the inner shell
-timeout -k 5 "$limit" bash -c 'exec 4>&- 6>&- 8>&- 9>&-; exec "$@"' card.sh "$@" <&0 &
+timeout -k 5 "$limit" bash -c 'exec 6>&- 7>&- 8>&-; exec "$@"' card.sh "$@" <&0 &
 run=$!
 exec 8>&- 9>&-
 wait "$run" 2> /dev/null; code=$?
