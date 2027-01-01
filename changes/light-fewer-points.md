@@ -1,1 +1,2 @@
-- **Faster pictures**: Middle and High take about a sixth less time a frame, and far houses flicker less
+- **Faster pictures**: Simple and Rich take about a sixth less time a frame, and far houses flicker less
+- **Sharpness**: a new choice in the settings, 100 to 70 %, for a sharper picture or a faster one
