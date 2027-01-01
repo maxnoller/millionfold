@@ -1,0 +1,1 @@
+- Fruit before shops lies in round pieces with dark gaps between them, and porches of tiled houses have plain metal roofs.
