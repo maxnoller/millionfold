@@ -260,6 +260,21 @@ frame how long its thread ran, waited for a processor, or slept. Two of the seed
 one frame in a hundred: layout and cuttings 10.2 and 8.5 ms before, 4.9 and 6.6 ms now; the longest piece of a road mesh 8.4 and 11.4 ms before, 2.5 and 4.2 ms now.
 The land under a wide ramp takes up to eight frames to follow instead of one.
 
+**News of houses far away** (1 January 2027). A chunk is drawn anew when a house in it rises, falls, fills, empties or shows its age, in the quiet time of a frame (`CALM`, 0.4 ms). The
+city of a million that `views` and `pace` use is young: it stands for 400 days and still rises. Left to itself for 330 more days on a rented machine:
+
+| Days | People | Rises in 30 days | Falls | Houses a day whose light changes | Chunks a day with news, of 799 |
+|---|---|---|---|---|---|
+| 402 to 432 | 1,245,000 | 32,736 | 126 | 405 | 617 |
+| 462 to 492 | 1,540,000 | 28,024 | 246 | 212 | 580 |
+| 522 to 552 | 1,678,000 | 14,289 | 634 | 257 | 466 |
+| 582 to 612 | 1,658,000 | 5,702 | 2,539 | 588 | 458 |
+| 642 to 672 | 1,524,000 | 2,740 | 3,749 | 717 | 462 |
+| 702 to 732 | 1,498,000 | 1,808 | 2,415 | 685 | 479 |
+
+So the rises calm down, and the queue does not: later it is people who move in and out. Nor do the rises and falls undo each other: of 50,400 houses at most 502 in a month rose within 90 days
+after a fall. Since then, chunks more than a kilometre away take up such news once in ten days (`SELDOM`) and only a failure of power at once: 182 chunks a day instead of 617.
+
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
 slowest, in a grown city of 447,000 people with 1,045 pieces of road (the worse of two runs, in turn), and in a generated one of a million with 6,565. Before, each
