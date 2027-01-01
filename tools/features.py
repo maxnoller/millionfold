@@ -5,7 +5,20 @@ import re
 
 path = "docs/features.md"
 text = open(path, encoding="utf-8").read()
-entries = re.findall(r"^\| ([☑☐]) ([FG]\d+) \|.*?\| \*\*([^*]+)\*\*.*\| (core|important|extra) \|", text, re.M)
+entry = re.compile(r"\| ([☑☐]) ([FG]\d+) \|.*?\| \*\*([^*]+)\*\*.*\| (core|important|extra) \|")
+gap = re.compile(r"\| ([FG]\d+) \| (?:core|important|extra) \|")
+entries, gaps = [], []
+for number, line in enumerate(text.split("\n"), 1):
+    # Whatever begins with the number of an entry is one, or a line of the ranked gaps.
+    name = re.match(r"\|[^|\w]*([FG]\d+)\b", line)
+    if not name:
+        continue
+    if found := entry.match(line):
+        entries.append(found.groups())
+    elif found := gap.match(line):
+        gaps.append(found.group(1))
+    else:
+        raise SystemExit(f"{path}:{number}: {name.group(1)} cannot be read: it needs a box, a state in ** ** and its weight")
 kinds = [
     ("☑ Built and proven", "Proven."),
     ("☐ Partly built: something is missing", "Partly, gap."),
@@ -24,7 +37,6 @@ for label, state in kinds + [("All", None)]:
     print(f"{label:56}{row[0]:6}{row[1]:11}{row[2]:7}{sum(row):5}")
 print("proof short:", ", ".join(e[1] for e in entries if e[2] == "Partly, proof short."))
 proven = {e[1] for e in entries if e[2] == "Proven."}
-gaps = re.findall(r"^\| ([FG]\d+) \| (?:core|important|extra) \|", text, re.M)
 print("ranked gaps:", ", ".join(gaps) or "none")
 for name in gaps:
     assert name not in proven, f"{name} is proven, so take it out of the ranked gaps"
