@@ -1,0 +1,1 @@
+- **Pavements without holes**: where a row of houses ends, as at many corners, a patch of grass no longer shows through the paving.
