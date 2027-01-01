@@ -52,7 +52,6 @@ Plain mistakes, seen while looking. Each spoils a view by itself, and none needs
 - Doors of shops and offices reach barely half the height of the shop window and have no handle, glass or frame: `avenue`, `shops`, `junction`, `evening`. `buildings`
 - A ridge of bare earth and grass sticks out through paving: `old-town`, `shops`, `evening`. `land`
 - Meadow and beach poke through the quay, and sand lies in front of its wall: `harbour`. `land`
-- The stools of a cafe are black boxes larger than the table: `rain`. `streets`
 - A white bright line at the upper edge of windows, where the wall is not closed: `avenue`, `old-town`. `buildings`
 - The edge of a shadow runs in steps along the kerb: `shops`. `light`
 - Far hedges glow yellow-green, brighter than anything near them: `quarter`. `plants`

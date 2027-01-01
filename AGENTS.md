@@ -16,7 +16,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
-| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it and who waits. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it |
+| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, and for about how long. `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
 | `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
@@ -54,7 +54,8 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - The whole suite runs on GitHub, not here. Send what takes minutes to the background and go on; do not wait for it with `sleep`.
 - Times that matter: whatever draws takes `tools/card.sh measure`, everything else `tools/bench.sh`, never both. Both serve in the order
   of asking, end a run that takes too long, and keep the compilers of the others away from it. Compare two versions in turn, A B A B, and never
-  with times from another hour: beside the others the same game has been 60 % slower.
+  with times from another hour: beside the others the same game has been 60 % slower. Of frames, compare the fastest runs that
+  `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)).
 - Never open a window on the user's display and never play sound on the user's speakers. Programs draw without a window unless told
   `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop. In your own viewer:
   `let hidden = millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`, and a line in
@@ -84,7 +85,8 @@ is green. Nobody pushes to `main`.
 5. **Conflicts** are solved in your branch, by whoever knows the code: `git fetch origin && git merge origin/main`. Never force-push
    while somebody is reading.
 6. **The lead reads and merges.** Report with the address of the pull request, its last commit and the state of the checks. If a
-   check fails, repair it in the same branch: `gh pr checks`, `gh run view --log-failed`.
+   check fails, repair it in the same branch. Ask with `tools/pulls.py NUMBER...`, not with `gh pr checks` or `gh pr view`, and
+   never in a loop: GitHub answers all of us together 5,000 such questions an hour, and without them nothing merges.
 7. **Do not wait** for the review or the checks: start the next topic from `origin/main`. After the merge the branch is gone. If
    you went on from an unmerged branch: `git rebase --onto origin/main OLD_HEAD`, where `OLD_HEAD` is the last commit that was merged.
 
