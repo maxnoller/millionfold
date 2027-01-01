@@ -1,7 +1,7 @@
 # The reference views
 
-Twenty places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
-looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: eleven views at eye level in the
+Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
 street, seven from the height at which people play, one of a whole town, one of a city of a million.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
@@ -11,15 +11,18 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
-restless. A last column tells what each pass of the frame took on the card, in microseconds: shadows, near meshes (houses and
-streets in full detail), plants, near light and so on. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+restless. Another column tells what each pass of the frame took on the card, in microseconds: shadows, near meshes (houses and
+streets in full detail), plants, near light and so on. The last three are the mean of all frames, and the frames a quarter and three
+quarters of the way from the quickest to the slowest. `DIR/VIEW-frames.txt` has a line for each of the 63 frames in their order, with its
+microseconds and those of its passes: some work is not done in every frame, so there can be two kinds of frames, and the middle one
+jumps when the number of each changes a little. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
 only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
 
     git worktree add /tmp/main origin/main     # and build it there: that is "before"
-    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets avenue rain
-    tools/pictures.sh TOPIC /tmp/sheets/avenue.jpg /tmp/sheets/rain.jpg
+    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets pavement rain
+    tools/pictures.sh TOPIC /tmp/sheets/pavement.jpg /tmp/sheets/rain.jpg
 
 Each program loads its town once, builds what a view shows while others draw, and has the card only for the pictures themselves, one to
 three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
@@ -27,6 +30,11 @@ VIEW...` shares it, if it is called directly. A script around the program has th
 views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
 end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
 `tools/views.sh` measures once more by itself.
+The last line of a measurement says how much of the card others used meanwhile, the desktop above all; `DIR/others.txt` keeps it.
+From 10 % on it is DISTURBED: 24 starts of `million` below that lay within 1.3 %, with the desktop at 26 and 42 % it took 5 and 16 %
+longer, and beside a program that drew it once took 12.9 and once 23 ms. The share tells that something was there, not how much is
+wrong. Such a run measures once more by itself, if that took less than a minute; a script has to do that itself. **Compare the
+fastest undisturbed runs**, taken in turns (A B A B), for all such errors go upwards.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
@@ -46,13 +54,16 @@ Each sheet has before on the left and after on the right: above the whole pictur
 ## The time a frame may take
 
 On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
-Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `avenue` at eye level. No release goes out while one
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
 of these twelve lines is over its limit. One command measures them:
 
     tools/budget.py BEFORE AFTER
 
-Both programs take turns, every view is measured twice, and the exit code is 1 if AFTER is over a limit in any round. It takes eight turns
-at the card of about a minute and a half. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
+each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
+shop; `pavement` looks along the same street from its pavement, six metres beside it.
 
 On 1 January 2027, 0.3.0 against `main` with #72 (3b93ec1), one round, load 20 to 24:
 
