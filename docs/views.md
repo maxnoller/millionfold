@@ -64,7 +64,8 @@ Every view is measured twice with each, and the exit code is 1 unless AFTER is 3
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
 
 Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
-shop; `pavement` looks along the same street from its pavement, six metres beside it.
+shop; `pavement` looks along the same street from its pavement, six metres beside it. #141 made `pavement` 0.4 ms dearer at Best
+(12.26 to 12.64 ms): the price of shop fronts that stand where they belong, up to 4 m nearer. `quarter` became 0.1 ms cheaper.
 
 On 1 January 2027, 0.3.0 against `main` with #72 (3b93ec1), one round, load 20 to 24:
 
