@@ -227,6 +227,20 @@ the ratio is the median of the ratios new to old, so it need not be the quotient
 
 At this load a single ratio is uncertain by several percent. Only the far view at night points to more work for the processor.
 
+**The compiler's options for speed**, 1 January, the simulation on a quiet machine of GitHub with four cores, twelve rounds in turns, a usual day at a
+million residents. All builds give the same two cities of 60,000 to the bit after five days. The ratio is the median of the twelve ratios to today's build:
+
+| Options of `blood build --release` | Day in ms | Ratio | Faster in | Build in s | Size in MB |
+|---|---|---|---|---|---|
+| none, as today | 143.0 | 1 | | 31 | 3.50 |
+| `--opt 3` | 143.3 | 1.00 | 4 of 12 | the same program: it is what `--release` does | 3.50 |
+| `--lto thin` | 137.0 | 0.96 | 12 of 12 | 39 | 3.80 |
+| `--pgo`, guided by a recorded run | 140.4 | 0.98 | 11 of 12 | 27 and 23 | 3.27 |
+| `--pgo` and `--lto thin` | 136.0 | 0.96 | 12 of 12 | 27 and 38 | 3.70 |
+
+They are not used: we had agreed on a gain of at least 5 %, and the best of them stay just below. `--lto thin` is the one to try again first, in the packed game
+only. What it does for the time of a frame was not measured.
+
 **Measurements of what players get run without `BLOOD_THREADS`**, because players never set it. With it, compare only programs that were
 both started with the same number. Rented machines cannot show a few percent: the same program took between 107 and 264 ms on them.
 
