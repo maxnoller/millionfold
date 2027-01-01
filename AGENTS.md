@@ -96,6 +96,7 @@ is green. Nobody pushes to `main`.
   computer or keys in files, messages, branch names and pull requests. `tools/private.sh` checks every push and every pull request.
 - Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there), never a line in `CHANGELOG.md`.
 - `.github/workflows/ci.yml` runs check, lint, the packed game without a screen and the tests that a pull request can reach.
+  What a test costs there, and how to write a quick one: [docs/tests.md](docs/tests.md). Grow a town once and `clone()` it for each case.
   `hourly.yml` runs all tests on the newest `main`, a tag does so too, and `soak.yml` the long runs twice a week. Try a workflow with
   `actionlint`.
 - A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:

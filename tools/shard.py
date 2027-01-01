@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Shares the tests among several machines.
-usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2,3], files,
-                                               and build, whether the game is to be built, packed and started
+usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2], and files
+       tools/shard.py build [BASE]             whether the game is to be built, packed and started. Needs no compiler
        tools/shard.py PART PARTS [FILE...]     runs one part of these test files, or of all
        tools/shard.py times [RUN]              writes tools/test-times.txt anew, from the last complete run on main or from this one
 With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
 read the sources as text. Whatever else has changed (assets, mods, the package, CI itself) brings all tests, and so does no BASE;
 texts and the tools for people bring none.
-The files are dealt out by the seconds in tools/test-times.txt. They decide how many machines there are and who runs what, never
-whether a test runs. When the tests have become much faster or slower, `times` brings new ones."""
+The files are dealt out by the seconds in tools/test-times.txt and by how many tests they hold. Both decide how many machines there
+are and who runs what, never whether a test runs: each machine counts that all of its tests were run. When the tests have become much
+faster or slower, `times` brings new ones. What a machine spends its time on stands in docs/tests.md."""
 import json, os, re, subprocess, sys, tempfile, time
 from collections import defaultdict
 from pathlib import Path
@@ -19,6 +20,12 @@ APART = r"(.*\.md|docs/pictures/.*|LICENSE.*|\.gitignore|\.github/(?!workflows/c
 # The packing has no tests but the build itself, and the game does not hold the tests.
 NO_TEST = re.compile(rf"{APART}|tools/(package|smoke)\.sh")
 NO_BUILD = re.compile(rf"{APART}|tools/shard\.py|src/\w+_tests\.blood")
+
+# Blood puts at most so many tests into one program, and compiles the whole game for each of these programs. In seconds on a machine
+# of GitHub: that, and how many of the seconds in tools/test-times.txt pass in one, for it runs several tests at a time.
+PROGRAM, COMPILING, AT_ONCE = 512, 55, 3.3
+# One machine does everything when it answers in this time; it is about what building, packing and starting the game takes beside it.
+PATIENCE = 240
 
 
 def out(*command):
@@ -89,34 +96,51 @@ def times(run):
     print(f"run {run}: {sum(took.values())} s in {len(took)} files, {before} s before. Only from a run of all tests!")
 
 
+def changed(base):
+    return [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", base, "HEAD").splitlines()]
+
+
+def duration(seconds, tests):
+    return seconds / AT_ONCE + COMPILING * -(-tests // PROGRAM)
+
+
+def dealt(files, seconds, tests, parts):
+    """The files of each machine. The longest first, each to whoever has least, but no program more than all of them need together."""
+    most = PROGRAM * max(1, -(-sum(tests[f] for f in files) // (parts * PROGRAM)))
+    piles = [[1, 0, []] for _ in range(parts)]
+    # One second for a file that is short or new, for it must be built.
+    for f in sorted(files, key=lambda f: (-seconds.get(f, 1), f)):
+        room = [p for p in piles if p[1] + tests[f] <= most] or piles
+        pile = min(room, key=lambda p: p[0])
+        pile[0] += seconds.get(f, 1)
+        pile[1] += tests[f]
+        pile[2].append(f)
+    return [sorted(p[2]) for p in piles]
+
+
 def main():
     if sys.argv[1:2] == ["times"]:
         return times(sys.argv[2] if len(sys.argv) > 2 else None)
+    if sys.argv[1:2] == ["build"]:
+        # A text that is gone may be missing in the package.
+        build = len(sys.argv) < 3 or any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changed(sys.argv[2]))
+        print(f"build={str(build).lower()}")
+        return 0
     if len(sys.argv) < 2 or sys.argv[1] != "plan" and len(sys.argv) < 3:
         sys.exit(__doc__)
-    every = sorted(str(p) for p in Path("src").glob("*.blood") if re.search(r"^\s*test ", p.read_text(encoding="utf-8"), re.M))
+    tests = {str(p): len(re.findall(r"^\s*test ", p.read_text(encoding="utf-8"), re.M)) for p in Path("src").glob("*.blood")}
+    every = sorted(f for f, n in tests.items() if n)
     seconds = {path: int(s) for s, path in (line.split() for line in open("tools/test-times.txt"))}
     if sys.argv[1] == "plan":
-        files, build = every, True
-        if len(sys.argv) == 3:
-            changes = [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", sys.argv[2], "HEAD").splitlines()]
-            files = reached(changes, every)
-            # A text that is gone may be missing in the package.
-            build = any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changes)
-        # A machine works through about 500 of these seconds in four minutes, for it runs several tests at a time.
-        parts = min(8, -(-sum(seconds.get(f, 1) for f in files) // 500))
-        print(f"build={str(build).lower()}")
+        files = reached(changed(sys.argv[2]), every) if len(sys.argv) == 3 else every
+        work = sum(seconds.get(f, 1) for f in files), sum(tests[f] for f in files)
+        parts = 0 if not files else 1 if duration(*work) <= PATIENCE else 2
+        print(f"{work[1]} tests in {len(files)} files, {work[0]} s: {parts} machines", file=sys.stderr)
         print(f"parts={json.dumps(list(range(1, parts + 1)))}")
         print(f"files={' '.join(files) if len(files) < len(every) else ''}")
         return 0
     part, parts, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:] or every
-    piles = [[1, []] for _ in range(parts)]
-    # The longest first, each to whoever has least. One second for a file that is short or new, for it must be built.
-    for f in sorted(files, key=lambda f: (-seconds.get(f, 1), f)):
-        pile = min(piles, key=lambda p: p[0])
-        pile[0] += seconds.get(f, 1)
-        pile[1].append(f)
-    mine = sorted(piles[part - 1][1])
+    mine = dealt(files, seconds, tests, parts)[part - 1]
     if not mine:
         print("nothing for this part")
         return 0
@@ -128,9 +152,14 @@ def main():
     print("slowest tests:", *(f"{int(ms) / 1000:7.1f} s  {name}" for ms, name in each[:5]), sep="\n")
     if code == 0:
         paths, sums = listed(mine), defaultdict(int)
+        missing = {name for name, path in paths.items() if path in mine}
         for ms, name in each:
             name = name if name in paths else re.sub(r" \[.*\]$| \(.*\)$", "", name)
             sums[paths.get(name, "")] += int(ms)
+            missing.discard(name)
+        if missing or not each:
+            sys.exit("not run: " + ", ".join(sorted(missing) or ["anything"]))
+        print(f"{len(each)} tests run, none of {len(mine)} files left out")
         for f, ms in sorted(sums.items()):
             if f and ms >= 1500:
                 print(f"took {round(ms / 1000)} s {f}")
