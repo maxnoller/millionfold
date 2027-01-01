@@ -91,6 +91,8 @@ Measured in `million` on a GTX 1080, 1920×1080, in ms a frame. Nobody needs to 
 - **Depth first, or near before far**: drawing the depth of everything first costs 0.49 more at Best, sorting near to far 0.05 more.
 - **Near shade for a quarter of the points along each side** instead of half: saves 0.08 at Middle and nothing at High. Reading depths all over the
   picture is what costs, and fewer points read just as far.
+- **Near shade from a small copy of the distances**, half as wide and high: making the copy costs more than reading it saves, the pass goes
+  from 0.81 to 0.86 at High.
 - **Lines of near shade that turn from frame to frame**: the smoothing takes them for movement, and whole pavements flicker.
 
 ## Who does what
