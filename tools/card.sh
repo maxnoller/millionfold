@@ -1,14 +1,19 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
-#   picture   up to three side by side, while 1.2 GB of the card's memory are free
+#   picture   up to three side by side, while 1.2 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
+# The limit counts from the moment the program gets the card. Then it is ended with all it has started, and the exit code is 124.
 # The old way (flock /tmp/millionfold-gpu.lock …) still works and counts as measure, but may wait longer.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
 kind=${1:-}
 [ $# -ge 2 ] || kind=help
 [ $# -eq 0 ] || shift
+if [ "$kind" = picture ]; then
+  limit=${LIMIT:-300}
+  [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le 600 ] || { echo "card.sh: LIMIT is 1 to 600 seconds" >&2; exit 2; }
+fi
 exec 7> "$g.gate"
 case "$kind" in
 picture)
@@ -30,7 +35,23 @@ measure)
   flock 8
   exec 7>&-
   ONLY_SHARE=yes LIMIT=${LIMIT:-180} exec "$(dirname "$0")/bench.sh" "$@" ;;
-*) sed -n 2,6p "$0"; exit 2 ;;
+*) sed -n 2,7p "$0"; exit 2 ;;
 esac
 exec 7>&-
-exec "$@"
+# `timeout` holds the card's locks and the program does not, so the card is free as soon as either ends, whatever is left behind.
+# It makes a group of processes of its own and ends all of it; a signal for this script goes there too.
+trap 'kill "$run" 2> /dev/null' TERM INT HUP
+start=$SECONDS
+# shellcheck disable=SC2016 # for the inner shell
+timeout -k 5 "$limit" bash -c 'exec 8>&- 9>&-; exec "$@"' card.sh "$@" <&0 &
+run=$!
+exec 8>&- 9>&-
+wait "$run" 2> /dev/null; code=$?
+# A signal interrupts the waiting, not the program.
+while kill -0 "$run" 2> /dev/null; do wait "$run" 2> /dev/null; code=$?; done
+# 137: it did not listen, and was ended by force.
+if [ $((SECONDS - start)) -ge "$limit" ] && { [ $code -eq 124 ] || [ $code -eq 137 ]; }; then
+  echo "card.sh: ended after $((SECONDS - start)) s on the card, LIMIT=$limit: $(printf '%s ' "$@" | cut -c1-200)" >&2
+  exit 124
+fi
+exit $code
