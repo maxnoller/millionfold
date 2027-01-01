@@ -1,1 +1,2 @@
+- Tiled roofs are streaked by soot and rain, lichen grows on them, and single tiles have been replaced.
 - Fruit before shops lies in round pieces with dark gaps between them, and porches of tiled houses have plain metal roofs.
