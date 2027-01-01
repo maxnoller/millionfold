@@ -233,7 +233,7 @@ million residents. All builds give the same two cities of 60,000 to the bit afte
 | Options of `blood build --release` | Day in ms | Ratio | Faster in | Build in s | Size in MB |
 |---|---|---|---|---|---|
 | none, as today | 143.0 | 1 | | 31 | 3.50 |
-| `--opt 3` | 143.3 | 1.00 | 4 of 12 | the same program: it is what `--release` does | 3.50 |
+| `--opt 3` | 143.3 | 1.00 | 4 of 12 | 1, so apparently the same program as today | 3.50 |
 | `--lto thin` | 137.0 | 0.96 | 12 of 12 | 39 | 3.80 |
 | `--pgo`, guided by a recorded run | 140.4 | 0.98 | 11 of 12 | 27 and 23 | 3.27 |
 | `--pgo` and `--lto thin` | 136.0 | 0.96 | 12 of 12 | 27 and 38 | 3.70 |
