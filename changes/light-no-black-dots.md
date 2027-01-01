@@ -1,0 +1,1 @@
+- **No more black dots**: water and glass with the sun exactly behind you no longer show a black dot with a bright halo
