@@ -25,6 +25,8 @@ const NOTCH: f32 = 0.25
 /// Some water always seeps through: a river keeps this much of its depth.
 const PUDDLES: f32 = 0.12
 const NONE: u32 = 4294967295
+/// What `survey` adds to the number of a reach to tell it from a distance.
+const FOUND: u32 = 2147483648
 
 /// A stream runs down a slope, a lake stands above the sea behind its lowest bank, open water is wide.
 @derive(Copy, Eq, Show, std.Variants)
@@ -121,6 +123,23 @@ priv fn split(links: [Link], amount: u32, mut into: Vec<u32>) {
     }
 }
 
+/// The mean depth of some tiles when they are full.
+priv fn depth_of(w: millionfold.world.World, tiles: [u32]) -> f32 {
+    let sum: f32 = 0.0
+    for t in tiles { sum += full_level(w, t.to_u64()) - w.height[t] }
+    sum / std.num.max(tiles.len, 1).to_f32()
+}
+
+/// After ground has moved under rivers as high as the sea, with every tile as wet or dry as it was: only their depth is new.
+pub fn deepen(mut w: millionfold.world.World) {
+    for n in 0..w.rivers.reaches.len() {
+        let q = w.rivers.reaches[n]
+        if q.course != .River { continue }
+        q.deep = depth_of(w, w.rivers.tiles.view_of()[q.from..q.to])
+        w.rivers.reaches[n] = q
+    }
+}
+
 /// Finds the reaches: water is ordered by how far it is from where it leaves the map, and cut into pieces of equal length.
 /// Lakes begin full.
 pub fn survey(w: millionfold.world.World) -> Rivers {
@@ -165,58 +184,61 @@ pub fn survey(w: millionfold.world.World) -> Rivers {
             }
         }
     }
-    let of = Vec.filled<u32>(tiles, NONE)
+    // From here on `far` also says which reach a tile belongs to, once it does.
     for start in order {
-        if of[start] != NONE { continue }
-        let id = out.reaches.len().to_u32()
+        if far[start] >= FOUND { continue }
+        let id = FOUND + out.reaches.len().to_u32()
         let course = course_of(w, start.to_u64())
         let full = full_level(w, start.to_u64())
         let band = far[start] / BAND
         let own: Vec<u32> = [start]
-        of[start] = id
+        far[start] = id
         let k: u64 = 0
         let depth: f32 = 0.0
         let ways: Vec<Link> = []
         while k < own.len() {
             let t = own[k].to_u64()
             k += 1
-            depth += full_level(w, t) - w.height[t]
+            if course != .River { depth += full_level(w, t) - w.height[t] }
             for d in 0u64..4 {
                 let j = millionfold.traffic.beside(t, d)
-                if j == nowhere || far[j] == NONE { continue }
-                if of[j] == id { continue }
-                if of[j] != NONE {
+                if j == nowhere { continue }
+                let there = far[j]
+                if there == NONE || there == id { continue }
+                if there >= FOUND {
                     let seen = false
                     for l in mut ways {
-                        if l.to == of[j] {
+                        if l.to == there - FOUND {
                             l.wide += 1
                             seen = true
                         }
                     }
-                    if !seen { ways.push(Link { to: of[j], wide: 1 }) }
+                    if !seen { ways.push(Link { to: there - FOUND, wide: 1 }) }
                     continue
                 }
-                if course_of(w, j) != course || (if course == .Lake { full_level(w, j) != full } else { far[j] / BAND != band }) { continue }
-                of[j] = id
+                if course != .Lake && there / BAND != band { continue }
+                if course_of(w, j) != course || (course == .Lake && full_level(w, j) != full) { continue }
+                far[j] = id
                 own.push(j.to_u32())
             }
         }
         let open = course == .River && own.len() > WIDEST * BAND.to_u64()
         let first = out.links.len().to_u32()
         let from = out.tiles.len().to_u32()
-        let deep = depth / own.len().to_f32()
         for l in ways { out.links.push(l) }
         if !open {
-            own.sort()
+            std.slice.sort_u32(mut own)
             out.tiles.append_copy(own)
         }
+        // Nobody asks how deep open water is.
+        let deep = if open { 0.0 } else if course == .River { depth_of(w, own) } else { depth / own.len().to_f32() }
         let room = if course == .Lake { (depth / UNIT).to_u32() } else { 0 }
         out.reaches.push(Reach {
             course: if open { .Open } else { course }, full, deep, from, to: out.tiles.len().to_u32()
             first, last: out.links.len().to_u32(), held: room, room
         })
     }
-    for t in springs { out.reaches[of[t]].springs += 1 }
+    for t in springs { out.reaches[far[t] - FOUND].springs += 1 }
     out.risen = out.held()
     let sum = Vec.filled<u32>(out.reaches.len(), 0)
     for back in 0..out.reaches.len() {
@@ -464,19 +486,22 @@ priv fn Rivers.lake_level(r: Rivers, w: millionfold.world.World, q: Reach) -> f3
 }
 
 /// Finds the reaches again after the land has changed. Water stays where it was: a lake that has just been dammed holds
-/// only what already stood there. `before` are the full levels until now, and `was` tells which tiles were wet.
-pub fn recast(mut w: millionfold.world.World, before: Vec<f32>, was: Vec<bool>) {
+/// only what already stood there. `before` are the full levels until now, none if all stood as high as the sea, and `fresh`
+/// the tiles that were dry.
+pub fn recast(mut w: millionfold.world.World, before: [f32], fresh: [u32]) {
     if !w.rivers.known { return }
     let old = std.mem.replace(mut w.rivers, Rivers {})
     let ebb = Vec.filled<f32>(millionfold.world.TILES, 0.0)
     old.ebb(mut ebb)
+    // No water has ever stood below its level by less than nothing.
+    for t in fresh { ebb[t] = -1.0 }
     let new = survey(w)
     for n in 0..new.reaches.len() {
         let q = new.reaches[n]
         if q.course == .Lake {
             let sum: f32 = 0.0
             for t in new.tiles.view_of()[q.from..q.to] {
-                if was[t] { sum += std.f32.max((if before.len() == 0 { millionfold.world.SEA } else { before[t] }) - ebb[t] - w.height[t], 0.0) }
+                if ebb[t] >= 0.0 { sum += std.f32.max((if before.len == 0 { millionfold.world.SEA } else { before[t] }) - ebb[t] - w.height[t], 0.0) }
             }
             q.held = std.num.min((sum / UNIT).to_u32(), q.room)
             // Still brimful, but for what rounding takes.
@@ -486,7 +511,7 @@ pub fn recast(mut w: millionfold.world.World, before: Vec<f32>, was: Vec<bool>) 
             let sum: f32 = 0.0
             let many: f32 = 0.0
             for t in new.tiles.view_of()[q.from..q.to] {
-                if was[t] {
+                if ebb[t] >= 0.0 {
                     sum += ebb[t]
                     many += 1.0
                 }

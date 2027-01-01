@@ -7,6 +7,7 @@ by those from January 2027 on. URGENT=1 lets `million` go before others at the c
 Without a card, or beside another program on it, the figures say nothing.
 """
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -14,6 +15,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from typing import NamedTuple
 
 LIMITS = {"best": 16.0, "high": 11.0, "middle": 7.0}
 MARGIN = 0.03  # a line fits when it is so much under its limit, not just at it
@@ -22,41 +25,100 @@ NAMED = 4  # so many passes, the dearest first
 FULL = 75  # from card.sh: the card's memory was nearly full, the times do not count
 
 
-def take(program, out, level, views):
-    """One program at one level, called directly, so that it asks for the card by itself if it can. Answers the load of the computer."""
+class Reading(NamedTuple):
+    """A line of a times.txt: milliseconds of the middle frame and the worst, megabytes, restless points, and milliseconds of each pass if known."""
+    ms: float
+    worst: float
+    memory: int
+    restless: str
+    passes: dict
+
+
+class Taken(NamedTuple):
+    """How a measurement went: the load of the computer, the percent of the card that others used meanwhile, mostly the desktop ("?" if the driver did not say), and
+    whether that was so much that the times may be too long."""
+    load: float
+    others: str
+    disturbed: bool
+
+
+class Held:
+    """The line of those that get ready beside others, kept for a comparison, so that its programs come one right after the other. Others get
+    their turn when two minutes are over, at the next moment in which that separates nothing."""
+    run, since = None, 0.0
+
+    def keep(self):
+        if not self.run:
+            self.run = subprocess.Popen(["tools/card.sh", "hold"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            if self.run.stdout.readline() != "yours\n":
+                sys.exit("card.sh did not give us the line")
+            self.since = time.monotonic()
+
+    def may_go(self, after=120.0):
+        if self.run and time.monotonic() - self.since >= after:
+            self.run.stdin.close()
+            self.run.wait()
+            self.run = None
+
+
+def asks(program):
+    """Whether a program asks for the card by itself, and so gets ready beside others."""
+    return b"CARD_TURN_VIEWS" in Path(program).read_bytes()
+
+
+def start(*command, env):
+    """Starts card.sh, and waits until it stands in line: whoever starts two at once, or after a short while, does not know which is first."""
+    run = subprocess.Popen(["tools/card.sh", *command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    note = Path(os.environ.get("CARD", "/tmp/millionfold-gpu") + f".who/{run.pid}")
+    while run.poll() is None and not (note.exists() and note.stat().st_size):
+        time.sleep(0.02)
+    time.sleep(0.1)  # from the note to the lock
+    return run
+
+
+def take(program, out, level, views, more=(), standing=None, held=False):
+    """One program at one level, called directly, so that it asks for the card by itself if it can. What was disturbed
+    card.sh measures again by itself; if that did not help, it is tried once more here, and then counts as it is. `standing` is an event for
+    the moment when it stands in line."""
     out.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k != "URGENT" or "million" in views}
-    for _ in range(3):
-        told = subprocess.run(["tools/card.sh", "measure", program, "views", out, *views, "--level", level, "--hidden"],
-                              capture_output=True, text=True, env=env)
-        if told.returncode == 0:
-            return float(Path("/proc/loadavg").read_text().split()[0])
-        if told.returncode != FULL:
+    if held:
+        env["CARD_LINE"] = "held"
+    for left in (1, 0):
+        run = start("measure", program, "views", out, *views, "--level", level, "--hidden", *more, env=env)
+        if standing:
+            standing.set()
+        _, wrong = run.communicate()
+        said = re.findall(r"card.sh: (DISTURBED, )?others used up to (\d+) %", wrong) or [("", "?")]
+        disturbed = bool(said[-1][0])
+        if run.returncode == 0 and not (disturbed and left):
+            return Taken(float(Path("/proc/loadavg").read_text().split()[0]), said[-1][1], disturbed)
+        if run.returncode not in (0, FULL):
             break
     # Told at once, for the others may wait at the card for a long time yet.
-    print(f"{program} {' '.join(views)} {level}: exit code {told.returncode}\n{told.stderr.strip()}", file=sys.stderr, flush=True)
+    print(f"{program} {' '.join(views)} {level}: exit code {run.returncode}\n{wrong.strip()}", file=sys.stderr, flush=True)
     sys.exit("a measurement failed, see above")
 
 
 def read(text, view):
-    """Milliseconds of a view, and of each of its passes if they are known, out of a times.txt."""
+    """The reading of a view out of a times.txt."""
     for line in text.splitlines():
         field = line.split("\t")
         if field[0] == view:
             passes = [p.rsplit("=", 1) for p in field[9].split(", ") if "=" in p] if len(field) > 9 else []
-            return float(field[2]), {name: int(us) / 1000 for name, us in passes}
+            return Reading(float(field[2]), float(field[3]), int(field[5]), field[7] if len(field) > 7 else "–", {name: int(us) / 1000 for name, us in passes})
     raise KeyError(view)
 
 
 def row(view, level, before, after):
     """A line of the table, and whether AFTER is far enough under the limit in every round."""
     limit = LIMITS[level]
-    mean = {name: statistics.mean(p.get(name, 0) for _, p in after) for name in after[0][1]}
+    mean = {name: statistics.mean(r.passes.get(name, 0) for r in after) for name in after[0].passes}
     dear = sorted(mean.items(), key=lambda p: -p[1])[:NAMED]
-    worst = max(t for t, _ in after)
+    worst = max(r.ms for r in after)
     fits = worst <= limit * (1 - MARGIN)
     answer = "yes" if fits else f"**no, +{worst - limit:.1f}**" if worst > limit else "**no margin**"
-    cells = [view, level.capitalize(), f"{limit:.0f}", " ".join(f"{t:.2f}" for t, _ in before), " ".join(f"{t:.2f}" for t, _ in after),
+    cells = [view, level.capitalize(), f"{limit:.0f}", " ".join(f"{r.ms:.2f}" for r in before), " ".join(f"{r.ms:.2f}" for r in after),
              answer, ", ".join(f"{name} {t:.2f}" for name, t in dear) or "–"]
     return "| " + " | ".join(cells) + " |", fits
 
@@ -73,15 +135,35 @@ def main(args):
     subprocess.run([programs["after"], "views", "--grow", *views], check=True)
     # One start for each town: loading it takes longer than the pictures.
     towns = [part for part in ([v for v in views if v == "million"], [v for v in views if v != "million"]) if part]
+    pairs = [(r, town, level) for r in range(rounds) for town in towns for level in LIMITS]
+    beside = all(asks(p) for p in programs.values())
     with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(64) as line:
+        def one(pair, which, **how):
+            r, town, level = pair
+            return take(programs[which], Path(work, str(r), which, level, town[0]), level, town, **how)
+
+        def in_one_line(those):
+            held, taken = Held(), []
+            try:
+                for pair in those:
+                    held.keep()
+                    taken += [one(pair, which, held=True) for which in programs]
+                    held.may_go()
+            finally:
+                held.may_go(0)
+            return taken
+
+        # Who is urgent, or has the card from its start to its end, has other lines: all stand there at once, in this order.
+        alone = [p for p in pairs if not beside or ("URGENT" in os.environ and p[1] == ["million"])]
         asked = []
-        for r in range(rounds):
-            for town in towns:
-                for level in LIMITS:
-                    for which, program in programs.items():
-                        asked.append(line.submit(take, program, Path(work, str(r), which, level, town[0]), level, town))
-                        time.sleep(0.05)  # they stand in line in this order
-        loads = [a.result() for a in asked]
+        for pair in alone:
+            for which in programs:
+                standing = Event()
+                asked.append(line.submit(one, pair, which, standing=standing))
+                standing.wait(60)
+        rest = line.submit(in_one_line, [p for p in pairs if p not in alone])
+        taken = [a.result() for a in asked] + rest.result()
+        loads, bad = [t.load for t in taken], sum(t.disturbed for t in taken)
 
         def found(r, which, level, view):
             first = next(t[0] for t in towns if view in t)
@@ -95,7 +177,7 @@ def main(args):
                 line, fits = row(v, level, *got)
                 good = good and fits
                 print(line)
-        print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds.")
+        print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds." + (f" {bad} of {len(taken)} measurements were disturbed each time, so their times may be too long." if bad else ""))
     return 0 if good else 1
 
 
