@@ -40,7 +40,7 @@ the full name. The game's own buildings have no prefix: `wind_farm`, `gas_plant`
 `clinic`, `hospital`, `fire_house`, `police`, `school`, `college`, `university`, `park`, `plaza`, `landfill`, `recycler`,
 `cemetery`, `crematorium`, `bus_depot`, `metro_stop`, `town_hall`, `museum`, `arena`, `hotel`, `post_office`, `phone_mast`,
 `shelter`, `reactor`, `battery`, `oil_plant`, `wood_plant`, `refuse_plant`, `river_dam`, `heat_well`, `sea_wind`, `outfall`,
-`road_yard`, `winter_yard`, `tow_post`, `car_park`, `garage`, `deep_garage`, `welfare_office`, `night_shelter`.
+`road_yard`, `winter_yard`, `tow_post`, `car_park`, `garage`, `deep_garage`, `welfare_office`, `night_shelter`, `care_house`.
 
 ## Adding and changing
 
