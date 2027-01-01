@@ -1,0 +1,2 @@
+- Tiled roofs are as dark as roofs that have seen years of rain, so they stand out from the walls below; lichen sits in small patches.
+- Roofs of sheet metal show their age: lengths that faded differently, dirt between the seams, and spots of rust.
