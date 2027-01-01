@@ -38,6 +38,8 @@ run() {
 lint() {
     # Errors and warnings stop a change, here as on GitHub. Advice on the files of this change is for the reader.
     tools/turn.sh blood lint > "$logs/findings" 2>&1 || { grep -v ': advice lint' "$logs/findings"; return 1; }
+    # One piece of advice stops it too: a new field that the tests of saved games do not name may be missing in them.
+    if grep ': advice lint\[omitted_default_field\]' "$logs/findings"; then return 1; fi
     echo "no warnings, $(grep ' advice lint' "$logs/findings" | grep -cF "${files:-none}") pieces of advice on these files: $logs/findings"
 }
 
