@@ -1,0 +1,42 @@
+# The tests: what they cost, and how to write quick ones
+
+More than 1,800 tests run for every change that can reach them. What they cost is paid by everybody who waits for a place on GitHub, where
+twenty machines serve all pull requests.
+
+## Where the time goes on GitHub
+Measured on 1 January 2027, in seconds on one machine with four cores:
+
+| | |
+|---|---|
+| getting a machine ready | 15 to 30 |
+| types and lint of the whole game | 25 to 30 |
+| compiling the game for a program of tests, however few are in it | 45 to 65 |
+| running all tests once they are compiled | 215 to 310 |
+| building and packing the game on the older system | 80 to 140 |
+
+- **Blood puts at most 512 tests into one program** and compiles the whole game again for the next 512. So the number of tests counts, and
+  `tools/shard.py` deals them out so that the machines together build as few programs as they can. 36 tests take 80 s, of which 5 are tests.
+- One machine does all of it when it answers in about the time that building, packing and starting the game takes beside it. Otherwise
+  there are two. More would answer hardly sooner, and each begins by compiling.
+- Without `--release` compiling is twice as quick, but half of the tests then take 960 s instead of 109. `BLOOD_THREADS` makes no
+  difference, and with two `BLOOD_JOBS` instead of four everything takes a quarter longer.
+
+## Keeping the compiler's work between runs does not pay
+Tried on 1 January 2027 with Blood 0.0.28, so that nobody has to try it again:
+
+- A store (`~/.cache/blood`) from another machine is thrown away: Blood ties it to one folder on one disk. 253 s with it, 252 s without.
+- If Blood took it, 3 to 91 of about 270 objects would still fit after four merges, for the whole game is split anew after each change. That
+  saves 4 to 17 s a step and costs fetching 630 to 1,046 MB each time. GitHub keeps 10 GB for all branches.
+- **The store also holds the results of tests.** Whoever shares it must set `BLOOD_NO_VERDICT_CACHE=1`, or a test may count as passed that
+  never ran.
+
+What would help is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
+
+## Writing a quick test
+- A day of a small town takes 8 ms, an empty city 55 ms, a window with the whole interface 100 ms. Hundreds of days are seconds.
+- Grow a town once and give each case a `clone()`. Look at one long run with several assertions instead of living it again in another test.
+- Compare maps by a number, not by a text: `millionfold.tileprint.print`. Load and save without packing: `Loader`, `written` and `apart` in
+  `src/save_twins_tests.blood`. Listen to one recording several times: `millionfold.sound_bench.levels`.
+- The same seed finds the same faults every time. A few rounds belong here, other seeds each time into the long runs (`soak.yml`).
+- Before you make a test quicker, plant faults: break the code in ten places, one at a time, and see that the quick test finds what the slow
+  one found.
