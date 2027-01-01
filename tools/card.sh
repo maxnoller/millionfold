@@ -69,6 +69,18 @@ unset CARD_SCRIPT
 [ $# -ge 2 ] || [ "$kind" = queue ] || kind=help
 # The checkout in which somebody stands, or the folder if it is none.
 checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
+# Who waits: each agent has a group of processes of its own, whatever folder it works in and whatever it leaves running. Without one, the checkout.
+owner() {
+  local group
+  group=$(sed -n 's|^0::.*/||p' "/proc/$1/cgroup" 2> /dev/null)
+  case "$group" in *.scope) echo "${group%.scope}" ;; *) checkout "$(readlink "/proc/$1/cwd")" | tr -c 'A-Za-z0-9.\n' - ;; esac
+}
+workspace() { # the folder in /var/tmp or /tmp, or the checkout
+  local folder
+  folder=$(readlink "/proc/$1/cwd")
+  case "$folder" in /var/tmp/*) folder=${folder#/var/tmp/} ;; /tmp/*) folder=${folder#/tmp/} ;; *) folder=$(checkout "$folder"); folder=${folder##*/} ;; esac
+  echo "${folder%%/*}"
+}
 if [ "$kind" = drop ]; then
   mine=$(checkout "$PWD") n=0
   [ "$2" ] || { echo "card.sh: drop needs a text" >&2; exit 2; }
@@ -102,13 +114,18 @@ if [ "$kind" = queue ]; then
     [ -e "$f" ] || continue
     if flock -n "$f" true; then rm -f "$f"; continue; fi
     read -r what since rest < "$f" || continue
-    [ "$what" != waits ] || rest="$rest $(old "${f##*/}" "$rest")"
+    if [ "$what" = waits ]; then
+      rest="$rest $(old "${f##*/}" "$rest")"
+      # They wait for others, see `loads` below.
+      [[ "$(readlink "/proc/${f##*/}/fd/7")" != *.line ]] || rest=${rest/ready before/ready before (older card.sh)}
+      echo "${f##*/}" >&9
+    fi
     echo "$what $since $rest"
-  done | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
-    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "ready" : text ~ /^picture/ ? "picture" : "measure" }
-    function more(l, at) { return l == "ready" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
+  done 9> "$g.who/.$$" | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
+    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before \(/ ? "ready" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
+    function more(l, at) { return l == "ready" || l == "loads" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
     BEGIN {
-      took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["ready"] = 40
+      took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["ready"] = 400; took["loads"] = 40
       while ((getline row < turns) > 0) { split(row, t, " "); sum[t[1]] += t[2]; n[t[1]]++ }
       for (l in n) if (n[l] >= 5) took[l] = sum[l] / n[l]
       # So many urgent runs share a turn.
@@ -117,12 +134,18 @@ if [ "$kind" = queue ]; then
     { what[NR] = $1; age[NR] = now - $2; sub(/^[^ ]+ [^ ]+ /, ""); text[NR] = $0; of[NR] = line($0)
       if (what[NR] == "waits") place[NR] = ++many[of[NR]] }
     END {
-      for (l in many) round += l == "ready" ? 20 : took[l]
+      for (l in many) round += l == "ready" || l == "loads" ? 20 : took[l]
       for (i = 1; i <= NR; i++) if (what[i] != "waits") printf "%-7s %4d s               %s\n", what[i], age[i], text[i]
-      split("urgent ready picture measure", order, " ")
-      for (k = 1; k <= 4; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
+      split("urgent loads ready picture measure", order, " ")
+      for (k = 1; k <= 5; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
         printf "%-7s %4d s, %3d min more  %s\n", "waits", age[i], more(order[k], place[i]) / 60 + 0.5, text[i]
     }'
+  # Whose they are, whatever folder they stand in, so that everybody sees what he asks of the others.
+  while read -r p; do echo "$(owner "$p") $(workspace "$p")"; done < "$g.who/.$$" | sort | uniq -c | sort -rn |
+    awk '{ n[$2] += $1; all += $1; if (!($2 in name)) { name[$2] = $3; order[++k] = $2 } else if (index(" " name[$2] " ", " " $3 " ") == 0) name[$2] = name[$2] " " $3 }
+      END { if (!all) exit; for (i = 1; i <= k; i++) { b = 0; for (o in n) if (!(o in done) && (!b || n[o] > n[b])) b = o; done[b] = 1; text = text (i > 1 ? ", " : "") n[b] " " name[b] }
+        print all " wait, by workspace: " text }'
+  rm -f "$g.who/.$$"
   if ! flock -n "$g.lock" true && ! grep -qs '^has' "$g".who/*; then
     echo "has            somebody with flock or an older card.sh. Who has opened the lock, and the age of each program, waiting included:"
     # shellcheck disable=SC2046 # one word for each process
@@ -184,7 +207,7 @@ case "${URGENT:+.sh }${1##*/} ${2:-}" in
 *) asks="" ;;
 esac
 
-line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=ready
+line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=loads
 doing="$kind${URGENT:+, urgent,}${asks:+, ready before,} in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' ' | cut -c1-120)"
 note() { echo "$1 $(date +%s) $doing" > "$g.who/$$"; }
 note waits
@@ -266,10 +289,10 @@ urgent_turn() {
 # measures; that somebody is told at the end, and not in a line that gets overlooked, but with an exit code of its own.
 watch_room() {
   rooms=$g.who/.$$
-  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 4>&- 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
   # Which other programs the card worked for: the desktop, or one that somebody started without this queue.
-  "$(dirname "$0")/card_others.py" "$g.who/$$" $$ > "$rooms.others" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  "$(dirname "$0")/card_others.py" "$g.who/$$" $$ > "$rooms.others" 2> /dev/null 4>&- 6>&- 7>&- 8>&- 9>&- &
   meter=$!
 }
 was_full() {
@@ -312,10 +335,21 @@ if [ "$asks" ]; then
   # two have a town on the card at most. A program takes about 2.4 of the card's eight gigabytes with its town, with `million` up to 4.2,
   # and beside it there has to be room for the desktop and for one of the others. Whoever loads as the second looks for its room
   # only when the one who has the card has taken his, and stands still while somebody measures.
-  second() { ! flock -n "$g.ready" true; }
+  # `line` is that of older scripts, before #223 until they end, and hours long. So the newer ones have `loads`. An older one with its town on
+  # the card counts as one of the two: who loads takes `line` as well, so that none of them begins meanwhile, or is beside one
+  # and waits until nobody else is ready.
+  older=""
+  second() { ! flock -n "$g.ready" true || { [ "$older" ] && ! flock -n "$g.line" true; }; }
   if [ -z "$again" ]; then
-    exec 7> "$g.line"
+    exec 7> "$g.loads"
     flock 7 6>&-
+    exec 4> "$g.line"
+    until flock -n 4; do
+      older=yes
+      ! flock -n "$g.ready" true || break
+      sleep 0.3 6>&-
+      older=""
+    done
   fi
   start=$SECONDS
   for _ in $(seq 600); do
@@ -342,7 +376,7 @@ if [ "$asks" ]; then
   fi
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
-  timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- 9>&- <&0 &
+  timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 7>&- 8>&- 9>&- <&0 &
   run=$! lock="" still="" looked=0
   go_on() { [ ! "$still" ] || { kill -CONT -- "-$run"; kill "$still"; } 2> /dev/null; still=""; }
   # shellcheck disable=SC2086 # nothing, when nobody waits
@@ -367,7 +401,7 @@ if [ "$asks" ]; then
             exec 9> "$g.ready"
             flock 9 6>&- & lock=$!
             wait $lock
-            exec 7>&-
+            exec 7>&- 4>&-
           fi
           exec 3> "$g.first"
           flock 3 6>&- & lock=$!
@@ -404,7 +438,7 @@ if [ "$asks" ]; then
       if second && grep -qsE '^has [0-9]+ measure' "$g".who/*; then
         if [ ! "$still" ] && kill -STOP -- "-$run" 2> /dev/null; then
           # If this script is killed by force meanwhile, somebody has to wake the program, which then ends at the limit above.
-          (read -rt 600 <> <(:); kill -CONT -- "-$run") > /dev/null 2>&1 6>&- 7>&- 8>&- 9>&- &
+          (read -rt 600 <> <(:); kill -CONT -- "-$run") > /dev/null 2>&1 4>&- 6>&- 7>&- 8>&- 9>&- &
           still=$!
         fi
         ready=$SECONDS
