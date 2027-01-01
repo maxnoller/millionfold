@@ -1,7 +1,7 @@
 # The reference views
 
-Eighteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
-looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: nine views at eye level in the
+Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
 street, seven from the height at which people play, one of a whole town, one of a city of a million.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
@@ -11,8 +11,8 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
-restless. Both towns are grown once, in about ten seconds each, and kept in `~/.cache/millionfold/views`; from then on a view takes
-about two seconds. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
+restless. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
 
@@ -20,6 +20,7 @@ Two programs side by side, for a pull request:
     tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets avenue rain
     tools/pictures.sh TOPIC /tmp/sheets/avenue.jpg /tmp/sheets/rain.jpg
 
+It asks for the card once for each view, so that others get their turn in between.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
