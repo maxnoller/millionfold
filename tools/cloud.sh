@@ -23,7 +23,8 @@ base="mf-base-$(echo "$version" | tr . -)"
 pool=${POOL:-/tmp/millionfold-pool}
 mkdir -p "$pool"
 out=$(mktemp -d /tmp/millionfold-cloud.XXXXXX)
-# /tmp is memory: the logs of earlier runs go after a day.
+# /tmp is memory: the logs of earlier runs go after a day, and after an hour the packed program of a run that could not tidy up.
+find /tmp -maxdepth 2 -user "$(id -un)" -path '/tmp/millionfold-cloud.??????/packed' -mmin +60 -delete 2> /dev/null
 find /tmp -maxdepth 1 -user "$(id -un)" -name 'millionfold-cloud.??????' -mmin +1440 -exec rm -r {} + 2> /dev/null
 find "$pool" -maxdepth 1 -name 'r*.run' -mmin +1440 -delete
 mine="" jobs="" keep="" cut=""
@@ -73,7 +74,7 @@ give_back() {
   wait
   [ -z "$keep" ] || [ -z "$cut" ] || [ ! -s "$pool/$run.run" ] || echo "the programs go on there; to follow them again: tools/cloud.sh join $run"
   # The logs stay for a day; the copies of the sources and of a built program do not.
-  rm -rf "$out/src" "$out/down" "$out/text"
+  rm -rf "$out/src" "$out/down" "$out/text" "$out/packed"
   if [ -n "$mine" ]; then (trap '' HUP; sleep 1220; tidy) > /dev/null 2>&1 < /dev/null & fi
 }
 trap give_back EXIT
@@ -160,12 +161,12 @@ send() {
   ready "$1" && "$boat" exec "$1" --timeout 60 -- sh -c 'find /dev/shm -mindepth 1 -delete' > "$2" 2>&1 &&
     "$boat" push "$1" "$out/src" --to "$work" >> "$2" 2>&1 || { cat "$2"; return 1; }
 }
-# On some fresh machines the compiler gives up at once ("the compiler store could not be read"), with its store on the disk
-# or in memory, and starts well a moment later: `blood` tries again when it could not even start. A test that failed is
-# never repeated.
+# On some fresh machines the first call of the compiler gives up ("the compiler store could not be read", or "source is
+# corrupt" after some twenty seconds), with its store on the disk or in memory, and the next one works: `blood` tries again
+# when it could not even start. A test that failed is never repeated.
 warm='export PATH=$HOME/.blood/bin:$PATH; mkdir -p /dev/shm/blood; blood() { t=0; while :; do
   BLOOD_DB=${BLOOD_DB:-/dev/shm/blood/db} command blood "$@" > /dev/shm/said.$$ 2>&1; c=$?; t=$((t + 1))
-  if [ $c != 0 ] && [ $t -lt 4 ] && grep -q "compiler store could not be read" /dev/shm/said.$$ && ! grep -q "executed=[1-9]" /dev/shm/said.$$; then echo "the compiler could not start, once more"; sleep 3; continue; fi
+  if [ $c != 0 ] && [ $t -lt 4 ] && grep -qE "compiler store could not be read|source is corrupt" /dev/shm/said.$$ && ! grep -q "executed=[1-9]" /dev/shm/said.$$; then echo "the compiler could not start, once more"; sleep 3; continue; fi
   cat /dev/shm/said.$$; return $c; done; }'
 # begin MACHINE SECONDS COMMAND: starts a program there that needs no connection, and says its number in $there.
 begin() {

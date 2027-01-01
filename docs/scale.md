@@ -98,8 +98,17 @@ In no view was a frame longer than 31 ms, and at "high" 0.7 to 4.3 % of the undi
 | day | 1.0 / 2.7 / 2.9 / 4.0 ms | 1.4 / 3.5 / 5.3 / 6.7 ms | 4.4 / 5.9 / 6.3 / 7.4 ms |
 | night | 1.9 / 4.5 / 5.0 / 7.0 ms | 1.8 / 3.9 / 5.9 / 6.6 ms | 5.2 / 5.8 / 5.3 / 7.2 ms |
 
-Each step down spares the card work, but for "high" to "middle" from far away at night. The processor's part stays the same, so the whole frame does
-not always get shorter: in the generated city, near by day, "low" (8.1 ms) was no faster than "middle" (7.7 ms). All four qualities can
+Each step down spared the card work then, but for "high" to "middle" from far away at night. The whole frame gets shorter with each step, there too.
+In a city of 1,000,000 (`smooth steps 1000000`, 1920x1080, all four in turns in one run, the time that a quarter of 80 frames kept to),
+best / high / middle / low, two runs by day and one at night:
+
+| | Day | Day again | Night, newer version |
+|---|---|---|---|
+| street | 18.8 / 17.5 / 11.5 / 6.3 ms | 19.2 / 17.8 / 11.9 / 6.4 ms | 20.1 / 18.2 / 11.3 / 6.5 ms |
+| quarter | 20.7 / 18.5 / 11.6 / 5.2 ms | 21.7 / 19.2 / 12.0 / 5.2 ms | 19.1 / 17.0 / 10.1 / 4.8 ms |
+| city | 12.6 / 12.4 / 10.8 / 5.4 ms | 13.2 / 12.8 / 11.5 / 6.1 ms | 12.2 / 11.5 / 10.0 / 5.5 ms |
+
+From far away "best" and "high" are close together, 0.2 to 0.8 ms. All four qualities can
 be changed while the game runs (`tour=3210` in one go).
 
 **With everything counted.** Here the work between two frames is in as well, that is, sending a day off and taking it back, and so is every
@@ -120,6 +129,13 @@ frame, also those in which other programs held the processor. Work of the proces
 | grown, middle view | high | 4.9 ms | 21.8 ms | 39.8 ms | 21 of 823 (3 %) | | 29 |
 | generated 1M, middle view, three times | high | 9.1 to 9.8 ms | 22.1 to 26.3 ms | 100.5 ms | 199 of 2,732 (7 %) | | 14 to 26 |
 | generated 3M, middle view, three times | high | 11.3 to 12.1 ms | 28.8 to 30.6 ms | 60.4 ms | 365 of 2,088 (17 %) | | 12 to 26 |
+| *0.0.28 and the work of 1 January (advisor in small pieces), with the version of the morning in turn, A B A B, 20 s each:* | | | | | | | |
+| grown, middle view, morning | high | 5.7 to 5.9 ms | 18.1 to 21.1 ms | 806.6 ms | 36 of 2,214 (1.6 %) | | 14 to 25 |
+| grown, middle view, now | high | 5.9 to 6.3 ms | 14.5 to 15.5 ms | 30.2 ms | 18 of 2,295 (0.8 %) | | 14 to 25 |
+| generated 1M, middle view, morning | high | 9.6 to 10.1 ms | 21.0 to 25.5 ms | 42.9 ms | 161 of 2,095 (7.7 %) | | 14 to 25 |
+| generated 1M, middle view, now | high | 10.4 to 10.5 ms | 22.2 to 23.1 ms | 45.0 ms | 212 of 2,125 (10 %) | | 14 to 25 |
+| generated 3M, middle view, morning | high | 12.1 to 13.0 ms | 28.0 to 32.1 ms | 45.9 ms | 408 of 1,920 (21 %) | | 14 to 25 |
+| generated 3M, middle view, now | high | 12.2 to 13.3 ms | 28.3 to 32.5 ms | 143.2 ms | 451 of 1,805 (25 %) | | 14 to 25 |
 
 On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
 0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
@@ -127,18 +143,47 @@ people). At three million one frame in eight is still too long; before, on a mac
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26); at three million a day takes 1.3 s behind the frames, and 19 days passed in 20 s.
 
-**Starting.** From the start of the program to the saved city of a million on the screen (`pace from=FILE programs=DIR`), with 90 frames drawn: 4 to 5 s. When a
-version starts for the first time, the card's driver has to translate all shaders:
+**Starting.** From the start of the program to the saved city of a million (`pace 1 1 1920 1080 from=FILE start`, which prints this split), load 14 to 18. When a version
+starts for the first time, the card's driver has to translate all shaders, and keeps the result in a store of its own:
 
-| First start | Load | The city runs after | With 90 frames |
+| | The city is loaded after | Its first picture is there after | With 90 frames |
 |---|---|---|---|
-| one after the other, as before | 14 to 19 | 8.9, 9.5 s | 11.5, 12.3 s |
-| with five copies of the game that translate side by side | 13 to 18 | 5.7, 6.0, 6.1, 8.2, 9.6 s | 7.9, 8.2, 8.6, 11.1, 12.3 s |
-| the same | 24 | 11.0 s | 14.2 s |
+| Later start | 1.5, 1.5 s | 3.1, 3.1 s | 4.6, 4.6 s |
+| First start, the driver translates side by side | 8.1, 9.3 s | 9.8, 10.9 s | 11.3, 12.5 s |
+| First start, one program after the other, for drivers that cannot do that | 14.9 s | 16.8 s | 18.4 s |
+| First start before, with five copies of the game | 11.5, 11.2 s | 13.5, 13.2 s | 15.0, 14.8 s |
 
-What the copies made is kept in `~/.cache/millionfold/programs`. That saves only half of the work: the driver finishes each program itself when it is first drawn with,
-one at a time, so the game does that while the window says that the graphics card is getting ready (`opening.blood`). To be faster still, the shaders would have to
-become cheaper to translate: land, solids and the three kinds of meshes take three quarters of the time. Forbidding the driver to unroll loops did not help reliably.
+A later start spends 0.6 s on the scene without its programs, 0.2 s on the programs, 0.6 s on loading and 1.6 s on the first frame. The scans are on the card 0.1 s after it.
+All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well. With them, a single first start at High took 15.7 s
+to the end of the first frame, with 8 of 12 processors busy and the first frame already on many threads.
+
+**The first frame of a large city** takes in the whole map. Since January 2027 many threads work out its land, houses and plants, and the card gets them in the same order as
+before. Four starts of each version in turn, no new builds meanwhile, but other programs kept 4.6 to 7.7 of the 12 processors busy. From the lowest to the highest:
+
+| Saved city of a million, later start | One thread | Many threads |
+|---|---|---|
+| From the start of the program to the end of the first frame | 3.45 to 3.67 s | 2.62 to 2.94 s |
+| News of the city in that frame | 1.44 to 1.58 s | 0.91 to 1.02 s |
+| of it, land and houses | 0.52 to 0.62 s | 0.14 to 0.17 s |
+| of it, plants | 0.25 to 0.32 s | 0.13 to 0.18 s |
+| of it, roads, which had many threads already | 0.33 to 0.39 s | 0.32 to 0.39 s |
+
+The desktop used up to 10 % of the card meanwhile. What is left beside the roads: cutting the land, on many threads already, 0.11 to 0.14 s, and its shores and heights, where
+each point needs its neighbour, 0.10 to 0.12 s. `pace ... start` prints this split.
+
+Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
+Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
+the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Another process can, if it is the only one
+and has ended before the game draws for the first time: the driver reads its store once, and of two processes that fill it at the same time it reads only one. So a
+helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+
+| Program | Instructions | Both halves, alone | Code of the card |
+|---|---|---|---|
+| houses (`mesh`) | 12,000 | 6.0 s | 2.4 s |
+| houses that fade (`mesh_melt`) | 12,000 | 6.6 s | 2.8 s |
+| distant houses (`mesh_far`) | 5,400 | 2.8 s | 1.1 s |
+| land | 5,600 | 2.1 s | 1.3 s |
+| solids | 3,600 | 1.0 s | 0.3 s |
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
@@ -189,27 +234,49 @@ slowest orders at the end. Generated city of 1.0 to 1.2 million, fastest speed, 
 | four a second | before 0.3.0 | 15 to 28 | 4,424 | 442 (10 %) | 9 | 175 ms |
 | one a second | with 0.3.0 | 24 to 30 | 2,297 | 177 (8 %) | 3 | 69 ms |
 
-The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. It is not met: the step takes 0.8 ms (median) but 3.6 to
-4.7 ms in one frame of a hundred, on a crowded machine 5 to 6 ms. The slowest orders were a stroke of the brush (up to
-48 ms) and undoing one (up to 65 ms), then changes to lines and junctions (20 to 32 ms, measured before these became faster). The other frames over 50 ms come
-from threads of street life, most likely waiting for a processor, for they were far more frequent on a crowded machine.
+**Ten minutes.** The aim (P2) is ten minutes without a frame over 50 ms, and at most 4 ms for a step of the city. Flown on 1 January, a minute for each of the
+seeds 31 to 40 at one order a second, on a computer that others kept busy (load 22 to 37):
+
+| | |
+|---|---|
+| frames | 29,771 |
+| over 16.7 ms | 3,395 (11 %) |
+| over 50 ms | 28 (0.09 %), none to six in a minute |
+| a step of the city | 1.0 to 1.5 ms (median), 2.6 to 3.9 ms in one frame of a hundred, longest 18.0 ms |
+| slowest orders | undo of a lane 67 ms, undo of cleared land 52 ms, a ramp 36 ms, a brush by the water 31 ms |
+
+It is not met. In one of the ten minutes the computer ran out of memory, and a single frame stood still for 4.2 s. Since then `pace` tells of every slow part of a
+frame how long its thread ran, waited for a processor, or slept. Two of the seeds flown again show which frames were the game's own work:
+
+| Work of one frame | Time | Of that the thread ran | What became of it |
+|---|---|---|---|
+| cutting the land for roads after a ramp or a brush | 63 ms | 53 ms | a few chunks a frame, `Land.cut_some` |
+| a road mesh with a large junction | 43 ms | 49 ms, with what is drawn after it | goes on in the next frame, `Feed.hurry` |
+| a ramp | 39 ms | 39 ms | open |
+| undoing an even slope | 32 ms | 32 ms | open |
+| undoing a lane | 67 ms | not slow when flown again | had probably waited |
+
+`news_bench` gives the same orders without a picture and times what follows them. Before and after in turn, alone on the computer (`tools/bench.sh`), two seeds, for
+one frame in a hundred: layout and cuttings 10.2 and 8.5 ms before, 4.9 and 6.6 ms now; the longest piece of a road mesh 8.4 and 11.4 ms before, 2.5 and 4.2 ms now.
+The land under a wide ramp takes up to eight frames to follow instead of one.
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
-slowest, in a grown city of 447,000 people with 1,045 pieces of road, and in a generated one of a million with 6,565:
+slowest, in a grown city of 447,000 people with 1,045 pieces of road (the worse of two runs, in turn), and in a generated one of a million with 6,565. Before, each
+try made an index for the whole map, twice; now it covers the surroundings of the order, so a larger map costs nothing more:
 
-| Order | 447,000: shown | refused | laid | A million: shown | refused | laid |
-|---|---|---|---|---|---|---|
-| roundabout | 3.8, 9.7 | 2.4, 6.0 | 4.0, 8.7 | 3.7, 6.3 | 2.4, 3.8 | 4.0, 4.6 |
-| interchange | 4.6, 7.7 | 3.5, 25.4 | 15.8 | none | 4.4, 39.6 | none |
-| ramps alone | none | 3.3, 7.2 | none | 6.4, 7.5 | 2.9, 4.4 | 7.4, 10.1 |
-| cloverleaf | 3.7, 3.9 | 3.3, 6.6 | 4.3 | none | 5.4, 25.8 | none |
-| moving a joint | 7.1, 11.9 | 2.0, 2.7 | 7.8, 9.8 | 6.6, 10.5 | 2.4, 3.9 | 8.0, 11.2 |
-| street | 0.03, 0.08 | 0.02, 0.05 | 0.2, 0.8 | 0.03, 0.2 | 0.02, 0.04 | 0.6, 0.9 |
-| another kind of road | 0.00, 0.06 | none | 0.1, 0.4 | 0.03, 0.2 | none | 0.4, 0.5 |
+| Order | 447,000: before | Now | A million: before | Now |
+|---|---|---|---|---|
+| roundabout, fits | 3.4, 4.5 | 1.4, 1.8 | 3.7, 5.8 | 1.6, 2.1 |
+| roundabout, refused | 2.1, 3.3 | 0.2, 0.3 | 2.4, 4.2 | 0.2, 2.7 |
+| interchange, refused | 3.4, 18.6 | 0.8, 2.7 | 4.0, 35.2 | 1.6, 10.9 |
+| ramps alone, fit | none | none | 6.5, 11.5 | 4.2, 6.5 |
+| cloverleaf, refused | 3.1, 13.3 | 0.9, 1.7 | 4.4, 19.4 | 2.0, 5.4 |
+| moving a joint, fits | 7.2, 10.6 | 4.9, 12.0 | 6.4, 10.3 | 4.1, 7.5 |
+| street | 0.03, 0.08 | 0.03, 0.08 | 0.02, 0.04 | 0.02, 0.03 |
 
-The size of the city does not matter, for only the surroundings are tried. None takes 50 ms. The slowest are interchanges that are refused: their ramps are tried
-at up to eight more places along the road before the game says no. Together with the rest of a frame such a try can still go past 50 ms.
+One of the tries before took 121 ms, a joint that was moved, in one of two runs; it did not come again and is left out. The slowest are interchanges that are refused:
+their ramps are tried at up to eight more places along the road before the game says no, now without dividing the land beside them.
 
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
@@ -293,9 +360,47 @@ both started with the same number. Rented machines cannot show a few percent: th
 | 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
 | bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
 | nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
+| the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
+| bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
+| the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
+| long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
+| **lorries out of a bend, short pieces of a ring, where bicycles wait (#170)** | 1 to 24 | **0** | 0 | 0 | 834 s |
 
-**Not reached yet:** the aim is no overlap at all. Seed 9 still has a lorry that turns right and touches a bicycle at the line by 4 cm, seed 4 two tippers that turn
-side by side, 7 cm. Some vehicles stand for a quarter of an hour.
+**No overlap in twenty-four cities**, 24,130 to 37,471 vehicles. This is no promise for every city: two versions on the way to this one were clean in 23 of 24,
+each with another seed, for any change of the rules gives every city another course. So these seeds run again after each change of how vehicles drive.
+**Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
+not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
+`streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
+
+**Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
+pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after
+10,000 steps (before #142):
+
+| Trips an hour | Seeds | Vehicles | Standing over five minutes | Over ten |
+|---|---|---|---|---|
+| 1,000,000 | 17, 9, 15, 2, 5, 12 | 33,900 to 36,400 | 636 to 1,022 | 0 to 93 |
+| 500,000 | 17, 9, 2 | 44,400 to 45,000 | 400 to 686 | 7 to 15 |
+| 200,000 | 17 | 33,700 | 206 | 0 |
+| 100,000 | 17, 9, 2 | 20,300 to 21,200 | 4, 2, 0 | 0 |
+| 50,000 | 17, 9 | 10,300 | 0 | 0 |
+
+So waits are judged at 100,000 trips, which still keeps more than 20,000 vehicles on the road; overlaps are looked for at 1,000,000.
+
+**In saved cities** it is the same: the street near the camera is sent more cars than its lanes can take. The traffic model counts each car three times,
+since the map is about a third as wide as a real city (`Purpose.rush` in `src/travel.blood`), and the street takes that number as it is. Ten minutes, one
+seed each, `jams 6000 CITY.city X Z RULE SHARE`:
+
+| Streets around | Cars sent | Vehicles at the end | Standing over a minute | Longest wait |
+|---|---|---|---|---|
+| million city, 512.5 512.5 | all | 3,941 | 500 | 286 s |
+| | a third | 1,482 | 62 | 172 s |
+| | a third, lights where the model has them | 1,431 | 99 | 160 s |
+| Velmouth, 470 437.5 | all | 919 | 24 | 273 s |
+| | a third | 261 | 15 | 76 s |
+| | a third, lights where the model has them | 223 | 0 | 49 s |
+
+With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
+roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and

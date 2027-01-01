@@ -9,9 +9,9 @@
 /// - The glow, which these surfaces have none of, says how paint lies on its strip, see `Coat.reach`.
 namespace millionfold.roadmesh
 
-/// Whether a surface is like any other, is part of `Pen.way`, or is a track of wheels on it.
+/// Whether a surface is like any other, is part of `Pen.way`, is a track of wheels on it, or is paving beside it.
 @derive(Copy, Eq, Show)
-enum Lay { Plain, Here, Track }
+enum Lay { Plain, Here, Track, Walk }
 
 /// The road or junction that is being drawn.
 @derive(Copy)
@@ -19,16 +19,23 @@ struct Way {
     /// The number of the road's table, or nothing on the plate of a junction.
     look: Option<f32> = .None
     long: f32 = 0.0
+    /// How far the junction at either end reaches into it, the farther one of the two.
+    mouth: f32 = 0.0
     /// From 0, just laid, to 1.
     age: f32 = 0.3
     seed: u32 = 0
     /// Traffic: 0 lane, 1 street, 2 avenue, 3 highway.
     class: u32 = 1
+    /// How its pavements are laid, see `paving_at`.
+    stones: u32 = 0
     /// Whether whoever arrives at the near and at the far end has to stop there.
     stop0: bool = false, stop1: bool = false
 }
 
 fn class_of(k: millionfold.world.Road) -> u32 { match k { .None | .Lane => 0, .Street => 1, .Avenue => 2, .Highway => 3 } }
+
+/// Ramps are laid like the motorway they belong to.
+fn Profile.class(p: Profile) -> u32 { if p.is_ramp() { 3 } else { class_of(p.kind) } }
 
 /// The age that roads in this condition have on the whole.
 fn usual_age(worn: u64) -> f32 { 0.38 + worn.to_f32() * 0.17 }
@@ -46,7 +53,7 @@ fn Works.way(w: Works, i: u64, mid: Spot) -> Way {
     let sp = w.spans[i]
     let seed = seed_at(mid.x, mid.z)
     Way {
-        look: .Some(w.looks.number(sp.p, sp.form, false) ?? 0.0), long: sp.len, age: age_at(mid.x, mid.z, sp.p.worn, seed), seed, class: class_of(sp.p.kind)
+        look: .Some(w.looks.number(sp.p, sp.form, false) ?? 0.0), long: sp.len, mouth: std.f32.max(sp.s0, sp.len - sp.s1), age: age_at(mid.x, mid.z, sp.p.worn, seed), seed, class: sp.p.class(), stones: paving_at(mid.x, mid.z, sp.p.class())
         stop0: w.gate(i, false).line != .None, stop1: w.gate(i, true).line != .None
     }
 }
@@ -54,14 +61,23 @@ fn Works.way(w: Works, i: u64, mid: Spot) -> Way {
 /// The plate of a junction.
 fn plate_way(node: Node, top: millionfold.world.Road, worn: u64) -> Way {
     let seed = seed_at(node.x, node.z)
-    Way { age: age_at(node.x, node.z, worn, seed), seed, class: class_of(top) }
+    Way { age: age_at(node.x, node.z, worn, seed), seed, class: class_of(top), stones: paving_at(node.x, node.z, class_of(top)) }
 }
 
-/// Bits 0 to 9 the length in half metres, 10 and 11 the stops at the near and the far end, 12 to 19 a seed, 20 and 21 the
-/// class; as a number from 0 to 1.
+/// Metres from the joints within which no cover and no drain lies, for the plate of the junction would cut it in half. The same
+/// numbers stand in `roadglsl`. Where a junction reaches even further, the street has none at all.
+const KEEP_OFF: [f32; 3] = [8.0, 16.0, 28.0]
+
+fn Way.clear(y: Way) -> u32 {
+    for k in 0u32..3 { if y.mouth + 0.6 <= KEEP_OFF[k.to_u64()] { return k } }
+    3
+}
+
+/// Bits 0 to 8 the length in metres, 9 and 10 the first of `KEEP_OFF` that is longer than the mouths, 11 and 12 the stops at
+/// the near and the far end, 13 to 20 a seed, 21 and 22 the class; as a number below 0.5, for what is above belongs to houses.
 fn Way.variety(y: Way) -> f32 {
-    let stops: u32 = (if y.stop0 { 1024u32 } else { 0 }) + (if y.stop1 { 2048u32 } else { 0 })
-    (std.num.min((y.long * 2.0 + 0.5).to_u32(), 1023) + stops + (y.seed & 255) * 4096 + y.class * 1048576).to_f32() / 16777216.0
+    let stops: u32 = (if y.stop0 { 2048u32 } else { 0 }) + (if y.stop1 { 4096u32 } else { 0 })
+    (std.num.min((y.long + 0.5).to_u32(), 511) + y.clear() * 512 + stops + (y.seed & 255) * 8192 + y.class * 2097152).to_f32() / 16777216.0
 }
 
 /// A corner of a carriageway or of paint.
@@ -73,20 +89,26 @@ fn Pen.lay(mut o: Pen, p: Spot, n: Spot, skin: Skin) {
     for f in item { o.m.data.push(f) }
 }
 
-/// The same mesh with paint and tracks of wheels at its end.
-priv fn paint_last(move m: millionfold.mesh.Mesh) -> millionfold.mesh.Mesh {
-    let n = millionfold.mesh.FLOATS * 3
-    let solid = Vec.with_capacity<f32>(m.data.len())
+/// The same mesh in three parts: what throws shadows, then the surfaces of roads and pavements, then paint and tracks of wheels.
+/// A surface that faces the sky lies on the ground or on a bridge, which has more in its deck to throw the shadow, see `SHADE`.
+priv fn sorted(move m: millionfold.mesh.Mesh) -> millionfold.mesh.Mesh {
+    let floats = millionfold.mesh.FLOATS
+    let all = Vec.with_capacity<f32>(m.data.len())
+    let flat: Vec<f32> = []
     let paint: Vec<f32> = []
     let i: u64 = 0
     while i < m.data.len() {
-        let one = m.data.view_of()[i..i + n]
-        if one[3] == millionfold.mesh.Material.Marking.id() { for f in one { paint.push(f) } } else { for f in one { solid.push(f) } }
-        i += n
+        let one = m.data.view_of()[i..i + floats * 3]
+        let of = one[3]
+        if of == millionfold.mesh.Material.Marking.id() { for f in one { paint.push(f) } }
+        else if one[5] > 0.9 && (of == millionfold.mesh.Material.Section.id() || of == millionfold.mesh.Material.Asphalt.id() || of == millionfold.mesh.Material.Paving.id()) { for f in one { flat.push(f) } }
+        else { for f in one { all.push(f) } }
+        i += floats * 3
     }
-    let cut = paint.len() / millionfold.mesh.FLOATS
-    solid.append_move(move paint)
-    millionfold.mesh.Mesh { data: move solid, cut }
+    let (lies, cut) = (flat.len() / floats, paint.len() / floats)
+    all.append_move(move flat)
+    all.append_move(move paint)
+    millionfold.mesh.Mesh { data: move all, cut, flat: lies }
 }
 
 /// How far the wheels of a car are from the middle of its lane, and half the width of what they leave.
@@ -124,7 +146,7 @@ fn Pen.tracks(mut o: Pen, node: Node, arms: Vec<Arm>, mouths: Vec<Station>) {
                 let line: Vec<Spot> = []
                 for p in mid { if line.len() == 0 || size(less(p, line[line.len() - 1])) > 0.05 { line.push(p) } }
                 if line.len() < 2 { continue }
-                let strong: f32 = (if ahead { 0.75 } else { 1.0 }) * (0.7 + 0.1 * class_of(a.kind).to_f32())
+                let strong: f32 = (if ahead { 0.75 } else { 1.0 }) * (0.7 + 0.1 * a.class().to_f32())
                 for side in [- WHEEL, WHEEL] {
                     o.track(line, side, node.y + 0.003 + (step % 6).to_f32() * 0.0025, strong, strong * (if ahead { 0.9 } else { 0.65 }), skin)
                     step += 1

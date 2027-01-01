@@ -157,9 +157,11 @@ test "an airport brings tourists, noise along its runway, and traffic on the roa
         // Beside the avenue, west of the town.
         let place = millionfold.siting.point(120.0, 220.0)
         let field = busy.province.build_airport(mut busy.w, place, 0.0, .Field)?
-        for town in [4u32, 5] {
+        // So small a town nobody far away has heard of; its visitors come from next door.
+        for town in 0u32..busy.province.towns.len().to_u32() {
+            if !busy.province.towns[town].has_air || busy.province.towns[town].side == .Beyond { continue }
             let route = busy.province.open_flights(field, town, false)?
-            busy.province.air.set_planes(mut busy.w, route, 6)?
+            busy.province.air.set_planes(mut busy.w, route, 4)?
         }
         let came = [0u64; 2]
         let noise = [0.0f32; 2]
@@ -214,5 +216,194 @@ test "a landmark brings visitors, guests for the hotel and money to the shops" {
             }
         }
         assert guests[1] * 10 > guests[0] * 14 && tax[1] * 10 > tax[0] * 14
+    }
+}
+
+test "what each line to another town earned and cost adds up to the books, to the coin" {
+    provide { std.tasks.PoolTasks } {
+        let c = port(true, 2)?
+        let seen = [false; 3]
+        let shut = false
+        let closed: u64 = 0
+        for day in 0u64..30 {
+            for k in 0..millionfold.city.PHASES {
+                c.phase(k)
+                // A line that closes during the day still has in the books what it took until then.
+                if day >= 14 && !shut && c.province.sea.routes[0].till.taken > 0 {
+                    c.province.close_sea_route(0)?
+                    shut = true
+                }
+            }
+            if shut { closed += 1 }
+            let b = millionfold.crossbook.read(c.province)
+            let page = c.books.pages[c.books.pages.len() - 1]
+            assert b.income == page.lines[millionfold.ledger.JOURNEYS] + page.lines[millionfold.ledger.CARRIAGE]
+            assert b.cost == 0 - page.lines[millionfold.ledger.CROSSINGS] && b.house > 0
+            let (income, cost, craft) = (b.gone.income, b.gone.cost + b.house, 0u32)
+            for r in b.rows {
+                income += r.till.income
+                cost += r.till.cost
+                if r.till.income > 0 { seen[match r.mode { .Rail => 0, .Sea => 1, _ => 2 }] = true }
+                if r.mode == .Air && c.province.air.routes[r.line].planes > 0 { assert r.till.cost == c.province.air.routes[r.line].planes.to_i64() * millionfold.air.plane_upkeep(r.freight) }
+            }
+            assert (income, cost) == (b.income, b.cost)
+            assert shut != (b.rows.any { r => r.mode == .Sea && r.line == 0 })
+            assert (b.gone.income > 0) == (closed == 1)
+        }
+        // Each kind of way has earned something.
+        assert seen[0] && seen[1] && seen[2] && closed > 1
+    }
+}
+
+/// The valley with its motorway, and a town of `homes` houses with sixty people each on `rows` streets that do not reach it.
+fn apart(rows: u64, homes: u64) -> millionfold.city.City fails { millionfold.world.Refusal } {
+    let c = millionfold.maps.found(.Valley, 7)
+    c.w.unlimited = true
+    let (x, y) = millionfold.scenario.clearing(c.w, 96, 96) ?? (0u64, 0u64)
+    for k in 0..rows { c.w.lay_line(x + 2, y + 2 + k * 4, x + 90, y + 2 + k * 4, .Street)? }
+    for k in 0..rows / 4 + 1 { c.w.lay_line(x + 2 + k * 8, y + 2, x + 2 + k * 8, y + 2 + (rows - 1) * 4, .Street)? }
+    for k in 0..homes { let _ = c.w.raise(millionfold.world.Building { x: (x + 4 + k % 20 * 2).to_u16(), y: (y + 3).to_u16(), kind: .Homes, zone: .HomesLow, size: 1, level: 1, cap: 60, used: 60, flags: 7, seed: 1 }) }
+    c.refresh_net()
+    c
+}
+
+test "a town whose streets do not join the motorway has no road out, however small or large its network is" {
+    for rows in [2u64, 20] {
+        let c = apart(rows, 4)?
+        // The motorway is the larger network beside a small town, and the smaller one beside a large town.
+        let size = Vec.filled<u32>(c.net.pieces, 0)
+        for p in c.net.piece { size[p] += 1 }
+        let own = c.piece_of(0).to_u64()
+        assert c.net.pieces == 2 && (size[own] > size[1 - own]) == (rows == 20)
+        find_gates(mut c)
+        assert !(c.province.towns.any { t => t.road_open })
+    }
+}
+
+/// What may come in and go out today, without the post.
+fn open_room(mut c: millionfold.city.City, orders: i64) -> i64 {
+    for g in 0..millionfold.regional.GOODS {
+        c.eco.sum.offer[g] = 0
+        c.eco.sum.want[g] = if c.eco.goods[g].physical && c.eco.goods[g].tradable { orders } else { 0 }
+        c.eco.sum.need[g] = c.eco.sum.want[g]
+        c.eco.market.others_want[g] = 0
+    }
+    open_border(mut c)
+    let sum: i64 = 0
+    for t in c.province.towns { sum += t.lane_goods.to_i64() }
+    sum
+}
+
+test "country lanes bring a small town all it asks for, then less and less, and from thirty thousand people on nothing" {
+    assert over_lanes(0) == 1.0 && over_lanes(LANES_FULL) == 1.0 && over_lanes(LANES_NONE) == 0.0 && over_lanes(1_000_000) == 0.0
+    // No step of five hundred people takes more than a twentieth.
+    for k in 0u64..100 {
+        let fall = over_lanes(k * 500) - over_lanes(k * 500 + 500)
+        assert fall >= 0.0 && fall < 0.05
+    }
+    let c = apart(2, 4)?
+    let was: i64 = 1_000_000_000
+    for people in [9_000u64, 15_000, 20_000, 25_000, 30_000] {
+        c.stats.people = people
+        let room = open_room(mut c, 50_000)
+        assert !is_joined(c) && room < was
+        was = room
+        let asked: i64 = 0
+        let most: i64 = 0
+        for g in 0..millionfold.regional.GOODS {
+            asked += c.eco.sum.want[g]
+            most += c.eco.border.most_in[g]
+        }
+        if people == 9_000 { assert most >= asked }
+        if people == 30_000 { assert room == 0 && most <= parcels(people) * 2 }
+    }
+}
+
+test "a town from an older save that is too large for its lanes loses them over four weeks, and a street to the motorway replaces them" {
+    provide { std.tasks.PoolTasks } {
+        let c = apart(2, 4)?
+        c.stats.people = 50_000
+        c.province.grace = 1.0
+        let days: u64 = 0
+        let was: f32 = 1.0
+        while open_room(mut c, 50_000) > 0 {
+            assert was - c.province.lanes < 0.04
+            was = c.province.lanes
+            settle(mut c)
+            days += 1
+        }
+        assert days >= 28 && days < 30 && c.province.lanes == 0.0
+        // One that never had a road gains them as slowly.
+        let small = c.clone()
+        small.stats.people = 5_000
+        small.province.grace = grace_of(true, false)
+        assert open_room(mut small, 50_000) == 0
+        for d in 0u64..14 { settle(mut small); let _ = open_room(mut small, 50_000) }
+        assert small.province.lanes > 0.4 && small.province.lanes < 0.6
+        for d in 0u64..16 { settle(mut small); let _ = open_room(mut small, 50_000) }
+        assert small.province.lanes == 1.0
+        // Half way down, a saved town goes on from there.
+        c.province.grace = 0.4
+        let _ = open_room(mut c, 50_000)
+        let data = millionfold.save.encode(mut c, mut millionfold.save.Session { title: "lanes" }, std.time.Timestamp { ns: 1000 })
+        let (d, _) = millionfold.save.decode(data)?
+        assert d.province.grace == 0.4 && d.province.lanes == 0.4 && d.province.towns[0].lane_goods == c.province.towns[0].lane_goods && c.province.towns[0].lane_goods > 0
+        // The shortest way from the town to the motorway.
+        let (own, best, from, to) = (c.piece_of(0), 1.0e9f32, millionfold.siting.point(0.0, 0.0), millionfold.siting.point(0.0, 0.0))
+        for a in 0..c.net.spots.len() {
+            if c.net.piece[a] != own { continue }
+            for b in 0..c.net.spots.len() {
+                if c.net.piece[b] == own || c.net.spots[b].at.gap(c.net.spots[a].at) >= best { continue }
+                best = c.net.spots[b].at.gap(c.net.spots[a].at)
+                from = c.net.spots[a].at
+                to = c.net.spots[b].at
+            }
+        }
+        let _ = millionfold.roadcity.lay(mut c.w, millionfold.roads.Order { paths: [millionfold.roads.ruler(from, to)], kind: .Street })?
+        c.refresh_net()
+        assert c.net.pieces == 1
+        assert open_room(mut c, 50_000) == 0 && is_joined(c)
+    }
+}
+
+test "far people come only to a town they have heard of, and one from an older save gets used to it over four weeks" {
+    // Whoever lives next door comes as before; from far fewer come to a small town, and a large one hardly notices.
+    for people in [1_000u64, 10_000, 100_000, 1_000_000] {
+        let pull = people.to_f32() / (people.to_f32() + 60_000.0)
+        assert millionfold.regional.renown(people, 120.0, 0.0) == pull
+        assert millionfold.regional.renown(people, 800.0, 0.0) < pull && std.f32.abs(millionfold.regional.renown(people, 800.0, 1.0) - pull) < 0.0001
+    }
+    assert millionfold.regional.renown(1_000_000, 800.0, 0.0) > 0.85 && millionfold.regional.renown(10_000, 800.0, 0.0) < 0.02
+    provide { std.tasks.PoolTasks } {
+        let c = port(true, 1)?
+        // As a file from before says it.
+        c.province.habit = 1.0
+        let was: f32 = 1.0
+        let days: u64 = 0
+        while c.province.habit > 0.0 {
+            settle(mut c)
+            assert was - c.province.habit < 0.04
+            was = c.province.habit
+            days += 1
+        }
+        assert days >= 27 && days <= 28
+        c.province.habit = 0.4
+        let data = millionfold.save.encode(mut c, mut millionfold.save.Session { title: "habit" }, std.time.Timestamp { ns: 1000 })
+        let (d, _) = millionfold.save.decode(data)?
+        assert d.province.habit == 0.4
+    }
+}
+
+test "visitors stay away from a town that outgrows its lanes, and nobody is kept there" {
+    provide { std.tasks.PoolTasks } {
+        let c = apart(2, 4)?
+        c.stats.people = 10_000
+        for d in 0u64..20 { let _ = open_room(mut c, 50_000); settle(mut c) }
+        let full = c.province.guests
+        assert full.here > 100 && full.away > 10 && c.province.audit()
+        c.stats.people = 50_000
+        for d in 0u64..60 { let _ = open_room(mut c, 50_000); settle(mut c) }
+        assert c.province.guests.here == 0 && c.province.guests.away == 0 && c.province.audit()
+        for t in c.province.towns { assert t.lane_people == 0 && t.lane_goods == 0 }
     }
 }

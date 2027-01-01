@@ -67,6 +67,9 @@ pub struct Town {
     /// People and units of goods its roads let through each way in a day.
     road_people: u32 = ROAD_PEOPLE
     road_goods: u32 = ROAD_GOODS
+    /// The same for the country lanes that reach a small town without a road, set by `region_day` for each day.
+    lane_people: u32 = 0
+    lane_goods: u32 = 0
     /// Waiting there for a way to the city, by mode and class.
     queue: Vec<u32>
     /// Residents of the city staying there, and its people staying in the city.
@@ -224,6 +227,8 @@ pub struct Region {
     landed: [u32; 16]
     returned: [u32; 16]
     fares: i64 = 0
+    /// What tracks, stations, harbours and airports cost on the last day, without what runs on them.
+    house: i64 = 0
     carriage: i64 = 0
     /// Cents paid for (below zero) and earned by contracts yesterday.
     bill: i64 = 0
@@ -231,6 +236,12 @@ pub struct Region {
     guests: Guests = Guests {}
     /// Who was sent back since the last day, and on the days before that.
     strays: Vec<Stray> = []
+    /// How much of what a town without a road asks for comes over country lanes, 1 to 0; see `region_day.over_lanes`.
+    lanes: f32 = 1.0
+    /// How much more of it than its size allows a town from an older save gets, or less below zero. It shrinks day by day.
+    grace: f32 = 0.0
+    /// How much a town from an older save still lives by the visitors and the large planes of then, 1 to 0. It shrinks day by day.
+    habit: f32 = 0.0
     stranded: Vec<Stray> = []
 }
 
@@ -346,7 +357,9 @@ pub fn Region.new(w: millionfold.world.World, seed: u64) -> Region {
 const GATES: u64 = 4
 const APART: f32 = 2.0
 
-/// Puts the ends of the towns' tracks at the edge, side by side. Cities from before towns had several get the others.
+/// Puts the ends of the towns' tracks at the edge, side by side; where the edge is sea they stand above it, and only bridges
+/// lead on. Cities from before towns had several get the others, and those whose tracks ended on the bed of the sea get them
+/// lifted out of it.
 pub fn Region.open_gates(mut r: Region, w: millionfold.world.World) {
     for i in 0..r.towns.len() {
         let t = r.towns[i]
@@ -354,9 +367,10 @@ pub fn Region.open_gates(mut r: Region, w: millionfold.world.World) {
         for k in r.rail.gates_of(i.to_u32()).len()..GATES {
             let off = k.to_f32() * APART
             let at = if t.side is .West | .East { millionfold.siting.point(t.rail.x, t.rail.z + off) } else { millionfold.siting.point(t.rail.x + off, t.rail.z) }
-            let _ = r.rail.add_gate(at, millionfold.siting.ground(w, at), i.to_u32())
+            let _ = r.rail.add_gate(at, millionfold.rail.rest(w, at), i.to_u32())
         }
     }
+    r.rail.surface(w)
 }
 
 // ---- Building --------------------------------------------------------------------------------------
@@ -505,8 +519,60 @@ priv fn Region.clear_queue(mut r: Region, terminal: u32, town: u32) {
     }
 }
 
-/// A party has got where it was going.
-priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) {
+/// What a traveller pays for a way of `km`.
+pub fn fare(mode: Mode, km: f32) -> f32 {
+    match mode { .Road => 0.0, .Rail => 2.0 + km * 0.05, .Sea => 1.5 + km * 0.04, .Air => 12.0 + km * 0.06 }
+}
+
+/// Euros for a thousand units of goods over `km`. What flies is in a hurry and pays double.
+pub fn carriage(mode: Mode, km: f32) -> i64 {
+    let plain = 20 + (km * 0.06).to_i64()
+    match mode { .Road => 0, .Rail | .Sea => plain, .Air => plain * 2 }
+}
+
+/// How well a city of so many people is known `km` away, 0..1. Neighbours come to small towns too, from far people come only
+/// to a place they have heard of. With `habit` the distance counts for less.
+pub fn renown(people: u64, km: f32, habit: f32) -> f32 {
+    let pull = people.to_f32() / (people.to_f32() + 60_000.0)
+    let heard = std.f32.pow(pull, std.f32.clamp((km - 150.0) / 440.0, 0.0, 1.5))
+    pull * (heard + (1.0 - heard) * std.f32.clamp(habit, 0.0, 1.0))
+}
+
+/// How many set out between the city and a town on a day if there is a good way: residents who leave, and visitors who come.
+/// All of them go back some days later.
+priv fn Region.travellers(r: Region, town: u32, people: u64, appeal: f32) -> (f32, f32) {
+    let t = r.towns[town]
+    let size = t.people.to_f32()
+    let near = 1.0 / (1.0 + t.km / 120.0)
+    let leave = people.to_f32() * 0.0022 * near * std.f32.sqrt(size / (size + 200_000.0))
+    (leave, std.f32.sqrt(size * 40.0) * near * renown(people, t.km, r.habit) * (0.2 + 1.8 * std.f32.clamp(appeal, 0.0, 1.0)))
+}
+
+/// What a line could find at most on a day, both ways together, and what all of that would bring.
+@derive(Copy, Eq, Show)
+pub struct Outlook { amount: u64 = 0, income: i64 = 0 }
+
+/// What a line to a town would find if everybody took it, or for freight all that the city trades. The roads and the other lines
+/// take their share of it, and the sheet of the line says in the end what it brings.
+pub fn Region.outlook(r: Region, mode: Mode, town: u32, freight: bool, c: CityDay) -> Outlook {
+    let km = r.towns[town].km
+    if freight {
+        let amount: u64 = 0
+        for g in 0..GOODS { amount += c.sell[g].to_u64() + c.buy[g].to_u64() }
+        return Outlook { amount, income: amount.to_i64() * carriage(mode, km) / 1000 }
+    }
+    let (leave, come) = r.travellers(town, c.people, c.appeal)
+    let amount = ((leave + come) * 2.0).to_u64()
+    Outlook { amount, income: (amount.to_f32() * fare(mode, km)).to_i64() }
+}
+
+/// People or units of goods that fit into a plane. Until their town is used to the smaller ones, the old planes fly on.
+priv fn Region.plane_room(r: Region, freight: bool) -> u32 {
+    millionfold.air.capacity(freight) + (if freight { 0 } else { (400.0 * std.f32.clamp(r.habit, 0.0, 1.0)).to_u32() })
+}
+
+/// A party has got where it was going. Answers what it paid for the way.
+priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) -> i64 {
     let k = p.kind.to_u64()
     let n = p.amount
     let km = r.towns[p.town].km
@@ -515,14 +581,16 @@ priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) {
             r.landed[k] += n
             r.books.landed[k] += n.to_u64()
         } else { r.books.sent[k] += n.to_u64() }
-        if mode != .Road { r.carriage += n.to_i64() * (8 + (km * 0.03).to_i64()) / 1000 }
-        return
+        let pays = n.to_i64() * carriage(mode, km) / 1000
+        r.carriage += pays
+        return pays
     }
     if p.to >= TERMINALS { if k == RESIDENTS { r.guests.back += n } else { r.guests.came += n } }
     if (k == RESIDENTS) == (p.to >= TERMINALS) { r.books.back[k] += n.to_u64() }
     else if k == RESIDENTS { r.towns[p.town].away += n } else { r.towns[p.town].here += n }
-    let fare = match mode { .Road => 0.0, .Rail => 2.0 + km * 0.05, .Sea => 1.5 + km * 0.04, .Air => 12.0 + km * 0.06 }
-    r.fares += (n.to_f32() * fare).to_i64()
+    let pays = (n.to_f32() * fare(mode, km)).to_i64()
+    r.fares += pays
+    pays
 }
 
 /// What a craft has room for, split in proportion to who and what is waiting.
@@ -565,17 +633,26 @@ priv fn Region.load_in(mut r: Region, mut hold: Vec<Party>, town: u32, mode: Mod
     }
 }
 
-/// Puts down whoever is bound for `place`.
-priv fn Region.unload(mut r: Region, mut hold: Vec<Party>, place: u32, mode: Mode) {
+/// Puts down whoever is bound for `place`. What they pay goes to the line they came with.
+priv fn Region.unload(mut r: Region, mut hold: Vec<Party>, place: u32, mode: Mode, line: u32) {
+    let coins: i64 = 0
+    let moved: u64 = 0
     for p in hold {
         if p.to != place { continue }
-        r.deliver(p, mode)
+        coins += r.deliver(p, mode)
+        moved += p.amount.to_u64()
         if place >= TERMINALS {
             let t = place - TERMINALS
             if p.kind < 16 { r.terminals[t].today.goods_in += p.amount } else { r.terminals[t].today.people_in += p.amount }
         }
     }
     hold.retain { p => p.to != place }
+    match mode {
+        .Rail => r.rail.lines[line].till.add(coins, moved)
+        .Sea => r.sea.routes[line].till.add(coins, moved)
+        .Air => r.air.routes[line].till.add(coins, moved)
+        .Road => {}
+    }
 }
 
 priv fn room_in(hold: [Party], most: u32) -> u32 {
@@ -592,7 +669,7 @@ priv fn Region.serve(mut r: Region) {
         let freight = r.rail.lines[line].freight
         let hold = std.mem.take(mut r.rail.trains[c.train].hold)
         let place = if c.stop.town { c.stop.id } else { TERMINALS + r.terminal_of(.Rail, c.stop.id) }
-        if !c.leaving { r.unload(mut hold, place, .Rail) } else {
+        if !c.leaving { r.unload(mut hold, place, .Rail, line) } else {
             let most = millionfold.rail.capacity(freight)
             let stops = r.rail.lines[line].stops.clone()
             if c.stop.town {
@@ -628,7 +705,7 @@ priv fn Region.serve(mut r: Region) {
         let town = r.sea.routes[route].town
         let terminal = r.terminal_of(.Sea, r.sea.routes[route].harbour)
         let hold = std.mem.take(mut r.sea.ships[c.ship].hold)
-        r.call_at(mut hold, .Sea, town, terminal, freight, millionfold.sea.capacity(freight), c.at_town, c.leaving)
+        r.call_at(mut hold, .Sea, route, town, terminal, freight, millionfold.sea.capacity(freight), c.at_town, c.leaving)
         r.sea.ships[c.ship].hold = move hold
     }
     let calls = std.mem.take(mut r.air.calls)
@@ -638,16 +715,16 @@ priv fn Region.serve(mut r: Region) {
         let town = r.air.routes[route].town
         let terminal = r.terminal_of(.Air, r.air.routes[route].airport)
         let hold = std.mem.take(mut r.air.planes[c.plane].hold)
-        r.call_at(mut hold, .Air, town, terminal, freight, millionfold.air.capacity(freight), c.at_town, c.leaving)
+        r.call_at(mut hold, .Air, route, town, terminal, freight, r.plane_room(freight), c.at_town, c.leaving)
         r.air.planes[c.plane].hold = move hold
     }
 }
 
 priv fn Region.call_at(
-    mut r: Region, mut hold: Vec<Party>, mode: Mode, town: u32, terminal: u32, freight: bool, most: u32, at_town: bool, leaving: bool
+    mut r: Region, mut hold: Vec<Party>, mode: Mode, line: u32, town: u32, terminal: u32, freight: bool, most: u32, at_town: bool, leaving: bool
 ) {
     if !leaving {
-        r.unload(mut hold, if at_town { town } else { TERMINALS + terminal }, mode)
+        r.unload(mut hold, if at_town { town } else { TERMINALS + terminal }, mode, line)
         return
     }
     let room = room_in(hold, most)
@@ -696,7 +773,7 @@ priv fn Region.find_links(mut r: Region) {
     }
     for l in r.air.routes {
         if !l.alive || l.planes == 0 { continue }
-        let craft = millionfold.air.capacity(l.freight)
+        let craft = r.plane_room(l.freight)
         let terminal = r.terminal_of(.Air, l.airport)
         r.links.push(Link { terminal, town: l.town, freight: l.freight, mode: .Air, craft, room: craft.to_f32() * DAY / l.headway })
     }
@@ -782,12 +859,17 @@ priv fn Region.free_on(r: Region, link: u64, to_city: bool) -> u32 {
 
 priv fn Link.queue_most(l: Link) -> u64 { if l.freight { l.craft.to_u64() + (l.room * 1.5).to_u64() } else { std.num.max(l.craft.to_u64() * 3, (l.room * 1.5).to_u64()) } }
 
+/// What the roads to a town let through in a day, or the country lanes where no road leads there.
+priv fn Town.lets(t: Town, freight: bool) -> u32 {
+    match (t.road_open, freight) { (true, true) => t.road_goods, (true, false) => t.road_people, (false, true) => t.lane_goods, (false, false) => t.lane_people }
+}
+
 /// What can set out today. `day` takes at least this much, whatever the goods and wherever they go.
 pub fn Region.room(mut r: Region) -> Room {
     r.find_links()
     r.break_up()
     let a = Room { into: [0i64; 4], out: [0i64; 4] }
-    for t in r.towns { if t.road_open { a.into[0] += t.road_goods.to_i64() } }
+    for t in r.towns { a.into[0] += t.lets(true).to_i64() }
     a.out[0] = a.into[0]
     for i in 0..r.links.len() {
         let l = r.links[i]
@@ -823,10 +905,10 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
         let taste = if freight { match l.mode { .Rail => 1.0, .Sea => 1.0, _ => 0.6 } } else { liking(l.mode, km) }
         weights.push(taste * std.f32.max(r.terminals[l.terminal].weight, 0.001) * std.f32.sqrt(l.room))
     }
-    let by_road = r.towns[town].road_open
+    let most = r.towns[town].lets(freight)
+    let by_road = r.towns[town].road_open || most > 0
     if by_road {
         ways.push(18446744073709551615)
-        let most = if freight { r.towns[town].road_goods } else { r.towns[town].road_people }
         weights.push((if freight { 0.6 } else { liking(.Road, km) }) * std.f32.sqrt(most.to_f32()))
     }
     let sent: u32 = 0
@@ -844,7 +926,6 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
                 (true, true) => d.goods_in + (if squeeze { 0 } else { d.goods_out }), (true, false) => d.goods_out + (if squeeze { 0 } else { d.goods_in })
                 (false, true) => d.people_in, (false, false) => d.people_out
             }
-            let most = if freight { r.towns[town].road_goods } else { r.towns[town].road_people }
             n = std.num.min(want, most - std.num.min(used, most))
             match (freight, to_city) {
                 (true, true) => roads[town].goods_in += n
@@ -852,7 +933,7 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
                 (false, true) => roads[town].people_in += n
                 (false, false) => roads[town].people_out += n
             }
-            if n > 0 { r.deliver(Party { to: if to_city { TERMINALS } else { town }, town, kind: class.to_u8(), amount: n }, .Road) }
+            if n > 0 { let _ = r.deliver(Party { to: if to_city { TERMINALS } else { town }, town, kind: class.to_u8(), amount: n }, .Road) }
         } else {
             let l = r.links[ways[i]]
             n = std.num.min(want, r.free_on(ways[i], to_city))
@@ -897,24 +978,23 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
     let taken = [0u32; 16]
     let ordered = [0u32; 16]
     for t in mut r.terminals { t.today.people_out = 0 }
-    let people = c.people.to_f32()
-    // Small cities have little to go away from and little to come for.
-    let pull = people / (people + 60_000.0)
     for i in 0..r.towns.len() {
         let town = i.to_u32()
-        let size = r.towns[i].people.to_f32()
-        let near = 1.0 / (1.0 + r.towns[i].km / 120.0)
+        // Where only country lanes lead, fewer set out the narrower they get, but everybody finds the way home.
+        let lanes = !r.towns[i].road_open && !(r.links.any { l => l.town == town && !l.freight })
+        // Beside trains, ships or planes the lanes take only what they still have room for.
+        if !lanes { r.towns[i].lane_people = (r.towns[i].lane_people.to_f32() * r.lanes).to_u32() }
+        let open = if lanes { r.lanes } else { 1.0 }
+        let (away, here) = r.travellers(town, c.people, c.appeal)
         // Those who have stayed long enough go home first; they take seats before new travellers.
         let back = r.send(town, RESIDENTS, true, (r.towns[i].away + 2) / 3, false, mut roads)
         r.towns[i].away -= back
         let home = r.send(town, VISITORS, false, (r.towns[i].here + 3) / 4, false, mut roads)
         r.towns[i].here -= home
-        let leave = (people * 0.0022 * near * std.f32.sqrt(size / (size + 200_000.0))).to_u32()
-        let left = r.send(town, RESIDENTS, false, leave, false, mut roads)
+        let left = r.send(town, RESIDENTS, false, (away * open).to_u32(), false, mut roads)
         r.books.out[RESIDENTS] += left.to_u64()
         r.guests.left += left
-        let come = (std.f32.sqrt(size * 40.0) * near * pull * (0.2 + 1.8 * std.f32.clamp(c.appeal, 0.0, 1.0))).to_u32()
-        let came = r.send(town, VISITORS, true, come, false, mut roads)
+        let came = r.send(town, VISITORS, true, (here * open).to_u32(), false, mut roads)
         r.books.out[VISITORS] += came.to_u64()
     }
     for g in 0..GOODS {
@@ -942,6 +1022,7 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
     }
     r.today += 1
     r.weigh_ways(roads)
+    r.close_tills()
     let today = r.today
     for s in mut r.strays { s.day = today.to_u32() }
     r.stranded.retain { s => s.day.to_u64() + TOLD > today }
@@ -969,11 +1050,38 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
     out
 }
 
+/// Writes down what each line earned and cost today, at the hour at which the books of the city do.
+priv fn Region.close_tills(mut r: Region) {
+    let trains = Vec.filled<i64>(r.rail.lines.len(), 0)
+    for t in r.rail.trains { if t.alive { trains[t.line] += 1 } }
+    let ships = Vec.filled<i64>(r.sea.routes.len(), 0)
+    for s in r.sea.ships { if s.alive { ships[s.route] += 1 } }
+    let planes = Vec.filled<i64>(r.air.routes.len(), 0)
+    for p in r.air.planes { if p.alive { planes[p.route] += 1 } }
+    let craft: i64 = 0
+    for i in 0..trains.len() {
+        let cost = trains[i] * millionfold.rail.train_upkeep(r.rail.lines[i].freight)
+        r.rail.lines[i].till.close(cost)
+        craft += cost
+    }
+    for i in 0..ships.len() {
+        let cost = ships[i] * millionfold.sea.ship_upkeep(r.sea.routes[i].freight)
+        r.sea.routes[i].till.close(cost)
+        craft += cost
+    }
+    for i in 0..planes.len() {
+        let cost = planes[i] * millionfold.air.plane_upkeep(r.air.routes[i].freight)
+        r.air.routes[i].till.close(cost)
+        craft += cost
+    }
+    r.house = r.rail.upkeep() + r.sea.upkeep() + r.air.upkeep() - craft
+}
+
 /// Writes down how full each way was today.
 priv fn Region.weigh_ways(mut r: Region, roads: [RoadDay]) {
     for i in 0..r.towns.len() {
-        let (d, open) = (roads[i], r.towns[i].road_open)
-        let (goods, people) = if open { (r.towns[i].road_goods, r.towns[i].road_people) } else { (0u32, 0u32) }
+        let d = roads[i]
+        let (goods, people) = (r.towns[i].lets(true), r.towns[i].lets(false))
         r.towns[i].goods = Flow { into: d.goods_in, out: d.goods_out, most_in: goods, most_out: goods }
         r.towns[i].folk = Flow { into: d.people_in, out: d.people_out, most_in: people, most_out: people }
     }
@@ -1444,7 +1552,8 @@ priv fn Region.is_hold_sound(r: Region, hold: [Party]) -> bool {
 
 priv fn Region.are_books_sound(r: Region) -> bool {
     if r.spare >= 500 || r.today > millionfold.siting.PLENTY { return false }
-    for x in [r.fares, r.carriage, r.bill] { if std.i64.abs(x) > millionfold.siting.PLENTY.to_i64() { return false } }
+    if !(r.rail.lines.all { l => l.till.is_sound() }) || !(r.sea.routes.all { l => l.till.is_sound() }) || !(r.air.routes.all { l => l.till.is_sound() }) { return false }
+    for x in [r.fares, r.carriage, r.bill, r.house] { if std.i64.abs(x) > millionfold.siting.PLENTY.to_i64() { return false } }
     if !millionfold.siting.all_below(r.landed, millionfold.siting.HEAP.to_u64()) || !millionfold.siting.all_below(r.returned, millionfold.siting.HEAP.to_u64()) { return false }
     let b = r.books
     for k in 0..CLASSES {

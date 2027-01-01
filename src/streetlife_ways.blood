@@ -47,6 +47,11 @@ priv fn give(mut over: f32, most: f32) -> f32 {
     g
 }
 
+/// Motorways and their ramps: nobody walks or cycles beside them, nor pulls over.
+pub fn fast(s: millionfold.roads.Segment) -> bool {
+    s.kind == .Highway || millionfold.roadmesh.is_ramp(s.kind, s.ahead.to_u64(), s.back.to_u64(), s.right & s.left)
+}
+
 pub fn section(s: millionfold.roads.Segment) -> Section {
     let w = std.f32.max(s.width * TILE * 0.5, 0.9)
     let ahead = s.ahead.to_f32()
@@ -497,7 +502,7 @@ struct Draft {
 priv fn has_siren(s: millionfold.roads.Segment) -> bool { s.ahead + s.back >= 2 }
 
 /// Where there is no lane for them, bicycles keep to the right edge of the last lane.
-priv fn has_wheels(s: millionfold.roads.Segment, a: Flank) -> bool { a.bike > 0.0 || s.kind == .Street || s.kind == .Avenue }
+priv fn has_wheels(s: millionfold.roads.Segment, a: Flank) -> bool { !fast(s) && (a.bike > 0.0 || s.kind == .Street || s.kind == .Avenue) }
 
 priv fn grade(k: millionfold.world.Road) -> f32 {
     match k { .None => 0.0, .Lane => 1.0, .Street => 2.0, .Avenue => 3.0, .Highway => 4.0 }
@@ -575,6 +580,40 @@ priv fn clear_of_main(pts: Vec<Place>, lanes: Vec<Lane>, k: u64, base: u64, turn
     }
     hold
 }
+
+/// Somebody who waits on a bicycle at the end of arriving lane `k`, at the kerb, must not stand where cars beside them turn off. That happens in
+/// roundabouts. So many metres before its end they are clear of those.
+priv fn clear_of_turns(pts: Vec<Place>, lanes: Vec<Lane>, k: u64, base: u64, turns: u64, first: u32) -> f32 {
+    let me = first + (k - base).to_u32()
+    let ways: Vec<Place> = []
+    for x in turns..lanes.len() {
+        let t = lanes[x]
+        if t.sort != .Car || t.turn != .Right || lanes[base + (t.from - first).to_u64()].verge != me { continue }
+        for q in t.at..t.at + t.count { ways.push(pts[q]) }
+    }
+    let l = lanes[k]
+    let hold: f32 = 0.3
+    while ways.len() > 0 && hold < std.f32.min(12.0, l.len * 0.5) {
+        let clear = true
+        // The front wheel, the middle and the rear wheel.
+        for back in [0.1f32, 0.9, 1.7] {
+            let x = std.f32.max(l.len - hold - back, 0.0) * l.per
+            let q = std.num.min(x.to_u64(), (l.count - 2).to_u64())
+            let (a, b, t) = (pts[l.at.to_u64() + q], pts[l.at.to_u64() + q + 1], x - q.to_f32())
+            let (dx, dz) = (b.x - a.x, b.z - a.z)
+            let far = std.f32.max(std.f32.hypot(dx, dz), 0.01)
+            let (px, pz) = (std.f32.lerp(a.x, b.x, t) - dz / far * 0.3, std.f32.lerp(a.z, b.z, t) + dx / far * 0.3)
+            // Half of a car, whose rear comes nearer to the kerb than its front, and half of a bicycle.
+            if !ways.all({ m => (m.x - px) * (m.x - px) + (m.z - pz) * (m.z - pz) > NEXT_TO * NEXT_TO }) { clear = false }
+        }
+        if clear { break }
+        hold += 0.5
+    }
+    hold
+}
+
+/// Metres between the middle of a car that turns and the middle of a bicycle that waits.
+const NEXT_TO: f32 = 1.45
 
 /// The legs of a joint in order of angle, which is clockwise on the map.
 pub fn legs_of(r: millionfold.roads.Roads, a: Atlas, joint: u32) -> Vec<Leg> {
@@ -762,20 +801,10 @@ priv fn moves_of(r: millionfold.roads.Roads, legs: Vec<Leg>, rule: Rule, all: [L
     out
 }
 
-/// What governs a joint. `Auto` follows the signs and lamps that the road meshes put up.
-pub fn rule_of(r: millionfold.roads.Roads, legs: Vec<Leg>, wish: millionfold.roads.Control) -> millionfold.roads.Control {
+/// What governs a joint, see `Joint.ruled`.
+pub fn rule_of(r: millionfold.roads.Roads, legs: Vec<Leg>, j: millionfold.roads.Joint) -> millionfold.roads.Control {
     if legs.len() < 3 { return .GiveWay }
-    if wish != .Auto { return wish }
-    let big: u64 = 0
-    let top: f32 = 0.0
-    let same = true
-    for l in legs {
-        let k = r.segments[l.segment].kind
-        if l.into + l.out >= 4 { big += 1 }
-        top = std.f32.max(top, grade(k))
-        if k != r.segments[legs[0].segment].kind { same = false }
-    }
-    if top >= 4.0 { .GiveWay } else if big >= 2 { .Signals } else if same && legs.len() >= 4 { .AllStop } else { .GiveWay }
+    j.ruled([(r.segments[l.segment].kind, l.into.to_u64() + l.out.to_u64()) for l in legs])
 }
 
 priv fn draft(r: millionfold.roads.Roads, a: Atlas, joint: u32, inside: bool, flow: [f32]) -> Draft {
@@ -786,7 +815,7 @@ priv fn draft(r: millionfold.roads.Roads, a: Atlas, joint: u32, inside: bool, fl
         d.legs = move legs
         return d
     }
-    let wish = if merges(r, legs, joint) { millionfold.roads.Control.GiveWay } else { rule_of(r, legs, r.joints[joint].control) }
+    let wish = if merges(r, legs, joint) { millionfold.roads.Control.GiveWay } else { rule_of(r, legs, r.joints[joint]) }
     if wish == .Roundabout {
         let (radius, gap) = ring_of(r, legs)
         d.ring = radius
@@ -1354,6 +1383,7 @@ priv fn build(r: millionfold.roads.Roads, g: Site, old: Ways, known: Vec<u32>, f
                     out.lanes[s].hold = hold
                 }
             }
+            for s in base..turns { if out.lanes[s].sort == .Bike { out.lanes[s].hold = clear_of_turns(out.pts, out.lanes, s, base, turns, starts[i]) } }
             let n = out.lanes.len() - turns
             let before = if known.len() > 0 && known[d.joint] != NONE { known[d.joint].to_u64() + i } else { old.nodes.len() }
             if before < old.nodes.len() && old.nodes[before].joint == d.joint && (old.nodes[before].end - old.nodes[before].turns).to_u64() == n {
@@ -1591,7 +1621,8 @@ pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.road
             w.feet.push(Foot {
                 at: p, count, len, per: (count - 1).to_f32() / len, sort: .Pavement
                 a: (i * 4 + (if side == 0 { 1 } else { 0 })).to_u32(), b: (i * 4 + (if side == 0 { 2 } else { 3 })).to_u32()
-                width: flank.pave, segment: i.to_u32(), side: sign, skip: g.zebras[i * 2]
+                // People cross the mouth of a ramp, but have no way along it.
+                width: if fast(r.segments[w.segments[i]]) { 0.0 } else { flank.pave }, segment: i.to_u32(), side: sign, skip: g.zebras[i * 2]
             })
         }
     }
@@ -1725,9 +1756,9 @@ priv fn Ways.price(mut w: Ways, r: millionfold.roads.Roads, drafts: Vec<Draft>, 
             let sum: f32 = 0.0
             for j in 0..n { sum += t[i * n + j] }
             let k = into[i]
-            // Nobody pulls over on a motorway, nor on a ramp, which has no plots on either side.
+            // Nor does anybody pull over where there are no plots on either side.
             let road = r.segments[w.dirs[k].code / 2]
-            w.dirs[k].ends = if road.kind == .Highway || (road.right & road.left & millionfold.roads.SIDE_BARE) != 0 { -1.0 } else { stay }
+            w.dirs[k].ends = if fast(road) || (road.right & road.left & millionfold.roads.SIDE_BARE) != 0 { -1.0 } else { stay }
             w.dirs[k].next = w.ways.len().to_u32()
             let run: f32 = 0.0
             for j in 0..n {
@@ -1757,6 +1788,9 @@ pub fn Ways.on(w: Ways, lane: u32, s: f32) -> Place {
     let l = w.lanes[lane]
     w.point(l.at, l.count, l.per, s)
 }
+
+/// Whether people walk beside the road at segment end `e`.
+pub fn Ways.walked(w: Ways, e: u32) -> bool { w.corners[e * 2][0] != NONE || w.corners[e * 2 + 1][0] != NONE }
 
 /// A place on a footway, `off` metres to the right of someone walking from its start to its end, or to the left where
 /// traffic keeps left.

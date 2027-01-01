@@ -122,10 +122,13 @@ pub fn Profile.new(s: millionfold.roads.Segment, hand: f32) -> Profile {
     }
     let n = (na + nb).to_f32()
     let city = s.kind == .Street || s.kind == .Avenue
+    let ramp = is_ramp(s.kind, na, nb, s.right & s.left)
     let plaza = city && ((s.right | s.left) & millionfold.roads.SIDE_WALKERS) != 0
     let both = na > 0 && nb > 0
     let (lane, slim, edging, foot): (f32, f32, f32, f32) = match s.kind {
-        .None | .Lane => (2.9, 2.2, 0.15, 0.9), .Street => (3.0, 2.6, 0.25, 1.8), .Avenue => (3.2, 2.7, 0.25, 2.1)
+        // A ramp has a strip of asphalt on both sides for whoever breaks down, so that its lane lies where that of a lane would.
+        .None | .Lane => if ramp { (3.6, 3.0, 1.15, 0.9) } else { (2.9, 2.2, 0.15, 0.9) }
+        .Street => (3.0, 2.6, 0.25, 1.8), .Avenue => (3.2, 2.7, 0.25, 2.1)
         .Highway => (3.6, 3.0, 1.6, 0.9)
     }
     let med: f32 = match s.kind { .Avenue => if both && na + nb >= 4 { 2.4 } else { 0.0 }, .Highway => if both { 1.2 } else { 0.0 }, _ => 0.0 }
@@ -200,11 +203,18 @@ pub fn Profile.new(s: millionfold.roads.Segment, hand: f32) -> Profile {
         halves[i] = f
     }
     Profile {
-        kind: s.kind, w, k, edge: if city { k + 0.03 } else if s.kind == .Highway { -0.12 } else { -0.08 }, lane, med
+        kind: s.kind, w, k, edge: if city { k + 0.03 } else if s.kind == .Highway || ramp { -0.12 } else { -0.08 }, lane, med
         split: halves[0].drive - na.to_f32() * lane - med * 0.5
         r: halves[0], l: halves[1], walk: false, plaza, worn: wear(s.condition), path: if city { .Paving } else { .Grass }, hand
     }
 }
+
+/// Ramps of motorways are lanes in one direction without building land on either side.
+pub fn is_ramp(kind: millionfold.world.Road, one: u64, other: u64, sides: u16) -> bool {
+    kind == .Lane && (one == 0) != (other == 0) && (sides & millionfold.roads.SIDE_BARE) != 0
+}
+
+pub fn Profile.is_ramp(p: Profile) -> bool { is_ramp(p.kind, p.r.lanes, p.l.lanes, p.r.bits & p.l.bits) }
 
 /// The same section seen by someone going the other way.
 pub fn Profile.turned(p: Profile) -> Profile { Profile { split: - p.split, r: p.l, l: p.r, ..p } }
@@ -565,7 +575,7 @@ priv fn segment_key(s: millionfold.roads.Segment) -> u64 {
 priv fn joint_key(j: millionfold.roads.Joint) -> u64 {
     if !j.alive { return 1 }
     let c: u64 = match j.control { .Auto => 0, .GiveWay => 1, .AllStop => 2, .Signals => 3, .Roundabout => 4 }
-    bits(bits(bits(fold(7, c), j.at.x), j.at.z), j.y) | 2
+    bits(bits(bits(fold(7, if j.lights { c + 8 } else { c }), j.at.x), j.at.z), j.y) | 2
 }
 
 /// The segments at a joint in order of angle; the next arm is the next one to the right.
@@ -841,6 +851,7 @@ fn Works.settle(mut w: Works, r: millionfold.roads.Roads, j: u64, mates: Vec<u32
             let m = r.joints[q]
             sum = fold(sum + q.to_u64(), w.nodes[q].key)
             if strict(m.control) > strict(g.control) { g.control = m.control }
+            g.lights = g.lights || m.lights
             // Dead ends that never leave the junction have no say in where it lies.
             if w.ways(q) < 2 { continue }
             node.x += m.at.x * TILE
@@ -903,7 +914,7 @@ fn Works.settle(mut w: Works, r: millionfold.roads.Roads, j: u64, mates: Vec<u32
                 a = q.back
             }
         }
-        if n > 2 && !arms[0].p.walk { decide(mut node, arms, g.control) }
+        if n > 2 && !arms[0].p.walk { decide(mut node, arms, g) }
         let ids = [a.seg for a in all]
         ids.sort()
         if !many && r.merges(j.to_u32(), ids) {
@@ -1056,16 +1067,8 @@ fn Works.mark_gone(mut w: Works, mates: Vec<u32>, gone: Gone) {
 }
 
 /// Right of way at a junction of three roads or more.
-priv fn decide(mut node: Node, arms: Vec<Arm>, asked: millionfold.roads.Control) {
+priv fn decide(mut node: Node, arms: Vec<Arm>, asked: millionfold.roads.Joint) {
     let n = arms.len()
-    let big: u64 = 0
-    let top: u64 = 0
-    let same = true
-    for a in arms {
-        if a.p.r.lanes + a.p.l.lanes >= 4 { big += 1 }
-        top = std.num.max(top, rank(a.p.kind))
-        if a.p.kind != arms[0].p.kind { same = false }
-    }
     // The two best roads, and among equals the straightest pair, have right of way.
     let best: f32 = -1.0
     for i in 0..n {
@@ -1081,7 +1084,9 @@ priv fn decide(mut node: Node, arms: Vec<Arm>, asked: millionfold.roads.Control)
             }
         }
     }
-    node.control = if asked != .Auto && asked != .Roundabout { asked } else if top == 4 { .GiveWay } else if big >= 2 { .Signals } else if same && n >= 4 { .AllStop } else { .GiveWay }
+    // A roundabout for which there is no room is a junction like any other.
+    let wish: millionfold.roads.Control = if asked.control == .Roundabout { .Auto } else { asked.control }
+    node.control = millionfold.roads.Joint { control: wish, ..asked }.ruled([(a.p.kind, a.p.r.lanes + a.p.l.lanes) for a in arms])
 }
 
 /// Arms that face each other have green together, the two with right of way first. Every other arm has a phase of its own.
