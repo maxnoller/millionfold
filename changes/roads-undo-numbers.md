@@ -1,0 +1,1 @@
+- **Undo and new houses**: a plot that comes back no longer counts as that of a house built elsewhere since.
