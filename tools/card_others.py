@@ -3,10 +3,12 @@
 Runs until it is ended, and prints then the largest share in percent and, if that disturbs a measurement, whose it was. NOTE is the file in which card.sh writes "has" when it gets the card. The driver says
 six times a second how busy the card was with each program; `nvidia-smi` passes on one of these a second, too few for a view that takes two."""
 import ctypes
+import mmap
 import os
 import signal
 import sys
 import time
+from functools import cache
 from pathlib import Path
 
 LEAST = 10  # percent; up to there `million` stayed within 1 %, with 26 and 42 it took 5 and 16 % longer
@@ -28,13 +30,33 @@ def ours(pid, owner):
     return False
 
 
+def checkout(folder):
+    """The worktree or the folder in /var/tmp or /tmp that holds it, if any does."""
+    return next((f for f in (folder, *folder.parents) if f.parent in (Path("/var/tmp"), Path("/tmp")) or (f / ".git").exists()), None)
+
+
+@cache
 def name(pid):
-    """The name of a program of the game. What else runs on this computer is nobody's business, for this line ends up in pull requests."""
+    """Whose work the card did. A program is of this project if its file holds the name of the game, and then its folder says whom to
+    write to. What else runs on this computer is nobody's business, for this line ends up in pull requests: no names, no paths.
+    Programs from other places than ours are not even opened, for a browser has hundreds of megabytes and somebody is measuring."""
+    place = Path(f"/proc/{pid}")
     try:
-        words = Path(f"/proc/{pid}/cmdline").read_text().split("\0")
-    except OSError:
-        return "a program"
-    return Path(words[0]).name if "--hidden" in words else "the desktop"
+        if not checkout(Path(os.readlink(place / "exe"))):
+            return "the desktop"
+        with open(place / "exe", "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as text:
+            if text.find(b"Millionfold") < 0:
+                return "the desktop"
+        words = (place / "cmdline").read_text().split("\0")[:-1]
+        told = any(w.startswith((b"MILLIONFOLD_TURN=", b"CARD_TURN_VIEWS=")) for w in (place / "environ").read_bytes().split(b"\0"))
+        program, folder = Path(words[0]).name, Path(os.readlink(place / "cwd"))
+    except (OSError, ValueError, IndexError):
+        return "the desktop"
+    if len(words) == 1 or "--window" in words:
+        return "the game in a window"
+    if told:
+        return program
+    return f"another program of this project draws without a turn, {program} in the folder {(checkout(folder) or folder).name},"
 
 
 def main():
