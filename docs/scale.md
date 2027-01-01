@@ -127,18 +127,31 @@ people). At three million one frame in eight is still too long; before, on a mac
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26); at three million a day takes 1.3 s behind the frames, and 19 days passed in 20 s.
 
-**Starting.** From the start of the program to the saved city of a million on the screen (`pace from=FILE programs=DIR`), with 90 frames drawn: 4 to 5 s. When a
-version starts for the first time, the card's driver has to translate all shaders:
+**Starting.** From the start of the program to the saved city of a million (`pace 1 1 1920 1080 from=FILE start`, which prints this split), load 14 to 18. When a version
+starts for the first time, the card's driver has to translate all shaders, and keeps the result in a store of its own:
 
-| First start | Load | The city runs after | With 90 frames |
+| | The city is loaded after | Its first picture is there after | With 90 frames |
 |---|---|---|---|
-| one after the other, as before | 14 to 19 | 8.9, 9.5 s | 11.5, 12.3 s |
-| with five copies of the game that translate side by side | 13 to 18 | 5.7, 6.0, 6.1, 8.2, 9.6 s | 7.9, 8.2, 8.6, 11.1, 12.3 s |
-| the same | 24 | 11.0 s | 14.2 s |
+| Later start | 1.5, 1.5 s | 3.1, 3.1 s | 4.6, 4.6 s |
+| First start, the driver translates side by side | 8.1, 9.3 s | 9.8, 10.9 s | 11.3, 12.5 s |
+| First start, one program after the other, for drivers that cannot do that | 14.9 s | 16.8 s | 18.4 s |
+| First start before, with five copies of the game | 11.5, 11.2 s | 13.5, 13.2 s | 15.0, 14.8 s |
 
-What the copies made is kept in `~/.cache/millionfold/programs`. That saves only half of the work: the driver finishes each program itself when it is first drawn with,
-one at a time, so the game does that while the window says that the graphics card is getting ready (`opening.blood`). To be faster still, the shaders would have to
-become cheaper to translate: land, solids and the three kinds of meshes take three quarters of the time. Forbidding the driver to unroll loops did not help reliably.
+A later start spends 0.6 s on the scene without its programs, 0.2 s on the programs, 0.6 s on loading and 1.6 s on the first frame. The scans are on the card 0.1 s after it.
+All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well.
+
+Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
+Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
+the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Nor can another process do it, because the driver's store takes the work of only
+one process at a time. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+
+| Program | Instructions | Both halves, alone | Code of the card |
+|---|---|---|---|
+| houses (`mesh`) | 12,000 | 6.0 s | 2.4 s |
+| houses that fade (`mesh_melt`) | 12,000 | 6.6 s | 2.8 s |
+| distant houses (`mesh_far`) | 5,400 | 2.8 s | 1.1 s |
+| land | 5,600 | 2.1 s | 1.3 s |
+| solids | 3,600 | 1.0 s | 0.3 s |
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
@@ -196,20 +209,21 @@ from threads of street life, most likely waiting for a processor, for they were 
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
-slowest, in a grown city of 447,000 people with 1,045 pieces of road, and in a generated one of a million with 6,565:
+slowest, in a grown city of 447,000 people with 1,045 pieces of road (the worse of two runs, in turn), and in a generated one of a million with 6,565. Before, each
+try made an index for the whole map, twice; now it covers the surroundings of the order, so a larger map costs nothing more:
 
-| Order | 447,000: shown | refused | laid | A million: shown | refused | laid |
-|---|---|---|---|---|---|---|
-| roundabout | 3.8, 9.7 | 2.4, 6.0 | 4.0, 8.7 | 3.7, 6.3 | 2.4, 3.8 | 4.0, 4.6 |
-| interchange | 4.6, 7.7 | 3.5, 25.4 | 15.8 | none | 4.4, 39.6 | none |
-| ramps alone | none | 3.3, 7.2 | none | 6.4, 7.5 | 2.9, 4.4 | 7.4, 10.1 |
-| cloverleaf | 3.7, 3.9 | 3.3, 6.6 | 4.3 | none | 5.4, 25.8 | none |
-| moving a joint | 7.1, 11.9 | 2.0, 2.7 | 7.8, 9.8 | 6.6, 10.5 | 2.4, 3.9 | 8.0, 11.2 |
-| street | 0.03, 0.08 | 0.02, 0.05 | 0.2, 0.8 | 0.03, 0.2 | 0.02, 0.04 | 0.6, 0.9 |
-| another kind of road | 0.00, 0.06 | none | 0.1, 0.4 | 0.03, 0.2 | none | 0.4, 0.5 |
+| Order | 447,000: before | Now | A million: before | Now |
+|---|---|---|---|---|
+| roundabout, fits | 3.4, 4.5 | 1.4, 1.8 | 3.7, 5.8 | 1.6, 2.1 |
+| roundabout, refused | 2.1, 3.3 | 0.2, 0.3 | 2.4, 4.2 | 0.2, 2.7 |
+| interchange, refused | 3.4, 18.6 | 0.8, 2.7 | 4.0, 35.2 | 1.6, 10.9 |
+| ramps alone, fit | none | none | 6.5, 11.5 | 4.2, 6.5 |
+| cloverleaf, refused | 3.1, 13.3 | 0.9, 1.7 | 4.4, 19.4 | 2.0, 5.4 |
+| moving a joint, fits | 7.2, 10.6 | 4.9, 12.0 | 6.4, 10.3 | 4.1, 7.5 |
+| street | 0.03, 0.08 | 0.03, 0.08 | 0.02, 0.04 | 0.02, 0.03 |
 
-The size of the city does not matter, for only the surroundings are tried. None takes 50 ms. The slowest are interchanges that are refused: their ramps are tried
-at up to eight more places along the road before the game says no. Together with the rest of a frame such a try can still go past 50 ms.
+One of the tries before took 121 ms, a joint that was moved, in one of two runs; it did not come again and is left out. The slowest are interchanges that are refused:
+their ramps are tried at up to eight more places along the road before the game says no, now without dividing the land beside them.
 
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
 places near streets. Before, undo copied the city and compared all of it; now whoever moves earth or plants notes the tiles first:
@@ -293,9 +307,12 @@ both started with the same number. Rented machines cannot show a few percent: th
 | 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
 | bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
 | nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
+| the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
+| bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 
-**Not reached yet:** the aim is no overlap at all. Seed 9 still has a lorry that turns right and touches a bicycle at the line by 4 cm, seed 4 two tippers that turn
-side by side, 7 cm. Some vehicles stand for a quarter of an hour.
+**Not reached yet:** the aim is no overlap at all. In seed 1 somebody on a bicycle turned into a drive out of which a van came. Both orders of that are
+repaired since (#113, and the cycle lane counts when somebody wants to come out), and the twenty-four seeds have yet to show it. Some vehicles stand for
+more than ten minutes.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and

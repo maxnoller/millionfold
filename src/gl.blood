@@ -32,6 +32,7 @@ pub extern service X {
     fn find(name: std.ffi.CStr) -> u64 = "eglGetProcAddress"
     @indirect fn devices(f: u64, most: i32, @ptr mut list: [u64], mut n: i32) -> u32
     @indirect fn traits(f: u64, device: u64, what: i32) -> Option<std.ffi.CStr>
+    @indirect fn helpers(f: u64, most: u32)
     fn on_device(platform: u32, device: u64, attrs: u64) -> u64 = "eglGetPlatformDisplay"
     fn start(d: u64, major: u64, minor: u64) -> u32 = "eglInitialize"
     fn stop(d: u64) -> u32 = "eglTerminate"
@@ -51,10 +52,6 @@ pub extern service G {
     fn create_program() -> u32 = "glCreateProgram"
     fn attach(p: u32, s: u32) = "glAttachShader"
     fn link(p: u32) = "glLinkProgram"
-    fn hint(p: u32, what: u32, v: i32) = "glProgramParameteri"
-    fn take_binary(p: u32, most: i32, mut n: i32, mut format: u32, @ptr mut out: [u8]) = "glGetProgramBinary"
-    fn give_binary(p: u32, format: u32, @ptr data: [u8], n: i32) = "glProgramBinary"
-    fn source_of(s: u32, most: i32, mut n: i32, @ptr mut out: [u8]) = "glGetShaderSource"
     fn attached(p: u32, most: i32, mut n: i32, @ptr mut out: [u32]) = "glGetAttachedShaders"
     fn program_iv(p: u32, what: u32, mut v: i32) = "glGetProgramiv"
     fn use_program(p: u32) = "glUseProgram"
@@ -138,6 +135,7 @@ pub extern service G {
     fn read(x: i32, y: i32, w: i32, h: i32, f: u32, t: u32, @ptr mut px: [u8]) = "glReadPixels"
     fn error() -> u32 = "glGetError"
     fn name_of(what: u32) -> Option<std.ffi.CStr> = "glGetString"
+    fn name_at(what: u32, i: u32) -> Option<std.ffi.CStr> = "glGetStringi"
 }
 
 /// A `hidden` window is only memory on the graphics card: nothing shows, and it gets no input.
@@ -334,17 +332,15 @@ priv fn shaders_of(p: u32) -> [u32; 2] needs { G } {
     of
 }
 
-/// The text of a program, both parts.
-pub fn text_of(p: u32) -> Vec<u8> needs { G } {
-    let all: Vec<u8> = []
+/// How long the text of a program is, both parts, in bytes: a long one takes the driver longer.
+pub fn length_of(p: u32) -> u64 needs { G } {
+    let sum: u64 = 0
     for s in shaders_of(p) {
         let n: i32 = 0
         G.shader_iv(s, 0x8B88, mut n)
-        let part = Vec.filled<u8>(std.num.max(n, 1).to_u64(), 0)
-        G.source_of(s, n, mut n, mut part)
-        all.push_bytes(part)
+        sum += std.num.max(n, 0).to_u64()
     }
-    all
+    sum
 }
 
 /// The picture drawn so far, three bytes for each point, from the lowest row up. Without the first order the driver
@@ -355,36 +351,47 @@ pub fn read_picture(x: i32, y: i32, w: i32, h: i32, mut px: [u8]) needs { G } {
     G.read(x, y, w, h, 0x1907, 0x1401, mut px)
 }
 
-/// A program as the driver has translated it, with a number that only the driver understands. Nothing if it does not give it away.
-pub fn pack(p: u32) -> Option<(u32, Vec<u8>)> needs { G } {
+/// Lets the driver translate up to `most` programs side by side, if it can. Otherwise `done` must not be asked.
+pub fn side_by_side(most: u32) -> bool needs { G, X, std.Unsafe } {
     let n: i32 = 0
-    G.program_iv(p, 0x8741, mut n)
-    if n <= 0 { return .None }
-    let data = Vec.filled<u8>(n.to_u64(), 0)
-    let format: u32 = 0
-    G.take_binary(p, n, mut n, mut format, mut data)
-    data.truncate(std.num.max(n, 0).to_u64())
-    if data.len() == 0 { return .None }
-    .Some((format, move data))
+    G.number_of(0x821D, mut n)
+    for i in 0..std.num.max(n, 0).to_u32() {
+        let name = match G.name_at(0x1F03, i) { .Some(c) => (try c.to_str()).ok() ?? "", .None => "" }
+        let f = match name {
+            "GL_KHR_parallel_shader_compile" => X.find(c"glMaxShaderCompilerThreadsKHR")
+            "GL_ARB_parallel_shader_compile" => X.find(c"glMaxShaderCompilerThreadsARB")
+            _ => 0
+        }
+        if f != 0 {
+            X.helpers(f, most)
+            return true
+        }
+    }
+    false
 }
 
-/// Makes a program from what `pack` gave. A driver that has changed since refuses, and the program is still to be made.
-pub fn unpack(p: u32, format: u32, data: [u8]) -> bool needs { G } {
-    G.give_binary(p, format, data, data.len.to_i32())
+/// Gives a program to the driver without waiting for it or asking how it went.
+pub fn begin(p: u32) needs { G } {
+    for s in shaders_of(p) { G.compile(s) }
+    G.link(p)
+}
+
+/// Whether the driver has finished what `begin` gave it. Only where `side_by_side` said yes.
+pub fn done(p: u32) -> bool needs { G } {
     let ok: i32 = 0
-    G.program_iv(p, 0x8B82, mut ok)
-    // A refusal leaves a mark that nobody else should stumble over.
-    let _ = G.error()
+    G.program_iv(p, 0x91B1, mut ok)
     ok != 0
 }
 
-/// Has the driver translate a program, unless it has done so.
+/// Has the driver translate a program, unless it has done so, and waits for it.
 pub fn make(p: u32) needs { G } fails { Failure } {
     let ok: i32 = 0
     G.program_iv(p, 0x8B82, mut ok)
     if ok != 0 { return }
+    begin(p)
+    G.program_iv(p, 0x8B82, mut ok)
+    if ok != 0 { return }
     for s in shaders_of(p) {
-        G.compile(s)
         G.shader_iv(s, 0x8B81, mut ok)
         if ok != 0 { continue }
         let log = Vec.filled<u8>(2000, 0)
@@ -393,10 +400,7 @@ pub fn make(p: u32) needs { G } fails { Failure } {
         log.truncate(n.to_u64())
         fail Failure { what: std.text.from_utf8_lossy(log) }
     }
-    G.hint(p, 0x8257, 1)
-    G.link(p)
-    G.program_iv(p, 0x8B82, mut ok)
-    if ok == 0 { fail Failure { what: "a shader program did not link" } }
+    fail Failure { what: "a shader program did not link" }
 }
 
 pub fn program(vertex: str, fragment: str) -> u32 needs { G } fails { Failure } {
