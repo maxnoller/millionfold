@@ -110,7 +110,7 @@ What the parts of a wall cost there, each left out in turn in one and the same r
 | three of the four cascades of the sun's shadow | 0.37 | 0.06 |
 
 So no single part is the one to blame. What costs as much as any of them is code that never runs: a program that could draw windows in depth, doors and letters
-but meets none near enough for them pays 0.85 of 3.06 at Middle for having them, because all its points need more registers. Programs for far things must
+but meets none near enough for them pays 0.85 of 3.06 at Middle for having them, most likely because every point then needs more registers (36 instead of 28). Programs for far things must
 not contain what only near things need (`AWAY` in `arch_glsl.blood`).
 
 ## Who does what
