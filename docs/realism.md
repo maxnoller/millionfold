@@ -15,7 +15,8 @@ What we keep: a million residents in a picture, levels of detail for everything,
 - **Compared with photographs, not with last week.** For each view: what gives it away as computed within one second? That
   is the next thing to do: [the ranked list](realism-list.md). Look at the picture at full size, and at pieces of it.
 - **Moving.** A film of forty frames in which nothing shimmers, pops, swims or leaves trails.
-- **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents:
+- **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents
+  ([how, and where we stand](views.md#the-time-a-frame-may-take)):
 
 | Level | Time on the card, at most | What it is |
 |---|---|---|
@@ -61,7 +62,7 @@ meshes of houses and decoration it already holds the pattern of windows and cove
 carriageways, `Asphalt` and `Marking` with a tint of 1 and more: tint, glow and variety tell there which road it is, how old it is, where one
 stands on it and which line is painted (`roadwear.blood`). Tangents are derived in the shader.
 
-**4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
+**4. Materials** are added to `mesh.Material`, never renumbered; the table there says who may take which numbers. The library decides which scan, size and roughness a material has.
 
 **5. Pictures bound for all programs** (`binding`): 0 to 13 as today, but 9 becomes the table of trees. 14 surfaces, colour. 15 surfaces, relief,
 roughness and openness. 16 leaves. 17 sky around the camera. 18 light of the sky from every direction, blurred by roughness. 19 air between here and

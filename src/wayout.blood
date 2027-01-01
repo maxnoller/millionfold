@@ -1,0 +1,147 @@
+/// The way out of the town: whether its streets lead over the edge of the map, and if not, where a road to the motorway or to
+/// the edge would be shortest.
+namespace millionfold.facts
+
+@derive(Copy)
+pub struct WayOut {
+    /// Whether the roads on which most people live lead over the edge of the map.
+    joined: bool = true
+    /// If not, the road that would do it, and its price as far as it can be built at once.
+    gap: Gap = Gap {}
+    cost: i64 = 0
+    /// Whether it ends at a road that leads out already, and not at the edge itself.
+    motorway: bool = false
+    /// The middle of the first piece of land on the way that the city has yet to buy, and its price.
+    foreign: Place = Place {}
+    land: i64 = 0
+}
+
+/// Smaller places need no road out.
+priv const HAMLET: u64 = 600
+/// How many ways are put to the planner of the roads.
+priv const TRIES: u64 = 24
+/// Ends nearer to each other than this, in tiles, make no other way.
+priv const BESIDE: f32 = 12.0
+/// A road of one's own over the edge carries less than the motorway, and may be shorter by this much before it is the better one.
+priv const OWN: f32 = 1.5
+/// Euros that the motorway is worth more than a street of one's own over the edge. In towns played to 100,000 people one piece of land
+/// for it, of some €45,000, paid off: those that saved it had a street out that could not carry their goods. Three pieces did not.
+priv const MOTORWAY: f32 = 50_000.0
+/// Euros for a tile of street on open ground.
+priv const TILE_PRICE: f32 = 40.0
+/// So many tiles of a longer way are as good as one of a bridge, or as the houses on one.
+priv const HURDLE: f32 = 4.0
+
+@derive(Copy)
+priv struct Goal { from: millionfold.roads.Point, to: millionfold.roads.Point, rank: f32, motorway: bool }
+
+/// Looks for the way out from the piece of the network `home`.
+pub fn way_out(w: millionfold.world.World, net: millionfold.traffic.Net, home: u32) -> WayOut {
+    let leads = Vec.filled<bool>(net.pieces, false)
+    for v in 0..net.spots.len() { if net.spots[v].outside { leads[net.piece[v]] = true } }
+    if home.to_u64() < leads.len() && leads[home] { return WayOut {} }
+    let from: Vec<millionfold.roads.Point> = []
+    let goals: Vec<Goal> = []
+    let none = millionfold.roads.Point { x: 0.0, z: 0.0 }
+    let stride = net.edges.len() / 800 + 1
+    for e in 0..net.edges.len() {
+        // One direction of each road is enough.
+        if net.edges[e].key % 2 != 0 { continue }
+        let p = net.piece[net.edges[e].to]
+        if p == home && net.edges[e].road != .Highway {
+            if e / 2 % stride == 0 { for s in [0.0f32, 0.5, 1.0] { from.push(net.curves[e].at(s)) } }
+        } else if leads[p] {
+            let steps = std.num.clamp(net.edges[e].tiles.to_u64() / 6, 1, 64)
+            for k in 0..=steps { goals.push(Goal { from: none, to: net.curves[e].at(k.to_f32() / steps.to_f32()), rank: 1.0e9, motorway: true }) }
+        }
+    }
+    if from.len() == 0 { return WayOut { joined: false } }
+    let side = millionfold.world.N.to_f32()
+    for k in 0..millionfold.world.N / 8 {
+        let s = k.to_f32() * 8.0 + 4.5
+        for (x, z) in [(s, 0.0f32), (s, side), (0.0f32, s), (side, s)] { goals.push(Goal { from: none, to: millionfold.roads.Point { x, z }, rank: 1.0e9, motorway: false }) }
+    }
+    for g in mut goals {
+        for p in from {
+            let far = p.gap(g.to) * (if g.motorway { 1.0 } else { OWN })
+            if far < g.rank { g.rank = far; g.from = p }
+        }
+    }
+    // What a piece costs at most, in tiles of a street.
+    let held: u64 = 0
+    for mine in w.estate { if mine { held += 1 } }
+    let land = millionfold.estate.most(held).to_f32() / TILE_PRICE
+    for g in mut goals { g.rank += HURDLE * hurdles(w, g.from, g.to) + land * abroad(w, g.from, g.to).to_f32() + (if g.motorway { 0.0 } else { MOTORWAY / TILE_PRICE }) }
+    goals.sort_by({ (a: Goal, b: Goal) -> Ordering => if a.rank < b.rank { .Less } else if a.rank > b.rank { .Greater } else { .Equal } })
+    let tried: Vec<millionfold.roads.Point> = []
+    for g in goals {
+        if tried.len() >= TRIES { break }
+        if tried.any({ q => q.gap(g.to) < BESIDE }) { continue }
+        tried.push(g.to)
+        let way = WayOut { joined: false, gap: Gap { known: true, x: g.from.x, y: g.from.z, to_x: g.to.x, to_y: g.to.z, out: true }, motorway: g.motorway }
+        for clear in [false, true] {
+            way.gap.blocked = clear
+            let bill = millionfold.roadcity.quoted(w, millionfold.roads.Order { paths: [millionfold.roads.Path { curve: millionfold.roads.straight(g.from, g.to) }], kind: .Street, clear })
+            let .Some(r) = bill.refusal else { way.cost = bill.cost; return way }
+            if r.0 == .NoMoney { return way }
+            if r.0 == .NotOurs {
+                way.foreign = next_piece(w, g.from, g.to)
+                if way.foreign.known { return way }
+                break
+            }
+            // Houses can go, all else stays in the way.
+            if !(r.0 is .Occupied | .Claimed) { break }
+        }
+    }
+    WayOut { joined: false }
+}
+
+/// The pieces of land on a line that the city would have to buy.
+priv fn abroad(w: millionfold.world.World, p: millionfold.roads.Point, q: millionfold.roads.Point) -> u64 {
+    if w.estate.len() == 0 { return 0 }
+    let n: u64 = 0
+    let last = millionfold.world.TILES
+    let steps = std.num.max(p.gap(q).to_u64() / 4, 1)
+    for k in 0..=steps {
+        let i = tile_of(p.mix(q, k.to_f32() / steps.to_f32()))
+        let piece = millionfold.estate.piece_at(i % millionfold.world.N, i / millionfold.world.N)
+        if piece != last && !w.estate[piece] { n += 1 }
+        last = piece
+    }
+    n
+}
+
+/// Tiles of water and of houses on a line.
+priv fn hurdles(w: millionfold.world.World, p: millionfold.roads.Point, q: millionfold.roads.Point) -> f32 {
+    // Every third tile is enough to tell.
+    let steps = std.num.max(p.gap(q).to_u64() / 3, 1)
+    let n: f32 = 0.0
+    for k in 1..steps {
+        let i = tile_of(p.mix(q, k.to_f32() / steps.to_f32()))
+        if w.wet(i) || w.plot[i] != 0 { n += 3.0 }
+    }
+    n
+}
+
+/// The first land on a line that the city does not own and may buy now, because it touches its own.
+priv fn next_piece(w: millionfold.world.World, p: millionfold.roads.Point, q: millionfold.roads.Point) -> Place {
+    // Small steps, or the line would jump over the corner of a piece.
+    let steps = std.num.max((p.gap(q) * 8.0).to_u64(), 1)
+    for k in 0..=steps {
+        let at = p.mix(q, k.to_f32() / steps.to_f32())
+        let i = tile_of(at)
+        let (x, y) = (i % millionfold.world.N, i / millionfold.world.N)
+        let piece = millionfold.estate.piece_at(x, y)
+        if !w.is_ours(x, y) && millionfold.estate.touches(w, piece) {
+            // A line may cross no more than a corner: the middle is where nobody clicks beside it.
+            let (side, half) = (millionfold.estate.SIDE, millionfold.estate.SIDE.to_f32() / 2.0)
+            return Place { known: true, x: (piece % millionfold.estate.ROW * side).to_f32() + half, y: (piece / millionfold.estate.ROW * side).to_f32() + half }
+        }
+    }
+    Place {}
+}
+
+priv fn tile_of(p: millionfold.roads.Point) -> u64 {
+    let top = millionfold.world.N - 1
+    millionfold.world.at(std.num.min(p.x.to_u64(), top), std.num.min(p.z.to_u64(), top))
+}

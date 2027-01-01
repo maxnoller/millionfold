@@ -48,6 +48,9 @@ prog('water',full('',0,const('waves','CORNERS')),full('',1,const('waves','SURFAC
 prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
 prog('mesh',full('',0,st),full('',1,houses))
 prog('mesh_melt',full(M,0,st),full(M,1,houses))
+P='#define PLAIN\n'
+prog('mesh_plain',full(P,0,st),full(P,1,houses))
+prog('mesh_plain_melt',full(P+M,0,st),full(P+M,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
 prog('flora',full(M,0,sh('FLORA_V')),full(M,1,sh('FLORA_F')))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
