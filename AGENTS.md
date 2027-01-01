@@ -55,9 +55,11 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - Times that matter: whatever draws takes `tools/card.sh measure`, everything else `tools/bench.sh`, never both. Both serve in the order
   of asking, end a run that takes too long, and keep the compilers of the others away from it. Compare two versions in turn, A B A B, and never
   with times from another hour: beside the others the same game has been 60 % slower. Of frames, compare the fastest runs that
-  `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)).
+  `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)). Times of frames without its line "others used up to N % of the
+  card" (older than #176) do not count: programs drew beside them without a turn. Measure again before anybody decides on them.
 - Never open a window on the user's display and never play sound on the user's speakers. Programs draw without a window unless told
-  `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop. In your own viewer:
+  `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop, and
+  without it a hidden program refuses (exit code 77). In your own viewer:
   `let hidden = millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`, and a line in
   `src/orders.blood`. Without the card, one at a time and with `--window`, which is the one of `xvfb-run`:
   `flock /tmp/millionfold-render.lock env -u DISPLAY LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program … --window`.

@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import time
+from functools import cache
 from pathlib import Path
 
 LEAST = 10  # percent; up to there `million` stayed within 1 %, with 26 and 42 it took 5 and 16 % longer
@@ -28,13 +29,26 @@ def ours(pid, owner):
     return False
 
 
+@cache
 def name(pid):
-    """The name of a program of the game. What else runs on this computer is nobody's business, for this line ends up in pull requests."""
+    """Whose work the card did. A program is of this project if its file holds the name of the game, and then its folder says whom to
+    write to. What else runs on this computer is nobody's business, for this line ends up in pull requests: no names, no paths."""
+    place = Path(f"/proc/{pid}")
     try:
-        words = Path(f"/proc/{pid}/cmdline").read_text().split("\0")
+        if b"Millionfold" not in (place / "exe").read_bytes():
+            return "the desktop"
+        words = (place / "cmdline").read_text().split("\0")[:-1]
+        told = any(w.startswith((b"MILLIONFOLD_TURN=", b"CARD_TURN_VIEWS=")) for w in (place / "environ").read_bytes().split(b"\0"))
+        program, folder = Path(words[0]).name, (place / "cwd").resolve()
     except OSError:
-        return "a program"
-    return Path(words[0]).name if "--hidden" in words else "the desktop"
+        return "the desktop"
+    if len(words) == 1 or "--window" in words:
+        return "the game in a window"
+    if told:
+        return program
+    # The folder of the worktree or the one in /var/tmp, not one of its folders.
+    folder = next((f for f in (folder, *folder.parents) if (f / ".git").exists() or f.parent == Path("/var/tmp")), folder)
+    return f"another program of this project draws without a turn, {program} in the folder {folder.name},"
 
 
 def main():

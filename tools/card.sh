@@ -6,13 +6,15 @@
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  a line of its own, for measurements of the large town (`million` in the command) that an open pull request waits for
 # The lines take turns, one of each: urgent, measure, up to three pictures, and a program that got ready while others drew.
-# `PROGRAM views …`, called directly, gets ready while others draw and has the card only for its pictures, a second or two for each.
+# Everything that draws goes through this script. `tools/card.sh picture PROGRAM views …` (or measure), without a script of your own in
+# between, gets ready while others draw and has the card only for its pictures, a second or two for each.
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
 # program gets the card. Then it is ended with all it has started, and the exit code is 124.
 # 75 is the exit code of a measurement during which the card's memory was nearly full: its times may be twice too long, so repeat it.
 # The last line of a measurement says how much of the card others used: the desktop, or a program outside this queue. From 10 % on it
 # is DISTURBED, and its times may be too long. `PROGRAM views …` then measures once more by itself if that took less than a minute.
-# The old way (flock /tmp/millionfold-gpu.lock …) still works and counts as measure, but may wait longer.
+# Called without this script, a program of the game that draws without a window refuses where the lock file exists (exit code 77).
+# An old one does not know that; a measurement beside it names it and its folder, so that whoever measures can write to its owner.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
 kind=${1:-}
@@ -51,7 +53,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,15p "$0"; exit 2 ;;
+*) sed -n 2,17p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -61,6 +63,8 @@ fi
 
 again=${AGAIN:-} disturbed="" waited=0
 unset AGAIN
+# Tells the program that it is its turn, see `refusal` in src/gl.blood.
+export MILLIONFOLD_TURN=1
 mkdir -p "$g.who"
 exec 6> "$g.who/$$"
 flock 6
