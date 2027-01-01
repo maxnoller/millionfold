@@ -98,8 +98,17 @@ In no view was a frame longer than 31 ms, and at "high" 0.7 to 4.3 % of the undi
 | day | 1.0 / 2.7 / 2.9 / 4.0 ms | 1.4 / 3.5 / 5.3 / 6.7 ms | 4.4 / 5.9 / 6.3 / 7.4 ms |
 | night | 1.9 / 4.5 / 5.0 / 7.0 ms | 1.8 / 3.9 / 5.9 / 6.6 ms | 5.2 / 5.8 / 5.3 / 7.2 ms |
 
-Each step down spares the card work, but for "high" to "middle" from far away at night. The processor's part stays the same, so the whole frame does
-not always get shorter: in the generated city, near by day, "low" (8.1 ms) was no faster than "middle" (7.7 ms). All four qualities can
+Each step down spares the card work, but for "high" to "middle" from far away at night. The whole frame gets shorter as well.
+In a city of 1,000,000 (`smooth steps 1000000`, 1920x1080, all four in turns in one run, the time that a quarter of 80 frames kept to),
+best / high / middle / low, two runs:
+
+| | First run | Second run |
+|---|---|---|
+| street | 18.8 / 17.5 / 11.5 / 6.3 ms | 19.2 / 17.8 / 11.9 / 6.4 ms |
+| quarter | 20.7 / 18.5 / 11.6 / 5.2 ms | 21.7 / 19.2 / 12.0 / 5.2 ms |
+| city | 12.6 / 12.4 / 10.8 / 5.4 ms | 13.2 / 12.8 / 11.5 / 6.1 ms |
+
+From far away "best" and "high" are close together, 0.2 and 0.4 ms. All four qualities can
 be changed while the game runs (`tour=3210` in one go).
 
 **With everything counted.** Here the work between two frames is in as well, that is, sending a day off and taking it back, and so is every
