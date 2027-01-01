@@ -185,6 +185,21 @@ helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the t
 | land | 5,600 | 2.1 s | 1.3 s |
 | solids | 3,600 | 1.0 s | 0.3 s |
 
+Since then houses have programs of their own, without streets, paving, signs and things, which are half as long. What the driver made of them in January 2027:
+
+| Program | Instructions | Registers | Needed at |
+|---|---|---|---|
+| houses close by (`house`, `house_melt`) | 5,324 and 5,369 | 42 | High and up |
+| the same without rooms and scanned stones (`house_plain`, `house_plain_melt`) | 4,161 and 4,206 | 33 | Low, Middle |
+| houses from nine tiles on (`house_away`, `house_away_melt`) | 3,144 and 3,189 | 23 | all |
+| streets and things (`mesh`, `mesh_melt`) | 7,726 and 7,810 | 35 and 36 | High and up |
+| the same without scanned stones (`mesh_plain`) | 7,072 | 28 | all |
+| the same while it fades (`mesh_plain_melt`) | 7,153 | 29 | Low, Middle |
+| distant quarters, all in one list (`mesh_far`) | 4,963 | 25 | all |
+
+All together that would be 60,000 instructions, where the five programs before had 43,000. So the start and the helper only make what the chosen quality needs: 45,000 at High, 34,000 at
+Middle and Low. The others are made when a player changes the quality for the first time, no more than one in a frame, and until then the city keeps the houses it has (`Scene.catch_up`).
+
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
 
