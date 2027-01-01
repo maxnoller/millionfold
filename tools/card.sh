@@ -392,6 +392,8 @@ if [ "$asks" ]; then
       m=$((m + 1))
     fi
     if [ $state = builds ] && [ -e "$turn/ask.$n" ]; then
+      # It may have been stopped in the moment in which it got ready, and would have the card asleep.
+      go_on
       if [ ! "$keeps" ]; then
         note waits
         waited=$((waited - SECONDS))
