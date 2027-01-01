@@ -64,9 +64,19 @@ of these twelve lines is over its limit. One command measures them:
 Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
 
+<<<<<<< HEAD
 Middle and High draw 0.8 and 0.85 of the points along each side in a frame, and smoothing over time gathers the rest from the frames before.
 The last line of the table is `million` at High with all of them (`--sharp 100`). It has no limit, but it shows whether the passes
 themselves get cheaper; whoever makes it dearer says why.
+=======
+While you work, compare two or more programs of your own, in the views that the change can touch:
+
+    tools/ab.py quarter,night OLD NEW [NEWER...] --level high
+
+They run in turns (A B A B), one right after the other, and the table for the pull request comes out: each round, the fastest, the
+difference, what others used of the card, and the passes that changed. It says "no difference shown" where the same program varies by
+as much from round to round. No script of your own can do that in the line of those that get ready beside others.
+>>>>>>> origin/main
 
 Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
 shop; `pavement` looks along the same street from its pavement, six metres beside it. #141 made `pavement` 0.4 ms dearer at Best
