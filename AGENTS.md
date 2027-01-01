@@ -18,7 +18,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
 | `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
-| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine |
+| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
 ## Reading the code
 Ask the compiler before you read a file: it answers in seconds, and a whole file or long ranges of one fill your memory.
