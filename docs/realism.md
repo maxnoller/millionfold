@@ -71,7 +71,7 @@ light. 24 to 27 are what lay on 14 to 17 before (`district_of`, `painted_cells`,
 free: ask the lead.
 Uniforms for all programs go into `Frame`, at its end.
 
-**6. A frame** runs in this order: shadows, depth with normals and movement, occlusion and indirect light, opaque surfaces, sky and clouds, water and glass, air,
+**6. A frame** runs in this order: shadows, depth with normals and movement, occlusion and indirect light, opaque surfaces, sky and clouds, mirrors in wet streets, water and glass, air,
 reflections, smoothing over time, glow, exposure and tone, interface. Whatever moves by itself draws with stencil 1, so that smoothing does not
 mix it with what was there before (see `src/steady.blood`).
 
@@ -79,6 +79,19 @@ mix it with what was there before (see `src/steady.blood`).
 have the average colour, roughness and brightness of the thing near by.
 
 **8. Everything works without a card**: `Low` in software, for the tests on GitHub.
+
+## Tried and dropped
+Measured in `million` on a GTX 1080, 1920×1080, in ms a frame. Nobody needs to try these again without a new idea.
+
+- **Cheaper smoothing over time** (four neighbours instead of eight, one look into the past instead of five): saves 0.15 at Middle and 0.2
+  at High, and more than doubles the restless points (821 to 1,828 and 201 to 507).
+- **Glow from a quarter of the size on** instead of half: saves 0.04 at Middle and at High.
+- **One look instead of four into the sun's shadow for plants and land**: the pass "land" goes from 1.621 to 1.617 at Middle and from 1.711 to
+  1.704 at High; plants change less than they do from run to run.
+- **Depth first, or near before far**: drawing the depth of everything first costs 0.49 more at Best, sorting near to far 0.05 more.
+- **Near shade for a quarter of the points along each side** instead of half: saves 0.08 at Middle and nothing at High. Reading depths all over the
+  picture is what costs, and fewer points read just as far.
+- **Lines of near shade that turn from frame to frame**: the smoothing takes them for movement, and whole pavements flicker.
 
 ## Who does what
 | Field | Work |
