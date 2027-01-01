@@ -10,6 +10,8 @@
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
 # program gets the card. Then it is ended with all it has started, and the exit code is 124.
 # 75 is the exit code of a measurement during which the card's memory was nearly full: its times may be twice too long, so repeat it.
+# The last line of a measurement says how much of the card others used: the desktop, or a program outside this queue. From 10 % on it
+# is DISTURBED, and its times may be too long. `PROGRAM views …` then measures once more by itself if that took less than a minute.
 # The old way (flock /tmp/millionfold-gpu.lock …) still works and counts as measure, but may wait longer.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
@@ -49,7 +51,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,13p "$0"; exit 2 ;;
+*) sed -n 2,15p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -57,6 +59,8 @@ if [ -n "${URGENT:-}" ] && { [ "$kind" != measure ] || [[ " $* " != *million* ]]
   echo "card.sh: URGENT=1 is for measurements of the large town, with \`million\` in the command" >&2; exit 2
 fi
 
+again=${AGAIN:-} disturbed="" waited=0
+unset AGAIN
 mkdir -p "$g.who"
 exec 6> "$g.who/$$"
 flock 6
@@ -93,15 +97,39 @@ watch_room() {
   rooms=$g.who/.$$
   nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
+  # Which other programs the card worked for: the desktop, or one that somebody started without this queue.
+  "$(dirname "$0")/card_others.py" "$g.who/$$" $$ > "$rooms.others" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  meter=$!
 }
 was_full() {
-  kill "$watcher" 2> /dev/null
-  wait "$watcher" 2> /dev/null
-  local least
+  kill "$watcher" "$meter" 2> /dev/null
+  wait "$watcher" "$meter" 2> /dev/null
+  local least share="" whose=""
+  read -r share whose < "$rooms.others"
+  rm -f "$rooms.others"
+  disturbed=$whose
+  if [ "$whose" ]; then
+    echo "card.sh: DISTURBED, others used up to $share % of the card meanwhile: $whose. Compare only with a run that was not." >&2
+  elif [ "$share" ]; then
+    echo "card.sh: others used up to $share % of the card meanwhile" >&2
+  fi
+  # Beside the times, for whoever reads them later.
+  [ -z "$share" ] || [ "${2:-}" != views ] || [ ! -d "${3:-}" ] || echo "$(date '+%F %T')  $share %  ${*:4}" >> "$3/others.txt"
   least=$(grep -x '[0-9]*' "$rooms" | sort -n | head -n 1)
   rm -f "$rooms"
   [ "${least:-9999}" -lt 500 ] || return 1
   echo "card.sh: THESE TIMES DO NOT COUNT, for only $least MB of the card's memory were free meanwhile. Measure again: $(printf '%s ' "$@" | cut -c1-200)" >&2
+}
+# Measures a second time in the same place of the line: the locks stay open. Only what writes its times over the first ones, so no
+# script, which might add them to its list.
+once_more() {
+  [ "$disturbed" ] && [ $code = 0 ] && [ -z "$again" ] && [ "${2:-}" = views ] && [ $((SECONDS - start - waited)) -lt 60 ] || return 0
+  case "$1" in *.sh | *.py) return 0 ;; esac
+  echo "card.sh: measures once more" >&2
+  # Who gets ready beside others gives the card back for that, and keeps its place in `line`.
+  [ -z "${turn:-}" ] || { exec 8>&-; rm -rf "$turn"; }
+  [ "$line" != urgent ] || export URGENT=1
+  AGAIN=yes exec "$0" "$kind" "$@"
 }
 room() { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1; } # megabytes
 
@@ -111,8 +139,10 @@ ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; }
 if [ "$asks" ]; then
   # One gets ready at a time, and holds `line` until it ends. A program takes about 2.4 of the card's eight gigabytes with its town,
   # and beside it there has to be room for the desktop and for one of the others.
-  exec 7> "$g.line"
-  flock 7 6>&-
+  if [ -z "$again" ]; then
+    exec 7> "$g.line"
+    flock 7 6>&-
+  fi
   start=$SECONDS
   for _ in $(seq 600); do
     free=$(room)
@@ -136,7 +166,7 @@ if [ "$asks" ]; then
   timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- <&0 &
   run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
-  trap 'kill $run $lock ${watcher:-} 2> /dev/null; rm -f "$g.who/.$$"; wait $run 2> /dev/null; exit 143' TERM INT HUP
+  trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
   [ "$kind" != measure ] || watch_room
   n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0
   while kill -0 "$run" 2> /dev/null; do
@@ -150,7 +180,9 @@ if [ "$asks" ]; then
     if [ $state = builds ] && [ -e "$turn/ask.$n" ]; then
       if [ ! "$keeps" ]; then
         note waits
+        waited=$((waited - SECONDS))
         take_card
+        waited=$((waited + SECONDS))
         keeps=yes since=$SECONDS
         weigh 10000
         note has
@@ -185,10 +217,13 @@ if [ "$asks" ]; then
   wait "$run" 2> /dev/null; code=$?
   ended
   [ "$kind" != measure ] || ! was_full "$@" || [ $code != 0 ] || code=75
+  once_more "$@"
   exit $code
 fi
 
-if [ "$line" = urgent ]; then
+if [ "$again" ]; then
+  : # has the card still
+elif [ "$line" = urgent ]; then
   exec 7> "$g.urgent"
   flock 7 6>&-
   take_card
@@ -228,13 +263,12 @@ if [ "$kind" = measure ]; then
   watch_room
   ONLY_SHARE=yes LIMIT=$limit "$(dirname "$0")/bench.sh" "$@" <&0 &
   run=$!
-  # The card belongs to bench.sh now, which ends with its command.
-  exec 8>&-
   trap 'pkill -P "$run"; kill "$run" 2> /dev/null' TERM INT HUP
   wait "$run" 2> /dev/null; code=$?
   while kill -0 "$run" 2> /dev/null; do wait "$run" 2> /dev/null; code=$?; done
   ended
   ! was_full "$@" || [ $code != 0 ] || code=75
+  once_more "$@"
   exit $code
 fi
 exec 4>&-
