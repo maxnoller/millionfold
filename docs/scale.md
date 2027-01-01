@@ -350,8 +350,8 @@ both started with the same number. Rented machines cannot show a few percent: th
 | long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
 | **lorries out of a bend, short pieces of a ring, where bicycles wait (#170)** | 1 to 24 | **0** | 0 | 0 | 834 s |
 
-**No overlap in twenty-four cities**, 24,130 to 37,471 vehicles. This is no promise for every city: two versions on the way to this one were clean in 23 of 24,
-each with another seed, for any change of the rules gives every city another course. So these seeds run again after each change of how vehicles drive.
+This is no promise for every city: any change of the rules gives every city another course, so these seeds run again after each change of how vehicles
+drive. With the lights of #175 they did, and seed 14 had 2 overlaps in 1 meeting: a lorry in a roundabout and a bicycle that waited at its line.
 **Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
 not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
 `streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
