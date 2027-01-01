@@ -173,8 +173,9 @@ each point needs its neighbour, 0.10 to 0.12 s. `pace ... start` prints this spl
 
 Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
-the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Nor can another process do it, because the driver's store takes the work of only
-one process at a time. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Another process can, if it is the only one
+and has ended before the game draws for the first time: the driver reads its store once, and of two processes that fill it at the same time it reads only one. So a
+helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). On a crowded computer (load 23, others drew on the card) the page alone took 23.9 s. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
 
 | Program | Instructions | Both halves, alone | Code of the card |
 |---|---|---|---|
@@ -258,6 +259,21 @@ frame how long its thread ran, waited for a processor, or slept. Two of the seed
 `news_bench` gives the same orders without a picture and times what follows them. Before and after in turn, alone on the computer (`tools/bench.sh`), two seeds, for
 one frame in a hundred: layout and cuttings 10.2 and 8.5 ms before, 4.9 and 6.6 ms now; the longest piece of a road mesh 8.4 and 11.4 ms before, 2.5 and 4.2 ms now.
 The land under a wide ramp takes up to eight frames to follow instead of one.
+
+**News of houses far away** (1 January 2027). A chunk is drawn anew when a house in it rises, falls, fills, empties or shows its age, in the quiet time of a frame (`CALM`, 0.4 ms). The
+city of a million that `views` and `pace` use is young: it stands for 400 days and still rises. Left to itself for 330 more days on a rented machine:
+
+| Days | People | Rises in 30 days | Falls | Houses a day whose light changes | Chunks a day with news, of 799 |
+|---|---|---|---|---|---|
+| 402 to 432 | 1,245,000 | 32,736 | 126 | 405 | 617 |
+| 462 to 492 | 1,540,000 | 28,024 | 246 | 212 | 580 |
+| 522 to 552 | 1,678,000 | 14,289 | 634 | 257 | 466 |
+| 582 to 612 | 1,658,000 | 5,702 | 2,539 | 588 | 458 |
+| 642 to 672 | 1,524,000 | 2,740 | 3,749 | 717 | 462 |
+| 702 to 732 | 1,498,000 | 1,808 | 2,415 | 685 | 479 |
+
+So the rises calm down, and the queue does not: later it is people who move in and out. Nor do the rises and falls undo each other: of 50,400 houses at most 502 in a month rose within 90 days
+after a fall. Since then, chunks more than a kilometre away take up such news once in ten days (`SELDOM`) and only a failure of power at once: 182 chunks a day instead of 617.
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
