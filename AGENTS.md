@@ -54,7 +54,8 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - The whole suite runs on GitHub, not here. Send what takes minutes to the background and go on; do not wait for it with `sleep`.
 - Times that matter: whatever draws takes `tools/card.sh measure`, everything else `tools/bench.sh`, never both. Both serve in the order
   of asking, end a run that takes too long, and keep the compilers of the others away from it. Compare two versions in turn, A B A B, and never
-  with times from another hour: beside the others the same game has been 60 % slower.
+  with times from another hour: beside the others the same game has been 60 % slower. Of frames, compare the fastest runs that
+  `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)).
 - Never open a window on the user's display and never play sound on the user's speakers. Programs draw without a window unless told
   `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop. In your own viewer:
   `let hidden = millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`, and a line in

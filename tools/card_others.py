@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tools/card_others.py NOTE PID   For tools/card.sh alone: which other programs the card works for while PID has it.
-Runs until it is ended, and prints them then. NOTE is the file in which card.sh writes "has" when it gets the card. The driver says
+"""tools/card_others.py NOTE PID   For tools/card.sh alone: how much of the card other programs use while PID has it.
+Runs until it is ended, and prints then the largest share in percent and, if that disturbs a measurement, whose it was. NOTE is the file in which card.sh writes "has" when it gets the card. The driver says
 six times a second how busy the card was with each program; `nvidia-smi` passes on one of these a second, too few for a view that takes two."""
 import ctypes
 import os
@@ -39,10 +39,10 @@ def name(pid):
 
 def main():
     note, owner = Path(sys.argv[1]), int(sys.argv[2])
-    most = {}
+    most, whole = {}, 0
 
     def end(*_):
-        print(", ".join(f"{who} with up to {share} %" for who, share in sorted(most.items(), key=lambda m: -m[1])), flush=True)
+        print(whole, ", ".join(f"{who} up to {share} %" for who, share in sorted(most.items(), key=lambda m: -m[1]) if whole >= LEAST), flush=True)
         os._exit(0)
 
     signal.signal(signal.SIGTERM, end)
@@ -67,9 +67,9 @@ def main():
             if s.busy and s.at > max(last.get(s.pid, 0), since * 1e6) and not ours(s.pid, owner):
                 last[s.pid] = s.at
                 busy[name(s.pid)] = busy.get(name(s.pid), 0) + s.busy
+        whole = max(whole, sum(busy.values()))
         for who, share in busy.items():
-            if share >= LEAST:
-                most[who] = max(most.get(who, 0), share)
+            most[who] = max(most.get(who, 0), share)
 
 
 main()

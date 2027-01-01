@@ -27,9 +27,10 @@ VIEW...` shares it, if it is called directly. A script around the program has th
 views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
 end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
 `tools/views.sh` measures once more by itself.
-"DISTURBED" at its end says that the card also worked for the desktop or for a program outside the queue, for 10 % of its time or more:
-`million` then took 5 to 16 % longer, above all near meshes, plants and near light. Without that, 24 starts lay within 1.3 %. All such
-errors go upwards, so measure again and compare the fastest rounds.
+Its last line says how much of the card others used meanwhile, the desktop above all, and `DIR/others.txt` keeps it. From 10 % on the run
+is DISTURBED: with 26 and 42 % `million` took 5 and 16 % longer, above all near meshes, plants and near light, while 24 starts below
+10 % lay within 1.3 %. It then measures once more by itself, if that took less than a minute; a script has to do that itself.
+**Compare the fastest undisturbed runs**, taken in turns (A B A B), for all such errors go upwards.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
