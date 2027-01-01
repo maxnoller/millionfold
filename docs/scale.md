@@ -290,6 +290,11 @@ four people in five.
     ./roam soak FIRST SEEDS FRAMES PEOPLE jobs=N      many seeds side by side; the last orders of each that ended early
     ./roam one SEED FRAMES PEOPLE loud                one of them again, with every order
     ./roam one SEED FRAMES PEOPLE times from=FILE     in a saved city, with a table of what the frames waited for
+    blood build millionfold.roamkill.main -o roam_kill --release
+    ./roam_kill soak FIRST SEEDS TIMES PEOPLE DIR     games that are killed at any moment: what is left on the disk, and how much play is lost
+
+Both run twice a week on GitHub with other seeds each time (`.github/workflows/soak.yml`). Seeds that end with a fault stand in the summary of the run,
+each with the line that plays it again.
 
 | Run | Cities | Frames at most | Crashes of the game | Contradictions |
 |---|---|---|---|---|
@@ -299,5 +304,6 @@ four people in five.
 | second, 60,000 people | 40 | 6,000 | 0 | 2, and one end that was the program's own fault |
 
 There were up to 624 vehicles and 10,214 people on foot near the camera at once. Nearly all contradictions of the first run came right after an undo: roads that came
-back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. Seven of the nine left come from
-laying an interchange or a roundabout, where lots at the edge of its surroundings may overlap others.
+back through lots divided anew, houses with two lots or none, and houses in the middle of a road. They are repaired and tested in `undo_tests`. What later runs found in
+the roads (land beside a roundabout, at corners and at the rim of the map, crumbs of footpath) is repaired as well, each with a test in
+`roadplan`, `roadwork` or `roadstamp`.
