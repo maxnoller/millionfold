@@ -192,8 +192,9 @@ pub struct Firm {
     todo: u8 = 0
     /// The premises stand empty.
     shell: bool = false
-    /// People the firm wants on its staff tomorrow.
+    /// People the firm wants on its staff tomorrow, and how many it would like if there were room for all of them.
     post: u16 = 0
+    wish: u16 = 0
     offer: i32 = 0
     want_a: i32 = 0
     want_b: i32 = 0
@@ -377,6 +378,8 @@ pub struct Market {
     /// Yesterday's prices, and how far shortage or glut pushed each of them since.
     before: [f32; 40]
     push: [f32; 40]
+    /// How much more was needed than offered yesterday, from -1 for nothing but offers to 1 for nothing but orders.
+    press: [f32; 40]
 }
 
 /// What crosses the map edge, one number per good, in units and cents a day. This is all the
@@ -491,7 +494,7 @@ pub fn Economy.new(w: millionfold.world.World) -> Economy {
         firms: [], ground: Ground.survey(w)
         market: Market {
             price, offer: z, want: z, others_want: z, others_got: z, others_paid: z, sold: z, earned: z
-            bought: z, spent: z, scrapped: z, short: [0.0f32; 40], before: price, push: [0.0f32; 40]
+            bought: z, spent: z, scrapped: z, short: [0.0f32; 40], before: price, push: [0.0f32; 40], press: [0.0f32; 40]
         }
         blocks: [], sum: Tally.zero(), late: Tally.zero(), pull: [0.5f32; 3], turns: []
     }
@@ -525,7 +528,7 @@ priv fn Sheet.along(mut s: Sheet, row: u64) {
     let to: Vec<f32> = [knots[x / 4 + 1] for x in 0..n]
     let way: Vec<f32> = [(x % 4).to_f32() / 4.0 for x in 0..n]
     std.mem.swap(mut s.top, mut s.low)
-    millionfold.weave.blend(mut s.low, from, to, way)
+    millionfold.weave.quarter(mut s.low, from, to, way)
     s.at = row
 }
 
@@ -533,7 +536,7 @@ priv fn Sheet.along(mut s: Sheet, row: u64) {
 priv fn Sheet.row(mut s: Sheet, y: u64, mut out: Vec<f32>) {
     while s.at < y / 4 + 1 { s.along(s.at + 1) }
     let way = Vec.filled<f32>(millionfold.world.N, (y % 4).to_f32() / 4.0)
-    millionfold.weave.blend(mut out, s.top, s.low, way)
+    millionfold.weave.quarter(mut out, s.top, s.low, way)
 }
 
 /// `std.f32.smoothstep`, written out so that the compiler does several tiles at a time.
@@ -806,6 +809,17 @@ priv fn outside_orders(mut c: millionfold.city.City) {
     c.eco.market.others_want[GROCERIES] = c.eco.lunches
 }
 
+/// How far a day of nothing but orders moves a price, day after day for as long as it lasts, and how far it moves it at once.
+/// With the first alone prices only add up what was missing, and firms hire by prices: both ran after each other for good,
+/// and shops and works took each other's staff every sixty days.
+const DRIFT: f32 = 0.08
+const ANSWER: f32 = 0.6
+
+/// Tomorrow's price where orders press on offers by `press` today and by `last` yesterday. A shortage that comes and goes
+/// leaves the price where it was: with plain percentages, a third more and a third less again would make a price fall by a
+/// ninth, and in small towns, where one shop is a whole trade, the prices of what was short fell to the bottom.
+fn next_price(now: f32, press: f32, last: f32) -> f32 { now * std.f32.exp(DRIFT * press + ANSWER * (press - last)) }
+
 /// Matches offers with orders, lets the outside world fill the gaps, and moves the prices.
 priv fn clear(mut c: millionfold.city.City) {
     outside_orders(mut c)
@@ -842,7 +856,8 @@ priv fn clear(mut c: millionfold.city.City) {
         let missing = if need > 0 { std.num.max(need - here - into, 0).to_f32() / need.to_f32() } else { 0.0 }
         c.eco.market.short[g] += (missing - c.eco.market.short[g]) * 0.15
         let press = (need - s).to_f32() / (need + s + 100).to_f32()
-        let moved = c.eco.market.price[g] * (1.0 + 0.08 * press)
+        let moved = next_price(c.eco.market.price[g], press, c.eco.market.press[g])
+        c.eco.market.press[g] = press
         let base = good.base.to_f32()
         c.eco.market.before[g] = c.eco.market.price[g]
         c.eco.market.push[g] = moved - c.eco.market.price[g]
@@ -1243,7 +1258,8 @@ priv fn decide(mut f: Firm, r: Recipe, b: millionfold.world.Building, craft: Cra
     }
     f.jobs = jobs_in(b, f.wing)
     f.why = hiring(f, r, m)
-    f.post = std.num.min(f.why.aim(f.staff.to_u32()), f.jobs.to_u32()).to_u16()
+    f.wish = std.num.min(staff_wanted(f, m), 65_535).to_u16()
+    f.post = std.num.min(f.wish, f.jobs)
     // A yard whose pit ran empty today looks for more ground tonight, and packs up if there is none.
     if r.craft != .None && (due || f.lack == .Ground) { f.todo = f.todo | LEASE }
     if f.post != b.cap { f.todo = f.todo | POST }
@@ -1405,8 +1421,9 @@ priv fn found(mut c: millionfold.city.City, i: u64, mut score: [f32; 48], mut ha
         c.books.book_cents(millionfold.ledger.POLICIES, -aid)
     }
     c.eco.firms[i] = f
-    c.w.buildings[i].cap = std.num.min(f.why.aim(b.used.to_u32()), jobs.to_u32()).to_u16()
-    c.eco.firms[i].post = c.w.buildings[i].cap
+    c.eco.firms[i].wish = std.num.min(more_staff(b.used.to_u32()), 65_535).to_u16()
+    c.eco.firms[i].post = std.num.min(c.eco.firms[i].wish, jobs)
+    c.w.buildings[i].cap = c.eco.firms[i].post
     c.w.buildings[i].flags = b.flags & 239
     c.eco.opened += 1
     c.eco.turns.push(Turn { firm: i.to_u32(), trade: f.trade, opened: true })
@@ -1532,15 +1549,24 @@ priv fn hiring(f: Firm, r: Recipe, m: Mood) -> Why {
     if each > m.usual * 1.5 { Why.Thriving } else { .Growing }
 }
 
-/// The staff a firm with `now` people would like, before it runs out of room for them.
-pub fn Why.aim(w: Why, now: u32) -> u32 {
-    match w {
-        .StoresFull | .InTheRed => std.num.max(now * 93 / 100, 3)
-        .Outbid => std.num.max(now * 97 / 100, 3)
-        .Thriving => now + now / 2 + 15
-        .Growing | .Opening => now + now / 4 + 8
+/// The staff a firm would like, before it runs out of room for them. It lets go of people as fast as its trouble is great: a
+/// firm that is hardly in the red and one that is ruined would otherwise lose the same part of their staff each day, and
+/// whole trades would swing between too many people and too few.
+priv fn staff_wanted(f: Firm, m: Mood) -> u32 {
+    let now = f.staff.to_u32()
+    let gain = f.gain.to_f32()
+    let fewer: f32 = match f.why {
+        .StoresFull => 0.07
+        // All of it from a loss of three fifths of the wages on.
+        .InTheRed => 0.07 * std.f32.clamp(-gain / std.f32.max(f.wages.to_f32() * 0.6, 1.0), 0.0, 1.0)
+        .Outbid => 0.008 * std.f32.clamp(1.0 - gain / std.f32.max(now.to_f32() * m.usual * 0.6, 1.0), 0.0, 1.0)
+        .Thriving | .Growing | .Opening => { return more_staff(now) }
     }
+    std.num.max((now.to_f32() * (1.0 - fewer)).to_u32(), 3)
 }
+
+/// What a firm that takes people on would like to have tomorrow.
+priv fn more_staff(now: u32) -> u32 { now + now / 4 + 8 }
 
 /// Lorries the firm in a building sent or received today, for traffic: a lorry carries sixty units.
 pub fn lorries(c: millionfold.city.City, building: u64) -> f32 {
