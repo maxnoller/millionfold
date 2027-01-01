@@ -31,6 +31,9 @@ const OLDER: u64 = 30
 const REPAIRS: u64 = 16
 const IN_SIGHT: u64 = 2
 const CLOSE: i64 = 4
+/// Farther away than `CLOSE`, a chunk takes up new levels, light in windows and ages only once in so many days, each on a day of its own. In a large
+/// city people move in or out somewhere in every second chunk each day, and nobody can see that from a kilometre away.
+const SELDOM: u64 = 10
 
 /// Tiles from the shore from which on water counts as the open sea, and how much of that a tile of the way into a bay or
 /// up a river takes away.
@@ -96,7 +99,7 @@ pub struct Land {
     seen: Vec<u32>, dirty: Vec<bool>, waiting: u64 = 0
     /// The same for what may wait: a house at another level, or lit by more or fewer people. In a large city that is news from
     /// nearly every chunk on every day. `next` is the chunk whose turn it is.
-    tones: Vec<u32>, stale: Vec<bool>, stales: u64 = 0, next: u64 = 0
+    tones: Vec<u32>, power: Vec<u32>, stale: Vec<bool>, stales: u64 = 0, next: u64 = 0
     /// Whether this frame has no row to look at and time for what may wait.
     quiet: bool = false
     /// For each chunk and each of the nine directions a number for what stands near that edge; the fifth for all of it.
@@ -129,7 +132,7 @@ pub struct Land {
     lamps: Vec<millionfold.render.Lamp>
 }
 
-pub fn Land.new(shapes: u32, layer: u64) -> Land needs { millionfold.gl.G } {
+pub fn Land.new(shapes: u32, layer: u64) -> Land needs { millionfold.gl.G, std.tasks.Tasks } {
     let room: u64 = 300_000
     let buffer = millionfold.gl.buffer((room * 48).to_i64())
     let vao = millionfold.gl.herd(shapes, buffer)
@@ -143,7 +146,7 @@ pub fn Land.new(shapes: u32, layer: u64) -> Land needs { millionfold.gl.G } {
     let painted = millionfold.gl.texture(0x8229, N.to_i32(), N.to_i32(), 0x2601)
     millionfold.gl.G.active(0x84DD)
     let farms = millionfold.gl.texture(0x823C, N.to_i32(), N.to_i32() + 1, 0x2600)
-    millionfold.gl.G.tex_u32(0x0DE1, 0, 0, 0, N.to_i32(), N.to_i32(), 0x8228, 0x1405, millionfold.country.sheet(0, N))
+    millionfold.gl.G.tex_u32(0x0DE1, 0, 0, 0, N.to_i32(), N.to_i32(), 0x8228, 0x1405, millionfold.country.whole())
     millionfold.gl.G.active(0x84C0)
     Land { heights, levels, tiles, lots, city, yards, quarter, painted, farms, buffer, shapes, vao, room, layer, ..Land.blank() }
 }
@@ -161,7 +164,7 @@ pub fn Land.blank() -> Land {
         at: Vec.filled<u64>(CHUNKS, 0), cap: Vec.filled<u64>(CHUNKS, 0)
         starts: Vec.filled<u32>(CHUNKS * (millionfold.models.BINS + 1), 0)
         seen: Vec.filled<u32>(CHUNKS, 0), rims: Vec.filled<u32>(CHUNKS * 9, 0), gardens: [millionfold.yards.Plan {} for _ in 0..CHUNKS], wild: Vec.filled<bool>(CHUNKS, true), dirty: Vec.filled<bool>(CHUNKS, false)
-        tones: Vec.filled<u32>(CHUNKS, 0), stale: Vec.filled<bool>(CHUNKS, false)
+        tones: Vec.filled<u32>(CHUNKS, 0), power: Vec.filled<u32>(CHUNKS, 0), stale: Vec.filled<bool>(CHUNKS, false)
         top: Vec.filled<f32>(CHUNKS, 1.0), low: Vec.filled<f32>(CHUNKS, 0.0), stood: [[] for _ in 0..CHUNKS]
         maker: millionfold.models.Maker.new(), layer: 0, lamps: [], known: [], sites: [], pixels: [], lot_pixels: [], city_pixels: []
     }
@@ -823,6 +826,7 @@ fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> Vec<u
     let y0 = row * SIDE
     let sums = Vec.filled<u32>(ACROSS, 0)
     let tones = Vec.filled<u32>(ACROSS, 0)
+    let power = Vec.filled<u32>(ACROSS, 0)
     let woods = Vec.filled<u32>(ACROSS, 0)
     if row == 0 { l.gutted = millionfold.aftermath.gutted(c) }
     l.pixels.clear()
@@ -873,6 +877,7 @@ fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> Vec<u
                     let lit: u32 = if b.used == 0 { 0 } else if b.used.to_u32() * 2 < b.cap.to_u32() { 1 } else { 2 }
                     h = stir(h, (b.flags & 56).to_u32() << 8 | l.side[id].to_u32() << 20)
                     tones[k] = stir(tones[k], b.level.to_u32() | (b.flags & 1).to_u32() << 8 | lit << 16)
+                    power[k] = stir(power[k], (b.flags & 1).to_u32())
                     // Whoever is done up shows it the same day. All others show the age they had on the last day of their chunk, which comes
                     // once in `OLDER` days, so that a chunk is only drawn anew for a house that looks different.
                     let old = millionfold.architecture.weathered(c.age_of(id, (c.w.day + k * 7 + row * 5) % OLDER), b.seed)
@@ -959,11 +964,16 @@ fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> Vec<u
             l.waiting += 1
         }
         l.seen[id] = sums[k]
-        if l.tones[id] != tones[k] && !l.stale[id] {
-            l.stale[id] = true
-            l.stales += 1
+        // Streets without power go dark at once, wherever they are.
+        let near = std.num.max((k.to_i64() - l.beside.to_i64()).abs(), (row.to_i64() - l.middle.to_i64()).abs()) <= CLOSE
+        if near || !l.begun || l.power[id] != power[k] || (c.w.day + k * 3 + row * 7) % SELDOM == 0 {
+            if l.tones[id] != tones[k] && !l.stale[id] {
+                l.stale[id] = true
+                l.stales += 1
+            }
+            l.tones[id] = tones[k]
+            l.power[id] = power[k]
         }
-        l.tones[id] = tones[k]
         // Gardens reach over the edges of chunks: what has changed near an edge is news for the chunk beyond.
         for d in 0u64..9 {
             if l.rims[id * 9 + d] == rims[k * 9 + d] { continue }
