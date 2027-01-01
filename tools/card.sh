@@ -8,6 +8,7 @@
 # `PROGRAM views …`, called directly, gets ready while others draw and has the card only for its pictures, a second or two for each.
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
 # program gets the card. Then it is ended with all it has started, and the exit code is 124.
+# 75 is the exit code of a measurement during which the card's memory was nearly full: its times may be twice too long, so repeat it.
 # The old way (flock /tmp/millionfold-gpu.lock …) still works and counts as measure, but may wait longer.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
@@ -30,7 +31,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,10p "$0"; exit 2 ;;
+*) sed -n 2,11p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -46,47 +47,64 @@ doing="$kind${URGENT:+, urgent,} in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' 
 note() { echo "$1 $(date +%s) $doing" > "$g.who/$$"; }
 note waits
 
-# The locks: whoever holds `gate` is the next one. `front` belongs to somebody who goes first, until they have the card, and the one
-# at the gate lets them by; then it is the turn of the gate, so nobody waits for ever. `lock` is the card itself.
+# The locks: whoever holds `gate` is the next one of the line, and `lock` is the card itself. Those who are ready, and who is urgent,
+# wait for it beside the gate. The kernel serves them in the order they came, so all of them draw between two turns of the line, and
+# the line has its turn after them. Only pictures share the card and could slip in again and again, so at the gate they let those
+# who hold `front` go first, for ten seconds at most.
 share=-x; [ "$kind" = measure ] || share=-s
-go_first() { # takes the card before all who stand at the gate. Waits beside `flock`, so that a signal is heard at once
+take_card() { # waits beside `flock`, so that a signal is heard at once
   exec 5> "$g.front"
-  flock 5 6>&- & lock=$!
-  wait $lock
+  flock -s 5 6>&-
   exec 8>> "$g.lock"
   flock $share 8 6>&- & lock=$!
   wait $lock
   exec 5>&-
 }
+# Is its memory full, the driver moves parts of every program out, and they stay out. So it is read twice a second while somebody
+# measures; that somebody is told at the end, and not in a line that gets overlooked, but with an exit code of its own.
+watch_room() {
+  rooms=$g.who/.$$
+  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  watcher=$!
+}
+was_full() {
+  kill "$watcher" 2> /dev/null
+  wait "$watcher" 2> /dev/null
+  local least
+  least=$(grep -x '[0-9]*' "$rooms" | sort -n | head -n 1)
+  rm -f "$rooms"
+  [ "${least:-9999}" -lt 500 ] || return 1
+  echo "card.sh: THESE TIMES DO NOT COUNT, for only $least MB of the card's memory were free meanwhile. Measure again: $(printf '%s ' "$@" | cut -c1-200)" >&2
+}
+room() { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1; } # megabytes
 
 # A program that asks by itself: it says so with this name, and no script stands around it.
-case "${1##*/} ${2:-}" in
+# Who is urgent comes next anyway, and has the card like the others of the line.
+case "${URGENT:+.sh }${1##*/} ${2:-}" in
 *.sh\ * | *.py\ *) asks="" ;;
 *\ views) asks=$(grep -qs CARD_TURN_VIEWS "$(command -v "$1")" && [[ " $* " != *" --pair "* ]] && [[ " $* " != *" --grow "* ]] && echo yes) ;;
 *) asks="" ;;
 esac
 
 if [ "$asks" ]; then
-  # Three get ready at a time, and one more who is urgent: each holds a gigabyte of the card's memory and builds with many threads.
-  line=$g.line places="1 2 3"
-  [ -z "${URGENT:-}" ] || { line=$g.line-urgent places=urgent; }
-  exec 7> "$line"
+  # Two get ready at a time. Each holds one to two and a half of the card's eight gigabytes, and beside them there has to be room for
+  # the desktop and for one of the line. Is the memory full, the driver takes from all, and `million` needs twice the time.
+  exec 7> "$g.line"
   flock 7 6>&-
   while :; do
-    for k in $places; do exec 9> "$g.place-$k"; flock -n 9 && break 2; done
+    for k in 1 2; do exec 9> "$g.place-$k"; flock -n 9 && break 2; done
     sleep 0.2 6>&-
   done
-  exec 7>&-
-  for _ in $(seq 120); do
-    free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1) || break
-    [ "${free:-9999}" -lt 2500 ] || break
-    sleep 0.5 6>&-
+  for _ in $(seq 600); do
+    free=$(room)
+    [ "${free:-9999}" -lt 3000 ] || break
+    sleep 1 6>&-
   done
+  exec 7>&-
   turn=$(mktemp -d "$g.turn.XXXXXX")
   trap 'rm -rf "$g.who/$$" "$turn"' EXIT
   note builds
-  export CARD_TURN_VIEWS=$turn BLOOD_THREADS="${BLOOD_THREADS:-12}"
-  unset URGENT
+  export CARD_TURN_VIEWS=$turn BLOOD_THREADS="${BLOOD_THREADS:-6}"
   # A group of its own beside those of the other agents, so that the program alone gets most of the processors while it is measured.
   scope="" group=()
   if [ "$kind" = measure ]; then
@@ -101,9 +119,10 @@ if [ "$asks" ]; then
   run=$! lock=""
   rest() { [ "$(cat "$g.quiet" 2> /dev/null)" != $$ ] || rm -f "$g.quiet"; }
   # shellcheck disable=SC2086 # nothing, when nobody waits
-  trap 'rest; kill $run $lock 2> /dev/null; wait $run 2> /dev/null; exit 143' TERM INT HUP
+  trap 'rest; kill $run $lock ${watcher:-} 2> /dev/null; rm -f "$g.who/.$$"; wait $run 2> /dev/null; exit 143' TERM INT HUP
   # While one of them measures, the others stand still: that is a matter of seconds, and the times are those of a program alone.
   # `timeout` itself goes on, so that nobody stands still for ever.
+  [ "$kind" != measure ] || watch_room
   quiet=$g.quiet still=""
   hold() { # hold STOP|CONT
     pgrep -g "$run" | grep -vx "$run" | xargs -r kill -"$1" 2> /dev/null
@@ -127,7 +146,7 @@ if [ "$asks" ]; then
     fi
     if [ $state = builds ] && [ -e "$turn/ask.$n" ]; then
       note waits
-      go_first
+      take_card
       if [ "$kind" = measure ]; then
         echo $$ > "$quiet"
         sleep 0.2 6>&- 8>&- 9>&-
@@ -151,24 +170,26 @@ if [ "$asks" ]; then
   done
   rest
   if [ $code = 124 ]; then
+    [ "$kind" != measure ] || was_full "$@" 2> /dev/null
     kill "$run"
     wait "$run" 2> /dev/null
     echo "card.sh: $why: $(printf '%s ' "$@" | cut -c1-200)" >&2
     exit 124
   fi
-  wait "$run" 2> /dev/null
-  exit $?
+  wait "$run" 2> /dev/null; code=$?
+  [ "$kind" != measure ] || ! was_full "$@" || [ $code != 0 ] || code=75
+  exit $code
 fi
 
 if [ -n "${URGENT:-}" ]; then
-  go_first
+  take_card
 else
   exec 7> "$g.gate"
   flock 7 6>&-
-  exec 5> "$g.front"
-  flock -s 5 6>&-
-  exec 5>&-
   if [ "$kind" = picture ]; then
+    exec 5> "$g.front"
+    flock -w 10 5 6>&-
+    exec 5>&-
     while :; do
       for k in 1 2 3; do exec 9> "$g.slot$k"; flock -n 9 && break 2; done
       sleep 0.3 6>&-
@@ -181,10 +202,19 @@ if [ "$kind" = measure ]; then
   note has
   exec 7>&-
   unset URGENT
-  ONLY_SHARE=yes LIMIT=$limit exec "$(dirname "$0")/bench.sh" "$@"
+  watch_room
+  ONLY_SHARE=yes LIMIT=$limit "$(dirname "$0")/bench.sh" "$@" <&0 &
+  run=$!
+  # The card belongs to bench.sh now, which ends with its command.
+  exec 8>&-
+  trap 'pkill -P "$run"; kill "$run" 2> /dev/null' TERM INT HUP
+  wait "$run" 2> /dev/null; code=$?
+  while kill -0 "$run" 2> /dev/null; do wait "$run" 2> /dev/null; code=$?; done
+  ! was_full "$@" || [ $code != 0 ] || code=75
+  exit $code
 fi
 for _ in $(seq 60); do
-  free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1) || break
+  free=$(room)
   [ "${free:-9999}" -lt 1200 ] || break
   sleep 1 6>&-
 done

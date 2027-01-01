@@ -35,6 +35,10 @@ take() { # take WHICH SOURCE VIEW...
     [ -z "$small" ] || one $small
 }
 one() { # one VIEW...
+    # 75: the card's memory was full meanwhile, so the times do not count. Once more, then it is an error.
+    once "$@" || { [ $? -eq 75 ] && once "$@"; }
+}
+once() {
     # shellcheck disable=SC2086
     turn "$kind" "$program" views "$work/$which" "$@" --level "${LEVEL:-best}" ${PICTURES:+--pictures} ${FILM:+--film} --hidden
 }

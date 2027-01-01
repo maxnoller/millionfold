@@ -24,7 +24,8 @@ Both programs run at once. Each loads its town once, builds what a view shows wh
 themselves, one to three seconds for each view: that is how `tools/card.sh measure PROGRAM views DIR VIEW...` shares it, if it is
 called directly. While one measures, the others that get ready stand still. A script around the program has the card from its
 start to its end, so name several views instead of writing a loop. Programs built before January 2027 cannot ask; they have the
-card for each view from loading to the end.
+card for each view from loading to the end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then
+ends with 75, and `tools/views.sh` measures once more by itself.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
