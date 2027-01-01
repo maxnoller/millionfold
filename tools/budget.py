@@ -55,9 +55,10 @@ def take(program, out, level, views):
 
 
 def disturbance(folder):
-    """Percent of the card that others used at most during the last start that wrote to `folder`; card.sh tells it in others.txt."""
+    """Percent of the card that others used at most during the last start that wrote to `folder`; card.sh tells it in others.txt.
+    Times of which nobody knows that do not count, as if somebody else had had all of it."""
     told = folder / "others.txt"
-    return int(told.read_text().splitlines()[-1].split("%")[0].split()[-1]) if told.exists() else 0
+    return int(told.read_text().splitlines()[-1].split("%")[0].split()[-1]) if told.exists() else 100
 
 
 def read(text, view):
