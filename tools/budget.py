@@ -2,7 +2,7 @@
 """budget.py BEFORE AFTER [VIEW...]   Does a picture keep to the time that docs/realism.md gives each level?
 
 Takes million, night, towers and pavement (or the views named) at Best, High and Middle with two programs, PAIRS=2 times, and prints the
-table for docs/views.md. Exit code 1: AFTER is over a limit. Both programs must know `millionfold views`; what each pass takes is told
+table for docs/views.md. Exit code 1: a line of AFTER is not 3 % under its limit in every round. Both programs must know `millionfold views`; what each pass takes is told
 by those from January 2027 on. URGENT=1 lets `million` go before others at the card.
 Without a card, or beside another program on it, the figures say nothing.
 """
@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LIMITS = {"best": 16.0, "high": 11.0, "middle": 7.0}
+MARGIN = 0.03  # a line fits when it is so much under its limit, not just at it
 VIEWS = ["million", "night", "towers", "pavement"]
 NAMED = 4  # so many passes, the dearest first
 FULL = 75  # from card.sh: the card's memory was nearly full, the times do not count
@@ -48,14 +49,15 @@ def read(text, view):
 
 
 def row(view, level, before, after):
-    """A line of the table, and whether AFTER keeps to the limit in every round."""
+    """A line of the table, and whether AFTER is far enough under the limit in every round."""
     limit = LIMITS[level]
     mean = {name: statistics.mean(p.get(name, 0) for _, p in after) for name in after[0][1]}
     dear = sorted(mean.items(), key=lambda p: -p[1])[:NAMED]
     worst = max(t for t, _ in after)
-    fits = worst <= limit
+    fits = worst <= limit * (1 - MARGIN)
+    answer = "yes" if fits else f"**no, +{worst - limit:.1f}**" if worst > limit else "**no margin**"
     cells = [view, level.capitalize(), f"{limit:.0f}", " ".join(f"{t:.2f}" for t, _ in before), " ".join(f"{t:.2f}" for t, _ in after),
-             "yes" if fits else f"**no, +{worst - limit:.1f}**", ", ".join(f"{name} {t:.2f}" for name, t in dear) or "–"]
+             answer, ", ".join(f"{name} {t:.2f}" for name, t in dear) or "–"]
     return "| " + " | ".join(cells) + " |", fits
 
 

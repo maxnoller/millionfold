@@ -51,7 +51,7 @@ of these twelve lines is over its limit. One command measures them:
 
     tools/budget.py BEFORE AFTER
 
-Every view is measured twice with each, and the exit code is 1 if AFTER is over a limit in any round. The table names the dearest passes of
+Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
 
 Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
