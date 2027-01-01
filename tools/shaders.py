@@ -44,7 +44,7 @@ arch=''.join(re.findall(r'= r#"(.*?)"#',open('src/arch_glsl.blood').read(),re.S)
 arch='const vec3 ARCH_PAL[256]=vec3[256]('+','.join(['vec3(0.5)']*256)+');\nconst vec4 ARCH_OPEN[64]=vec4[64]('+','.join(['vec4(0.5)']*64)+');\n'+arch
 houses=arch+COV+SUR+const('roadglsl','STREET')+sh('MESH_F'); st=PLA+sh('MESH_V')
 prog('land',full('',0,sh('LAND_V')),full('',1,COV+const('ground_draw','PAINTED')+sh('LAND_F')))
-prog('water',full('',0,sh('WATER_V')),full('',1,sh('WATER')+sh('WATER_F')))
+prog('water',full('',0,const('waves','CORNERS')),full('',1,const('waves','SURFACE')+const('waves','FRAGMENT')))
 prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
 prog('mesh',full('',0,st),full('',1,houses))
 prog('mesh_melt',full(M,0,st),full(M,1,houses))
