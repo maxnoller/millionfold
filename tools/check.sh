@@ -1,6 +1,6 @@
 #!/bin/sh
-# What a change should pass before it is pushed: types, errors of the linter, and the tests of the changed sources. It waits its
-# turn, says little, keeps the whole output in a file, and ends with 0 only if everything passed.
+# What a change should pass before it is pushed: types, errors and warnings of the linter, and the tests of the changed sources. It
+# waits its turn, says little, keeps the whole output in a file, and ends with 0 only if everything passed.
 #   tools/check.sh                  the sources that differ from origin/main, committed or not, each with its NAME_tests.blood
 #   tools/check.sh NAME...          only the tests of these: tools/check.sh land save
 #   tools/check.sh -k TEXT NAME...  only the tests with TEXT in their title
@@ -36,10 +36,9 @@ run() {
     fi
 }
 lint() {
-    tools/turn.sh blood lint > "$logs/findings" 2>&1
-    if grep ': error' "$logs/findings"; then return 1; fi
-    # Advice on the files of this change, for the reader; it stops nothing.
-    echo "no errors, $(grep -E ' (warning|advice) lint' "$logs/findings" | grep -cF "${files:-none}") pieces of advice on these files: $logs/findings"
+    # Errors and warnings stop a change, here as on GitHub. Advice on the files of this change is for the reader.
+    tools/turn.sh blood lint > "$logs/findings" 2>&1 || { grep -v ': advice lint' "$logs/findings"; return 1; }
+    echo "no warnings, $(grep ' advice lint' "$logs/findings" | grep -cF "${files:-none}") pieces of advice on these files: $logs/findings"
 }
 
 if [ "${1:-}" = long ]; then
