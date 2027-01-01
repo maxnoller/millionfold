@@ -7,8 +7,9 @@
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  a line of its own, for measurements of the large town (`million` in the command) that an open pull request waits for
-# The lines take turns, one of each: urgent, measure, up to three pictures. An urgent turn goes on with further urgent runs until a minute
-# is used, first with the next one of the same script, so that A and B stand together. A program that got ready while others drew goes
+# The lines take turns, one of each: urgent, measure, up to three pictures. In each line the agents take turns, whatever number of runs they
+# have there, each with its oldest. An urgent turn goes on with further urgent runs until a minute is used, first with the next one
+# of the same script, and with those for two minutes, so that A and B stand together. A program that got ready while others drew goes
 # before all of them at the next change, for it needs seconds.
 # Everything that draws goes through this script. `tools/card.sh picture PROGRAM views …` (or measure), without a script of your own in
 # between, gets ready while others draw and has the card only for its pictures, a second or two for each.
@@ -66,7 +67,7 @@ if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
   says "$(git hash-object "$0" 2> /dev/null | cut -c1-8), own: $why"
 fi
 unset CARD_SCRIPT
-[ $# -ge 2 ] || [ "$kind" = queue ] || kind=help
+[ $# -ge 2 ] || [ "$kind" = queue ] || [ "$kind" = hold ] || kind=help
 # The checkout in which somebody stands, or the folder if it is none.
 checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
 # Who waits: each agent has a group of processes of its own, whatever folder it works in and whatever it leaves running. Without one, the checkout.
@@ -172,18 +173,38 @@ if [ "$kind" = more ]; then
     rm -f "$g.invite.$1"
     came=$(compgen -G "$g.came.*") || return 1
   }
-  while [ $(($(date +%s) - since)) -lt 60 ]; do
+  used() { echo $(($(date +%s) - since)); }
+  while [ "$(used)" -lt 120 ]; do
     # A script needs a moment until it starts its next run.
-    { pgrep -s "$mine" > /dev/null && let_in "$mine" 15; } || { nobody_ready && ! flock -n "$g.urgent" true && let_in first 12; } || break
+    { pgrep -s "$mine" > /dev/null && let_in "$mine" 15; } || { [ "$(used)" -lt 60 ] && nobody_ready && ! flock -n "$g.urgent" true && let_in first 12; } || break
     mine=$(session "${came##*.}")
     flock "$g.guest" rm -f "$came"
   done
   exit 0
 fi
+# In each line stands one run of each agent, the oldest. The others wait behind it, in the order they came, and the next one joins the end
+# of the line when that one has its turn. So whoever has one short run waits for one turn of every other agent, not for all of their runs.
+mkdir -p "$g.who" "$g.of"
+of() { echo "$g.of/$1.$(owner $$)"; }
+if [ "$kind" = hold ]; then
+  # For tools/budget.py: has the line of those who get ready until its input ends, and says so. Its runs get CARD_LINE=held meanwhile.
+  exec 6> "$g.who/$$"
+  flock 6
+  trap 'rm -f "$g.who/$$"' EXIT
+  echo "waits $(date +%s) measure, ready before, in ${PWD##*/}: a comparison" > "$g.who/$$"
+  exec 9> "$(of loads)" 7> "$g.loads"
+  flock 9 6>&-
+  flock 7 6>&-
+  exec 9>&-
+  echo "holds $(date +%s) the line for a comparison in ${PWD##*/}" > "$g.who/$$"
+  echo yours
+  cat > /dev/null
+  exit 0
+fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,23p "$0"; exit 2 ;;
+*) sed -n 2,24p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -195,7 +216,6 @@ again=${AGAIN:-} disturbed="" waited=0
 unset AGAIN
 # Tells the program that it is its turn, see `refusal` in src/gl.blood.
 export MILLIONFOLD_TURN=1
-mkdir -p "$g.who"
 exec 6> "$g.who/$$"
 flock 6
 trap 'rm -f "$g.who/$$"' EXIT
@@ -262,9 +282,12 @@ invited() {
 urgent_turn() {
   mine=$(session $$) first="" guest=""
   exec 4<> <(:) # never says anything, so reading from it is a pause without a program
-  exec 7> "$g.urgent"
-  flock 7 6>&- 4>&- & lock=$!
-  while kill -0 $lock 2> /dev/null; do ! invited || { guest=yes; break; }; read -rt 0.3 -u 4; done
+  exec 9> "$(of urgent)" 7> "$g.urgent"
+  for l in 9 7; do
+    flock $l 6>&- 4>&- & lock=$!
+    while kill -0 $lock 2> /dev/null; do ! invited || { guest=yes; break 2; }; read -rt 0.3 -u 4; done
+  done
+  exec 9>&-
   if [ ! "$guest" ]; then
     first=first
     exec 5> "$g.front"
@@ -341,8 +364,13 @@ if [ "$asks" ]; then
   older=""
   second() { ! flock -n "$g.ready" true || { [ "$older" ] && ! flock -n "$g.line" true; }; }
   if [ -z "$again" ]; then
-    exec 7> "$g.loads"
-    flock 7 6>&-
+    # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
+    if [ "${CARD_LINE:-}" != held ]; then
+      exec 9> "$(of loads)" 7> "$g.loads"
+      flock 9 6>&-
+      flock 7 6>&-
+      exec 9>&-
+    fi
     exec 4> "$g.line"
     until flock -n 4; do
       older=yes
@@ -470,14 +498,18 @@ if [ "$again" ]; then
 elif [ "$line" = urgent ]; then
   urgent_turn
 elif [ "$line" = measure ]; then
-  exec 7> "$g.long"
+  exec 9> "$(of long)" 7> "$g.long"
+  flock 9 6>&-
   flock 7 6>&-
+  exec 9>&-
   exec 4> "$g.next"
   flock 4 6>&- 7>&-
   take_card_after
 else
-  exec 7> "$g.pictures"
+  exec 9> "$(of pictures)" 7> "$g.pictures"
+  flock 9 6>&-
   flock 7 6>&-
+  exec 9>&-
   while :; do
     for k in 1 2 3; do exec 9> "$g.slot$k"; flock -n 9 && break 2; done
     sleep 0.3 6>&-
