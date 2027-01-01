@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
 #        tools/card.sh queue                      who has the card and since when, and who waits (`ps` shows both alike)
-#   picture   up to three side by side, while 1.2 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
+#   picture   up to three side by side, while 2.2 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  goes before all others, for measurements of the large town only: a view or a file with `million` in its name
@@ -64,7 +64,7 @@ take_card() { # waits beside `flock`, so that a signal is heard at once
 # measures; that somebody is told at the end, and not in a line that gets overlooked, but with an exit code of its own.
 watch_room() {
   rooms=$g.who/.$$
-  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 4>&- 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
 }
 was_full() {
@@ -87,14 +87,20 @@ case "${URGENT:+.sh }${1##*/} ${2:-}" in
 esac
 
 if [ "$asks" ]; then
-  # Two get ready at a time. Each holds one to two and a half of the card's eight gigabytes, and beside them there has to be room for
-  # the desktop and for one of the line. Is the memory full, the driver takes from all, and `million` needs twice the time.
+  # Two get ready at a time, or one if it builds the large town. Each holds up to 1.8 of the card's eight gigabytes, the large town
+  # 2.4, and beside them there has to be room for the desktop and for one of the line.
   exec 7> "$g.line"
   flock 7 6>&-
-  while :; do
-    for k in 1 2; do exec 9> "$g.place-$k"; flock -n 9 && break 2; done
-    sleep 0.2 6>&-
-  done
+  exec 9> "$g.place-1" 4> "$g.place-2"
+  if [[ " $* " == *" million "* ]] || [[ "${4:---}" == --* ]]; then # no name means all views
+    flock 9 6>&-
+    flock 4 6>&-
+  else
+    while ! flock -n 9; do
+      if flock -n 4; then break; fi
+      sleep 0.2 6>&-
+    done
+  fi
   for _ in $(seq 600); do
     free=$(room)
     [ "${free:-9999}" -lt 3000 ] || break
@@ -115,7 +121,7 @@ if [ "$asks" ]; then
   fi
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
-  timeout -k 5 3600 "${group[@]}" "$@" 6>&- 8>&- 9>&- <&0 &
+  timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 8>&- 9>&- <&0 &
   run=$! lock=""
   rest() { [ "$(cat "$g.quiet" 2> /dev/null)" != $$ ] || rm -f "$g.quiet"; }
   # shellcheck disable=SC2086 # nothing, when nobody waits
@@ -149,7 +155,7 @@ if [ "$asks" ]; then
       take_card
       if [ "$kind" = measure ]; then
         echo $$ > "$quiet"
-        sleep 0.2 6>&- 8>&- 9>&-
+        sleep 0.2 4>&- 6>&- 8>&- 9>&-
       fi
       weigh 10000
       note has
@@ -166,7 +172,7 @@ if [ "$asks" ]; then
     elif [ $state = builds ] && [ $((SECONDS - since)) -ge 600 ]; then
       code=124 why="ended, for it has not become ready in ten minutes"; break
     fi
-    sleep 0.03 6>&- 8>&- 9>&-
+    sleep 0.03 4>&- 6>&- 8>&- 9>&-
   done
   rest
   if [ $code = 124 ]; then
@@ -194,6 +200,12 @@ else
       for k in 1 2 3; do exec 9> "$g.slot$k"; flock -n 9 && break 2; done
       sleep 0.3 6>&-
     done
+    # Before they take the card, so that whoever is ready goes on meanwhile and gives its memory back.
+    for _ in $(seq 60); do
+      free=$(room)
+      [ "${free:-9999}" -lt 2200 ] || break
+      sleep 1 6>&-
+    done
   fi
   exec 8>> "$g.lock"
   flock $share 8 6>&-
@@ -213,11 +225,6 @@ if [ "$kind" = measure ]; then
   ! was_full "$@" || [ $code != 0 ] || code=75
   exit $code
 fi
-for _ in $(seq 60); do
-  free=$(room)
-  [ "${free:-9999}" -lt 1200 ] || break
-  sleep 1 6>&-
-done
 exec 7>&-
 # `timeout` holds the locks and the program does not, so the card is free as soon as either ends, whatever is left behind.
 # It makes a group of processes of its own and ends all of it; a signal for this script goes there too.
@@ -225,7 +232,7 @@ trap 'kill "$run" 2> /dev/null' TERM INT HUP
 start=$SECONDS
 note has
 # shellcheck disable=SC2016 # for the inner shell
-timeout -k 5 "$limit" bash -c 'exec 6>&- 8>&- 9>&-; exec "$@"' card.sh "$@" <&0 &
+timeout -k 5 "$limit" bash -c 'exec 4>&- 6>&- 8>&- 9>&-; exec "$@"' card.sh "$@" <&0 &
 run=$!
 exec 8>&- 9>&-
 wait "$run" 2> /dev/null; code=$?
