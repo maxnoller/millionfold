@@ -11,16 +11,22 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
-restless. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+restless. A last column tells what each pass of the frame took on the card, in microseconds: shadows, near meshes (houses and
+streets in full detail), plants, near light and so on. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
 only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
 
     git worktree add /tmp/main origin/main     # and build it there: that is "before"
-    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets avenue rain
-    tools/pictures.sh TOPIC /tmp/sheets/avenue.jpg /tmp/sheets/rain.jpg
+    tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets pavement rain
+    tools/pictures.sh TOPIC /tmp/sheets/pavement.jpg /tmp/sheets/rain.jpg
 
-It asks for the card once for each view, so that others get their turn in between.
+Each program loads its town once, builds what a view shows while others draw, and has the card only for the pictures themselves, one to
+three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
+VIEW...` shares it, if it is called directly. A script around the program has the card from its start to its end, so name several
+views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
+end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
+`tools/views.sh` measures once more by itself.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
@@ -30,11 +36,47 @@ Each sheet has before on the left and after on the right: above the whole pictur
   Only birds and a few other small things far away differ, at most one point in a thousand. A larger difference comes from the program.
 - **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
   and hardly touch the middle one.
-- **Memory** is what the driver had free before the game started, less what is free afterwards; other programs count, too.
+- **Memory** is what the driver counts for this program alone. Called without `tools/card.sh` it is what was free before the game
+  started, less what is free afterwards; then other programs count, too.
 - **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
   `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
   `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other.
+
+## The time a frame may take
+
+On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
+of these twelve lines is over its limit. One command measures them:
+
+    tools/budget.py BEFORE AFTER
+
+Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
+each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
+shop; `pavement` looks along the same street from its pavement, six metres beside it.
+
+On 1 January 2027, 0.3.0 against `main` with #72 (3b93ec1), one round, load 20 to 24:
+
+| View | Level | Limit | 0.3.0 | `main` | Over by | Near meshes, 0.3.0 | Near meshes, `main` |
+|---|---|---|---|---|---|---|---|
+| million | Best | 16 | 12.57 | 21.36 | **5.4** | 5.50 | 12.66 |
+| million | High | 11 | 9.11 | 15.98 | **5.0** | 3.47 | 8.73 |
+| million | Middle | 7 | 6.03 | 10.82 | **3.8** | 1.60 | 4.61 |
+| night | Best | 16 | 12.35 | 17.72 | **1.7** | 4.50 | 8.68 |
+| night | High | 11 | 9.90 | 14.94 | **3.9** | 3.53 | 6.95 |
+| night | Middle | 7 | 7.18 | 11.30 | **4.3** | 2.45 | 5.52 |
+| towers | Best | 16 | 10.90 | 15.15 | – | 4.71 | 7.91 |
+| towers | High | 11 | 8.57 | 12.89 | **1.9** | 3.85 | 7.15 |
+| towers | Middle | 7 | 6.12 | 9.91 | **2.9** | 2.69 | 5.43 |
+| avenue | Best | 16 | 7.10 | 12.48 | – | 2.95 | 6.61 |
+| avenue | High | 11 | 6.31 | 10.79 | – | 2.79 | 6.16 |
+| avenue | Middle | 7 | 5.57 | 9.28 | **2.3** | 2.63 | 5.54 |
+
+Nearly all of the rise is the shading of houses and streets near by. Soft shade in corners, smoothing, glow and tone add 1.1 to
+1.4 ms at every level, which is little at Best and much at Middle. The goals until 0.4.0: near meshes of `million` 7.0, 4.5 and
+2.0 ms; shade, smoothing, glow and tone together 0.8 ms at High and 0.4 at Middle.
 
 ## What flickers, and whose it is
 
