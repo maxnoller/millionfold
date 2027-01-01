@@ -1,0 +1,1 @@
+- **Junctions** show the narrow lines that tyres leave, patches of another colour, and manhole covers with a rim and studs
