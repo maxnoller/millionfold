@@ -28,8 +28,8 @@ draw() {
     screen timeout 300 ./play.sh "$@" > "$d/log" 2>&1 || { cat "$d/log"; echo "failed or took too long: $*"; exit 1; }
     grep 'gl error 0' "$d/log"
 }
-draw ui-shot shot- 1280 720 found,road
-if [ "${2:-}" = town ]; then draw shot coast shot-town- 512,512,0.7,0.35,60,16; fi
+draw ui-shot shot- 1280 720 found,road --window
+if [ "${2:-}" = town ]; then draw shot coast shot-town- 512,512,0.7,0.35,60,16 --window; fi
 mv shot-*.ppm "$d/"
 python3 - "$d" "$out" <<'P'
 import glob, os, sys
