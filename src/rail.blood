@@ -145,6 +145,12 @@ pub struct Train {
     /// Steps `held..granted` of the route belong to this train.
     held: u32 = 0
     granted: u32 = 0
+    /// Steps up to here are promised to it: another train still has some of them, and gives them back on its way.
+    booked: u32 = 0
+    /// When that was: whoever was promised a block earlier has it first.
+    turn: u64 = 0
+    /// Its place in a group of trains that follow one another.
+    pack: u32 = 0
     /// Where on the route it stops.
     goal: f32 = 0.0
     /// When it may leave, in seconds.
@@ -1365,6 +1371,24 @@ priv fn Rail.ride(r: Rail, way: [u32], freight: bool) -> f32 {
     time
 }
 
+/// True when the trains of a line wait for one another because a long part of their way is one track for both directions: only
+/// one of them may be on it at a time, even behind another, for there is no place to wait.
+pub fn Rail.is_held_up(r: Rail, line: u32) -> bool {
+    let l = r.lines[line]
+    if !l.alive || l.trains < 2 || l.late < 40.0 { return false }
+    for call in 0..l.calls() {
+        let next = ((call + 1) % l.calls()).to_u32()
+        let long: f32 = 0.0
+        for e in r.trip(l.stop(call.to_u32()), l.stop(next)) {
+            let t = r.tracks[e / 2]
+            if t.one_way || t.platform { long = 0.0; continue }
+            long += t.length
+            if long > BLOCK * 4.0 { return true }
+        }
+    }
+    false
+}
+
 /// Seconds a train stands at a stop. Beyond the map edge it still has some way to go and turn round.
 priv fn stay(stop: Stop, freight: bool) -> f64 { if stop.town { 90.0 } else if freight { 70.0 } else { 40.0 } }
 
@@ -1456,28 +1480,84 @@ priv fn Rail.free_all(mut r: Rail, i: u64) {
     }
     r.trains[i].held = 0
     r.trains[i].granted = 0
+    r.trains[i].booked = 0
     r.trains[i].route.clear()
 }
 
-/// Asks for the way to the next place where the train may wait. All of it or none.
+/// Asks for the way to the next place where the train may wait, and answers whether it can move on.
+///
+/// The way is promised as a whole or not at all. Blocks that a train ahead has now count as free if it is sure to leave them,
+/// which it is when they are not where its own way ends: so one train follows another on a single track. Everybody waits only
+/// for trains that were promised a block earlier, never in a ring, and no train waits on the line for a place to stop at.
 priv fn Rail.extend(mut r: Rail, i: u64) -> bool {
     let me = i.to_u32() + 1
     let from = r.trains[i].granted.to_u64()
+    if r.trains[i].booked.to_u64() > from { return r.take(i) }
     let n = r.trains[i].route.len()
     if from >= n { return false }
     let to = from
+    let clear = true
     while true {
         let s = r.trains[i].route[to]
-        if s.block != NONE && r.owner[s.block] != 0 && r.owner[s.block] != me { return false }
+        if s.block != NONE && r.owner[s.block] != 0 && r.owner[s.block] != me {
+            clear = false
+            if r.owner[s.block] == NONE { return false }
+        }
         to += 1
         if s.safe || to == n { break }
     }
+    let last: u64 = 0
+    for k in 0..r.trains.len() {
+        let t = r.trains[k]
+        if !t.alive || k == i || t.route.len() == 0 { continue }
+        last = std.num.max(last, t.turn)
+        let end = std.num.max(t.booked, t.granted).to_u64()
+        if end == 0 || (clear && t.booked <= t.granted) { continue }
+        // Where it will stand there is no telling for how long.
+        let rest = t.route[end - 1].block
+        for x in from..to {
+            let b = r.trains[i].route[x].block
+            if b != NONE && b == rest { return false }
+        }
+    }
+    let was = (r.trains[i].booked, r.trains[i].turn)
+    r.trains[i].booked = to.to_u32()
+    r.trains[i].turn = last + 1
+    if r.take(i) { return true }
+    // Nothing is promised to a train that could not move on at once.
+    r.trains[i].booked = was.0
+    r.trains[i].turn = was.1
+    false
+}
+
+/// Takes of what is promised to a train all that is free by now, up to a place where it can stop.
+priv fn Rail.take(mut r: Rail, i: u64) -> bool {
+    let me = i.to_u32() + 1
+    let from = r.trains[i].granted.to_u64()
+    let end = r.trains[i].booked.to_u64()
+    let to = from
+    for k in from..end {
+        let s = r.trains[i].route[k]
+        if s.block != NONE && ((r.owner[s.block] != 0 && r.owner[s.block] != me) || r.is_promised(i, s.block)) { break }
+        // Between two tracks it would stand in the way, and at the start it has to come out as a whole.
+        if k + 1 == end || (s.end - s.start > s.margin + 1.0 && s.end - s.margin > r.trains[i].length + 1.0) { to = k + 1 }
+    }
+    if to == from { return false }
     for k in from..to {
         let b = r.trains[i].route[k].block
         if b != NONE { r.owner[b] = me }
     }
     r.trains[i].granted = to.to_u32()
     true
+}
+
+/// True when a block was promised to somebody else before.
+priv fn Rail.is_promised(r: Rail, i: u64, block: u32) -> bool {
+    for k in 0..r.trains.len() {
+        if r.trains[k].booked <= r.trains[k].granted || k == i || !r.trains[k].alive || r.trains[k].turn > r.trains[i].turn { continue }
+        for x in r.trains[k].granted..r.trains[k].booked { if r.trains[k].route[x].block == block { return true } }
+    }
+    false
 }
 
 /// One tick of the movement clock. Trains that come in or leave are appended to `calls`.
@@ -1560,7 +1640,10 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
         r.trains[i].held = 0
         // The platform or the open country the train stands in is already its own.
         r.trains[i].granted = 1
-        if r.waits_its_turn(i) && r.extend(i) {
+        r.trains[i].booked = 1
+        let ahead = r.ahead(i)
+        if ((ahead > 0 && ahead < PACK) || r.waits_its_turn(i)) && r.extend(i) {
+            r.trains[i].pack = ahead + 1
             let last = r.trains[i].route[r.trains[i].route.len() - 1]
             r.trains[i].goal = if goal.town { last.end } else { last.start + (last.end - last.start + length) / 2.0 }
             r.trains[i].head = start
@@ -1589,6 +1672,7 @@ priv fn Rail.depart(mut r: Rail, i: u64) {
         r.trains[i].route = move old
         r.trains[i].held = held
         r.trains[i].granted = granted
+        r.trains[i].booked = granted
     }
     r.lose_patience(i)
 }
@@ -1651,6 +1735,9 @@ priv fn Rail.first_blocks(r: Rail, i: u64) -> Vec<u32> {
     out
 }
 
+/// Trains that may go the same way one after the other while somebody waits to come the other way.
+const PACK: u32 = 3
+
 /// Trains of one line leave a stop in the order they were ready.
 priv fn Rail.is_first(r: Rail, i: u64) -> bool {
     let me = r.trains[i]
@@ -1660,6 +1747,18 @@ priv fn Rail.is_first(r: Rail, i: u64) -> bool {
         if t.ready < me.ready || (t.ready == me.ready && k < i) { return false }
     }
     true
+}
+
+/// The place in its group of the train that set out last over the track that train `i` wants, or 0 when that is free.
+priv fn Rail.ahead(r: Rail, i: u64) -> u32 {
+    let need = r.first_blocks(i)
+    let (turn, pack) = (0u64, 0u32)
+    for k in 0..r.trains.len() {
+        let t = r.trains[k]
+        if !t.alive || k == i || t.state != .Running || t.turn < turn { continue }
+        for x in t.held..std.num.max(t.booked, t.granted) { if need.contains(t.route[x].block) { turn = t.turn; pack = std.num.max(t.pack, 1); break } }
+    }
+    pack
 }
 
 /// True when no train that has waited longer wishes for the same track.
@@ -2214,7 +2313,7 @@ priv fn Rail.is_sound_train(r: Rail, t: Train) -> bool {
     if !millionfold.siting.within(t.length, 1.0, 100.0) || !millionfold.siting.within(t.head, 0.0, 1.0e6) || !millionfold.siting.within(t.goal, 0.0, 1.0e6) { return false }
     if !millionfold.siting.within(t.speed, 0.0, 10.0) || !millionfold.siting.within(t.waited, 0.0, 1.0e9) || !millionfold.siting.is_time(t.ready) || !millionfold.siting.is_time(t.left) { return false }
     if t.state == .Depot { return t.held == 0 && t.granted == 0 && t.route.len() == 0 }
-    if t.held >= t.granted || t.granted.to_u64() > t.route.len() { return false }
+    if t.held >= t.granted || t.granted.to_u64() > t.route.len() || t.booked.to_u64() > t.route.len() || t.turn > millionfold.siting.PLENTY { return false }
     let last: f32 = 0.0
     for s in t.route {
         if s.track.to_u64() >= r.tracks.len() || !millionfold.siting.within(s.margin, 0.0, 1.0e5) { return false }
