@@ -1,0 +1,1 @@
+- Large cities leave more time for everything else: windows and houses a kilometre away take up their news every ten days, not every day.
