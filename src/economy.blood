@@ -301,6 +301,8 @@ const FRESH: u8 = 8
 /// Someone looks at the empty premises.
 const LOOK: u8 = 16
 const POST: u8 = 32
+/// Would leave its premises today to a trade that is badly missed.
+const YIELD: u8 = 64
 
 /// The recipe a firm works by; a warehouse stores the good it chose.
 pub fn recipe_of(trades: [Recipe], f: Firm) -> Recipe {
@@ -1227,7 +1229,7 @@ pub fn trade(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
                 let r = recipe_of(c.eco.trades, part[j])
                 work(mut part[j], r, b, k, c.dist.fx[c.dist.building[i]], contact(c, b), mut s)
                 keep_supplier(mut part[j], r, b, sellers, by_good, luck(c, i, 23))
-                decide(mut part[j], r, b, c.eco.ground.craft[centre(b)], m, (i + c.w.day) % 16 == 0)
+                decide(mut part[j], r, b, c.eco.ground.craft[centre(b)], m, (i + c.w.day) % 16 == 0, (i + c.w.day) % 32 == 7)
             } else {
                 wait_empty(mut part[j], b)
             }
@@ -1253,7 +1255,7 @@ pub fn is_premises(b: millionfold.world.Building) -> bool {
 }
 
 /// A firm's plans at the end of its day: close, add a wing, hire, let go, or dig elsewhere.
-priv fn decide(mut f: Firm, r: Recipe, b: millionfold.world.Building, craft: Craft, m: Mood, due: bool) {
+priv fn decide(mut f: Firm, r: Recipe, b: millionfold.world.Building, craft: Craft, m: Mood, due: bool, weighs: bool) {
     f.todo = 0
     let lost_ground = r.craft != .None && r.craft != craft
     if !is_premises(b) || b.seed != f.site || lost_ground || f.bad >= m.patience {
@@ -1278,6 +1280,9 @@ priv fn decide(mut f: Firm, r: Recipe, b: millionfold.world.Building, craft: Cra
     // A yard whose pit ran empty today looks for more ground tonight, and packs up if there is none.
     if r.craft != .None && (due || f.lack == .Ground) { f.todo = f.todo | LEASE }
     if f.post != b.cap { f.todo = f.todo | POST }
+    // Once in a while whoever earns little looks at what a trade that is badly missed would earn here: four times as much is
+    // a reason to let it have the place.
+    if weighs && m.lure > 0.0 && r.sector == WORKS && r.craft == .None && !r.store && f.age > 30 && f.gain.to_f32() * 4.0 < m.lure * f.staff.to_f32() { f.todo = f.todo | YIELD }
 }
 
 /// A day for a slot without a firm.
@@ -1470,15 +1475,32 @@ priv fn turn_over(mut c: millionfold.city.City, rounds: [Round]) {
     for k in 0u64..3 {
         c.eco.pull[k] += (std.f32.min(sums[k] / std.f32.max(kinds[k], 1.0) * 2.2, 1.0) - c.eco.pull[k]) * 0.1
     }
+    let wanted: Option<u64> = if missed(c) is .Some(m) { .Some(m.0) } else { .None }
     for k in 0..rounds.len() {
         for id in rounds[k].marked {
             let i = id.to_u64()
-            let counts = (c.eco.firms[i].todo & (CLOSE | FRESH | LOOK)) != 0
+            let counts = (c.eco.firms[i].todo & (CLOSE | FRESH | LOOK | YIELD)) != 0
             if counts { c.eco.blocks[k].enter(c.eco.firms[i], c.eco.trades, -1) }
+            if (c.eco.firms[i].todo & YIELD) != 0 && wanted is .Some(t) && !is_enough(c, t, have[t]) { take_over(mut c, i, t, mut have) }
             attend(mut c, i, mut score, mut have)
             if counts { c.eco.blocks[k].enter(c.eco.firms[i], c.eco.trades, 1) }
         }
     }
+}
+
+/// Lets a firm of trade `t` have the premises of one that earns little there. Whoever works there stays.
+priv fn take_over(mut c: millionfold.city.City, i: u64, t: u64, mut have: [f32; 48]) {
+    c.eco.firms[i].why = .Outbid
+    close(mut c, i)
+    let jobs = jobs_in(c.w.buildings[i], 0)
+    have[t] += jobs.to_f32() * PACE * c.eco.trades[t].n.to_f32()
+    c.eco.firms[i] = Firm { trade: t.to_u8(), site: c.w.buildings[i].seed, jobs, cash: jobs.to_i64() * 30_000 }
+    c.eco.firms[i].wish = std.num.min(more_staff(c.w.buildings[i].used.to_u32()), 65_535).to_u16()
+    c.eco.firms[i].post = std.num.min(c.eco.firms[i].wish, jobs)
+    c.w.buildings[i].cap = c.eco.firms[i].post
+    c.eco.abroad -= c.eco.firms[i].cash
+    c.eco.opened += 1
+    c.eco.turns.push(Turn { firm: i.to_u32(), trade: t.to_u8(), opened: true })
 }
 
 /// Does what a day's work left to do for one building's firm.
@@ -1575,7 +1597,11 @@ priv fn renew(mut c: millionfold.city.City, i: u64, b: millionfold.world.Buildin
 
 /// What decides how firms hire: the usual profit per worker in cents, and whether hands are short.
 @derive(Copy)
-priv struct Mood { usual: f32, tight: bool, patience: u8 }
+priv struct Mood {
+    usual: f32, tight: bool, patience: u8
+    /// Cents a day that each worker would earn in the trade that is missed most, or nothing. See `missed`.
+    lure: f32 = 0.0
+}
 
 priv fn mood_of(c: millionfold.city.City) -> Mood {
     let staff = c.eco.sum.staff[0] + c.eco.sum.staff[1] + c.eco.sum.staff[2]
@@ -1584,7 +1610,33 @@ priv fn mood_of(c: millionfold.city.City) -> Mood {
         usual: std.f32.max(c.eco.sum.gain.to_f32() / std.num.max(staff, 1).to_f32(), 0.0)
         tight: (s.workers - std.num.min(s.employed, s.workers)) * 20 < s.workers
         patience: c.difficulty.patience
+        lure: if missed(c) is .Some(t) { t.1 } else { 0.0 }
     }
+}
+
+/// How much more than there is must be asked of a trade before others make way for it.
+const MISSED: f32 = 1.3
+
+/// The works' trade that is missed most, and the cents a day that each worker would earn in it. Only what nobody can bring
+/// from outside counts, such as carriers: of everything else the outside world sells enough.
+fn missed(c: millionfold.city.City) -> Option<(u64, f32)> {
+    let k = climate(c)
+    let most: (u64, f32) = (0, 0.0)
+    for t in 0..c.eco.trades.len() {
+        let r = c.eco.trades[t]
+        if r.store || r.sector != WORKS || r.craft != .None || c.eco.goods[r.out].tradable || is_enough(c, t, 400.0 + capacity(c, t)) { continue }
+        let costs = (if r.a != NIL { k.price[r.a] * r.a_n.to_f32() } else { 0.0 })
+            + (if r.b != NIL { k.price[r.b] * r.b_n.to_f32() } else { 0.0 })
+        let each = (k.price[r.out] * r.n.to_f32() - costs) * PACE - r.wage.to_f32() * k.pay
+        if each > most.1 { most = (t, each) }
+    }
+    if most.1 > 0.0 { .Some(most) } else { .None }
+}
+
+/// Whether nobody has to make way for a trade that can make so many units a day.
+priv fn is_enough(c: millionfold.city.City, t: u64, have: f32) -> bool {
+    let g = c.eco.trades[t].out.to_u64()
+    (c.eco.sum.want[g] + c.eco.market.others_want[g]).to_f32() < have * MISSED
 }
 
 /// How many people a firm wants: more while goods sell and money comes in, fewer when the stores
