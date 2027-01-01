@@ -16,7 +16,8 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
-| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, and for about how long. `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it |
+| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, for about how long, and in its last line how many runs of each workspace wait. In each line the agents take turns, so many runs at once bring nobody forward. `tools/card.sh drop TEXT` ends your waiting runs of a state that no longer matters. `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it. In every checkout the `card.sh` of `origin/main` runs, unless the branch changes it |
+| `tools/ab.py VIEW[,VIEW...] OLD NEW...` | compares programs by the time of their frames, in turns, and prints the table; never write a script for it |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
 | `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
@@ -96,6 +97,7 @@ is green. Nobody pushes to `main`.
   computer or keys in files, messages, branch names and pull requests. `tools/private.sh` checks every push and every pull request.
 - Every change that a player notices brings its own file `changes/AREA-TOPIC.md` (see the README there), never a line in `CHANGELOG.md`.
 - `.github/workflows/ci.yml` runs check, lint, the packed game without a screen and the tests that a pull request can reach.
+  What a test costs there, and how to write a quick one: [docs/tests.md](docs/tests.md). Grow a town once and `clone()` it for each case.
   `hourly.yml` runs all tests on the newest `main`, a tag does so too, and `soak.yml` the long runs twice a week. Try a workflow with
   `actionlint`.
 - A new version of Blood is noticed by `blood.yml`, which looks once a day, tries it and opens a pull request. By hand:
