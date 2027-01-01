@@ -1,0 +1,1 @@
+- **Faster large cities**: the sun's shadows and the brightness of the picture take less work, and it looks the same
