@@ -175,7 +175,7 @@ Translating has two halves. One after the other, the programs that `tools/shader
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
 the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Another process can, if it is the only one
 and has ended before the game draws for the first time: the driver reads its store once, and of two processes that fill it at the same time it reads only one. So a
-helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). On a crowded computer (load 23, others drew on the card) the page alone took 23.9 s. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
 
 | Program | Instructions | Both halves, alone | Code of the card |
 |---|---|---|---|
