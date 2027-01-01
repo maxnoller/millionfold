@@ -364,6 +364,7 @@ if [ "$asks" ]; then
   older=""
   second() { ! flock -n "$g.ready" true || { [ "$older" ] && ! flock -n "$g.line" true; }; }
   if [ -z "$again" ]; then
+<<<<<<< HEAD
     # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
     if [ "${CARD_LINE:-}" != held ]; then
       exec 9> "$(of loads)" 7> "$g.loads"
@@ -371,6 +372,10 @@ if [ "$asks" ]; then
       flock 7 6>&-
       exec 9>&-
     fi
+=======
+    exec 7> "$g.loads"
+    flock 7 6>&-
+>>>>>>> origin/main
     exec 4> "$g.line"
     until flock -n 4; do
       older=yes
