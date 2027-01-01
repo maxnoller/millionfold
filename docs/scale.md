@@ -309,10 +309,10 @@ both started with the same number. Rented machines cannot show a few percent: th
 | nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
 | the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
 | bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
+| the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
 
-**Not reached yet:** the aim is no overlap at all. In seed 1 somebody on a bicycle turned into a drive out of which a van came. Both orders of that are
-repaired since (#113, and the cycle lane counts when somebody wants to come out), and the twenty-four seeds have yet to show it. Some vehicles stand for
-more than ten minutes.
+**Not reached yet:** the aim is no overlap at all. In seed 14 a taxi touched a car that left the same lane more slowly on a long fork, in seed 22 a lorry that
+left a roundabout touched a bicycle. Both are repaired since, and the twenty-four seeds have yet to show it. Some vehicles stand for more than ten minutes.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and

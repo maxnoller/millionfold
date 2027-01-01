@@ -21,7 +21,12 @@ Two programs side by side, for a pull request:
     tools/views.sh /tmp/main/millionfold ./millionfold /tmp/sheets avenue rain
     tools/pictures.sh TOPIC /tmp/sheets/avenue.jpg /tmp/sheets/rain.jpg
 
-It asks for the card once for each view, so that others get their turn in between.
+Each program loads its town once, builds what a view shows while others draw, and has the card only for the pictures themselves, one to
+three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
+VIEW...` shares it, if it is called directly. A script around the program has the card from its start to its end, so name several
+views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
+end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
+`tools/views.sh` measures once more by itself.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
@@ -31,7 +36,8 @@ Each sheet has before on the left and after on the right: above the whole pictur
   Only birds and a few other small things far away differ, at most one point in a thousand. A larger difference comes from the program.
 - **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
   and hardly touch the middle one.
-- **Memory** is what the driver had free before the game started, less what is free afterwards; other programs count, too.
+- **Memory** is what the driver counts for this program alone. Called without `tools/card.sh` it is what was free before the game
+  started, less what is free afterwards; then other programs count, too.
 - **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
   `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
