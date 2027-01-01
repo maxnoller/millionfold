@@ -1,0 +1,1 @@
+- **Vans and pickups** have bodies of sheet metal, doors, lamps and a driver of their own, like the cars
