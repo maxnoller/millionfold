@@ -1,0 +1,128 @@
+/// The look of carriageways and what is painted on them, for the renderer's mesh shader. `roadwear` says what the
+/// vertices hold. Everything here is worked out from metres along and across the road, and what is thinner than a pixel
+/// counts by the share of the pixel that it covers, so nothing flickers and a road keeps its brightness into the distance.
+namespace millionfold.roadglsl
+
+pub const STREET: str = r#"
+#ifndef FAR
+// The tables of `roadsection`: for each kind of road 129 edges of cells across it, with sums of colour and grass and, in the
+// next one, of asphalt, and then its plan.
+layout(std430,binding=4) readonly buffer Looks { vec4 looks[]; };
+const int TABLE=262;
+#define GRIT(x) texture(grain,x)
+// The same where neighbouring pixels may go other ways, for noise that repeats after `m` metres.
+#define DUST(x,m) textureLod(grain,x,log2(256.0*w/(m)))
+// How much of a pixel `w` wide a strip covers that reaches `r` to both sides, and a soft one of width `s`.
+float cover_(float d,float r,float w){ return clamp((d+r)/w+0.5,0.0,1.0)-clamp((d-r)/w+0.5,0.0,1.0); }
+float soft(float d,float s,float w){ float z=sqrt(s*s+w*w*0.2); return s/z*exp(-0.5*d*d/(z*z)); }
+float disc(float d,float r,float w){ return clamp((r-d)/w+0.5,0.0,1.0)*min(1.0,3.0*r*r/(w*w)); }
+float die(float a,float b){ return fract(sin(a*12.9898+b*78.233)*43758.5453); }
+// Asphalt in linear light, from fresh and dark to old and pale, where the stones show through; and bare, with all its grain.
+vec3 pitch(float age){ return mix(0.062,0.235,age)*mix(vec3(1.02,1.0,0.97),vec3(1.06,1.0,0.91),age); }
+vec3 tar(vec2 q,float age,float w){
+  float near=1.0-smoothstep(0.004,0.03,w); vec4 broad=GRIT(q/41.0),mid=GRIT(q/6.7+0.31),fine=GRIT(q/0.83+0.17),stone=GRIT(q/0.19);
+  float k=1.0+0.50*(broad.r-0.5)+0.40*(mid.g-0.5)+0.16*(mid.b-0.5)+0.66*(fine.b-0.5)+0.30*(fine.a-0.5);
+  k*=1.0+near*((stone.b-0.5)*mix(0.7,1.2,age)+smoothstep(0.62,0.80,stone.g)*0.7*age);
+  return pitch(age)*max(k,0.2); }
+// A mended place: `r` its half size, `d` from its middle. x covers it, y its sealed edge.
+vec2 mend(vec2 d,vec2 r,vec2 px,float rough){ d+=rough; float b=0.018+0.25*abs(rough),all=cover_(d.x,r.x+b,px.x)*cover_(d.y,r.y+b,px.y),in_=cover_(d.x,r.x-b,px.x)*cover_(d.y,r.y-b,px.y); return vec2(all,all-in_); }
+// Cracks like dried mud: how far to the nearest edge between two cells.
+float flakes(vec2 p){ vec2 i=floor(p),f=fract(p); float a=9.0,b=9.0; for(int y=-1;y<2;y++) for(int x=-1;x<2;x++){ vec2 g=vec2(x,y),d=g+0.15+0.7*vec2(hash(i+g),hash(i.yx+g.yx+9.0))-f; float l=dot(d,d); if(l<a){ b=a; a=l; } else if(l<b) b=l; } return sqrt(b)-sqrt(a); }
+
+// What tyres do to asphalt: they darken an old road and polish a young one.
+float rolled(float age){ return mix(0.16,-0.30,smoothstep(0.12,0.45,age)); }
+// The mean of a carriageway, for wherever its lanes are smaller than a pixel.
+vec3 road_mean(float age,float busy){ return pitch(age)*(1.0+0.40*(0.35+0.65*busy)*rolled(age))*(1.0-0.25*(0.10+0.16*busy)); }
+// Paint, by the number of its coat: half its width, the gap in the middle of a double line, how much of its length it covers.
+const vec3 COATS[9]=vec3[9](vec3(0),vec3(0.06,0,1),vec3(0.07,0,1),vec3(0.20,0.08,1),vec3(0.20,0,1),vec3(0.05,0,1),vec3(0),vec3(0.06,0,0.333),vec3(0.05,0,1));
+float spread(float x,float r,float v){ return max(min(x+0.5*v,r)-max(x-0.5*v,-r),0.0)/v; }
+float bars(float x){ return floor(x)*0.5+min(fract(x),0.5); }
+// How much of a pixel the paint covers. `glow` is 64 for each number of the coat, and the metres from the line.
+float coated(float glow,out int coat){ coat=int(floor((glow+8.0)/64.0)); if(coat==0) return 1.0; float d=glow-64.0*float(coat),v=fwidth(glow)+1e-4; vec3 k=COATS[coat]; return coat==6?(bars(d+0.5*v)-bars(d-0.5*v))/v:(spread(d,k.x,v)-spread(d,k.y,v))*k.z; }
+
+// tint, extra: see `roadwear`. q: metres along and across. ground: metres on the map.
+Surface street(bool paint,float code,float extra,float glow,vec2 q,vec2 ground,vec3 n,out float holds){
+  int coat=0,kind=int(floor(code)),x=int(extra*16777216.0+0.5); float cover=0.0; if(paint&&kind!=2){ cover=coated(glow,coat); if(cover<0.004) discard; }
+  float age=fract(code),len=float(x&1023)*0.5,seed=float((x>>12)&255); int cls=(x>>20)&3,lanes=0; bool plate=kind<3,halts=false,end=false; vec4 lay=vec4(3,0,0,1),rims=vec4(0),flank=vec4(0);
+  float strong=0.0; if(kind==2) strong=clamp(q.x,0.0,1.5)*(1.0-q.y*q.y)*(1.0-0.5*q.y*q.y);
+  if(plate) q=ground; else { int at=(kind-3)*TABLE+258; lay=looks[at]; rims=looks[at+1]; q.y-=lay.z; bool right=q.y>0.0; flank=looks[at+(right?2:3)]; lanes=int((right?rims.z:rims.w)+0.5); end=right==(lay.w>0.0); halts=((x>>(end?11:10))&1)==1; }
+  float L=lay.x,med=lay.y,side=q.y<0.0?1.0:0.0,busy=float(cls)/3.0,along=q.y+lay.z,rim=plate?9.0:max(side<0.5?rims.x-along:rims.y+along,0.0);
+  vec2 px=max(abs(dFdx(q))+abs(dFdy(q)),vec2(1e-4)); float w=max(px.x,px.y);
+  // Strips with a colour of their own: x of a bus lane, y of a cycle lane, z of the bed of tram tracks.
+  vec3 dye=vec3(0); if(!plate){ float a=abs(along); if(flank.z>0.0) dye.y=spread(a-(flank.x+flank.y+flank.z*0.5),flank.z*0.5,px.y); if(flank.w==1.0||flank.w==3.0) dye.x=spread(a-(flank.x-L*0.5),L*0.5,px.y); if(flank.w>1.5) dye.z=spread(abs(q.y)-(med+L*0.5),1.2,px.y); }
+  bool bare=dye.x+dye.y+dye.z<0.5;
+  vec2 g=q+vec2(seed*1.37,seed*0.61); vec4 blot=GRIT(g/13.0+0.7),spot=GRIT(g/1.9); float ragged=(spot.g-0.5)*0.05;
+  float X=abs(q.y)-med,li=0.0,f=0.0,track=0.0,mid=0.0,seam=0.0,wear=0.0,seal=0.0,crack=0.0,iron=0.0,hole=0.0,dirt=0.0,tone=1.0; bool driven=false;
+  if(!plate){
+    // Each stretch and each lane was laid by itself.
+    float stretch=floor(q.x/71.0+die(seed,3.0)); tone=0.92+0.16*die(stretch,seed); age=clamp(age+0.14*(die(stretch,seed+5.0)-0.5),0.0,1.0);
+    li=clamp(floor(X/L),0.0,max(float(lanes)-1.0,0.0)); f=X-(li+0.5)*L; driven=lanes>0&&X>0.0&&X<float(lanes)*L;
+    tone*=0.95+0.10*die(li+side*8.0,seed+2.0); float blur=smoothstep(0.25*L,0.7*L,px.y); tone=mix(tone,1.0,blur);
+    if(driven){
+      float wander=(DUST(vec2(q.x/90.0,(seed+li*7.0+side*31.0)/64.0),90.0).r-0.5)*0.45,h=f+wander;
+      track=mix(soft(abs(h)-0.80,0.24,px.y),0.40,blur)*(0.75+0.5*blot.g); mid=mix(soft(h,0.30,px.y),0.25,blur);
+      float edge=(li+1.0)*L-X; if(li<float(lanes)-1.0) seam=cover_(edge-0.20+ragged*0.7,0.011,px.y);
+      if(med<0.05&&li<0.5) seam+=cover_(X-0.19+ragged*0.7,0.011,px.y);
+      seam+=cover_(q.x-(floor(q.x/71.0+die(seed,3.0))-die(seed,3.0))*71.0-0.04+ragged,0.016,px.x);
+      float ds=halts?(end?len-q.x:q.x):1e3,queue=exp(-max(ds,0.0)/13.0)*(1.0-0.7*blur);
+      // Oil drips where cars wait, rubber stays where they brake.
+      wear=mid*(0.10+0.16*busy+0.42*queue)*(0.55+0.9*smoothstep(0.35,0.75,spot.r))+0.10*queue*smoothstep(0.55,0.8,blot.b);
+      float lot=floor(q.x/57.0),chance=die(lot+li*3.0+side*17.0,seed+9.0); float from=ds<60.0?2.0+6.0*die(li,seed):(lot+0.2+0.4*chance)*57.0,at=ds<60.0?ds:q.x,long_=6.0+13.0*die(li+lot,seed+4.0);
+      if(chance>(ds<60.0?0.35:0.80)){ float slant=ds<60.0?0.0:(at-from)*0.02*(chance>0.9?1.0:-1.0); wear+=(0.22+0.25*chance)*mix(soft(abs(h+slant)-0.76,0.075,px.y),0.1,blur)*smoothstep(from,from+2.0,at)*smoothstep(from+long_,from+long_*0.5,at)*(0.6+0.8*spot.b); }
+    }
+  }
+  // Mended places in cells of eleven metres, trenches along and across.
+  float cw=plate?7.0:max(L,2.4); vec2 cell=vec2(floor(q.x/11.0),plate?floor(q.y/cw):li+side*8.0); vec2 inside=vec2((fract(q.x/11.0)-0.5)*11.0,plate?(fract(q.y/cw)-0.5)*cw:f);
+  float d1=die(cell.x+cell.y*37.0,seed+11.0),d2=die(cell.x+cell.y*53.0,seed+23.0),d3=die(cell.x*3.0+cell.y,seed+31.0); vec2 patch_=vec2(0.0); float fill=0.0;
+  if((driven||plate)&&bare&&d1<0.02+0.34*age*age*(plate?0.7:1.0)){ vec2 r=vec2(0.5+2.6*d2*d2,min(0.3+1.1*d3,cw*0.5-0.1)); patch_=mend(inside-vec2((d3-0.5)*3.0,(d2-0.5)*(cw-2.0*r.y)*0.8),r,px,ragged*0.6); fill=0.30+0.55*d2; }
+  if(!plate&&bare&&cls>0&&cls<3){
+    float t1=die(seed,41.0); if(t1<0.45&&X>0.0){ float at=med+0.9+1.9*die(seed,43.0),lo=len*0.7*die(seed,47.0),hi=lo+18.0+len*0.6*t1; if(side==floor(t1*4.4)){ vec2 a=mend(vec2(q.x-0.5*(lo+hi),abs(q.y)-at),vec2(0.5*(hi-lo),0.30+0.25*t1),px,ragged); if(a.x>patch_.x){ patch_=a; fill=0.55; } } }
+    float c4=floor(q.x/43.0),t2=die(c4,seed+53.0); if(t2<0.18+0.35*age){ vec2 a=mend(vec2(q.x-(c4+0.3+0.4*die(c4,seed+59.0))*43.0,X-(t2<0.2?0.0:3.0)),vec2(0.28+0.5*t2,t2<0.2?40.0:3.2),px,ragged); if(a.x>patch_.x){ patch_=a; fill=0.45; } }
+  }
+  // Cracks across, sealed with bitumen or open, and crazed places in the tracks of old roads.
+  if(dye.z<0.5){
+    float every=mix(23.0,6.0,age),cc=floor(q.x/every),k1=die(cc,seed+61.0); if(k1<age*1.1){ float line=q.x-(cc+0.5)*every-(DUST(vec2(q.y/7.0,k1*7.0),7.0).g-0.5)*2.4-(DUST(vec2(q.y/1.1,k1*5.0),1.1).b-0.5)*0.25; float some=smoothstep(0.35,0.5,DUST(vec2(q.y/19.0,k1*3.0),19.0).r+0.25*age); if(k1<age*0.45) seal+=cover_(line,0.032,px.x)*some; else crack+=cover_(line,0.006,px.x)*some; }
+    if(!plate&&age>0.35&&driven){ float line=f-(side>0.5?0.55:-0.62)-(DUST(vec2(q.x/11.0,seed/16.0+li*0.37),11.0).g-0.5)*0.8; float some=smoothstep(0.60,0.68,DUST(vec2(q.x/83.0,seed/7.0+li*0.21),83.0).r+0.16*age); if(die(li+side,seed+67.0)<0.35) seal+=cover_(line,0.022,px.y)*some; else crack+=cover_(line,0.006,px.y)*some; }
+#ifndef FAR
+    float crazed=smoothstep(0.60,0.72,blot.g*0.75+0.25*age)*smoothstep(0.45,0.85,age)*(plate?0.7:0.35+0.65*track); if(crazed>0.02&&w<0.09) crack+=crazed*cover_(flakes(g*vec2(4.2,5.1)+spot.rg*0.8),0.045,w*5.0)*(1.0-smoothstep(0.03,0.09,w));
+#endif
+  }
+  // Covers over sewers, drains at the kerb.
+  if(bare&&cls>0&&cls<3){
+    float run=plate?13.0:37.0,c5=floor(q.x/run),c6=plate?floor(q.y/run):0.0,k=die(c5+c6*19.0,seed+71.0); vec2 c=vec2(q.x-(c5+0.25+0.5*k)*run,plate?q.y-(c6+0.25+0.5*fract(k*7.0))*run:q.y-(die(seed,73.0)<0.5?1.0:-1.0)*(med+L*0.5+0.25*k));
+    if(k<(plate?0.4:0.75)&&(plate||lanes>0)){ float d=length(c); if(d<1.5||w>0.5){ vec2 a=vec2(disc(d,0.52,w),disc(d,0.52,w)-disc(d,0.485,w)); if(patch_.x<a.x){ patch_=a; fill=0.35; } iron=disc(d,0.34,w); float rib=cover_(abs(fract(c.x*14.0)-0.5)-0.25,0.12,px.x*14.0)*cover_(abs(fract(c.y*14.0)-0.5)-0.25,0.12,px.y*14.0); hole=iron*(cover_(d-0.305,0.007,w)+0.28*(1.0-rib)*step(d,0.29)); } }
+    if(!plate){ float c7=floor(q.x/24.0); vec2 e=vec2(q.x-(c7+0.5)*24.0,rim-0.20); float box=cover_(e.x,0.25,px.x)*cover_(e.y,0.16,px.y); if(box>0.0){ iron=max(iron,box); float slot=cover_(abs(fract(e.x/0.062)-0.5),0.24,px.x/0.062)*2.0; hole=max(hole,box*clamp(mix(0.5,slot,1.0-smoothstep(0.02,0.05,px.x)),0.0,1.0)*cover_(e.y,0.125,px.y)); } }
+  }
+  // The colour, from the ground up.
+  age=clamp(age,0.0,1.0); vec3 c=tar(g,mix(age,age*0.25,patch_.x*fill),w)*tone;
+  float worn_=0.86-0.70*age*blot.g; c=mix(c,vec3(0.170,0.063,0.048)*(0.72+0.3*spot.g+0.26*blot.r),dye.x*worn_); c=mix(c,vec3(0.060,0.125,0.078)*(0.75+0.5*spot.g),dye.y*worn_);
+  if(dye.z>0.0){ c=mix(c,vec3(0.255,0.245,0.222)*(0.72+0.3*blot.r+0.26*spot.g),dye.z); seam=mix(seam,cover_(abs(fract(q.x/3.0)-0.5)*3.0-1.5,0.012,px.x)*2.0,dye.z); }
+  float roll=track*(0.35+0.65*busy); c*=1.0+roll*rolled(age);
+  // Tracks on a plate cover some of the samples of a pixel, always the same ones first. So where they cross, the darker one counts.
+  if(kind==2){ int all=max(gl_NumSamples,1); float some=strong*(0.55+0.7*blot.g+0.5*(spot.g-0.5))*float(all)+(GRIT(ground/1.3).a-0.5); int few=int(some+0.5); if(few<=0) discard; int only=(1<<min(few,all))-1;
+#ifdef MELT
+    gl_SampleMask[0]&=only;
+#else
+    gl_SampleMask[0]=only;
+#endif
+    c*=0.66; }
+  c*=1.0-clamp(wear,0.0,0.6);
+  // Dust gathers where no wheel rolls: between the lanes, at the kerb.
+  if(!plate&&cls<3){ dirt=smoothstep(0.75,0.05,rim)*(0.35+0.65*smoothstep(0.3,0.7,spot.r)); if(die(seed,83.0)<0.55&&cls>0&&bare){ float stone=cover_(rim-0.13,0.15,px.y); float joint=cover_((fract(q.x/0.5)-0.5)*0.5,0.006,px.x)+cover_(rim-0.285,0.008,px.y); c=mix(c,vec3(0.215,0.205,0.185)*(0.7+0.6*blot.b)*(1.0-0.6*min(joint,1.0)),stone); dirt*=0.7; } }
+  c=mix(c,vec3(0.105,0.088,0.064)*(0.7+0.6*spot.b),dirt*0.55);
+  c*=1.0-0.55*clamp(seam,0.0,1.0)*(1.0-0.5*patch_.x); c=mix(c,vec3(0.018),clamp(max(patch_.y*(0.35+0.9*spot.b),seal*0.85),0.0,1.0)); c*=1.0-0.75*clamp(crack,0.0,1.0)*(1.0-patch_.x);
+  c=mix(c,mix(vec3(0.085,0.078,0.070),vec3(0.012),clamp(hole,0.0,1.0)),iron);
+  if(coat==8){ c=mix(c,vec3(0.055,0.050,0.046),cover); } else if(cover>0.0){ // Thermoplastic on the road, thin where wheels cross it; what is gone shows the road.
+    float gone=clamp(0.05+0.30*age+0.45*age*age+0.22*track*(0.4+busy),0.0,0.8); vec4 chip=DUST(q/0.55+0.4,0.55); float n=0.30*blot.b+0.34*spot.g+0.36*chip.b,keep=mix(smoothstep(gone*0.62+0.12,gone*0.62+0.24,n),1.0-smoothstep(0.1,1.1,gone),smoothstep(0.015,0.12,w));
+    vec3 white_=vec3(0.60,0.585,0.54)*(1.0-0.32*age)*(0.86+0.28*blot.g)*(1.0-0.35*wear-0.22*track*busy); white_=mix(white_,vec3(0.20,0.18,0.15),0.35*dirt); c=mix(c,white_,keep*0.96*cover); }
+  Surface s=plain(max(c,vec3(0.008)),n); s.rough=min(roughness(max(air.y*mix(0.55,0.85,clamp(track+dirt,0.0,1.0)),coat==8?0.6*cover:0.0)),mix(dry(8)-0.08*roll*age,dry(10),cover)); s.base*=1.0-0.2*air.y;
+  holds=mix(0.42,0.08,clamp(track*2.0*busy+0.35*busy+0.5*strong,0.0,1.0))*(0.6+0.8*blot.r); return s; }
+
+// A road from far away: every pixel takes the mean of all that it covers of the table.
+vec4 upto(int first,float x){ float i=min(floor(x),127.0); return mix(looks[first+int(i)*2],looks[first+int(i)*2+2],x-i); }
+Surface distant(int table,float age,float across,vec2 p,float w,vec3 n,out float holds){
+  float v=clamp(1.5*fwidth(across),0.01,128.0),x=clamp(across,0.5*v,128.0-0.5*v); int first=table*TABLE; vec4 k=(upto(first,x+0.5*v)-upto(first,x-0.5*v))/v; float tarred=(upto(first+1,x+0.5*v).x-upto(first+1,x-0.5*v).x)/v;
+  vec3 c=(k.rgb+tarred*road_mean(age,(abs(looks[first+258].w)-1.0)/3.0))*(1.07-0.14*GRIT(p*1.76).r)*(1.0-0.2*air.y); if(k.a>0.01) c+=k.a*lin(meadow(p,1.0-smoothstep(0.32,1.44,w)));
+  Surface s=plain(c,n); s.rough=min(roughness(air.y*0.7*(1.0-k.a)),mix(dry(8),1.0,k.a)); holds=mix(mix(0.55,0.19,tarred),0.95,k.a); return s; }
+#endif
+"#
