@@ -1,8 +1,9 @@
 # The reference views
 
-Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+Twenty places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
 looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
-street, seven from the height at which people play, one of a whole town, one of a city of a million.
+street, seven from the height at which people play, one of a whole town, one of a city of a million and one of three million
+people from as far up as the game goes.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
 ## Taking them
@@ -12,7 +13,7 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
 restless. A last column tells what each pass of the frame took on the card, in microseconds: shadows, near meshes (houses and
-streets in full detail), plants, near light and so on. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+streets in full detail), plants, near light and so on. The towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
 only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
