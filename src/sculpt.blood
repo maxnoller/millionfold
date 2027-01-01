@@ -1,0 +1,540 @@
+/// Smooth solid things from distance functions: vehicles, people, animals. A shape is a function that says how far a
+/// place is from it, below zero inside. `skin` turns it into triangles whose normals come from the shape itself, so a few
+/// of them already shine like bent sheet metal. `mark` then cuts windows, seams and lamps out of the skin along lines
+/// that are functions as well.
+namespace millionfold.sculpt
+
+@derive(Copy)
+pub struct P { x: f32, y: f32, z: f32 }
+
+pub fn less(a: P, b: P) -> P { P { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn plus(a: P, b: P, k: f32) -> P { P { x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k } }
+pub fn dot(a: P, b: P) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn long(a: P) -> f32 { std.f32.sqrt(dot(a, a)) }
+pub fn cross(a: P, b: P) -> P { P { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+pub fn unit(a: P) -> P {
+    let l = std.f32.max(long(a), 0.000001)
+    P { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+// ---- Shapes ---------------------------------------------------------------------------------
+
+/// The union of two shapes that melt into each other over about `k` metres.
+@inline
+pub fn join(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - std.f32.abs(a - b), 0.0) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+/// What two shapes have in common, with the edge between them rounded over about `k` metres.
+@inline
+pub fn both(a: f32, b: f32, k: f32) -> f32 { - join(- a, - b, k) }
+
+/// Shape `a` without `b`.
+@inline
+pub fn without(a: f32, b: f32, k: f32) -> f32 { both(a, - b, k) }
+
+/// A box around `c` with half lengths `h`, its edges rounded by `r`.
+pub fn box(p: P, c: P, h: P, r: f32) -> f32 {
+    let x = std.f32.abs(p.x - c.x) - h.x + r
+    let y = std.f32.abs(p.y - c.y) - h.y + r
+    let z = std.f32.abs(p.z - c.z) - h.z + r
+    long(P { x: std.f32.max(x, 0.0), y: std.f32.max(y, 0.0), z: std.f32.max(z, 0.0) }) + std.f32.min(std.f32.max(x, std.f32.max(y, z)), 0.0) - r
+}
+
+/// A round bar from `a` to `b` that is `ra` thick at one end and `rb` at the other.
+pub fn bar(p: P, a: P, b: P, ra: f32, rb: f32) -> f32 {
+    let d = less(b, a)
+    let t = std.f32.clamp(dot(less(p, a), d) / std.f32.max(dot(d, d), 0.0000001), 0.0, 1.0)
+    long(less(p, plus(a, d, t))) - ra - (rb - ra) * t
+}
+
+/// About how far `p` is from an egg around `c` with half axes `h`.
+pub fn egg(p: P, c: P, h: P) -> f32 {
+    let q = P { x: (p.x - c.x) / h.x, y: (p.y - c.y) / h.y, z: (p.z - c.z) / h.z }
+    let g = P { x: q.x / h.x, y: q.y / h.y, z: q.z / h.z }
+    let k = long(q)
+    if k < 0.0001 { return - std.f32.min(h.x, std.f32.min(h.y, h.z)) }
+    k * (k - 1.0) / long(g)
+}
+
+priv fn slope(k: [(f32, f32)], j: u64) -> f32 { (k[j + 1].1 - k[j].1) / (k[j + 1].0 - k[j].0) }
+
+priv fn lean(k: [(f32, f32)], j: u64) -> f32 {
+    if j == 0 { return slope(k, 0) }
+    if j == k.len() - 1 { return slope(k, j - 1) }
+    let a = slope(k, j - 1)
+    let b = slope(k, j)
+    if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) }
+}
+
+/// A smooth line through points `(at, value)` that rise in `at`; beyond the ends it stays level. Between the points it
+/// never swings past them.
+pub fn line(k: [(f32, f32)], x: f32) -> f32 {
+    let n = k.len()
+    if x <= k[0].0 { return k[0].1 }
+    if x >= k[n - 1].0 { return k[n - 1].1 }
+    let i: u64 = 1
+    while k[i].0 < x { i += 1 }
+    let h = k[i].0 - k[i - 1].0
+    let t = (x - k[i - 1].0) / h
+    let u = 1.0 - t
+    (1.0 + 2.0 * t) * u * u * k[i - 1].1 + t * u * u * h * lean(k, i - 1) + t * t * (3.0 - 2.0 * t) * k[i].1 - t * t * u * h * lean(k, i)
+}
+
+// ---- Skins ----------------------------------------------------------------------------------
+
+/// A corner of the skin: place, normal, and how much of the sky it sees, 0..1.
+@derive(Copy)
+pub struct Corner { p: P, n: P, open: f32 = 1.0 }
+
+/// A triangle, and which part of the thing it belongs to.
+@derive(Copy)
+pub struct Tri { a: Corner, b: Corner, c: Corner, part: u8 = 0 }
+
+/// Which way is out of a shape.
+pub fn out_of(d: P -> f32, p: P, e: f32) -> P {
+    unit(P {
+        x: d(P { x: p.x + e, ..p }) - d(P { x: p.x - e, ..p })
+        y: d(P { y: p.y + e, ..p }) - d(P { y: p.y - e, ..p })
+        z: d(P { z: p.z + e, ..p }) - d(P { z: p.z - e, ..p })
+    })
+}
+
+/// How much of the sky a place on the shape sees: less in corners, and near the ground when it `stands` there.
+priv fn openness(d: P -> f32, p: P, n: P, stands: bool) -> f32 {
+    let shut: f32 = 0.0
+    let part: f32 = 0.5
+    for h in [0.03f32, 0.10, 0.28] {
+        let q = plus(p, n, h)
+        let free = std.f32.min(d(q), if stands { std.f32.max(q.y, 0.0) } else { h })
+        shut += part * std.f32.clamp((h - free) / h, 0.0, 1.0)
+        part *= 0.72
+    }
+    std.f32.clamp(1.0 - shut, 0.0, 1.0)
+}
+
+const BLOCK: u64 = 4
+
+@derive(Copy)
+struct Grid { lo: P, cell: f32, nx: u64, ny: u64, nz: u64 }
+
+priv fn many(a: f32, b: f32, cell: f32) -> u64 { (((b - a) / cell).to_u64() / BLOCK + 1) * BLOCK }
+
+@inline
+priv fn Grid.at(g: Grid, i: u64, j: u64, k: u64) -> u64 { (k * (g.ny + 1) + j) * (g.nx + 1) + i }
+
+@inline
+priv fn Grid.spot(g: Grid, i: u64, j: u64, k: u64) -> P { P { x: g.lo.x + i.to_f32() * g.cell, y: g.lo.y + j.to_f32() * g.cell, z: g.lo.z + k.to_f32() * g.cell } }
+
+/// The skin of shape `d` between `lo` and `hi`, in triangles about `cell` metres long.
+pub fn skin(d: P -> f32, lo: P, hi: P, cell: f32, stands: bool) -> Vec<Tri> {
+    let g = Grid { lo, cell, nx: many(lo.x, hi.x, cell), ny: many(lo.y, hi.y, cell), nz: many(lo.z, hi.z, cell) }
+    let (nx, ny, nz) = (g.nx, g.ny, g.nz)
+    // Above 1e8 nobody has looked yet. Blocks far from the surface are not looked into.
+    let v = Vec.filled<f32>((nx + 1) * (ny + 1) * (nz + 1), 1.0e9)
+    let half = BLOCK.to_f32() * cell * 0.5
+    for near in [false, true] {
+        for bk in 0..nz / BLOCK { for bj in 0..ny / BLOCK { for bi in 0..nx / BLOCK {
+            let c = g.spot(bi * BLOCK, bj * BLOCK, bk * BLOCK)
+            let m = d(P { x: c.x + half, y: c.y + half, z: c.z + half })
+            if (std.f32.abs(m) < half * 2.6) != near { continue }
+            for k in bk * BLOCK..(bk + 1) * BLOCK + 1 { for j in bj * BLOCK..(bj + 1) * BLOCK + 1 { for i in bi * BLOCK..(bi + 1) * BLOCK + 1 {
+                let o = g.at(i, j, k)
+                if !near { v[o] = if m < 0.0 { -1.0e7 } else { 1.0e7 } } else if std.f32.abs(v[o]) > 1.0e6 { v[o] = d(g.spot(i, j, k)) }
+            } } }
+        } } }
+    }
+    let corners: Vec<Corner> = []
+    let mine = Vec.filled<u32>((nx + 1) * (ny + 1) * (nz + 1), 4294967295)
+    for k in 0..nz { for j in 0..ny { for i in 0..nx {
+        let ins: u64 = 0
+        for o in 0u64..8 { if v[g.at(i + (o & 1), j + (o >> 1 & 1), k + (o >> 2))] < 0.0 { ins += 1 } }
+        if ins == 0 || ins == 8 { continue }
+        let sum = P { x: 0.0, y: 0.0, z: 0.0 }
+        let hits: f32 = 0.0
+        for o in 0u64..8 {
+            for bit in [1u64, 2, 4] {
+                if (o & bit) != 0 { continue }
+                let q = o | bit
+                let a = v[g.at(i + (o & 1), j + (o >> 1 & 1), k + (o >> 2))]
+                let b = v[g.at(i + (q & 1), j + (q >> 1 & 1), k + (q >> 2))]
+                if (a < 0.0) == (b < 0.0) { continue }
+                let from = g.spot(i + (o & 1), j + (o >> 1 & 1), k + (o >> 2))
+                let to = g.spot(i + (q & 1), j + (q >> 1 & 1), k + (q >> 2))
+                sum = plus(sum, plus(from, less(to, from), a / (a - b)), 1.0)
+                hits += 1.0
+            }
+        }
+        let first = P { x: sum.x / hits, y: sum.y / hits, z: sum.z / hits }
+        let p = first
+        for step in 0u64..3 {
+            let q = plus(p, out_of(d, p, cell * 0.2), - d(p))
+            // Never out of its own neighbourhood, or the skin would fold.
+            if long(less(q, first)) > cell { break }
+            p = q
+        }
+        let n = out_of(d, p, cell * 0.12)
+        mine[g.at(i, j, k)] = corners.len().to_u32()
+        corners.push(Corner { p, n, open: openness(d, p, n, stands) })
+    } } }
+    let out: Vec<Tri> = []
+    for k in 0..nz { for j in 0..ny { for i in 0..nx {
+        let a = v[g.at(i, j, k)]
+        for axis in 0u64..3 {
+            // The four cells around the edge that leaves this corner along `axis`.
+            if axis != 0 && i == 0 || axis != 1 && j == 0 || axis != 2 && k == 0 { continue }
+            let b = v[if axis == 0 { g.at(i + 1, j, k) } else if axis == 1 { g.at(i, j + 1, k) } else { g.at(i, j, k + 1) }]
+            if (a < 0.0) == (b < 0.0) { continue }
+            let q: [u32; 4] = if axis == 0 { [mine[g.at(i, j - 1, k - 1)], mine[g.at(i, j, k - 1)], mine[g.at(i, j, k)], mine[g.at(i, j - 1, k)]] }
+                else if axis == 1 { [mine[g.at(i - 1, j, k - 1)], mine[g.at(i - 1, j, k)], mine[g.at(i, j, k)], mine[g.at(i, j, k - 1)]] }
+                else { [mine[g.at(i - 1, j - 1, k)], mine[g.at(i, j - 1, k)], mine[g.at(i, j, k)], mine[g.at(i - 1, j, k)]] }
+            let c: [Corner; 4] = [corners[q[0]], corners[q[1]], corners[q[2]], corners[q[3]]]
+            if a >= 0.0 { c = [c[3], c[2], c[1], c[0]] }
+            if long(less(c[0].p, c[2].p)) <= long(less(c[1].p, c[3].p)) {
+                out.push(Tri { a: c[0], b: c[1], c: c[2] })
+                out.push(Tri { a: c[0], b: c[2], c: c[3] })
+            } else {
+                out.push(Tri { a: c[1], b: c[2], c: c[3] })
+                out.push(Tri { a: c[1], b: c[3], c: c[0] })
+            }
+        }
+    } } }
+    out
+}
+
+// ---- Lines on the skin ----------------------------------------------------------------------
+
+/// Where the edge from `a` to `b` meets the line `f = 0`. Both neighbours of an edge get the same answer.
+priv fn meet(a: Corner, b: Corner, fa: f32, fb: f32, f: P -> f32) -> Corner {
+    let turn = a.p.x > b.p.x || a.p.x == b.p.x && (a.p.y > b.p.y || a.p.y == b.p.y && a.p.z > b.p.z)
+    let (s, e) = if turn { (b, a) } else { (a, b) }
+    let (fs, fe) = if turn { (fb, fa) } else { (fa, fb) }
+    let (lo, hi): (f32, f32) = (0.0, 1.0)
+    let t: f32 = 0.5
+    for k in 0u64..4 {
+        t = std.f32.clamp(lo + (hi - lo) * fs / (fs - fe), lo, hi)
+        let g = f(plus(s.p, less(e.p, s.p), t))
+        if std.f32.abs(g) < 0.0002 { break }
+        if (g < 0.0) == (fs < 0.0) { lo = t; fs = g } else { hi = t; fe = g }
+    }
+    Corner { p: plus(s.p, less(e.p, s.p), t), n: unit(plus(s.n, less(e.n, s.n), t)), open: s.open + (e.open - s.open) * t }
+}
+
+/// Cuts a triangle along the line where `f` is zero.
+priv fn halve(t: Tri, f: P -> f32, mut ins: Vec<Tri>, mut out: Vec<Tri>) {
+    let (fa, fb, fc) = (f(t.a.p), f(t.b.p), f(t.c.p))
+    let k: u64 = (if fa < 0.0 { 1 } else { 0 }) + (if fb < 0.0 { 2 } else { 0 }) + (if fc < 0.0 { 4 } else { 0 })
+    if k == 0 {
+        out.push(t)
+        return
+    }
+    if k == 7 {
+        ins.push(t)
+        return
+    }
+    // Turned so that the first corner is alone on its side.
+    let (a, b, c, ga, gb, gc) = if k == 1 || k == 6 { (t.a, t.b, t.c, fa, fb, fc) } else if k == 2 || k == 5 { (t.b, t.c, t.a, fb, fc, fa) } else { (t.c, t.a, t.b, fc, fa, fb) }
+    let ab = meet(a, b, ga, gb, f)
+    let ac = meet(a, c, ga, gc, f)
+    let alone = Tri { a, b: ab, c: ac, part: t.part }
+    let rest = [Tri { a: ab, b, c, part: t.part }, Tri { a: ab, b: c, c: ac, part: t.part }]
+    if ga < 0.0 {
+        ins.push(alone)
+        for q in rest { out.push(q) }
+    } else {
+        out.push(alone)
+        for q in rest { ins.push(q) }
+    }
+}
+
+priv fn among(of: [u8], part: u8) -> bool {
+    if of.len() == 0 { return true }
+    for o in of { if o == part { return true } }
+    false
+}
+
+/// Cuts the skin along the line where `f` is zero and gives what lies on its inner side to `part`. Only triangles of
+/// the parts in `of` are touched, or all when it is empty.
+pub fn mark(mut skin: Vec<Tri>, of: [u8], part: u8, f: P -> f32) {
+    let old = std.mem.take(mut skin)
+    let ins: Vec<Tri> = []
+    for t in old { if among(of, t.part) { halve(t, f, mut ins, mut skin) } else { skin.push(t) } }
+    for t in ins { skin.push(Tri { part, ..t }) }
+}
+
+/// Draws a line `2 * w` wide where `f` is zero, however large the triangles are.
+pub fn trace(mut skin: Vec<Tri>, of: [u8], part: u8, w: f32, f: P -> f32) {
+    let old = std.mem.take(mut skin)
+    let near: Vec<Tri> = []
+    for t in old { if among(of, t.part) { halve(t, { p => f(p) - w }, mut near, mut skin) } else { skin.push(t) } }
+    let on: Vec<Tri> = []
+    for t in near { halve(t, { p => f(p) + w }, mut skin, mut on) }
+    for t in on { skin.push(Tri { part, ..t }) }
+}
+
+priv fn splits(a: Corner, b: Corner, most: f32, f: P -> f32) -> bool {
+    let l = long(less(a.p, b.p))
+    l > most && std.f32.min(std.f32.abs(f(a.p)), std.f32.abs(f(b.p))) < l
+}
+
+priv fn mid(a: Corner, b: Corner) -> Corner {
+    Corner { p: P { x: (a.p.x + b.p.x) * 0.5, y: (a.p.y + b.p.y) * 0.5, z: (a.p.z + b.p.z) * 0.5 }, n: unit(plus(a.n, b.n, 1.0)), open: (a.open + b.open) * 0.5 }
+}
+
+/// Halves the long edges of triangles that a line `f = 0` passes near, so that it bends smoothly.
+pub fn finer(mut skin: Vec<Tri>, most: f32, f: P -> f32) {
+    let old = std.mem.take(mut skin)
+    for t in old {
+        let (ab, bc, ca) = (splits(t.a, t.b, most, f), splits(t.b, t.c, most, f), splits(t.c, t.a, most, f))
+        let n: u64 = (if ab { 1 } else { 0 }) + (if bc { 1 } else { 0 }) + (if ca { 1 } else { 0 })
+        if n == 0 {
+            skin.push(t)
+            continue
+        }
+        if n == 3 {
+            let (x, y, z) = (mid(t.a, t.b), mid(t.b, t.c), mid(t.c, t.a))
+            skin.push(Tri { a: t.a, b: x, c: z, part: t.part })
+            skin.push(Tri { a: x, b: t.b, c: y, part: t.part })
+            skin.push(Tri { a: z, b: y, c: t.c, part: t.part })
+            skin.push(Tri { a: x, b: y, c: z, part: t.part })
+            continue
+        }
+        // Turned so that the first edge is split, and with two the last is the whole one.
+        let (a, b, c) = if n == 1 { if ab { (t.a, t.b, t.c) } else if bc { (t.b, t.c, t.a) } else { (t.c, t.a, t.b) } } else if !ca { (t.a, t.b, t.c) } else if !ab { (t.b, t.c, t.a) } else { (t.c, t.a, t.b) }
+        let x = mid(a, b)
+        skin.push(Tri { a, b: x, c, part: t.part })
+        if n == 1 {
+            skin.push(Tri { a: x, b, c, part: t.part })
+        } else {
+            let y = mid(b, c)
+            skin.push(Tri { a: x, b, c: y, part: t.part })
+            skin.push(Tri { a: x, b: y, c, part: t.part })
+        }
+    }
+}
+
+/// Takes the triangles of `part` out of the skin.
+pub fn pick(mut skin: Vec<Tri>, part: u8) -> Vec<Tri> {
+    let old = std.mem.take(mut skin)
+    let out: Vec<Tri> = []
+    for t in old { if t.part == part { out.push(t) } else { skin.push(t) } }
+    out
+}
+
+priv fn key(p: P) -> (i32, i32, i32) { ((p.x * 20000.0).to_i32(), (p.y * 20000.0).to_i32(), (p.z * 20000.0).to_i32()) }
+
+priv fn moved(c: Corner, by: P, shade: f32) -> Corner { Corner { p: plus(c.p, by, 1.0), open: c.open * shade, ..c } }
+
+/// Pushes a piece of skin by `by` and closes the gap along its rim with walls of `wall`: a recess, or with a push
+/// outwards a lid.
+pub fn sink(piece: Vec<Tri>, by: P, wall: u8) -> Vec<Tri> {
+    let out: Vec<Tri> = []
+    // An edge that two triangles share is none of the rim.
+    let edges: Map<((i32, i32, i32), (i32, i32, i32)), u32> = Map.new()
+    for t in piece { for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { edges.insert((key(e.0.p), key(e.1.p)), 1) } }
+    for t in piece {
+        out.push(Tri { a: moved(t.a, by, 0.6), b: moved(t.b, by, 0.6), c: moved(t.c, by, 0.6), part: t.part })
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            if edges.contains((key(e.1.p), key(e.0.p))) { continue }
+            let n = unit(cross(less(e.1.p, e.0.p), by))
+            let (a, b) = (Corner { n, ..e.0 }, Corner { n, ..e.1 })
+            let (c, d) = (Corner { n, ..moved(e.1, by, 0.4) }, Corner { n, ..moved(e.0, by, 0.4) })
+            out.push(Tri { a, b, c, part: wall })
+            out.push(Tri { a, b: c, c: d, part: wall })
+        }
+    }
+    out
+}
+
+// ---- Fewer triangles ------------------------------------------------------------------------
+
+/// What `thin` works on: corners of triangles, three in a row, and for every place its triangles.
+struct Web {
+    corners: Vec<Corner>, at: Vec<u32>, part: Vec<u8>, dead: Vec<bool>, of: Vec<Vec<u32>>
+    /// Places where the light breaks; they stay. And how far the skin has moved there already.
+    hard: Vec<bool>, gone: Vec<bool>, off: Vec<f32>, busy: Vec<bool>
+}
+
+/// A triangle around a place, from the next corner to the one after it.
+@derive(Copy)
+struct Leaf { tri: u32 = 0, a: u32 = 0, b: u32 = 0, pa: P = P { x: 0.0, y: 0.0, z: 0.0 }, pb: P = P { x: 0.0, y: 0.0, z: 0.0 }, part: u8 = 0 }
+
+const LEAVES: u64 = 16
+const NEW: u32 = 0xFFFFFFFF
+
+/// Takes corners out of the skin wherever it stays the same for the eye: it moves by less than `slack` metres, no line between two
+/// parts shifts, edges stay edges, and no side gets longer than `most`.
+pub fn thin(skin: Vec<Tri>, slack: f32, most: f32) -> Vec<Tri> {
+    let w = weave(skin)
+    for round in 0u64..14 {
+        for k in 0..w.busy.len() { w.busy[k] = false }
+        let n: u64 = 0
+        for v in 0..w.of.len() { if !w.hard[v] && !w.gone[v] && !w.busy[v] && w.drop(v.to_u32(), slack, most) { n += 1 } }
+        if n * 200 < w.of.len() { break }
+    }
+    let out: Vec<Tri> = []
+    for t in 0..w.dead.len() { if !w.dead[t] { out.push(Tri { a: w.corners[t * 3], b: w.corners[t * 3 + 1], c: w.corners[t * 3 + 2], part: w.part[t] }) } }
+    out
+}
+
+priv fn weave(skin: Vec<Tri>) -> Web {
+    let w = Web { corners: [], at: [], part: [], dead: [], of: [], hard: [], gone: [], off: [], busy: [] }
+    let places: Map<(i32, i32, i32), u32> = Map.new()
+    let first: Vec<Corner> = []
+    for t in skin {
+        let id: [u32; 3] = [0; 3]
+        for k in 0u64..3 {
+            let c = if k == 0 { t.a } else if k == 1 { t.b } else { t.c }
+            let q = key(c.p)
+            let i = places.get(q) ?? NEW
+            if i != NEW {
+                id[k] = i
+                if dot(first[i.to_u64()].n, c.n) < 0.995 { w.hard[i.to_u64()] = true }
+                continue
+            }
+            id[k] = first.len().to_u32()
+            places.insert(q, id[k])
+            first.push(c)
+            w.of.push([])
+            w.hard.push(false)
+            w.gone.push(false)
+            w.off.push(0.0)
+            w.busy.push(false)
+        }
+        // Without any area it was never seen.
+        if id[0] == id[1] || id[1] == id[2] || id[2] == id[0] { continue }
+        let n = w.part.len().to_u32()
+        for k in 0u64..3 {
+            w.corners.push(if k == 0 { t.a } else if k == 1 { t.b } else { t.c })
+            w.at.push(id[k])
+            w.of[id[k].to_u64()].push(n)
+        }
+        w.part.push(t.part)
+        w.dead.push(false)
+    }
+    w
+}
+
+/// Moves place `v` onto one of its neighbours, if there is one where that does not show.
+priv fn Web.drop(mut w: Web, v: u32, slack: f32, most: f32) -> bool {
+    let fan: [Leaf; 16] = [Leaf {}; 16]
+    let n: u64 = 0
+    let me = Corner { p: P { x: 0.0, y: 0.0, z: 0.0 }, n: P { x: 0.0, y: 0.0, z: 0.0 } }
+    for t in w.of[v.to_u64()] {
+        if w.dead[t.to_u64()] { continue }
+        if n == LEAVES { return false }
+        let i = t.to_u64() * 3
+        let k: u64 = if w.at[i] == v { 0 } else if w.at[i + 1] == v { 1 } else { 2 }
+        let (a, b) = (i + (k + 1) % 3, i + (k + 2) % 3)
+        me = w.corners[i + k]
+        fan[n] = Leaf { tri: t, a: w.at[a], b: w.at[b], pa: w.corners[a].p, pb: w.corners[b].p, part: w.part[t.to_u64()] }
+        n += 1
+    }
+    if n < 2 { return false }
+    // Edges where the skin ends or another part begins. A place on such a line may only slide along it.
+    let rim: [u32; 2] = [0; 2]
+    let ends: [P; 2] = [me.p; 2]
+    let rims: u64 = 0
+    for i in 0..n {
+        for side in 0u64..2 {
+            let u = if side == 0 { fan[i].a } else { fan[i].b }
+            let mate: u64 = n
+            for j in 0..n { if j != i && (if side == 0 { fan[j].b } else { fan[j].a }) == u { mate = j } }
+            if mate < n && (fan[mate].part == fan[i].part || side == 1) { continue }
+            if rims == 2 { return false }
+            rim[rims] = u
+            ends[rims] = if side == 0 { fan[i].pa } else { fan[i].pb }
+            rims += 1
+        }
+    }
+    if rims == 1 { return false }
+    if rims == 2 {
+        let d = less(ends[1], ends[0])
+        if long(d) < 0.00001 || long(cross(less(me.p, ends[0]), d)) / long(d) > slack * 0.5 { return false }
+    }
+    let best: u64 = LEAVES
+    let least = slack - w.off[v.to_u64()]
+    for i in 0..n {
+        let u = fan[i].a
+        if rims == 2 && u != rim[0] && u != rim[1] { continue }
+        let cost = w.cost(v, u, me, fan, n, most)
+        if cost < least {
+            least = cost
+            best = i
+        }
+    }
+    // At the rim of an open skin the last corner begins no triangle.
+    let to = if best < LEAVES { fan[best].a } else {
+        if rims != 2 { return false }
+        let found: u32 = v
+        for i in 0..n { if (fan[i].b == rim[0] || fan[i].b == rim[1]) && w.cost(v, fan[i].b, me, fan, n, most) < least { found = fan[i].b } }
+        if found == v { return false }
+        found
+    }
+    let off = w.off[v.to_u64()] + w.cost(v, to, me, fan, n, most)
+    // What the neighbour looks like on each of the parts that meet there.
+    let looks: [(u8, Corner); 2] = [(0, me); 2]
+    let seen: u64 = 0
+    for i in 0..n {
+        if fan[i].a != to && fan[i].b != to { continue }
+        let t = fan[i].tri.to_u64()
+        for k in 0u64..3 { if w.at[t * 3 + k] == to && seen < 2 { looks[seen] = (fan[i].part, w.corners[t * 3 + k]) } }
+        seen += 1
+        w.dead[t] = true
+    }
+    if seen == 0 { return false }
+    for i in 0..n {
+        w.busy[fan[i].a.to_u64()] = true
+        w.busy[fan[i].b.to_u64()] = true
+        let t = fan[i].tri.to_u64()
+        if w.dead[t] { continue }
+        for k in 0u64..3 { if w.at[t * 3 + k] == v {
+            w.at[t * 3 + k] = to
+            w.corners[t * 3 + k] = if seen > 1 && looks[1].0 == fan[i].part && looks[0].0 != fan[i].part { looks[1].1 } else { looks[0].1 }
+        } }
+        w.of[to.to_u64()].push(fan[i].tri)
+    }
+    w.gone[v.to_u64()] = true
+    w.off[to.to_u64()] = std.f32.max(w.off[to.to_u64()], off)
+    true
+}
+
+/// How far the skin moves when `v` goes to `u`; a large number if that must not be.
+priv fn Web.cost(w: Web, v: u32, u: u32, me: Corner, fan: [Leaf; 16], n: u64, most: f32) -> f32 {
+    let no: f32 = 1.0e9
+    let to = me
+    let shared: u64 = 0
+    for i in 0..n { if fan[i].a == u || fan[i].b == u {
+        shared += 1
+        let t = fan[i].tri.to_u64()
+        for k in 0u64..3 { if w.at[t * 3 + k] == u { to = w.corners[t * 3 + k] } }
+    } }
+    if dot(to.n, me.n) < 0.988 || std.f32.abs(to.open - me.open) > 0.14 { return no }
+    // Both may have no other neighbours in common, or the skin would fold onto itself.
+    let common: u64 = 0
+    for i in 0..n {
+        let q = fan[i].a
+        let near = false
+        for t in w.of[u.to_u64()] {
+            if w.dead[t.to_u64()] { continue }
+            let k = t.to_u64() * 3
+            if w.at[k] == q || w.at[k + 1] == q || w.at[k + 2] == q { near = true }
+        }
+        if near && q != u { common += 1 }
+    }
+    if common > shared { return no }
+    let far: f32 = 0.0
+    for i in 0..n {
+        let l = fan[i]
+        if l.a == u || l.b == u { continue }
+        let old = cross(less(l.pa, me.p), less(l.pb, me.p))
+        let new = cross(less(l.pa, to.p), less(l.pb, to.p))
+        let (o, s) = (long(old), long(new))
+        let side = std.f32.max(long(less(l.pa, to.p)), std.f32.max(long(less(l.pb, to.p)), long(less(l.pa, l.pb))))
+        if s < 0.004 * side * side || side > most { return no }
+        if o > 1.0e-9 && dot(old, new) < 0.95 * o * s { return no }
+        far = std.f32.max(far, std.f32.abs(dot(less(me.p, to.p), new)) / s)
+    }
+    far
+}
