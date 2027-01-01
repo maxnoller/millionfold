@@ -1,0 +1,1 @@
+- **Big cities seen from above are drawn faster**: far streets need a third of the triangles, and paint on them is drawn apart.
