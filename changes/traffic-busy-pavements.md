@@ -1,0 +1,1 @@
+- **Busy pavements**: shopping streets, offices and market squares are as full of people as the hour and the weather let one expect
