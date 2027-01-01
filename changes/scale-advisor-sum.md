@@ -1,0 +1,1 @@
+- **The advisor** no longer makes the picture stutter while it searches for water in large cities
