@@ -1,6 +1,8 @@
 /// Times what it takes to build the road network anew after an order, step by step, and the first frame of a day.
 /// Arguments: residents, 1,000,000 if left out; one junction in so many has a banned turn, 50 if left out; `curved` for
 /// a city whose roads are curves; `days` to live some days as well.
+/// `from=FILE` as the only one times every sort of order about lines and signs in a saved city instead; `land=FILE` the brushes
+/// and the ramp, with the city copied for the undo and with only the worked ground written down.
 namespace millionfold.net_bench
 
 priv fn ms(from: u64) -> f32 { (std.perf.now_ns() - from).to_f32() / 1_000_000.0 }
@@ -21,8 +23,135 @@ priv fn again(mut c: millionfold.city.City) {
     c.refresh_net()
 }
 
+/// What one order about lines and signs costs while the network is up to date, as for a player who takes a breath between
+/// two of them, and the slowest piece of making the network anew after it. In milliseconds, the middle one of `ROUNDS`.
+const ROUNDS: u64 = 9
+
+priv fn orders(path: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let c = (try millionfold.save.load(path)).ok().map({ move x => x.0 }) ?? millionfold.city.City.new(1)
+    c.w.unlimited = true
+    c.refresh_net()
+    let h = millionfold.undo.History.new()
+    let rng = std.rand.seeded(3)
+    std.sys.Stdio.eprintln("${c.w.buildings.len()} buildings; parts:")
+    best("who works at the depots") { => let _ = millionfold.transit.service(c) }
+    best("room at the depots") { => let _ = millionfold.transit.depots(c) }
+    best("a seeker") { => let _ = millionfold.traffic.Seeker.new() }
+    best("one line planned") { => millionfold.transit.plan_now(mut c, 0) }
+    let p = millionfold.snapshot.take(mut c, mut [])
+    best("a picture brought up to date") { => millionfold.snapshot.freshen(mut p, mut c) }
+    best("only its roads and lines") { => millionfold.snapshot.freshen(mut p, mut c, false) }
+    best("nearest road") { => let _ = c.net.nearest_road(c.net.spots[5].at, 1.5) }
+    let line = c.travel.plan.lines.len().to_u32()
+    std.sys.Stdio.eprintln("${c.stats.people} residents, ${c.net.edges.len()} edges, $line lines, ${c.travel.plan.turns.len()} turn rules\n| Order | note | carry out | write down | all of it, worst | pieces of the network | the slowest |")
+    let _ = try millionfold.app.arranged(mut c, mut h, .Begin { line, ride: .Bus, colour: 7, at: c.net.spots[c.net.edges[0].from].at })
+    for sort in 0u64..13 {
+        let laps: [Vec<u64>; 6] = [[], [], [], [], [], []]
+        let (name, refused) = ("", 0u64)
+        for round in 0..ROUNDS * 20 {
+            if laps[0].len() >= ROUNDS { break }
+            let e = rng.below(c.net.edges.len())
+            let edge = c.net.edges[e]
+            let (from, to) = (c.net.spots[edge.from].at, c.net.spots[edge.to].at)
+            let mid = millionfold.roads.Point { x: (from.x + to.x) * 0.5, z: (from.z + to.z) * 0.5 }
+            let o: millionfold.app.Works = match sort {
+                0 => .Extend { line, at: mid }, 1 => .Shift { line, stop: 0, at: mid }, 2 => .Insert { line, before: 1, at: mid }, 3 => .Drop { line, stop: 1 }
+                4 => .Fare { line, cents: (round + 1).to_u16() }, 5 => .Fleet { line, vehicles: 1 + (round % 2).to_u16() }, 6 => .Hours { line, hours: if round % 2 == 0 { .Day } else { .Always } }
+                7 => .Junction { at: from, control: if c.net.spots[edge.from].control == .Signals { .GiveWay } else { .Signals } }
+                8 => .Steer { from, to, one: true }, 9 => .Cycle { from, to, on: true }, 10 => .Limit { from, to, limit: 20 }
+                11 => .Crossing { road: edge.key, there: false }, _ => .Dig { from: mid, to: millionfold.roads.Point { x: mid.x + 9.0, z: mid.z } }
+            }
+            name = o.name()
+            let t0 = std.perf.now_ns()
+            h.begin_roads(mut c)
+            let t1 = std.perf.now_ns()
+            let went = try millionfold.app.arrange(mut c, o)
+            let t2 = std.perf.now_ns()
+            let _ = h.finish_roads(mut c, "x", 0)
+            let t3 = std.perf.now_ns()
+            let (pieces, slowest) = (0u64, 0u64)
+            loop {
+                let t = std.perf.now_ns()
+                let done = millionfold.travel.catch_up(mut c, 0)
+                slowest = std.num.max(slowest, std.perf.now_ns() - t)
+                pieces += 1
+                if done { break }
+            }
+            if went is .Err(_) { refused += 1 } else {
+                let took = [t1 - t0, t2 - t1, t3 - t2, t3 - t0, pieces * 1_000_000, slowest]
+                for k in 0..6 { laps[k].push(took[k]) }
+            }
+        }
+        if laps[0].len() == 0 {
+            std.sys.Stdio.eprintln("| $name | refused $refused times |")
+            continue
+        }
+        for l in mut laps { l.sort_u64() }
+        let row = "| $name"
+        for k in 0..6 { row.push(" | ${(if k == 3 || k == 5 { laps[k][laps[k].len() - 1] } else { laps[k][laps[k].len() / 2] }).to_f32() / 1_000_000.0}") }
+        std.sys.Stdio.eprintln("$row |")
+    }
+    0
+}
+
+/// The middle and the worst time of every brush and of the ramp, near streets, and of taking the order back.
+priv fn lands(path: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let c = (try millionfold.save.load(path)).ok().map({ move x => x.0 }) ?? millionfold.city.City.new(1)
+    c.w.unlimited = true
+    c.refresh_net()
+    let h = millionfold.undo.History.new()
+    // A city that was made and not played has no water noted yet: that would count for the first stroke.
+    if c.w.water.len() == 0 { c.w.water = millionfold.terraform.settle(c.w.height) }
+    if !c.w.rivers.known { c.w.rivers = millionfold.rivers.survey(c.w) }
+    best("where water comes to rest") { => let _ = millionfold.terraform.settle(c.w.height) }
+    best("its rivers and lakes") { => let _ = millionfold.rivers.survey(c.w) }
+    std.sys.Stdio.eprintln("${c.stats.people} residents\n| Order | undo | note | carry out | write down | all of it | worst | take back | worst |")
+    for sort in 0u64..7 {
+        for copied in [true, false] {
+            let rng = std.rand.seeded(3 + sort)
+            let laps: [Vec<u64>; 5] = [[], [], [], [], []]
+            for _ in 0..ROUNDS * 20 {
+                if laps[0].len() >= ROUNDS { break }
+                let at = c.net.spots[c.net.edges[rng.below(c.net.edges.len())].from].at
+                let n = millionfold.world.N
+                let (x, y) = (std.num.min(at.x.to_u64() + 2, n - 20), std.num.min(at.z.to_u64() + 2, n - 20))
+                let t0 = std.perf.now_ns()
+                if copied { h.begin_city(c) } else { h.begin_roads(mut c) }
+                let t1 = std.perf.now_ns()
+                let went = if sort == 6 { (try millionfold.terraform.slope(mut c.w, x, y, x + 12, y + 5, 3.0)).is_ok() } else {
+                    let tool: millionfold.terraform.Tool = [millionfold.terraform.Tool.Raise, .Lower, .Level, .Smooth, .Plant, .Clear][sort]
+                    (try millionfold.terraform.apply(mut c.w, x, y, millionfold.terraform.Brush { tool, target: 10.0 })).is_ok()
+                }
+                let t2 = std.perf.now_ns()
+                let kept = if copied { h.finish_city(c, "x", 0) } else { h.finish_roads(mut c, "x", 0) }
+                let t3 = std.perf.now_ns()
+                if !went || !kept { continue }
+                let _ = try h.undo_city(mut c)
+                let took = [t1 - t0, t2 - t1, t3 - t2, t3 - t0, std.perf.now_ns() - t3]
+                for k in 0..5 { laps[k].push(took[k]) }
+            }
+            let name = ["raise", "lower", "level", "smooth", "plant", "clear", "ramp"][sort]
+            let row = "| $name | ${(if copied { "copied" } else { "written down" })}"
+            if laps[0].len() == 0 {
+                std.sys.Stdio.eprintln("$row | always refused |")
+                continue
+            }
+            for l in mut laps { l.sort_u64() }
+            for k in 0..5 {
+                row.push(" | ${laps[k][laps[k].len() / 2].to_f32() / 1_000_000.0}")
+                if k >= 3 { row.push(" | ${laps[k][laps[k].len() - 1].to_f32() / 1_000_000.0}") }
+            }
+            std.sys.Stdio.eprintln("$row |")
+        }
+    }
+    0
+}
+
 pub fn main() -> u8 {
     provide { std.tasks.PoolTasks, std.sys.Host } {
+        let what = std.os.args().get(0) ?? ""
+        if what.starts_with("from=") { return orders(what[5..what.len()].clone()) }
+        if what.starts_with("land=") { return lands(what[5..what.len()].clone()) }
         let people = std.num.parse_u64(std.os.args().get(0) ?? "1000000") ?? 1_000_000
         let special = std.num.parse_u64(std.os.args().get(1) ?? "50") ?? 50
         let c = millionfold.travel_bench.instant(people, 7, special)
