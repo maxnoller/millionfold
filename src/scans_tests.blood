@@ -1,0 +1,109 @@
+namespace millionfold.scans
+
+priv fn asset(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$FOLDER/$name")? }
+
+/// The colour the shader's `skin_tint` gives a place on average, for a scan in one of the game's colours.
+priv fn tinted(b: Baked, colour: [f32; 3]) -> [f32; 3] {
+    let mean = luma(b.average[0], b.average[1], b.average[2])
+    let a: [f32; 3] = [0.0; 3]
+    let t: [f32; 3] = [0.0; 3]
+    let (sa, st): (f32, f32) = (0.0, 0.0)
+    for k in 0u64..3 {
+        a[k] = std.f32.log2(b.average[k])
+        t[k] = std.f32.log2(std.f32.max(colour[k], 0.001))
+        sa += a[k] / 3.0
+        st += t[k] / 3.0
+    }
+    let (across, own): (f32, f32) = (0.0, 0.0)
+    for k in 0u64..3 {
+        across += (a[k] - sa) * (t[k] - st)
+        own += (a[k] - sa) * (a[k] - sa)
+    }
+    let share = std.f32.clamp((across + 0.02) / (own + 0.02), 0.0, 1.0)
+    let contrast = std.f32.clamp((0.45 / luma(colour[0], colour[1], colour[2]) - 1.0) * 0.7, 0.25, 1.0)
+    let sum: [f32; 3] = [0.0; 3]
+    let blocks = SIDE * SIDE / 16
+    let n: f32 = 0.0
+    // Every 37th block tells enough.
+    for i in 0..blocks / 37 {
+        let at = i * 37 * 16
+        let px = millionfold.bcn.read_colours(b.data[at..(at + 16)]) ?? [0.0; 64]
+        for q in 0u64..16 {
+            let v: [f32; 3] = [0.0; 3]
+            for k in 0u64..3 { v[k] = linear(px[q * 4 + k] / 255.0) * RANGE }
+            let light = std.f32.max(luma(v[0] * b.average[0], v[1] * b.average[1], v[2] * b.average[2]) / mean, 0.001)
+            for k in 0u64..3 { sum[k] += colour[k] * std.f32.max(1.0 + ((light - 1.0) + (v[k] - light) * share) * contrast, 0.02) }
+            n += 1.0
+        }
+    }
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+test "every scan bakes, keeps the game's colours on average, and survives its file" {
+    provide { std.sys.Host } {
+        let all = scans()
+        assert all.len() <= MOST
+        for i in 0..all.len() {
+            let start = std.perf.now_ns()
+            let b = bake(i, all[i].level, asset("${all[i].name}.jpg")?, asset("${all[i].name}-relief.jpg")?)?
+            std.sys.Stdio.eprintln("${all[i].name}: baked in ${(std.perf.now_ns() - start) / 1_000_000} ms, average ${b.average[0]} ${b.average[1]} ${b.average[2]}")
+            assert b.data.len() == PACKED * 3
+            // The smallest copy is the average: a quarter of the range in every channel.
+            let (at, bytes, side) = piece(LEVELS - 1)
+            assert side == 1 && bytes == 16 && at + bytes == PACKED
+            let last = millionfold.bcn.read_colours(b.data[at..(at + bytes)]) ?? [0.0; 64]
+            for k in 0u64..3 { assert std.f32.abs(linear(last[k] / 255.0) * RANGE - 1.0) < 0.03 }
+            // Red, yellow and grey brick, fresh and worn asphalt: near the camera none is another colour than from afar.
+            for c in [[0.30f32, 0.10, 0.06], [0.45, 0.33, 0.17], [0.20, 0.19, 0.18], [0.04, 0.04, 0.042], [0.62, 0.55, 0.44]] {
+                let t = tinted(b, c)
+                std.sys.Stdio.eprintln("  ${c[0]} ${c[1]} ${c[2]} gives ${t[0]} ${t[1]} ${t[2]}")
+                for k in 0u64..3 { assert std.f32.abs(t[k] / c[k] - 1.0) < 0.03 }
+            }
+            let file = wrap(b)
+            let q = unwrap(i, file) ?? return
+            assert std.bytes.eq(q.data, b.data) && q.average[1] == b.average[1]
+            file[5000] = file[5000] ^ 1
+            assert unwrap(i, file).is_none()
+            assert unwrap(i, file[..900]).is_none() && unwrap(i, []).is_none()
+        }
+    }
+}
+
+test "the pieces lie one behind the other" {
+    let next: u64 = 0
+    for k in 0..LEVELS * 3 {
+        let (at, bytes, side) = piece(k)
+        assert at == next && side == SIDE >> k % LEVELS
+        next = at + bytes
+    }
+    assert next == PACKED * 3
+}
+
+test "a scan is baked once, a damaged copy is baked again, and old copies go" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/millionfold-surfaces-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = fetch(BRICK, dir)?
+        std.sys.Fs.write("$dir/brick-1.surface", b"old".to_vec())?
+        let names = [f.name.clone() for f in std.sys.Fs.list(dir)? if f.name != "brick-1.surface"]
+        assert names.len() == 1
+        let start = std.perf.now_ns()
+        let b = fetch(BRICK, dir)?
+        std.sys.Stdio.eprintln("fetched in ${(std.perf.now_ns() - start) / 1000} us")
+        assert std.bytes.eq(a.data, b.data)
+        std.sys.Fs.write("$dir/${names[0]}", b"MFSURF01 torn".to_vec())?
+        assert std.bytes.eq(fetch(BRICK, dir)?.data, a.data)
+        assert std.sys.Fs.list(dir)?.len() == 1
+        // And without a folder.
+        assert std.bytes.eq(fetch(BRICK, "")?.data, a.data)
+    }
+}
+
+test "pictures of another size and torn files are refused" {
+    provide { std.sys.Host } {
+        let brick = asset("brick.jpg")?
+        assert (try bake(0, 0.0, brick, brick)).is_err()
+        assert (try bake(0, 0.0, brick[..2000], brick)).is_err()
+        assert (try bake(0, 0.0, [], [])).is_err()
+    }
+}
