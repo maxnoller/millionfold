@@ -59,7 +59,7 @@ HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define 
 for n in ('AROUND_F','BETWEEN_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
 cl=lambda n:const('clouds',n)
 prog('clouds noise',full('',0,sh('FULL_V')),'#version 430 core\n'+cl('NOISE_F'))
-for n,b in (('march',const('sky','READ')+cl('FIELD')+cl('CLOUD_F')),('mend',cl('MEND_F')),('shade',cl('FIELD')+cl('SHADE_F'))): prog('clouds '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+b))
+for n,b in (('march',const('sky','READ')+cl('FIELD')+cl('CLOUD_F')),('mend',cl('MEND_F')),('shade',cl('FIELD')+cl('SHADE_F')),('flat',cl('FLAT_F'))): prog('clouds '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+b))
 prog('post',full('',0,sh('FULL_V')),full('',0,sh('FILM')+sh('POST_F')))
 prog('photo',const('post','FULL'),const('post','SHARED')+sh('FILM')+const('post','FINISH'))
 prog('meter',full('',0,sh('FULL_V')),full('',0,sh('METER_F')))
