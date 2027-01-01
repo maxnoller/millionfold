@@ -99,6 +99,9 @@ Measured in `million` on a GTX 1080, 1920×1080, in ms a frame. Nobody needs to 
 - **Near shade from a small copy of the distances**, half as wide and high: making the copy costs more than reading it saves, the pass goes
   from 0.81 to 0.86 at High.
 - **Lines of near shade that turn from frame to frame**: the smoothing takes them for movement, and whole pavements flicker.
+- **Rotors of wind turbines marked as things that move**: the trail behind them is seen only at four times the size.
+- **Less lamplight in crowns**, three strengths of it: crowns turn into black shapes or look as before, and restless points of plants rise by
+  a tenth. What is too green there is the colour of the leaves, not the lamp.
 
 ## Who does what
 | Field | Work |
