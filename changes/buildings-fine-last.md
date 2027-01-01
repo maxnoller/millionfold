@@ -1,0 +1,1 @@
+- Streets with many houses are drawn faster: bars, sills and trims are left out where they are finer than a pixel.
