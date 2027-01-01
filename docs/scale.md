@@ -420,6 +420,21 @@ seed each, `jams 6000 CITY.city X Z RULE SHARE`:
 With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
 roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
 
+## What junctions pass
+`blood run --release millionfold.streetlife.flows.main -- [RULE [ROAD ROAD [FLOW [WALK]]]] [why]` builds one junction whose roads are free beyond it, sends as many
+vehicles as one likes and counts for an hour who gets through; `why` also tells what the first of each queue waits for. Vehicles an hour for each lane, in
+hours of street time (seconds in which the vehicles move), ten people on each pavement, 2 January:
+
+| Crossing | Come on each lane | Lights before | Lights now | Stop for all before | Stop now | Give way before | Give way now |
+|---|---|---|---|---|---|---|---|
+@ROWS@
+
+Two numbers are the first road and the second; where one gives way, the second. At lights this size a lane has green for 24 s of 56. People set off together in
+the first six seconds and cross after 24 s on average, at most after 56 (before: 25 to 30, at most 106); over avenues, in two halves, at most after 163. Without
+anybody on foot, 380 to 420 pass on streets: that is what such a lane carries with a share of 28 % each way that turns. Longer greens (10 to 24 s more) and quicker
+bends brought nothing, and a place to wait inside the junction would lie only 3 m past the line on a street.
+**Not reached yet:** roundabouts pass 60 to 190 whatever comes, and some lock up for good: 8 of 30 runs before, 3 of 30 now.
+
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
 their stops, land, rules, undo and redo), flies from place to place at street level, and half the time also presses keys and clicks at random. After every order
