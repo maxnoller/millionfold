@@ -16,7 +16,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
-| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it and who waits |
+| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it and who waits. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
 | `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
@@ -98,5 +98,10 @@ is green. Nobody pushes to `main`.
   `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
   before it goes in. Nothing else belongs into that pull request.
 
-For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), `tools/notes.sh join 0.4.0` before a release, tags, and
+For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
+
+Before every release, in this order:
+1. `tools/medals.sh` (two minutes on rented machines): can gold in the scenarios still be won, and is it still not free? The economy
+   moves these days, and gold lies right at the quickest games. Its first lines say what is right; the days stand in `Scenario.rules`.
+2. `tools/notes.sh join 0.4.0`, then the tag.
