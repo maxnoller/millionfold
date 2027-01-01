@@ -209,7 +209,7 @@ try made an index for the whole map, twice; now it covers the surroundings of th
 | moving a joint, fits | 7.2, 10.6 | 4.9, 12.0 | 6.4, 10.3 | 4.1, 7.5 |
 | street | 0.03, 0.08 | 0.03, 0.08 | 0.02, 0.04 | 0.02, 0.03 |
 
-One of the tries before took 121 ms, a joint that was moved, in one of two runs; that was the computer and is left out. The slowest are interchanges that are refused:
+One of the tries before took 121 ms, a joint that was moved, in one of two runs; it did not come again and is left out. The slowest are interchanges that are refused:
 their ramps are tried at up to eight more places along the road before the game says no, now without dividing the land beside them.
 
 **Orders for the land** in the same city (`net_bench land=FILE`), 30 December, 12 threads, load 20; both ways in the same run, the middle one of nine at random
