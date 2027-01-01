@@ -1,0 +1,114 @@
+/// What the corners of pavements tell the painter of paving in `roadglsl.PAVING`: how far along the street and how far from
+/// the kerb they lie, and how this street is paved. From these it lays kerb stones, slabs, setts, joints, moss, covers and
+/// tactile slabs, so that all of them follow the street and none costs a triangle.
+///
+/// - `u` is metres along the street, `v` metres from the kerb's front, or from where the path begins behind a planted strip.
+/// - The glow, which paving has none of, is the metres to the far edge of the path.
+/// - The whole part of the tint, from 1 on, is the part, see `Walk`; the fraction is the age.
+/// - The twelfth float holds the seed, how the street is paved, its class and whether the strip beside the kerb is planted.
+namespace millionfold.roadmesh
+
+/// Parts of a pavement, in the order of the numbers that the shader knows, from 1 on.
+@derive(Copy, Eq, Show)
+enum Walk {
+    Path
+    Kerb
+    /// Round the corner of a junction, where slabs would have to be cut: small setts there.
+    Corner
+    /// A street or a path for walkers alone, from edge to edge.
+    Whole
+    /// Where a crossing begins: tactile slabs along the lowered kerb.
+    Landing
+    /// A place where such paths meet, or what is left between a pavement and the plots: setts too, laid by the metres of the map.
+    Place
+}
+
+fn Walk.number(w: Walk) -> f32 { match w { .Path => 1.0, .Kerb => 2.0, .Corner => 3.0, .Whole => 4.0, .Landing => 5.0, .Place => 6.0 } }
+
+/// Which part of a pavement a strip is. `side` is 1 to the right of the road's line and -1 to its left, `front` and `back`
+/// are the distances from that line where the pavement begins and ends.
+@derive(Copy)
+struct Strip { part: Walk = .Path, side: f32 = 1.0, front: f32 = 0.0, back: f32 = 0.0, green: bool = false }
+
+/// The width of a kerb stone, whose front leans back a little. The path begins behind it.
+const STONE: f32 = 0.18
+
+/// How pavements are laid here: 0 slabs set at an angle between borders of setts, 1 large slabs, 2 clinkers, 3 asphalt,
+/// 4 setts. Neighbouring streets were mostly laid alike, and wide ones have the better stones.
+fn paving_at(x: f32, z: f32, class: u32) -> u32 {
+    let q = millionfold.world.noise(83, x / 420.0, z / 420.0)
+    if class >= 2 { return if q < 0.52 { 1 } else { 0 } }
+    if q < 0.36 { 3 } else if q < 0.49 { 0 } else if q < 0.58 { 2 } else if q < 0.68 { 0 } else { 4 }
+}
+
+fn pavement(part: Walk, side: f32, front: f32, back: f32, green: bool) -> Skin {
+    Skin { of: .Paving, lay: .Walk, strip: Strip { part, side, front, back, green } }
+}
+
+/// The strips of a paved street's cross-section as parts of its pavements; the carriageway stays as it is.
+fn Profile.on_foot(p: Profile, mut ribs: Vec<Rib>) {
+    for i in 0..ribs.len() - 1 {
+        let of = ribs[i].skin.of
+        let mid = (ribs[i].off + ribs[i + 1].off) * 0.5
+        if of != .Paving && of != .Concrete { continue }
+        if mid > - p.l.c && mid < p.r.c {
+            if p.walk || p.plaza { ribs[i].skin = pavement(.Whole, 1.0, - p.l.c, p.r.c, false) }
+            continue
+        }
+        if p.k <= 0.0 { continue }
+        let side: f32 = if mid > 0.0 { 1.0 } else { -1.0 }
+        let f = if mid > 0.0 { p.r } else { p.l }
+        let far = std.f32.abs(mid)
+        let kerb = far < step(p, f, 2).0
+        // Behind a planted strip the path begins anew.
+        let green = ribs[if side > 0.0 { std.num.min(i + 1, ribs.len() - 2) } else if i > 0 { i - 1 } else { 0 }].skin.of == .Grass
+        let beyond = !kerb && ribs[if side > 0.0 { i - 1 } else { i + 1 }].skin.of == .Grass
+        ribs[i].skin = pavement(if kerb { .Kerb } else { .Path }, side, if beyond { f.m - STONE } else { f.c }, p.w, if kerb { green } else { beyond })
+    }
+}
+
+/// A corner of paving.
+fn Pen.pave(mut o: Pen, p: Spot, n: Spot, skin: Skin) {
+    let (y, k) = (o.way, skin.strip)
+    let place = k.part == .Place
+    let out = p.t * k.side
+    let (u, v, back): (f32, f32, f32) = if place { (p.x, p.z, 9.0) } else { (p.s, out - k.front, k.back - out) }
+    let told = (y.seed & 255) + y.stones * 256 + y.class * 2048 + (if k.green { 8192u32 } else { 0 })
+    let item: [f32; 12] = [
+        p.x / TILE, p.y / TILE, p.z / TILE, skin.of.id(), n.x, n.y, n.z, back, u, v
+        k.part.number() + std.f32.floor(y.age * 256.0) / 256.0, told.to_f32() / 16777216.0
+    ]
+    for f in item { o.m.data.push(f) }
+}
+
+/// Where the kerb goes down for a crossing, in metres from the joint: from the first to the second and from the third to the
+/// fourth it slopes.
+const DIP: [f32; 4] = [0.5, 1.1, 3.6, 4.2]
+
+fn dipped(d: f32) -> f32 {
+    std.f32.clamp((d - DIP[0]) / (DIP[1] - DIP[0]), 0.0, 1.0) * std.f32.clamp((DIP[3] - d) / (DIP[3] - DIP[2]), 0.0, 1.0)
+}
+
+/// The end of a street where people cross: the kerb goes down to the carriageway, and the pavement slopes to meet it.
+fn Pen.landing(mut o: Pen, st: [Station], p: Profile, ribs: [Rib], g: Gate) {
+    for k in 0..st.len() - 1 {
+        let (a, b) = (st[k], st[k + 1])
+        let mid = std.f32.abs((a.s + b.s) * 0.5 - g.s)
+        let level = mid > DIP[1] && mid < DIP[2]
+        let (da, db) = (dipped(std.f32.abs(a.s - g.s)), dipped(std.f32.abs(b.s - g.s)))
+        for i in 0..ribs.len() - 1 {
+            let (e, f) = (ribs[i], ribs[i + 1])
+            let skin = e.skin
+            if level && skin.lay == .Walk && skin.strip.part == .Path { skin.strip.part = .Landing }
+            o.quad(a.at(e.off, sunk(p, e, da)), a.at(f.off, sunk(p, f, da)), b.at(f.off, sunk(p, f, db)), b.at(e.off, sunk(p, e, db)), skin)
+        }
+    }
+}
+
+/// The height of a point of the cross-section where the kerb is lowered by `by` of its way.
+priv fn sunk(p: Profile, r: Rib, by: f32) -> f32 {
+    let d = std.f32.abs(r.off) - (if r.off > 0.0 { p.r.c } else { p.l.c })
+    if d <= 0.0 { return r.up }
+    let low = std.f32.lerp(0.03, r.up, std.f32.clamp((d - 0.3) / 1.4, 0.0, 1.0))
+    std.f32.lerp(r.up, std.f32.min(low, r.up), by)
+}
