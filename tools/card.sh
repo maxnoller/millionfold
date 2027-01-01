@@ -17,7 +17,11 @@ if [ "$kind" = queue ]; then
     if flock -n "$f" true; then rm -f "$f"; continue; fi
     read -r what since rest < "$f" && printf '%-5s %4s s  %s\n' "$what" $(($(date +%s) - since)) "$rest"
   done | sort -k1,1 -k2,2nr
-  flock -n "$g.lock" true || [ -n "$(grep -l '^has' "$g".who/* 2> /dev/null)" ] || echo "has          somebody with flock $g.lock, without this script"
+  if ! flock -n "$g.lock" true && ! grep -qs '^has' "$g".who/*; then
+    echo "has          somebody with flock or an older card.sh. Who has opened the lock, and the age of each program, waiting included:"
+    # shellcheck disable=SC2046 # one word for each process
+    ps -o etimes=,args= -p $(fuser "$g.lock" 2> /dev/null | xargs | tr ' ' ,) | cut -c1-150
+  fi
   exit 0
 fi
 [ $# -eq 0 ] || shift
