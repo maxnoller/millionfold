@@ -1,0 +1,1 @@
+- **Calm start for older towns**: prices no longer jump on the first day after a town from an earlier version is opened
