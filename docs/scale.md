@@ -127,18 +127,31 @@ people). At three million one frame in eight is still too long; before, on a mac
 
 Time in the game keeps up: 37 days passed in 38 s at the fastest speed, where a day should take 1 s (grown city, load 20 to 26); at three million a day takes 1.3 s behind the frames, and 19 days passed in 20 s.
 
-**Starting.** From the start of the program to the saved city of a million on the screen (`pace from=FILE programs=DIR`), with 90 frames drawn: 4 to 5 s. When a
-version starts for the first time, the card's driver has to translate all shaders:
+**Starting.** From the start of the program to the saved city of a million (`pace 1 1 1920 1080 from=FILE start`, which prints this split), load 14 to 18. When a version
+starts for the first time, the card's driver has to translate all shaders, and keeps the result in a store of its own:
 
-| First start | Load | The city runs after | With 90 frames |
+| | The city is loaded after | Its first picture is there after | With 90 frames |
 |---|---|---|---|
-| one after the other, as before | 14 to 19 | 8.9, 9.5 s | 11.5, 12.3 s |
-| with five copies of the game that translate side by side | 13 to 18 | 5.7, 6.0, 6.1, 8.2, 9.6 s | 7.9, 8.2, 8.6, 11.1, 12.3 s |
-| the same | 24 | 11.0 s | 14.2 s |
+| Later start | 1.5, 1.5 s | 3.1, 3.1 s | 4.6, 4.6 s |
+| First start, the driver translates side by side | 8.1, 9.3 s | 9.8, 10.9 s | 11.3, 12.5 s |
+| First start, one program after the other, for drivers that cannot do that | 14.9 s | 16.8 s | 18.4 s |
+| First start before, with five copies of the game | 11.5, 11.2 s | 13.5, 13.2 s | 15.0, 14.8 s |
 
-What the copies made is kept in `~/.cache/millionfold/programs`. That saves only half of the work: the driver finishes each program itself when it is first drawn with,
-one at a time, so the game does that while the window says that the graphics card is getting ready (`opening.blood`). To be faster still, the shaders would have to
-become cheaper to translate: land, solids and the three kinds of meshes take three quarters of the time. Forbidding the driver to unroll loops did not help reliably.
+A later start spends 0.6 s on the scene without its programs, 0.2 s on the programs, 0.6 s on loading and 1.6 s on the first frame. The scans are on the card 0.1 s after it.
+All of this was measured before the two lean house programs (`mesh_plain`) came, which a first start now translates as well.
+
+Translating has two halves. One after the other, the programs that `tools/shaders.py` knows took 19.6 s in January 2027, where it had been about eight when the game first did this.
+Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
+the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Nor can another process do it, because the driver's store takes the work of only
+one process at a time. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+
+| Program | Instructions | Both halves, alone | Code of the card |
+|---|---|---|---|
+| houses (`mesh`) | 12,000 | 6.0 s | 2.4 s |
+| houses that fade (`mesh_melt`) | 12,000 | 6.6 s | 2.8 s |
+| distant houses (`mesh_far`) | 5,400 | 2.8 s | 1.1 s |
+| land | 5,600 | 2.1 s | 1.3 s |
+| solids | 3,600 | 1.0 s | 0.3 s |
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
@@ -294,9 +307,12 @@ both started with the same number. Rented machines cannot show a few percent: th
 | 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
 | bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
 | nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
+| the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
+| bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
+| the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
 
-**Not reached yet:** the aim is no overlap at all. Seed 9 still has a lorry that turns right and touches a bicycle at the line by 4 cm, seed 4 two tippers that turn
-side by side, 7 cm. Some vehicles stand for a quarter of an hour.
+**Not reached yet:** the aim is no overlap at all. In seed 14 a taxi touched a car that left the same lane more slowly on a long fork, in seed 22 a lorry that
+left a roundabout touched a bicycle. Both are repaired since, and the twenty-four seeds have yet to show it. Some vehicles stand for more than ten minutes.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and

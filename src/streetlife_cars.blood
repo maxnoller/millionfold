@@ -436,6 +436,9 @@ pub enum Verdict { Go, People, Room, Ring, Traffic, Behind }
 
 /// Longer than this, vehicles swing out in bends.
 const LONG: f32 = 7.0
+
+/// Longer than this, their side also reaches the kerb beside the line when they turn right.
+const LONGEST: f32 = 10.0
 /// After so many seconds at the line, more than a turn of the lights, a gap beyond the junction is kept for whoever waits.
 const LONG_WAIT: f32 = 90.0
 
@@ -492,8 +495,8 @@ priv fn may_go(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, a: Asker,
         }
     }
     // The nose of a long one sweeps over the place next to the lane it turns into, so it lets whoever waits
-    // there go first, unless they wait for each other.
-    if a.len > LONG && t.turn != .Ahead && t.turn != .Back && to.dir != NONE && f.cars[a.car].wait < 25.0 {
+    // there go first, unless they wait for each other. Out of a roundabout they always would, and there is room enough.
+    if a.len > LONG && t.turn != .Ahead && t.turn != .Back && to.dir != NONE && w.lanes[a.lane].dir != NONE && f.cars[a.car].wait < 25.0 {
         let d = w.dirs[to.dir ^ 1]
         if d.cars > 0 && !d.split {
             let k = f.first[d.lane.to_u64() + 1]
@@ -513,6 +516,24 @@ priv fn may_go(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, a: Asker,
             let k = f.first[o.to_u64() + 1]
             if k > f.first[o] && f.cars[k - 1].mode == .Drive && f.cars[k - 1].next != NONE && w.lanes[o].len - f.cars[k - 1].s < 30.0 { return .Room }
         }
+    }
+    // Of two long ones side by side, one comes too near to the other when it leaves room for a bicycle, so they go one after the
+    // other. At a red light everybody has waited for long, so there they need more patience.
+    if a.len > LONG && t.sort == .Car && f.cars[a.car].wait < (if n.rule == .Signals { 90.0 } else { 25.0 }) {
+        let l = w.lanes[a.lane]
+        for h in held {
+            if h.size <= LONG || h.rear >= 4.0 || h.slot >= size { continue }
+            let o = w.lanes[n.turns + h.slot].from
+            if o == NONE || o != l.left && o != l.right { continue }
+            let (verge, len) = if l.verge != NONE { (l.verge, a.len) } else { (w.lanes[o].verge, h.size) }
+            if bike_behind(f, w, verge, len) { return .Traffic }
+        }
+    }
+    // A bus is so long that its side comes over whoever waits on a bicycle at the line beside it, so it lets them go first.
+    if a.len > LONGEST && t.turn == .Right && t.sort == .Car && w.lanes[a.lane].verge != NONE && f.cars[a.car].wait < 25.0 {
+        let v = w.lanes[a.lane].verge
+        let k = f.first[v.to_u64() + 1]
+        if k > f.first[v] && w.lanes[v].len - f.cars[k - 1].s < 3.5 { return .Room }
     }
     // Two abreast on a stretch too short to straighten out, a long one would brush the other.
     if to.len < 14.0 && to.sort == .Car {
@@ -1001,6 +1022,9 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
     }
     // A siren that is stuck well before the junction does not keep it from the queue that has to clear first.
     if c.pass && l.sort == .Siren && l.from == NONE && c.wait > STUCK && to_line(f, l, c).0 > BEFORE { c.pass = false }
+    // Ways that fork on a long ramp part so slowly that whoever turns off is in the way for longer than one looks past the end,
+    // also if somebody else drives ahead on the own way.
+    if l.from != NONE { beside_me(f, w, c.lane, c.s, 0.0, c.v, b.pull, still, mut p) }
     if d < look { scan(f, w, c, l, d, look, led, b.pull, still, mut p) }
     if f.rails.len() > 0 { mind_rails(f, w, c, c.lane, - c.s, if led { .Some(f.cars[i + 1]) } else { .None }, c.pass, look, mut p) }
 
@@ -1079,8 +1103,9 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
     let behind = if c.s >= c.len { NONE } else if l.from != NONE { l.from } else if c.trail != NONE && w.lanes[c.trail].from != NONE && c.s + w.lanes[c.trail].len < c.len + 1.0 { w.lanes[c.trail].from } else { NONE }
     // A siren that comes round the corner leaves room for whoever waits on the other side.
     let shift = if l.sort == .Siren && l.dir != NONE && c.s < c.len + 4.0 && c.wait < 2.0 && facing(w, l.dir) != NONE { 0.3 } else if l.sort != .Car {
-            // Whoever waits at the line on a bicycle stands nearer to the kerb, out of the way of those who turn beside.
-            if l.sort == .Bike && l.dir != NONE && c.v < 1.0 && l.len - c.s < 7.5 { 0.3 } else { 0.0 }
+            // Whoever waits at the line or in a roundabout on a bicycle stands nearer to the kerb, out of the way of those who turn beside.
+            // They are there by the time they stop, for the side of a lorry may already be on its way past.
+            if l.sort == .Bike && l.from == NONE && (c.v < 1.0 && l.len - c.s < 7.5 || !c.pass && l.len - c.s < 4.0) { 0.3 } else { 0.0 }
         }
         // In a bend the rear of a long one comes nearer to the kerb than its front.
         else if behind != NONE && b.wide > 2.1 && w.lanes[behind].verge != NONE && bike_beside(f, w, c, l) { - 0.25 - berth(w, w.lanes[behind], b.wide) }
@@ -1475,10 +1500,7 @@ priv fn scan(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millionfo
     let cur = l
     let next = c.next
     let sure = c.pass
-    if l.from != NONE && !led {
-        beside_me(f, w, c.lane, c.s, 0.0, c.v, pull, still, mut p)
-        merge_with(f, w, c, l, pull, still, mut p)
-    }
+    if l.from != NONE && !led { merge_with(f, w, c, l, pull, still, mut p) }
     if led { return }
     for hop in 0u64..8 {
         if d > look { return }
@@ -2591,7 +2613,7 @@ priv fn Fleet.enter(mut f: Fleet, w: millionfold.streetlife.ways.Ways, from: Sou
         }
         if !done {
             c.s = want
-            if !free(f, w, lane, c.s, c.len, if helps { 2.5 } else { 4.5 }) || !kerb_free(f, w, l, c.s, c.len) || loud && siren_near(f, w, c, l) || drives_in(f, lane, c.s) { return false }
+            if !free(f, w, lane, c.s, c.len, if helps { 2.5 } else { 4.5 }) || !kerb_free(f, w, l, c.s, c.len) || loud && siren_near(f, w, c, l) || drives_in(f, w, lane, c.s) { return false }
             c.v = 0.5
             c.mode = .TurnOn
             c.side = - SWING - c.len
@@ -2609,12 +2631,17 @@ priv fn Fleet.enter(mut f: Fleet, w: millionfold.streetlife.ways.Ways, from: Sou
 }
 
 /// Whether somebody turns off the road near `s` or is about to: they would meet on the pavement whoever comes out there.
-priv fn drives_in(f: Fleet, lane: u32, s: f32) -> bool {
-    let k = seek(f, lane, s - 30.0)
-    while k < f.first[lane.to_u64() + 1] && f.cars[k].s < s + 20.0 {
-        let x = f.cars[k]
-        if x.mode == .TurnOff && x.s > s - 8.0 || x.mode == .Drive && x.goal > s - 8.0 && x.goal < s + 20.0 { return true }
-        k += 1
+/// A drive lies five metres on from where they turn in and five metres back from where the others reach their lane, and lorries are wide.
+priv fn drives_in(f: Fleet, w: millionfold.streetlife.ways.Ways, lane: u32, s: f32) -> bool {
+    for o in [lane, w.lanes[lane].verge] {
+        if o == NONE { continue }
+        let at = s * w.lanes[o].len / w.lanes[lane].len
+        let k = seek(f, o, at - 30.0)
+        while k < f.first[o.to_u64() + 1] && f.cars[k].s < at + 20.0 {
+            let x = f.cars[k]
+            if x.mode == .TurnOff && x.s > at - 16.0 || x.mode == .Drive && x.goal >= 0.0 && x.goal > at - 16.0 && x.goal < at + 20.0 { return true }
+            k += 1
+        }
     }
     false
 }
