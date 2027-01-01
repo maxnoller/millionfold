@@ -227,6 +227,8 @@ pub struct Region {
     landed: [u32; 16]
     returned: [u32; 16]
     fares: i64 = 0
+    /// What tracks, stations, harbours and airports cost on the last day, without what runs on them.
+    house: i64 = 0
     carriage: i64 = 0
     /// Cents paid for (below zero) and earned by contracts yesterday.
     bill: i64 = 0
@@ -512,8 +514,8 @@ priv fn Region.clear_queue(mut r: Region, terminal: u32, town: u32) {
     }
 }
 
-/// A party has got where it was going.
-priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) {
+/// A party has got where it was going. Answers what it paid for the way.
+priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) -> i64 {
     let k = p.kind.to_u64()
     let n = p.amount
     let km = r.towns[p.town].km
@@ -522,14 +524,17 @@ priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) {
             r.landed[k] += n
             r.books.landed[k] += n.to_u64()
         } else { r.books.sent[k] += n.to_u64() }
-        if mode != .Road { r.carriage += n.to_i64() * (8 + (km * 0.03).to_i64()) / 1000 }
-        return
+        let pays = if mode == .Road { 0 } else { n.to_i64() * (8 + (km * 0.03).to_i64()) / 1000 }
+        r.carriage += pays
+        return pays
     }
     if p.to >= TERMINALS { if k == RESIDENTS { r.guests.back += n } else { r.guests.came += n } }
     if (k == RESIDENTS) == (p.to >= TERMINALS) { r.books.back[k] += n.to_u64() }
     else if k == RESIDENTS { r.towns[p.town].away += n } else { r.towns[p.town].here += n }
     let fare = match mode { .Road => 0.0, .Rail => 2.0 + km * 0.05, .Sea => 1.5 + km * 0.04, .Air => 12.0 + km * 0.06 }
-    r.fares += (n.to_f32() * fare).to_i64()
+    let pays = (n.to_f32() * fare).to_i64()
+    r.fares += pays
+    pays
 }
 
 /// What a craft has room for, split in proportion to who and what is waiting.
@@ -572,17 +577,26 @@ priv fn Region.load_in(mut r: Region, mut hold: Vec<Party>, town: u32, mode: Mod
     }
 }
 
-/// Puts down whoever is bound for `place`.
-priv fn Region.unload(mut r: Region, mut hold: Vec<Party>, place: u32, mode: Mode) {
+/// Puts down whoever is bound for `place`. What they pay goes to the line they came with.
+priv fn Region.unload(mut r: Region, mut hold: Vec<Party>, place: u32, mode: Mode, line: u32) {
+    let coins: i64 = 0
+    let moved: u64 = 0
     for p in hold {
         if p.to != place { continue }
-        r.deliver(p, mode)
+        coins += r.deliver(p, mode)
+        moved += p.amount.to_u64()
         if place >= TERMINALS {
             let t = place - TERMINALS
             if p.kind < 16 { r.terminals[t].today.goods_in += p.amount } else { r.terminals[t].today.people_in += p.amount }
         }
     }
     hold.retain { p => p.to != place }
+    match mode {
+        .Rail => r.rail.lines[line].till.add(coins, moved)
+        .Sea => r.sea.routes[line].till.add(coins, moved)
+        .Air => r.air.routes[line].till.add(coins, moved)
+        .Road => {}
+    }
 }
 
 priv fn room_in(hold: [Party], most: u32) -> u32 {
@@ -599,7 +613,7 @@ priv fn Region.serve(mut r: Region) {
         let freight = r.rail.lines[line].freight
         let hold = std.mem.take(mut r.rail.trains[c.train].hold)
         let place = if c.stop.town { c.stop.id } else { TERMINALS + r.terminal_of(.Rail, c.stop.id) }
-        if !c.leaving { r.unload(mut hold, place, .Rail) } else {
+        if !c.leaving { r.unload(mut hold, place, .Rail, line) } else {
             let most = millionfold.rail.capacity(freight)
             let stops = r.rail.lines[line].stops.clone()
             if c.stop.town {
@@ -635,7 +649,7 @@ priv fn Region.serve(mut r: Region) {
         let town = r.sea.routes[route].town
         let terminal = r.terminal_of(.Sea, r.sea.routes[route].harbour)
         let hold = std.mem.take(mut r.sea.ships[c.ship].hold)
-        r.call_at(mut hold, .Sea, town, terminal, freight, millionfold.sea.capacity(freight), c.at_town, c.leaving)
+        r.call_at(mut hold, .Sea, route, town, terminal, freight, millionfold.sea.capacity(freight), c.at_town, c.leaving)
         r.sea.ships[c.ship].hold = move hold
     }
     let calls = std.mem.take(mut r.air.calls)
@@ -645,16 +659,16 @@ priv fn Region.serve(mut r: Region) {
         let town = r.air.routes[route].town
         let terminal = r.terminal_of(.Air, r.air.routes[route].airport)
         let hold = std.mem.take(mut r.air.planes[c.plane].hold)
-        r.call_at(mut hold, .Air, town, terminal, freight, millionfold.air.capacity(freight), c.at_town, c.leaving)
+        r.call_at(mut hold, .Air, route, town, terminal, freight, millionfold.air.capacity(freight), c.at_town, c.leaving)
         r.air.planes[c.plane].hold = move hold
     }
 }
 
 priv fn Region.call_at(
-    mut r: Region, mut hold: Vec<Party>, mode: Mode, town: u32, terminal: u32, freight: bool, most: u32, at_town: bool, leaving: bool
+    mut r: Region, mut hold: Vec<Party>, mode: Mode, line: u32, town: u32, terminal: u32, freight: bool, most: u32, at_town: bool, leaving: bool
 ) {
     if !leaving {
-        r.unload(mut hold, if at_town { town } else { TERMINALS + terminal }, mode)
+        r.unload(mut hold, if at_town { town } else { TERMINALS + terminal }, mode, line)
         return
     }
     let room = room_in(hold, most)
@@ -863,7 +877,7 @@ priv fn Region.send(mut r: Region, town: u32, class: u64, to_city: bool, total: 
                 (false, true) => roads[town].people_in += n
                 (false, false) => roads[town].people_out += n
             }
-            if n > 0 { r.deliver(Party { to: if to_city { TERMINALS } else { town }, town, kind: class.to_u8(), amount: n }, .Road) }
+            if n > 0 { let _ = r.deliver(Party { to: if to_city { TERMINALS } else { town }, town, kind: class.to_u8(), amount: n }, .Road) }
         } else {
             let l = r.links[ways[i]]
             n = std.num.min(want, r.free_on(ways[i], to_city))
@@ -957,6 +971,7 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
     }
     r.today += 1
     r.weigh_ways(roads)
+    r.close_tills()
     let today = r.today
     for s in mut r.strays { s.day = today.to_u32() }
     r.stranded.retain { s => s.day.to_u64() + TOLD > today }
@@ -982,6 +997,33 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
     r.fares = 0
     r.carriage = 0
     out
+}
+
+/// Writes down what each line earned and cost today, at the hour at which the books of the city do.
+priv fn Region.close_tills(mut r: Region) {
+    let trains = Vec.filled<i64>(r.rail.lines.len(), 0)
+    for t in r.rail.trains { if t.alive { trains[t.line] += 1 } }
+    let ships = Vec.filled<i64>(r.sea.routes.len(), 0)
+    for s in r.sea.ships { if s.alive { ships[s.route] += 1 } }
+    let planes = Vec.filled<i64>(r.air.routes.len(), 0)
+    for p in r.air.planes { if p.alive { planes[p.route] += 1 } }
+    let craft: i64 = 0
+    for i in 0..trains.len() {
+        let cost = trains[i] * millionfold.rail.train_upkeep(r.rail.lines[i].freight)
+        r.rail.lines[i].till.close(cost)
+        craft += cost
+    }
+    for i in 0..ships.len() {
+        let cost = ships[i] * millionfold.sea.ship_upkeep(r.sea.routes[i].freight)
+        r.sea.routes[i].till.close(cost)
+        craft += cost
+    }
+    for i in 0..planes.len() {
+        let cost = planes[i] * millionfold.air.plane_upkeep(r.air.routes[i].freight)
+        r.air.routes[i].till.close(cost)
+        craft += cost
+    }
+    r.house = r.rail.upkeep() + r.sea.upkeep() + r.air.upkeep() - craft
 }
 
 /// Writes down how full each way was today.
@@ -1459,7 +1501,8 @@ priv fn Region.is_hold_sound(r: Region, hold: [Party]) -> bool {
 
 priv fn Region.are_books_sound(r: Region) -> bool {
     if r.spare >= 500 || r.today > millionfold.siting.PLENTY { return false }
-    for x in [r.fares, r.carriage, r.bill] { if std.i64.abs(x) > millionfold.siting.PLENTY.to_i64() { return false } }
+    if !(r.rail.lines.all { l => l.till.is_sound() }) || !(r.sea.routes.all { l => l.till.is_sound() }) || !(r.air.routes.all { l => l.till.is_sound() }) { return false }
+    for x in [r.fares, r.carriage, r.bill, r.house] { if std.i64.abs(x) > millionfold.siting.PLENTY.to_i64() { return false } }
     if !millionfold.siting.all_below(r.landed, millionfold.siting.HEAP.to_u64()) || !millionfold.siting.all_below(r.returned, millionfold.siting.HEAP.to_u64()) { return false }
     let b = r.books
     for k in 0..CLASSES {
