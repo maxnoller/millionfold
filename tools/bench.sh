@@ -22,8 +22,10 @@ place=$(sed -n 's|^0::.*/\([^/]*\.slice\)/[^/]*$|\1|p' /proc/self/cgroup)
 group=(systemd-run --user --scope --quiet --collect ${place:+--slice="$place"} -p CPUWeight=10000)
 "${group[@]}" true 2> /dev/null || { group=(); echo "bench.sh: no group of its own here, so the times say less" >&2; }
 [ "$BLOOD_THREADS" = 12 ] || echo "bench.sh: with BLOOD_THREADS=$BLOOD_THREADS" >&2
+start=$SECONDS
 # Whatever the command leaves behind must not keep the lock.
-timeout -k 5 "$limit" "${group[@]}" "$@" 8>&-
+timeout -k 5 "$limit" "${group[@]}" "$@" 8>&- 6>&-
 code=$?
+[ $code -ne 137 ] || [ $((SECONDS - start)) -lt "$limit" ] || code=124 # it did not listen, and was ended by force
 [ $code -ne 124 ] || echo "bench.sh: ended after $limit s; LIMIT=120 gives it more" >&2
 exit $code
