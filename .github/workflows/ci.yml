@@ -19,16 +19,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
-  # Comes first, so that a mistake which the compiler sees costs one machine and not eleven, and finds out what is to be run.
+  # Types and lint come first, so that a mistake which the compiler sees costs few machines. Then it finds out which tests are to be
+  # run, and runs them itself when one machine is enough: a second one would have to begin by reading the whole game again.
   check:
-    name: Types, lint and lists
+    name: Types, lint and tests
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     outputs:
       parts: ${{ steps.plan.outputs.parts }}
       files: ${{ steps.plan.outputs.files }}
-      build: ${{ steps.plan.outputs.build }}
+      tested: ${{ steps.tests.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 2 }
@@ -58,13 +59,22 @@ jobs:
           SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
           MERGED: ${{ github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
-          if [ "$MERGED" = true ]; then printf 'parts=[]\nfiles=\nbuild=false\n' > plan.txt; else tools/shard.py plan ${SINCE:+"$SINCE"} > plan.txt; fi
+          if [ "$MERGED" = true ]; then printf 'parts=[]\nfiles=\n' > plan.txt; else tools/shard.py plan ${SINCE:+"$SINCE"} > plan.txt; fi
           tee -a "$GITHUB_OUTPUT" < plan.txt
+      - name: Tests
+        id: tests
+        if: steps.plan.outputs.parts == '[1]'
+        env:
+          BLOOD_JOBS: 4
+          FILES: ${{ steps.plan.outputs.files }}
+        # shellcheck disable=SC2086 # one word for each file
+        run: tools/shard.py 1 1 $FILES
 
+  # Only what is too much for one machine.
   test:
     name: Tests ${{ matrix.part }}
     needs: check
-    if: needs.check.outputs.parts != '[]'
+    if: needs.check.outputs.parts != '[]' && needs.check.outputs.parts != '[1]'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -76,29 +86,43 @@ jobs:
         with: { persist-credentials: false }
       - uses: ./.github/actions/blood
       - env:
+          BLOOD_JOBS: 4
           FILES: ${{ needs.check.outputs.files }}
         run: |
           # shellcheck disable=SC2086 # one word for each file
           tools/shard.py ${{ matrix.part }} ${{ strategy.job-total }} $FILES
 
+  # Beside the tests and not after them. What is merged is built by hourly.yml.
   build:
     name: Build and start
-    needs: check
-    if: needs.check.outputs.build == 'true'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      build: ${{ steps.look.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - name: Does the packed game change
+        id: look
+        env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: |
+          tools/shard.py build ${SINCE:+"$SINCE"} > build.txt
+          tee -a "$GITHUB_OUTPUT" < build.txt
       - uses: ./.github/actions/blood
+        if: steps.look.outputs.build == 'true'
       - run: tools/package.sh "${GITHUB_SHA::8}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.look.outputs.build == 'true'
+      - if: steps.look.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: millionfold-linux-x86_64
           path: dist/*.tar.gz*
           compression-level: 0
           retention-days: 14
       - name: The packed game starts and draws
+        if: steps.look.outputs.build == 'true'
         run: |
           sudo apt-get install -y -qq --no-install-recommends xvfb libgl1-mesa-dri libegl-mesa0 python3-pil >/dev/null
           tools/smoke.sh dist/*.tar.gz
@@ -106,6 +130,7 @@ jobs:
   elsewhere:
     name: Start on a newer system
     needs: build
+    if: needs.build.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -133,12 +158,12 @@ jobs:
       # A job may only be left out if the plan says that there is nothing to do.
       - env:
           CHECK: ${{ needs.check.result }}
-          TEST: ${{ needs.test.result }} ${{ needs.check.outputs.parts }}
-          BUILD: ${{ needs.build.result }} ${{ needs.check.outputs.build }}
-          ELSEWHERE: ${{ needs.elsewhere.result }} ${{ needs.check.outputs.build }}
+          TEST: ${{ needs.test.result }} ${{ needs.check.outputs.tested }} ${{ needs.check.outputs.parts }}
+          BUILD: ${{ needs.build.result }} ${{ needs.build.outputs.build }}
+          ELSEWHERE: ${{ needs.elsewhere.result }} ${{ needs.build.outputs.build }}
         run: |
           echo "check: $CHECK, tests: $TEST, build: $BUILD, elsewhere: $ELSEWHERE"
           [ "$CHECK" = success ]
-          case "$TEST" in 'success ['[1-9]* | 'skipped []') ;; *) exit 1 ;; esac
-          case "$BUILD" in 'success true' | 'skipped false') ;; *) exit 1 ;; esac
+          case "$TEST" in 'success skipped [1,'* | 'skipped success [1]' | 'skipped skipped []') ;; *) exit 1 ;; esac
+          case "$BUILD" in 'success true' | 'success false') ;; *) exit 1 ;; esac
           case "$ELSEWHERE" in 'success true' | 'skipped false') ;; *) exit 1 ;; esac
