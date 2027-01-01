@@ -120,7 +120,11 @@ pub struct Lamp {
 
 /// A level of detail in the library: which vertices, and up to what distance.
 @derive(Copy)
-struct Level { at: u64, count: u64, far: f32 }
+struct Level {
+    at: u64, count: u64, far: f32
+    /// Where the floor and the main volume end, as in `Mesh`.
+    floor: u64 = 0, bulk: u64 = 0
+}
 
 struct Layer {
     /// How far each level of the chunk meshes shows.
@@ -132,6 +136,8 @@ struct Layer {
     runs: Vec<Vec<(u32, u32, u32)>>
     /// The coarsest levels of all pieces of a chunk as one list of corners, and the distance from which on it serves.
     baked: Vec<Span> = [], beyond: Vec<f32> = []
+    /// In each such list the floors of all lots come first, then all main volumes, then what is smaller: where the first two end.
+    ends: Vec<(u32, u32)> = []
     lamps: Vec<Span>
     /// A sum over the lamps of each chunk: the same ones again do not light the whole map anew.
     lit: Vec<u64>
@@ -199,7 +205,7 @@ pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
     s.layers.push(Layer {
         far: far.clone(), casts
         meshes: Vec.filled<Span>(CHUNKS * far.len(), Span {}), stands: Vec.filled<Span>(CHUNKS, Span {})
-        runs: move runs, baked: Vec.filled<Span>(CHUNKS, Span {}), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
+        runs: move runs, baked: Vec.filled<Span>(CHUNKS, Span {}), ends: Vec.filled<(u32, u32)>(CHUNKS, (0, 0)), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
     })
     s.layers.len() - 1
 }
@@ -245,7 +251,7 @@ pub fn Stock.model(mut s: Stock, levels: Vec<(millionfold.mesh.Mesh, f32)>) -> u
         let count = l.0.vertices()
         let at = if count == 0 { 0 } else { s.vertices.claim(count) }
         s.vertices.write(at, l.0.data)
-        list.push(Level { at, count, far: l.1 })
+        list.push(Level { at, count, far: l.1, floor: l.0.floor, bulk: if l.0.bulk > 0 { l.0.bulk } else { count } })
     }
     s.loose.push(list.len() == 0 || list[list.len() - 1].count == 0)
     s.models.push(move list)
@@ -302,23 +308,34 @@ pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) nee
 /// Lists the corners of the coarsest levels of a chunk's pieces, the first of which is number `first`.
 priv fn Stock.bake(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>, first: u64) needs { millionfold.gl.G } {
     let list: Vec<u32> = []
+    let sound = true
     let beyond: f32 = 0.0
     for k in 0..pieces.len() {
         let m = pieces[k].model
         if s.loose[m] {
-            list.clear()
+            sound = false
             break
         }
         let levels = s.models[m].len()
-        let q = s.models[m][levels - 1]
         if levels > 1 { beyond = std.f32.max(beyond, s.models[m][levels - 2].far) }
-        for i in q.at..q.at + q.count {
-            list.push(i.to_u32())
-            list.push((first + k).to_u32())
+    }
+    let ends: [u64; 3] = [0; 3]
+    if sound {
+        for part in 0u64..3 {
+            for k in 0..pieces.len() {
+                let levels = s.models[pieces[k].model]
+                let q = levels[levels.len() - 1]
+                for i in (match part { 0 => 0, 1 => q.floor, _ => q.bulk })..(match part { 0 => q.floor, 1 => q.bulk, _ => q.count }) {
+                    list.push((q.at + i).to_u32())
+                    list.push((first + k).to_u32())
+                }
+            }
+            ends[part] = list.len() / 2
         }
     }
+    s.layers[layer].ends[chunk] = (ends[0].to_u32(), ends[1].to_u32())
     let old = s.layers[layer].baked[chunk]
-    let count = list.len() / 2
+    let count = ends[2]
     if count != old.count {
         s.lists.release(old.at, old.count)
         old = if count == 0 { Span {} } else { Span { at: s.lists.claim(count), count } }
@@ -431,6 +448,9 @@ pub fn order(mut o: Vec<u32>, count: u64, many: u64, first: u64, from: u64) {
     o.push(from.to_u32())
 }
 
+/// From so many tiles on a pixel covers more than 6 m of the ground, and only the main volume of each building is drawn.
+pub const SPECK: f32 = 450.0
+
 /// Levels of detail melt into each other over this share of the distance at which they change.
 pub const MELT: f32 = 0.12
 /// How much farther than its nearest point a chunk's farthest may be, in tiles, if nothing reaches out of it.
@@ -496,9 +516,13 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
             }
             let list = l.baked[id]
             if list.count > 0 && d >= l.beyond[id] * (1.0 + MELT) {
-                order(mut s.distant, list.count, 1, list.at, 0)
+                // A floor throws no shadow, and from very far a house is its main volume.
+                let from = if casting { l.ends[id].0.to_u64() } else { 0 }
+                let count = (if d >= SPECK { l.ends[id].1.to_u64() } else { list.count }) - from
+                if count == 0 { continue }
+                order(mut s.distant, count, 1, list.at + from, 0)
                 s.parts += 1
-                s.triangles += list.count / 3
+                s.triangles += count / 3
                 continue
             }
             for r in l.runs[id] {
