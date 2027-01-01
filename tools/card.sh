@@ -10,6 +10,7 @@
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
 # program gets the card. Then it is ended with all it has started, and the exit code is 124.
 # 75 is the exit code of a measurement during which the card's memory was nearly full: its times may be twice too long, so repeat it.
+# "DISTURBED" at the end: the card also worked for the desktop or for a program outside this queue, so the times may be too long.
 # The old way (flock /tmp/millionfold-gpu.lock …) still works and counts as measure, but may wait longer.
 set -u
 g=${CARD:-/tmp/millionfold-gpu}
@@ -49,7 +50,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,11p "$0"; exit 2 ;;
+*) sed -n 2,14p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -93,11 +94,17 @@ watch_room() {
   rooms=$g.who/.$$
   nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -lms 500 > "$rooms" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
+  # Which other programs the card worked for: the desktop, or one that somebody started without this queue.
+  "$(dirname "$0")/card_others.py" "$g.who/$$" $$ > "$rooms.others" 2> /dev/null 6>&- 7>&- 8>&- 9>&- &
+  meter=$!
 }
 was_full() {
-  kill "$watcher" 2> /dev/null
-  wait "$watcher" 2> /dev/null
-  local least
+  kill "$watcher" "$meter" 2> /dev/null
+  wait "$watcher" "$meter" 2> /dev/null
+  local least others
+  others=$(cat "$rooms.others")
+  rm -f "$rooms.others"
+  [ -z "$others" ] || echo "card.sh: DISTURBED, for the card also worked for $others. Compare only with a run that was not." >&2
   least=$(grep -x '[0-9]*' "$rooms" | sort -n | head -n 1)
   rm -f "$rooms"
   [ "${least:-9999}" -lt 500 ] || return 1
@@ -136,7 +143,7 @@ if [ "$asks" ]; then
   timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- <&0 &
   run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
-  trap 'kill $run $lock ${watcher:-} 2> /dev/null; rm -f "$g.who/.$$"; wait $run 2> /dev/null; exit 143' TERM INT HUP
+  trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
   [ "$kind" != measure ] || watch_room
   n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0
   while kill -0 "$run" 2> /dev/null; do
