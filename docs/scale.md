@@ -293,9 +293,12 @@ both started with the same number. Rented machines cannot show a few percent: th
 | 30 December, before any repair | 1 to 10 | 131 | 0 | 0 | 994 s |
 | bicycles and jams repaired (#16) | 1 to 12 | 21, in 15 meetings | 0 | 0 | 960 s |
 | nobody moves over beside a long one that turns, 1 January | 1 to 12 | 2, in 2 meetings | 0 | 0 | 978 s |
+| the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
+| bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 
-**Not reached yet:** the aim is no overlap at all. Seed 9 still has a lorry that turns right and touches a bicycle at the line by 4 cm, seed 4 two tippers that turn
-side by side, 7 cm. Some vehicles stand for a quarter of an hour.
+**Not reached yet:** the aim is no overlap at all. In seed 1 somebody on a bicycle turned into a drive out of which a van came. Both orders of that are
+repaired since (#113, and the cycle lane counts when somebody wants to come out), and the twenty-four seeds have yet to show it. Some vehicles stand for
+more than ten minutes.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
