@@ -1,0 +1,2 @@
+- **Summer clothes**: on warm days people wear light and warm colours, and in winter dark ones again
+- **Telephones**: whoever reads a telephone holds it up in front of the face, some with both hands
