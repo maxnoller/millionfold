@@ -26,10 +26,16 @@ Two programs side by side, for a pull request:
 
 Each program loads its town once, builds what a view shows while others draw, and has the card only for the pictures themselves, one to
 three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
-VIEW...` shares it, if it is called directly. A script around the program has the card from its start to its end, so name several
+VIEW...` shares it, if no script of your own stands in between. A script around the program has the card from its start to its end, so name several
 views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
 end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
 `tools/views.sh` measures once more by itself.
+The last line of a measurement says how much of the card others used meanwhile, the desktop above all; `DIR/others.txt` keeps it.
+If that was a program of ours without a turn, the line names it and its folder: write to whoever works there.
+From 10 % on it is DISTURBED: 24 starts of `million` below that lay within 1.3 %, with the desktop at 26 and 42 % it took 5 and 16 %
+longer, and beside a program that drew it once took 12.9 and once 23 ms. The share tells that something was there, not how much is
+wrong. Such a run measures once more by itself, if that took less than a minute; a script has to do that itself. **Compare the
+fastest undisturbed runs**, taken in turns (A B A B), for all such errors go upwards.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
 
