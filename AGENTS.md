@@ -18,7 +18,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
 | `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
-| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine |
+| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
 ## Reading the code
 Ask the compiler before you read a file: it answers in seconds, and a whole file or long ranges of one fill your memory.
@@ -55,10 +55,11 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - Times that matter: whatever draws takes `tools/card.sh measure`, everything else `tools/bench.sh`, never both. Both serve in the order
   of asking, end a run that takes too long, and keep the compilers of the others away from it. Compare two versions in turn, A B A B, and never
   with times from another hour: beside the others the same game has been 60 % slower.
-- Never open a window on the user's display and never play sound on the user's speakers. Programs draw with `--hidden`, a few seconds
-  at a time, for the card also draws the user's desktop. In your own viewer: `let hidden = millionfold.gl.wants_hidden(mut args)`,
-  `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`. Without the card, one at a time:
-  `flock /tmp/millionfold-render.lock env -u DISPLAY LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program`.
+- Never open a window on the user's display and never play sound on the user's speakers. Programs draw without a window unless told
+  `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop. In your own viewer:
+  `let hidden = millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`, and a line in
+  `src/orders.blood`. Without the card, one at a time and with `--window`, which is the one of `xvfb-run`:
+  `flock /tmp/millionfold-render.lock env -u DISPLAY LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program … --window`.
 - Temporary files go in a `mktemp -d -p /var/tmp` directory (`/tmp` is memory) and are deleted afterwards. Sources stay in one checkout:
   the compiler starts from nothing in each new folder and with each new `--db`, which takes a minute and up to 1 GB.
 - Rented machines: 60 starts an hour and 200 a day for all of us, so `tools/cloud.sh` shares them (`tools/cloud.sh pool`). Never start

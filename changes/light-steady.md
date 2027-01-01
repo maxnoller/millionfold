@@ -1,0 +1,1 @@
+- **Calm pictures**: windows, balconies, lamp posts and trees far away no longer flicker while the camera moves
