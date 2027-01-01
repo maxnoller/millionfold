@@ -48,8 +48,9 @@ M='#define MELT 0.25\n'; F='#define FAR\n'
 arch=''.join(re.findall(r'= r#"(.*?)"#',open('src/arch_glsl.blood').read(),re.S))
 arch='const vec3 ARCH_PAL[256]=vec3[256]('+','.join(['vec3(0.5)']*256)+');\nconst vec4 ARCH_OPEN[64]=vec4[64]('+','.join(['vec4(0.5)']*64)+');\n'+arch
 houses=arch+COV+SUR+const('roadglsl','STREET')+const('roadglsl','PAVING')+sh('MESH_F'); st=PLA+'#ifdef LIVE\n'+const('people','BONES')+'#endif\n'+sh('MESH_V')
-prog('land',full('',0,sh('LAND_V')),full('',1,COV+const('ground_draw','PAINTED')+sh('LAND_F')))
-prog('land_far',full('',0,sh('LAND_V')),full(F,1,COV+const('ground_draw','PAINTED')+sh('LAND_F')))
+prog('land',full('',0,sh('LAND_V')),full('',1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
+prog('land_bare',full('',0,sh('LAND_V')),full('#define BARE\n',1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
+prog('land_far',full('',0,sh('LAND_V')),full(F,1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
 prog('water',full('',0,const('waves','CORNERS')),full('',1,const('waves','SURFACE')+const('waves','FRAGMENT')))
 prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
 prog('mesh',full('',0,st),full('',1,houses))
@@ -67,6 +68,7 @@ prog('tree_pictures',full(T,0,FL('TREE','FAR_V')),full(T,1,FL('YEAR','GREEN','FA
 prog('tree_pictures_cast',full(T+K,0,FL('TREE','FAR_V')),full(T+K,0,FL('YEAR','FAR_CAST_F')))
 prog('tree_portrait',FL('TAKE_V'),FL('TAKE_F')); prog('tree_copy',FL('COPY_V'),FL('COPY_F')); prog('leaf_sheet',const('leafsheet','LEAF_V'),const('leafsheet','LEAF_F'))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
+prog('rain',full('',0,sh('FULL_V')),full('',1,const('raindrops','FALL_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
 HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define AIR_HIGH 8.0\n#define DUST_HIGH 1.2\n#define DUST_KEEPS 0.9\n#define DUST_G 0.7\n'
 for n in ('AROUND_F','BETWEEN_F','SOFT_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))

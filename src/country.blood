@@ -1,0 +1,249 @@
+/// The land around the towns as people use it: parcels with hedges between them, lanes, and crops by the season.
+///
+/// Which parcel a place belongs to takes too long to work out for every point of the picture. So `sheet` does it once, for
+/// the nearest two borders of every tile, and `FIELDS` only reads what it found: two distances to straight lines. The
+/// parcels follow from the place alone, so they are the same in every game and need no room in a saved one. Where
+/// somebody builds, plants a wood or digs, they give way.
+namespace millionfold.country
+
+/// Farmland was divided again and again: blocks between lanes, this large in tiles, and each of them in two parts up to
+/// four times, never in the same place.
+const BLOCK: [f32; 2] = [46.0, 34.0]
+
+/// What lies between two parcels: nothing but another crop, long grass, a hedge, or a lane.
+pub const OPEN: u32 = 1
+pub const HEDGE: u32 = 2
+pub const LANE: u32 = 3
+
+/// One parcel in the slanting grid of `slant`. `rim` is what stands on its sides: low and high x, low and high y.
+@derive(Copy)
+struct Parcel { lo: [f32; 2], hi: [f32; 2], rim: [u32; 4], id: u32, use_: u32, across: bool }
+
+/// Borders are not straight for long, and do not run north. The same as `slant` in `FIELDS`.
+pub fn slant(x: f32, z: f32) -> [f32; 2] {
+    let a = x + (std.f32.sin(z * 0.071 + 1.3) + 0.45 * std.f32.sin(z * 0.163 + x * 0.041)) * 2.1
+    let b = z + (std.f32.sin(x * 0.063 + 4.1) + 0.45 * std.f32.sin(x * 0.147 - z * 0.047)) * 2.1
+    [a * 0.921 + b * 0.390, b * 0.921 - a * 0.390]
+}
+
+priv fn share(h: u32, at: u32) -> f32 { (h >> at & 255).to_f32() / 255.0 }
+
+/// The parcel at a place of the slanting grid.
+fn Parcel.at(q: [f32; 2]) -> Parcel {
+    let row = std.f32.floor(q[1] / BLOCK[1])
+    let moved = BLOCK[0] * share(millionfold.world.mix((row + 4096.0).to_u32() * 7919 + 7), 8)
+    let column = std.f32.floor((q[0] + moved) / BLOCK[0])
+    let h = millionfold.world.mix((row + 4096.0).to_u32() * 8192 + (column + 4096.0).to_u32())
+    let lo: [f32; 2] = [column * BLOCK[0] - moved, row * BLOCK[1]]
+    let hi: [f32; 2] = [lo[0] + BLOCK[0], lo[1] + BLOCK[1]]
+    let rim: [u32; 4] = [LANE, LANE, LANE, LANE]
+    // Two farms in five keep cattle and hardly plough.
+    let cattle = share(h, 20) < 0.42
+    for k in 0u64..4 {
+        h = millionfold.world.mix(h + 0x9e37)
+        let kind = share(h, 8)
+        if k > 1 && kind < 0.24 { break }
+        let a: u64 = if hi[0] - lo[0] > (hi[1] - lo[1]) * (0.8 + 0.4 * kind) { 0 } else { 1 }
+        let at = std.f32.lerp(lo[a], hi[a], 0.34 + 0.32 * share(h, 0))
+        let what = if share(h, 16) < 0.36 { OPEN } else { HEDGE }
+        if q[a] > at { lo[a] = at; rim[a * 2] = what; h += 0x51ed } else { hi[a] = at; rim[a * 2 + 1] = what }
+    }
+    h = millionfold.world.mix(h)
+    let who = share(h, 0) * if cattle { 0.68f32 } else { 1.0f32 }
+    let tone = h >> 9 & 3
+    // Pasture, mown grass, corn, roots, and what lies ploughed, in a few tones each: see `FIELDS`.
+    let use_ = if who < 0.34 { tone } else if who < 0.62 { 4 + tone } else if who < 0.84 { 8 + tone } else if who < 0.93 { 12 + tone % 2 } else { 14 + tone % 2 }
+    Parcel { lo, hi, rim, id: h, use_, across: hi[0] - lo[0] < hi[1] - lo[1] }
+}
+
+/// The side of a parcel nearest to `q` along axis `a`: where it runs.
+priv fn Parcel.side(p: Parcel, q: [f32; 2], a: u64) -> f32 { if q[a] - p.lo[a] < p.hi[a] - q[a] { p.lo[a] } else { p.hi[a] } }
+
+/// How far from the middle of a tile a border may run and still touch it, in the slanting grid.
+const TOUCH: f32 = 0.95
+
+/// Whether a place lies in this parcel. Then it is the one that `Parcel.at` would find, and need not be looked for.
+priv fn Parcel.holds(p: Parcel, q: [f32; 2]) -> bool { q[0] > p.lo[0] && q[0] <= p.hi[0] && q[1] > p.lo[1] && q[1] <= p.hi[1] }
+
+/// Two numbers for a tile. The first holds where the nearest border runs along each axis, modulo 16 tiles in steps of 1/4096.
+/// The second holds four bits of use for each of the four quarters that the two borders cut the tile into, then two bits for what
+/// stands on each of their four arms (low y, high y, low x, high x), then a bit for each quarter whose furrows run along y.
+pub fn cell(x: f32, z: f32) -> [u32; 2] {
+    let last = Parcel.at(slant(x, z))
+    fill([slant(x - 0.5, z - 0.5), slant(x + 0.5, z - 0.5), slant(x - 0.5, z + 0.5), slant(x + 0.5, z + 0.5)], mut last)
+}
+
+/// The same with the corners of the tile as `slant` has them; its middle is halfway between two of them. `last` is the parcel of a tile near by and becomes that of this one.
+priv fn fill(corners: [[f32; 2]; 4], mut last: Parcel) -> [u32; 2] {
+    let q: [f32; 2] = [(corners[0][0] + corners[3][0]) / 2.0, (corners[0][1] + corners[3][1]) / 2.0]
+    if !last.holds(q) { last = Parcel.at(q) }
+    let line: [f32; 2] = [last.side(q, 0), last.side(q, 1)]
+    let near: [bool; 2] = [std.f32.abs(q[0] - line[0]) < TOUCH, std.f32.abs(q[1] - line[1]) < TOUCH]
+    if !near[0] && !near[1] {
+        let whole = last.use_ * 0x1111
+        if last.across { whole |= 15u32 << 24 }
+        return [wrapped(line[0]) | wrapped(line[1]) << 16, whole]
+    }
+    // A border that ends at another one shows on the far side of that only.
+    if !near[0] || !near[1] {
+        for c in corners {
+            if last.holds(c) { continue }
+            let o = Parcel.at(c)
+            for a in 0u64..2 {
+                let s = o.side(c, a)
+                if !near[a] && std.f32.abs(q[a] - s) < TOUCH { line[a] = s; near[a] = true }
+            }
+        }
+    }
+    let second: u32 = 0
+    let parts: [Parcel; 4] = [last, last, last, last]
+    for k in 0u64..4 {
+        // Where a border is out of reach all of the tile lies on this side of it.
+        let at: [f32; 2] = [q[0], q[1]]
+        if near[0] { at[0] = line[0] + if k % 2 == 0 { -0.05f32 } else { 0.05f32 } }
+        if near[1] { at[1] = line[1] + if k / 2 == 0 { -0.05f32 } else { 0.05f32 } }
+        if !last.holds(at) { parts[k] = Parcel.at(at) }
+        second |= parts[k].use_ << (k * 4).to_u32()
+        if parts[k].across { second |= 1u32 << (24 + k).to_u32() }
+    }
+    if near[0] {
+        for k in 0u64..2 { if parts[k * 2].id != parts[k * 2 + 1].id { second |= parts[k * 2].rim[1] << (16 + k * 2).to_u32() } }
+    }
+    if near[1] {
+        for k in 0u64..2 { if parts[k].id != parts[k + 2].id { second |= parts[k].rim[3] << (20 + k * 2).to_u32() } }
+    }
+    [wrapped(line[0]) | wrapped(line[1]) << 16, second]
+}
+
+priv fn wrapped(v: f32) -> u32 { ((v - std.f32.floor(v / 16.0) * 16.0) * 4096.0).to_u32() & 65535 }
+
+/// So many rows one processor works out at a time. The map is a multiple of it.
+const BAND: u64 = 32
+
+/// `cell` for every tile of some rows.
+pub fn sheet(from: u64, rows: u64) -> Vec<u32> {
+    let all = Vec.with_capacity<u32>(rows * millionfold.world.N * 2)
+    let upper = [slant(x.to_f32(), from.to_f32()) for x in 0..millionfold.world.N + 1]
+    let last = Parcel.at(upper[0])
+    for z in from..from + rows {
+        let lower = [slant(x.to_f32(), (z + 1).to_f32()) for x in 0..millionfold.world.N + 1]
+        for x in 0..millionfold.world.N {
+            let c = fill([upper[x], upper[x + 1], lower[x], lower[x + 1]], mut last)
+            all.push(c[0])
+            all.push(c[1])
+        }
+        upper = move lower
+    }
+    all
+}
+
+/// The whole map of it. The processors share the rows, for one alone takes a quarter of a second.
+pub fn whole() -> Vec<u32> needs { std.tasks.Tasks } {
+    let bands = [b for b in 0..millionfold.world.N / BAND]
+    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic(bands, 1) { b => sheet(b * BAND, BAND) }
+    let all = Vec.with_capacity<u32>(millionfold.world.TILES * 2)
+    for part in parts { all.append_copy(part) }
+    all
+}
+
+/// Nobody farms what lies between roads or houses on all four sides that are no farther apart than this: the ground inside the loops
+/// of a junction, and a gap between houses.
+const HEMMED: u64 = 14
+
+priv fn busy(w: millionfold.world.World, i: u64) -> bool { w.road[i] != .None || w.plot[i] != 0 || w.zone[i] != .None }
+
+/// How much each tile of some rows belongs to roads, lots and zones, 0 to 255. It runs out softly over the tile beside them, so that
+/// the edge of a field follows a curve without steps. For the first channel of `city` in `shaders.FRAME`.
+pub fn taken(w: millionfold.world.World, from: u64, rows: u64) -> Vec<u8> {
+    let n = millionfold.world.N
+    // Each tile with half of its neighbours to the left and right, in one row more on either side: those reach over from there.
+    let wide = Vec.filled<u8>((rows + 2) * n, 0)
+    for r in 0..rows + 2 {
+        if from + r == 0 || from + r > n { continue }
+        let (y, row) = (from + r - 1, r * n)
+        let west: Option<u64> = .None
+        for x in 0..n {
+            if !busy(w, y * n + x) { continue }
+            let start = x
+            // Between this and the last one in the row nobody farms where something stands above and below, too.
+            if west is .Some(a) { if x - a > 1 && x - a <= HEMMED { start = a + 1 } }
+            for k in start..x + 1 {
+                if k < x && !walled(w, k, y) { continue }
+                wide[row + k] += 2
+                if k > 0 { wide[row + k - 1] += 1 }
+                if k + 1 < n { wide[row + k + 1] += 1 }
+            }
+            west = .Some(x)
+        }
+    }
+    let out = Vec.with_capacity<u8>(rows * n)
+    for k in n..(rows + 1) * n { out.push(std.num.min((wide[k - n].to_u32() + wide[k].to_u32() * 2 + wide[k + n].to_u32()) * 16, 255).to_u8()) }
+    out
+}
+
+priv fn walled(w: millionfold.world.World, x: u64, y: u64) -> bool {
+    let n = millionfold.world.N
+    let (up, down) = (false, false)
+    for k in 1..HEMMED {
+        if !up && k <= y && busy(w, (y - k) * n + x) { up = true }
+        if !down && y + k < n && busy(w, (y + k) * n + x) { down = true }
+        if up && down { return true }
+    }
+    false
+}
+
+/// What the sixteen kinds of use look like at a time of the year: one row more of the sheet, two numbers for each. The first is a
+/// colour of its own, the second how much of the grass below counts, in halves; red, green and blue from the lowest byte on.
+pub fn dyes(season: f32) -> Vec<u32> {
+    let all = Vec.with_capacity<u32>(32)
+    for k in 0u64..16 {
+        let tone = (k.to_f32() * 0.382) % 1.0
+        let (own, grass): ([f32; 3], [f32; 3]) = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        if k < 4 { grass = between([0.92, 0.97, 0.87], [1.06, 1.03, 0.98], tone) }
+        else if k < 8 { grass = between([1.04, 1.07, 0.98], [1.17, 1.14, 1.08], tone) }
+        else {
+            let earth: [f32; 3] = [0.470, 0.392, 0.310]
+            own = earth
+            let t = season + 0.06 * (tone - 0.5)
+            if k < 12 {
+                // Green, ripe, stubble, and turned earth in winter.
+                own = between([0.385, 0.470, 0.262], [0.665, 0.588, 0.388], std.f32.smoothstep(0.36, 0.47, t))
+                own = between(own, [0.655, 0.590, 0.435], std.f32.smoothstep(0.58, 0.60, t))
+                own = between(own, earth, std.f32.max(std.f32.smoothstep(0.72, 0.74, t), 0.6 - 0.6 * std.f32.smoothstep(0.14, 0.24, t)))
+            } else if k < 14 { own = between(earth, [0.325, 0.415, 0.235], std.f32.smoothstep(0.26, 0.44, season) * (1.0 - std.f32.smoothstep(0.74, 0.78, season))) }
+        }
+        all.push(packed(own, 255.0))
+        all.push(packed(grass, 127.5))
+    }
+    all
+}
+
+priv fn between(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [std.f32.lerp(a[0], b[0], t), std.f32.lerp(a[1], b[1], t), std.f32.lerp(a[2], b[2], t)] }
+
+priv fn packed(c: [f32; 3], most: f32) -> u32 { (c[0] * most + 0.5).to_u32() | (c[1] * most + 0.5).to_u32() << 8 | (c[2] * most + 0.5).to_u32() << 16 }
+
+/// `fields(colour, place, pixel, ...)` changes the colour of open grass. For `shaders.LAND_F`; all lengths are in tiles of 16 m.
+pub const FIELDS: str = r#"
+layout(binding=29) uniform usampler2D farms; // see millionfold.country.cell, and in the last row millionfold.country.dyes
+// `tilled` says how far the plough comes here, 0 to 1, and `to` leads to the eye.
+void fields(inout vec3 c,vec2 g,float px,float tilled,vec3 to,vec4 fine,vec4 mid){
+  g=MAP-abs(mod(g,2.0*MAP)-MAP); uvec2 F=texelFetch(farms,ivec2(min(g,MAP-0.01)),0).rg; // beyond the map its mirror image
+  vec4 w=sin(vec4(g.y*0.071+1.3,g.y*0.163+g.x*0.041,g.x*0.063+4.1,g.x*0.147-g.y*0.047)); vec2 b=g+(w.xz+0.45*w.yw)*2.1, q=vec2(b.x*0.921+b.y*0.390,b.y*0.921-b.x*0.390);
+  vec2 d=mod(q-vec2(F.x&65535u,F.x>>16)/4096.0+8.0,16.0)-8.0; int part=(d.x>0.0?1:0)+(d.y>0.0?2:0); uint k=(F.y>>(part*4))&15u;
+  uvec2 arm=uvec2(F.y>>(d.y>0.0?18:16),F.y>>(d.x>0.0?22:20))&3u; vec2 e=mix(vec2(9.0),abs(d),greaterThan(arm,uvec2(0))); uint rim=e.x<e.y?arm.x:arm.y; float edge=min(e.x,e.y);
+  uvec2 dye=texelFetch(farms,ivec2(k,int(MAP)),0).rg; vec3 o=(unpackUnorm4x8(dye.x).rgb+c*2.0*unpackUnorm4x8(dye.y).rgb)*(0.94+0.12*mid.b);
+#ifdef FAR // Hedges and lanes are thinner than a pixel here, so nobody sees their gaps or how ragged a rim is.
+  c=mix(c,mix(o,rim==2u?c*vec3(0.58,0.66,0.58):vec3(0.53,0.47,0.37),rim>1u?(1.0-smoothstep(0.0,0.09+px,edge))*min(1.0,0.13/px):0.0),tilled); }
+#else
+  float ragged=0.05*(mid.r-0.5)+0.03*(fine.g-0.5); vec3 rough=c*vec3(0.90,0.92,0.84);
+  float v=((F.y>>(24+part))&1u)==1u?q.x:q.y; // along the longer side: swaths, furrows, and where the tractor always drives
+  o*=1.0+(k<4u?0.0:k<8u?0.055*sign(sin(v*16.0))*(1.0-smoothstep(0.05,0.16,px)):k<12u?-0.20*(1.0-smoothstep(0.016,0.022+px,abs(abs(fract(v/1.5)-0.5)*1.5-0.055)))*min(1.0,0.03/px):0.10*sin(v*88.0)*(1.0-smoothstep(0.012,0.035,px)));
+  c=mix(c,mix(rough,o,smoothstep(0.16,0.20+px,edge+ragged)),tilled);
+  // Hedges with gaps, and lanes: two ruts of earth and gravel with grass between them. Where the eye is so low and near that a hedge
+  // painted on the ground would be seen to be flat, it thins out to long grass.
+  if(rim>1u){ float l=length(to), stands=max(smoothstep(0.10,0.34,to.y/l)*smoothstep(9.0,26.0,l),smoothstep(30.0,90.0,l));
+    float clumps=texture(grain,g/1.9).r, thick=0.085+0.10*(clumps-0.5)+0.05*(fine.r-0.5), hedge=(1.0-smoothstep(thick-0.02,thick+max(px,0.012),edge))*min(1.0,0.17/px)*stands*smoothstep(0.30,0.42,mid.a+0.3*clumps);
+    float ruts=(1.0-smoothstep(0.0,0.012+px,abs(edge-0.052)-0.020+0.3*ragged))*min(1.0,0.09/px);
+    c=mix(c,rim==2u?season(vec3(0.235,0.305,0.170))*(0.62+0.75*fine.b):vec3(0.560,0.485,0.380)*(0.88+0.24*fine.r),tilled*0.92*(rim==2u?hedge:ruts)); } }
+#endif
+"#
