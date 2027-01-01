@@ -1,0 +1,1 @@
+- Cars parked beside small houses no longer have gaps between their doors and windows.
