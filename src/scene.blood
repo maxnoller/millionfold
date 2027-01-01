@@ -48,6 +48,8 @@ pub struct Grade {
     rough: f32
     /// 0 for everything, 1 without mirrored buildings, 2 also without soft shadows.
     plain: f32
+    /// Lines along which each spot looks for what is near it, 0 for not at all; see `millionfold.nearby`.
+    near: f32
 }
 
 /// The level for the player's choice, 0 to 4.
@@ -55,12 +57,12 @@ pub fn Quality.chosen(choice: u32) -> Quality { match choice { 0 => .Low, 1 => .
 
 pub fn Quality.grade(q: Quality) -> Grade {
     match q {
-        .Low => Grade { scale: 0.6, samples: 1, shadow: 1024, rough: 2.5, plain: 2.0 }
-        .Middle => Grade { scale: 1.0, samples: 2, shadow: 1024, rough: 1.5, plain: 1.0 }
-        .High => Grade { scale: 1.0, samples: 4, shadow: 2048, rough: 1.0, plain: 0.0 }
-        .Best => Grade { scale: 1.0, samples: 4, shadow: 4096, rough: 0.7, plain: 0.0 }
+        .Low => Grade { scale: 0.6, samples: 1, shadow: 1024, rough: 2.5, plain: 2.0, near: 0.0 }
+        .Middle => Grade { scale: 1.0, samples: 2, shadow: 1024, rough: 1.5, plain: 1.0, near: 1.0 }
+        .High => Grade { scale: 1.0, samples: 4, shadow: 2048, rough: 1.0, plain: 0.0, near: 2.0 }
+        .Best => Grade { scale: 1.0, samples: 4, shadow: 4096, rough: 0.7, plain: 0.0, near: 2.0 }
         // For photographs and films, at 40 ms a frame.
-        .Cinema => Grade { scale: 1.0, samples: 8, shadow: 4096, rough: 0.5, plain: 0.0 }
+        .Cinema => Grade { scale: 1.0, samples: 8, shadow: 4096, rough: 0.5, plain: 0.0, near: 4.0 }
     }
 }
 
@@ -140,6 +142,8 @@ struct Stage {
     color: u32 = 0, depth: u32 = 0, flat: u32 = 0, deep: u32 = 0
     frame: u32 = 0, flat_frame: u32 = 0
     glow: Vec<u32>, glow_frame: Vec<u32>
+    /// Light between near things, as found, smoothed, and in full size; see `millionfold.nearby`.
+    near: [u32; 3] = [0, 0, 0], near_frame: [u32; 3] = [0, 0, 0]
 }
 
 /// Simple forms that stand in for what other parts of the game model in detail. Switch one off once its
@@ -149,7 +153,7 @@ pub struct StandIns { buildings: bool = false }
 
 struct Programs {
     land: u32, water: u32, solid: u32, solid_cast: u32, mesh: u32, mesh_melt: u32, mesh_melt_cast: u32, mesh_far: u32, mesh_far_cast: u32, mesh_cast: u32, flora: u32, flora_cast: u32
-    smoke: u32, lamp: u32, sky: u32, fall: u32, down: u32, up: u32, post: u32
+    smoke: u32, lamp: u32, sky: u32, fall: u32, down: u32, up: u32, post: u32, nearby: u32, smooth: u32, widen: u32
 }
 
 pub struct Scene {
@@ -197,11 +201,15 @@ pub struct Scene {
     quality: Quality = .High
     /// Without a graphics card every picture is drawn on the lowest level.
     software: bool = false
+    /// The view of the frame before, and whether it left something behind; see `once` in `shaders.FRAME`.
+    last: [f32; 20] = [0.0; 20]
     /// Every program has drawn once, see `warm_up`.
     warm: bool = false
     /// What each pass took, in nanoseconds: to give the orders, or with `lap_on`, which waits for the card, to carry them out.
     lap_on: bool = false
     laps: Vec<(str, u64)>, lap_at: u64 = 0
+    /// Scanned surfaces, as far as somebody has brought them, see `scans.Press` and `furnish`.
+    library: millionfold.scans.Library
     /// With `telling`, how deep the picture was after each pass of opaque things: that tells which of them drew a point.
     telling: bool = false, told: Vec<(str, Vec<u8>)> = []
     /// Railways, harbours, airports, grids and disasters; empty until the game has a region.
@@ -215,6 +223,7 @@ priv fn full(define: str, light: bool, body: str) -> str {
     if light {
         s.push(millionfold.sky.READ)
         s.push(millionfold.shaders.LIGHT)
+        s.push(millionfold.scans.GLSL)
         s.push(millionfold.surfaces.SURFACES)
     }
     s.push(body)
@@ -308,6 +317,9 @@ fn Programs.order(bakes: bool) -> Programs needs { millionfold.gl.G } {
         sky: order(millionfold.shaders.FULL_V, millionfold.shaders.SKY_F, true)
         fall: order(millionfold.shaders.FULL_V, millionfold.shaders.FALL_F, false)
         down: order(millionfold.shaders.FULL_V, millionfold.shaders.DOWN_F, false)
+        nearby: order(millionfold.shaders.FULL_V, millionfold.nearby.NEARBY_F, false)
+        smooth: order(millionfold.shaders.FULL_V, millionfold.nearby.SMOOTH_F, false)
+        widen: order(millionfold.shaders.FULL_V, millionfold.nearby.WIDEN_F, false)
         up: order(millionfold.shaders.FULL_V, millionfold.shaders.UP_F, false)
         post: order(millionfold.shaders.FULL_V, "${millionfold.shaders.FILM}${millionfold.shaders.POST_F}", false)
     }
@@ -354,7 +366,7 @@ pub fn rehearse(p: u32) needs { millionfold.gl.G } {
 
 fn Programs.all(p: Programs) -> Vec<u32> {
     let list: Vec<u32> = [
-        p.land, p.water, p.solid, p.solid_cast, p.mesh, p.mesh_melt, p.mesh_melt_cast, p.mesh_cast, p.flora, p.flora_cast, p.smoke, p.lamp, p.sky, p.fall, p.down, p.up, p.post
+        p.land, p.water, p.solid, p.solid_cast, p.mesh, p.mesh_melt, p.mesh_melt_cast, p.mesh_cast, p.flora, p.flora_cast, p.smoke, p.lamp, p.sky, p.fall, p.down, p.up, p.post, p.nearby, p.smooth, p.widen
     ]
     if p.mesh_far != 0 { list.append_copy([p.mesh_far, p.mesh_far_cast]) }
     list
@@ -423,7 +435,7 @@ pub fn Scene.begin(font: Vec<u8>) -> Scene needs { millionfold.gl.G, std.tasks.T
         ui: millionfold.gl.Batch.new(2, false), shining: lamp_batch()
         shadow_frame, font: glyphs, grain: grain(), pool, pool_frame, town, town_frame
         shade: [none, none, none], shade_at: [nowhere, nowhere, nowhere]
-        stage: Stage { glow: [], glow_frame: [] }, glyphs: move letters, laps: [], guests: []
+        stage: Stage { glow: [], glow_frame: [] }, glyphs: move letters, laps: [], library: millionfold.scans.Library.new(), guests: []
         software: in_software()
     }
 }
@@ -495,10 +507,10 @@ priv fn Scene.fit(mut s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
     let samples = grade.samples
     if s.stage.width == w && s.stage.height == h && s.stage.samples == samples { return }
     if s.stage.width > 0 {
-        let old: Vec<u32> = [s.stage.color, s.stage.depth, s.stage.flat, s.stage.deep]
+        let old: Vec<u32> = [s.stage.color, s.stage.depth, s.stage.flat, s.stage.deep, s.stage.near[0], s.stage.near[1], s.stage.near[2]]
         for t in s.stage.glow { old.push(t) }
         millionfold.gl.G.free_textures(old.len().to_i32(), old)
-        let frames: Vec<u32> = [s.stage.frame, s.stage.flat_frame]
+        let frames: Vec<u32> = [s.stage.frame, s.stage.flat_frame, s.stage.near_frame[0], s.stage.near_frame[1], s.stage.near_frame[2]]
         for t in s.stage.glow_frame { frames.push(t) }
         millionfold.gl.G.free_frames(frames.len().to_i32(), frames)
     }
@@ -534,6 +546,15 @@ priv fn Scene.fit(mut s: Scene, w: i32, h: i32) needs { millionfold.gl.G } {
         g.glow.push(t)
         g.glow_frame.push(f)
     }
+    for k in 0u64..3 {
+        g.near[k] = if k < 2 { millionfold.gl.texture(0x881A, (w + 1) / 2, (h + 1) / 2, 0x2601) } else { millionfold.gl.texture(0x881A, w, h, 0x2601) }
+        let f: u32 = 0
+        millionfold.gl.G.gen_frames(1, mut f)
+        millionfold.gl.G.bind_frame(0x8D40, f)
+        millionfold.gl.G.frame_texture(0x8D40, 0x8CE0, g.near[k], 0)
+        g.near_frame[k] = f
+    }
+    s.last[16] = 0.0
     s.stage = move g
 }
 
@@ -1028,6 +1049,13 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let px = std.f32.floor((post.x - span / 2.0) / dot) * dot
     let pz = std.f32.floor((post.z - span / 2.0) / dot) * dot
 
+    // The picture may be smaller than the window; the last step stretches it.
+    let wide = std.num.max((v.width.to_f32() * grade.scale).to_i32(), 1)
+    let high = std.num.max((v.height.to_f32() * grade.scale).to_i32(), 1)
+    s.fit(wide, high)
+    let close_by = !v.raw && !plain && grade.near > 0.0
+    if !close_by { s.last[16] = 0.0 }
+
     // Everything the programs share.
     let block: Vec<f32> = []
     for f in view { block.push(f) }
@@ -1066,6 +1094,9 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     push3(mut block, [v.hollow[0], v.hollow[1], v.hollow[2]], v.hollow[3])
     push3(mut block, [std.f32.max(v.hollow[4], 0.01), v.hollow[5], l.offices], l.shops)
     push3(mut block, a.dome, 0.0)
+    for f in s.last { block.push(f) }
+    for k in 0u64..16 { s.last[k] = view[k] }
+    s.last[16] = if close_by { 1.0 } else { 0.0 }
     millionfold.gl.G.bind_buffer(0x8A11, s.frame_buffer)
     millionfold.gl.G.buffer_data(0x8A11, (block.len() * 4).to_i64(), block, 0x88E0)
     millionfold.gl.G.bind_base(0x8A11, 0, s.frame_buffer)
@@ -1152,13 +1183,10 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     let t3 = std.perf.now_ns()
     s.lap("Blood")
 
-    // The picture may be smaller than the window; the last step stretches it.
-    let wide = std.num.max((v.width.to_f32() * grade.scale).to_i32(), 1)
-    let high = std.num.max((v.height.to_f32() * grade.scale).to_i32(), 1)
-    s.fit(wide, high)
     s.sky.draw(a, l.sun, l.moon, eye[1], grade.plain > 1.5)
     s.lap("air")
     s.bind_pictures()
+    s.library.step(dt)
     millionfold.gl.G.disable(0x0B71)
     millionfold.gl.G.write_depth(1)
     if lit { s.light_up(px, pz, span, pool, relight, town) }
@@ -1278,6 +1306,13 @@ pub fn Scene.draw(mut s: Scene, c: millionfold.city.City, v: View, dt: f32) need
     millionfold.gl.G.bind_texture(0x0DE1, s.stage.flat)
     millionfold.gl.G.active(0x84CB)
     millionfold.gl.G.bind_texture(0x0DE1, s.stage.deep)
+    if close_by {
+        // By night there is little skylight to take away.
+        s.look_near(if l.day < 0.05 { 1.0 } else { grade.near })
+        s.lap("near light")
+        millionfold.gl.G.bind_frame(0x8D40, s.stage.frame)
+        millionfold.gl.G.viewport(0, 0, wide, high)
+    }
     millionfold.gl.G.enable(0x0BE2)
     millionfold.gl.G.blend(0x0302, 0x0303)
     millionfold.gl.G.write_depth(1)
@@ -1370,12 +1405,27 @@ priv fn Scene.bind_lists(s: Scene) needs { millionfold.gl.G } {
     millionfold.gl.G.bind_base(0x90D2, 3, s.stock.pieces.buffer)
 }
 
+/// Finds how near things shade and light each other in what is drawn so far, for the next frame.
+priv fn Scene.look_near(s: Scene, lines: f32) needs { millionfold.gl.G } {
+    let w = (s.stage.width + 1) / 2
+    let h = (s.stage.height + 1) / 2
+    millionfold.gl.G.disable(0x0B71)
+    full_screen(s, s.stage.near_frame[0], w, h, s.stage.flat, s.p.nearby, lines, 5.0, 2.2, 0.22)
+    full_screen(s, s.stage.near_frame[1], w, h, s.stage.near[0], s.p.smooth, 0.0, 0.0, 0.0, 0.0)
+    full_screen(s, s.stage.near_frame[2], s.stage.width, s.stage.height, s.stage.near[1], s.p.widen, 0.0, 0.0, 0.0, 0.0)
+    millionfold.gl.G.enable(0x0B71)
+    millionfold.gl.G.active(0x84C0)
+    millionfold.gl.G.bind_texture(0x0DE1, s.land.heights)
+}
+
 priv fn Scene.bind_pictures(s: Scene) needs { millionfold.gl.G } {
     millionfold.gl.G.active(0x84C2)
     millionfold.gl.G.bind_texture(0x8C1A, s.shadow)
-    let units: [(u32, u32); 12] = [
+    let units: [(u32, u32); 15] = [
         (0x84C0, s.land.heights), (0x84C1, s.land.tiles), (0x84C4, s.grain), (0x84C5, s.land.lots), (0x84C6, s.land.city)
         (0x84C7, s.pool), (0x84C8, s.town), (0x84C9, s.flora.leaves), (0x84CC, s.land.painted), (0x84CD, s.land.levels), (0x84DA, s.land.yards), (0x84DB, s.land.quarter)
+        // Of the frame before, until everything solid is drawn.
+        (0x84CA, s.stage.flat), (0x84CB, s.stage.deep), (0x84D4, s.stage.near[2])
     ]
     s.paint.bind()
     for u in units {

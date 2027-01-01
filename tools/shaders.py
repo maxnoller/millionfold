@@ -27,7 +27,7 @@ cs=fn('glCreateShader',I,I); ss=fn('glShaderSource',None,I,I,C.POINTER(C.c_char_
 cp=fn('glCreateProgram',I); at=fn('glAttachShader',None,I,I); lk=fn('glLinkProgram',None,I); pi=fn('glGetProgramiv',None,I,I,C.POINTER(I)); pl=fn('glGetProgramInfoLog',None,I,I,V,C.c_char_p)
 N=re.search(r'const N: u64 = (\d+)',open('src/world.blood').read())[1]
 AIR='#define AIR_FAR 5200.0\n'
-def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+AIR+define+sh('FRAME')+(const('sky','READ')+sh('LIGHT')+const('surfaces','SURFACES') if light else '')+body
+def full(define,light,body): return '#version 430 core\n#define MAP %s.0\n'%N+AIR+define+sh('FRAME')+(const('sky','READ')+sh('LIGHT')+const('scans','GLSL')+const('surfaces','SURFACES') if light else '')+body
 bad=0
 def prog(name,v,f):
     global bad; p=cp(); r=I(); b=C.create_string_buffer(6000)
@@ -56,4 +56,7 @@ HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define 
 for n in ('AROUND_F','BETWEEN_F'): prog('sky '+n,full('',0,sh('FULL_V')),full(HEAD,0,const('sky','MARCH')+const('sky',n)))
 prog('post',full('',0,sh('FULL_V')),full('',0,sh('FILM')+sh('POST_F')))
 prog('photo',const('post','FULL'),const('post','SHARED')+sh('FILM')+const('post','FINISH'))
+prog('nearby',full('',0,sh('FULL_V')),full('',0,const('nearby','NEARBY_F')))
+prog('smooth',full('',0,sh('FULL_V')),full('',0,const('nearby','SMOOTH_F')))
+prog('widen',full('',0,sh('FULL_V')),full('',0,const('nearby','WIDEN_F')))
 print('errors',bad); sys.exit(bad>0)
