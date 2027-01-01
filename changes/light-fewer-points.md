@@ -1,0 +1,1 @@
+- **Faster pictures**: Middle and High take about a sixth less time a frame, and far houses flicker less
