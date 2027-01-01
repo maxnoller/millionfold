@@ -17,23 +17,43 @@ queue=${QUEUE:-tools/card.sh}
 turn() { # turn picture|measure COMMAND...
     if [ -x "$queue" ]; then "$queue" "$@"; else shift; flock /tmp/millionfold-gpu.lock "$@"; fi
 }
+# Programs that ask for the card by themselves do so for each view and load the town once. An older one has the card from its start to
+# its end, so it starts for each view, that others get at the card in between; then the other one does the same, to be compared.
+asks=yes
+for p in "$before" "$after" "$queue"; do [ -d "$p" ] || grep -qs CARD_TURN_VIEWS "$p" || asks=""; done
 take() { # take WHICH SOURCE VIEW...
     which=$1; from=$2; shift 2
     if [ -d "$from" ]; then ln -s "$(realpath "$from")" "$work/$which"; return; fi
     program=$(realpath "$from")
-    # One view for each turn, so that others get at the card in between and the desktop does not stand still.
     # shellcheck disable=SC2046 # one word for each view
     [ $# -gt 0 ] || set -- $(sed -n 's/^\([a-z][a-z-]*\) .*/\1/p' assets/views.txt)
-    for view; do
-        # shellcheck disable=SC2086
-        turn "$kind" "$program" views "$work/$which" "$view" --level "${LEVEL:-best}" ${PICTURES:+--pictures} ${FILM:+--film} --hidden
-    done
+    if [ -z "$asks" ]; then for view; do one "$view"; done; return; fi
+    # One start for each town: after another town a few small things are different.
+    large=$(awk '$2 == "million" {printf " %s ", $1}' assets/views.txt) small=""
+    for view; do case "$large" in *" $view "*) one "$view" ;; *) small="$small $view" ;; esac; done
+    # shellcheck disable=SC2086
+    [ -z "$small" ] || one $small
+}
+one() { # one VIEW...
+    # 75: the card's memory was full meanwhile, so the times do not count. Once more, then it is an error.
+    once "$@" || { [ $? -eq 75 ] && once "$@"; }
+}
+once() {
+    # shellcheck disable=SC2086
+    turn "$kind" "$program" views "$work/$which" "$@" --level "${LEVEL:-best}" ${PICTURES:+--pictures} ${FILM:+--film} --hidden
 }
 # The towns are grown before the card is asked for. Programs from before January 2027 cannot do that alone: they do it with the first view.
 if [ -f "$after" ] && grep -q "views --grow" "$after"; then "$(realpath "$after")" views --grow "$@"; fi
-take before "$before" "$@"
-take after "$after" "$@"
+if [ -f "$after" ]; then program=$(realpath "$after"); elif [ -f "$before" ]; then program=$(realpath "$before"); fi
 [ -n "$program" ] || { echo "one of the two has to be a program" >&2; exit 2; }
+# Both ask at once, so that they come one right after the other.
+(take before "$before" "$@") & first=$!
+(take after "$after" "$@") & second=$!
+trap 'pkill -P "$first,$second"; kill $first $second 2> /dev/null; wait; rm -rf "$work"; exit 143' TERM INT HUP
+failed=0
+wait $first || failed=$?
+wait $second || failed=$?
+[ $failed -eq 0 ] || exit $failed
 "$program" views --pair "$work/before" "$work/after" "$work/sheets" "$@" 2> "$dir/table.md"
 for sheet in "$work"/sheets/*.png; do
     out="$dir/$(basename "$sheet" .png).jpg"

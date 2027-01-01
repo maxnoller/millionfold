@@ -35,7 +35,7 @@ pub struct Jam {
 }
 
 /// Where a part of the roads that is cut off comes nearest to the rest: a place on each side.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Gap {
     known: bool = false, x: f32 = 0.0, y: f32 = 0.0, to_x: f32 = 0.0, to_y: f32 = 0.0
     /// Houses stand between, and have to go for a street.
@@ -44,6 +44,21 @@ pub struct Gap {
     water: bool = false
     /// It leads from the town to the motorway or over the edge of the map.
     out: bool = false
+    /// Tiles to the right of the straight line, or to the left if negative, at which a second road runs beside the first.
+    off: f32 = 0.0
+}
+
+/// A second avenue beside one that is full, with its price and the buildings that have to go for it.
+@derive(Copy)
+pub struct Beside { gap: Gap = Gap {}, cost: i64 = 0, houses: u64 = 0 }
+
+/// The corners of the way, both ends among them.
+pub fn Gap.corners(g: Gap) -> Vec<millionfold.roads.Point> {
+    let (a, b) = (g.here(), g.there())
+    if g.off == 0.0 { return [a, b] }
+    let h = b.minus(a).unit()
+    let (x, z) = (- h.z * g.off, h.x * g.off)
+    [a, millionfold.roads.Point { x: a.x + x, z: a.z + z }, millionfold.roads.Point { x: b.x + x, z: b.z + z }, b]
 }
 
 pub fn Gap.here(g: Gap) -> millionfold.roads.Point { millionfold.roads.Point { x: g.x, z: g.y } }
@@ -175,6 +190,10 @@ pub struct Facts {
     /// ordered from outside that found no way in.
     larder: f32 = 1.0
     gate: bool = false
+    /// The street of the town over the edge that holds up the most, if an avenue there would let more through.
+    outlet: Jam = Jam {}
+    /// Where a second avenue would take the cars off the fullest one.
+    beside: Beside = Beside {}
     kept_out: f32 = 0.0
     /// Where a road out of the town would be shortest, while it has none.
     way: WayOut = WayOut {}
@@ -323,6 +342,8 @@ pub struct Look {
     /// What the wells lift for good, and how far the searches for water have come.
     draw: millionfold.services.Draw = millionfold.services.Draw {}
     banks: Rings = Rings {}, wells: Rings = Rings {}
+    /// Places tried for a second avenue.
+    tries: u64 = 0
     /// Homes without a park nearby.
     dull: Vec<millionfold.coverplan.Need> = []
 }
@@ -550,7 +571,8 @@ priv fn Look.sum_up(mut l: Look, c: millionfold.city.City, k: u64, whole: bool) 
         1 => {
             if l.f.smoky.worst != 0 { l.f.smoke_from = source(c, l.f.smoky) }
             l.f.jam = jam(c.net)
-            if l.f.jam.load > 1.0 { l.f.jam.widen(c.w, c.net) }
+            if l.f.jam.load > 1.0 && l.f.jam.capacity < millionfold.world.Road.Avenue.capacity() { l.f.jam.widen(c.w, c.net) }
+            if l.f.gate && l.f.kept_out > 0.0 { l.f.outlet = outlet(c.w, c.net, l.main.to_u32()) }
         }
         2 => {
             if !short { return .Nothing }
@@ -582,13 +604,17 @@ priv fn Look.sum_up(mut l: Look, c: millionfold.city.City, k: u64, whole: bool) 
             let mark = l.f.way.foreign
             if mark.known { l.f.way.land = millionfold.estate.survey(c, millionfold.estate.piece_at(mark.x.to_u64(), mark.y.to_u64())).price }
         }
-        _ => if !l.find_gap(c, k - 8) { return .Nothing }
+        8 => {
+            if l.f.jam.load <= 1.0 || l.f.jam.capacity < millionfold.world.Road.Avenue.capacity() { return .Nothing }
+            while !l.find_second(c) { if !whole { return .Part } }
+        }
+        _ => if !l.find_gap(c, k - 9) { return .Nothing }
     }
     .All
 }
 
-/// The pieces of the sum: eight things, and then the six gaps.
-const SUMS: u64 = 14
+/// The pieces of the sum: nine things, and then the six gaps.
+const SUMS: u64 = 15
 
 /// How well a service reaches a tile. The map of the services is painted anew every fourth day only, and would let the
 /// advisor ask again for what has been open for days.
@@ -1000,13 +1026,88 @@ priv fn jam(net: millionfold.traffic.Net) -> Jam {
     j
 }
 
-/// What it takes to make the street with the jam an avenue, all of it as the tool "Another kind" does. The roads may have changed
-/// since the traffic was counted: then only a street that is still the same has an answer, for its number may have gone to another.
-priv fn Jam.widen(mut j: Jam, w: millionfold.world.World, net: millionfold.traffic.Net) {
-    if j.segment == 0 || !w.roads.live || j.segment.to_u64() > w.roads.segments.len() { return }
+/// The fullest street from the piece of the network `home` over the edge of the map. What kind of road crosses the edge decides how
+/// many goods get through. Avenues and the motorway are left out: they are as wide as the tool makes them.
+priv fn outlet(w: millionfold.world.World, net: millionfold.traffic.Net, home: u32) -> Jam {
+    let j = Jam {}
+    if !w.roads.live { return j }
+    for v in 0..net.spots.len() {
+        if !net.spots[v].outside || net.piece[v] != home { continue }
+        let .Some(way) = w.roads.exit(net.spots[v].key) else { continue }
+        for k in 0..net.edges.len() {
+            let e = net.edges[k]
+            if e.key / 2 != way.segment || e.capacity >= millionfold.world.Road.Avenue.capacity() { continue }
+            let load = e.flow / e.capacity
+            if j.segment > 0 && load <= j.load { continue }
+            let at = net.curves[k].at(0.5)
+            j = Jam { load, capacity: e.capacity, x: at.x, y: at.z, roads: 1, segment: way.segment + 1 }
+        }
+    }
+    j.widen(w, net)
+    j
+}
+
+/// Whether the street with the jam is still the one that the traffic was counted on: its number may have gone to another.
+priv fn Jam.stands(j: Jam, w: millionfold.world.World, net: millionfold.traffic.Net) -> bool {
+    if j.segment == 0 || !w.roads.live || j.segment.to_u64() > w.roads.segments.len() { return false }
     let s = w.roads.segments[j.segment - 1]
     let same = net.edges.any({ e => e.key / 2 + 1 == j.segment && e.road == s.kind })
-    if !s.alive || !same || s.curve.at(0.5).gap(millionfold.roads.Point { x: j.x, z: j.y }) > 1.0 { return }
+    s.alive && same && s.curve.at(0.5).gap(millionfold.roads.Point { x: j.x, z: j.y }) <= 1.0
+}
+
+/// How far beside a full avenue a second one may run, in tiles, the nearest first.
+priv const ASIDE: [f32; 5] = [3.0, 4.0, 5.0, 6.0, 8.0]
+
+/// The full part of the avenue with the jam, from one end to the other: where a second one leaves it and comes back.
+priv fn Jam.part(j: Jam, w: millionfold.world.World, net: millionfold.traffic.Net) -> Option<(millionfold.roads.Point, millionfold.roads.Point)> {
+    if j.load <= 1.0 || !j.stands(w, net) || w.roads.segments[j.segment - 1].kind != .Avenue { return .None }
+    let (a, b) = (w.roads.segments[j.segment - 1].curve.a, w.roads.segments[j.segment - 1].curve.d)
+    let mid = millionfold.roads.Point { x: j.x, z: j.y }
+    let street = w.roads.street(j.segment - 1)
+    let ends: Vec<millionfold.roads.Point> = [a, b]
+    for k in 0..net.edges.len() {
+        let e = net.edges[k]
+        if e.flow <= e.capacity * NEARLY || e.road != .Avenue || net.curves[k].at(0.5).gap(mid) > AROUND || !street.contains(e.key / 2) { continue }
+        for p in [w.roads.segments[e.key / 2].curve.a, w.roads.segments[e.key / 2].curve.d] { ends.push(p) }
+    }
+    for p in ends { for q in ends { if p.gap(q) > a.gap(b) { a = p; b = q } } }
+    .Some((a, b))
+}
+
+/// The second avenue between two points of a full one, so far aside, if it can be built there.
+///
+/// In towns played to 100,000 people it brought the full one under its limit each time, which a street there seldom did, and a
+/// motorway in its place cost the town more hours than it won.
+priv fn second(w: millionfold.world.World, ends: (millionfold.roads.Point, millionfold.roads.Point), off: f32) -> Beside {
+    let (a, b) = ends
+    let gap = Gap { known: true, x: a.x, y: a.z, to_x: b.x, to_y: b.z, off }
+    let way = gap.corners()
+    let paths: Vec<millionfold.roads.Path> = [millionfold.roads.Path { curve: millionfold.roads.straight(way[k], way[k + 1]) } for k in 0..way.len() - 1]
+    let g = millionfold.roads.Land { purse: 1_000_000_000_000, ..millionfold.roadcity.ground(w) }
+    let .Ok(e) = try w.roads.tried(g, millionfold.roads.Order { paths, kind: .Avenue, clear: true }) else { return Beside {} }
+    Beside { gap: Gap { blocked: e.displaced.len() > 0, ..gap }, cost: e.cost, houses: e.displaced.len() }
+}
+
+/// Tries one place for the second avenue: right and left of the full one, then further off, until one fits. Of two that are
+/// equally far the one where fewer buildings have to go is taken. Each try is laid out on a copy of the roads there, and takes
+/// two to three thousandths of a second in a city of a million. True when it is done.
+priv fn Look.find_second(mut l: Look, c: millionfold.city.City) -> bool {
+    let .Some(ends) = l.f.jam.part(c.w, c.net) else { return true }
+    let aside = ASIDE[l.tries / 2]
+    let b = second(c.w, ends, if l.tries % 2 == 0 { aside } else { - aside })
+    if b.gap.known && (!l.f.beside.gap.known || b.houses < l.f.beside.houses) { l.f.beside = b }
+    l.tries += 1
+    l.tries == ASIDE.len * 2 || l.tries % 2 == 0 && l.f.beside.gap.known
+}
+
+/// A part of a street counts as full from this share of its limit on, and belongs to a jam up to so many tiles from it.
+priv const NEARLY: f32 = 0.9
+priv const AROUND: f32 = 18.0
+
+/// What it takes to make the street with the jam an avenue, all of it as the tool "Another kind" does. The roads may have changed
+/// since the traffic was counted: then only a street that is still the same has an answer.
+priv fn Jam.widen(mut j: Jam, w: millionfold.world.World, net: millionfold.traffic.Net) {
+    if !j.stands(w, net) { return }
     j.seen = true
     let ids: Vec<u32> = [q.0 for q in millionfold.roadtool.flow(w.roads, j.segment - 1, true)]
     let g = millionfold.roads.Land { purse: 1_000_000_000_000, ..millionfold.roadcity.ground(w) }
