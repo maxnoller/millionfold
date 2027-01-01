@@ -59,9 +59,9 @@ prog('live',full('#define LIVE\n',0,st),full('#define LIVE\n',1,sh('LIVE_F')))
 prog('live_cast',full('#define LIVE\n#define CAST\n',0,st),full('',0,sh('DEPTH_F')))
 prog('mesh_plain',full(P,0,st),full(P,1,houses))
 prog('mesh_plain_melt',full(P+M,0,st),full(P+M,1,houses))
-A=P+'#define AWAY\n'
-prog('mesh_away',full(A,0,st),full(A,1,houses))
-prog('mesh_away_melt',full(A+M,0,st),full(A+M,1,houses))
+H='#define HOUSE\n'
+for n,d in ('house',H),('house_plain',H+P),('house_away',H+P+'#define AWAY\n'):
+    prog(n,full(d,0,st),full(d,1,houses)); prog(n+'_melt',full(d+M,0,st),full(d+M,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
 FL=lambda *n:''.join(const('flora_glsl',k) for k in n); T=M+'#define THIN 260.0\n#define PICTURES 22\n#define VIEWS 99\n'; K='#define CAST\n'
 prog('trees',full(T,0,FL('TREE','NEAR_V')),full(T,1,FL('YEAR','GREEN','NEAR_F')))
