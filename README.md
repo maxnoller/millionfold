@@ -97,7 +97,7 @@ You need Linux on x86-64 (Ubuntu 22.04 or newer, or similar), X11 or XWayland, a
 
 ## Build it
 
-Install Blood 0.0.28, a C compiler to link with, and the headers of GL, EGL, X11 and ALSA. Then, in this folder:
+Install Blood 0.0.30, a C compiler to link with, and the headers of GL, EGL, X11 and ALSA. Then, in this folder:
 
 ```sh
 blood build -o build/millionfold --release
