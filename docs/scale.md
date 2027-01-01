@@ -379,10 +379,13 @@ both started with the same number. Rented machines cannot show a few percent: th
 | bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 | the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
 | long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
-| **lorries out of a bend, short pieces of a ring, where bicycles wait (#170)** | 1 to 24 | **0** | 0 | 0 | 834 s |
+| lorries out of a bend, short pieces of a ring, where bicycles wait (#170) | 1 to 24 | 0 | 0 | 0 | 834 s |
+| the same with the lights of #175, as it came to `main` | 1 to 24 | 2, in 1 meeting | 0 | 0 | 885 s |
+| **bicycles wait clear of lorries that cut a corner out of a roundabout (#238)** | 1 to 24 | **0** | 0 | 0 | 885 s |
 
-This is no promise for every city: any change of the rules gives every city another course, so these seeds run again after each change of how vehicles
-drive. With the lights of #175 they did, and seed 14 had 2 overlaps in 1 meeting: a lorry in a roundabout and a bicycle that waited at its line.
+**No overlap in twenty-four cities**, 24,130 to 37,589 vehicles. This is no promise for every city: any change of the rules gives every city another course, and
+three versions on the way to this one were clean in 23 of 24, each with another seed. So these seeds run again after each change of how vehicles drive, on the
+state that goes to `main`.
 **Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
 not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
 `streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
