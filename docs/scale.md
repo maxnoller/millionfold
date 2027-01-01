@@ -314,6 +314,36 @@ both started with the same number. Rented machines cannot show a few percent: th
 **Not reached yet:** the aim is no overlap at all. In seed 14 a taxi touched a car that left the same lane more slowly on a long fork, in seed 22 a lorry that
 left a roundabout touched a bicycle. Both are repaired since, and the twenty-four seeds have yet to show it. Some vehicles stand for more than ten minutes.
 
+**Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
+pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after
+10,000 steps (before #142):
+
+| Trips an hour | Seeds | Vehicles | Standing over five minutes | Over ten |
+|---|---|---|---|---|
+| 1,000,000 | 17, 9, 15, 2, 5, 12 | 33,900 to 36,400 | 636 to 1,022 | 0 to 93 |
+| 500,000 | 17, 9, 2 | 44,400 to 45,000 | 400 to 686 | 7 to 15 |
+| 200,000 | 17 | 33,700 | 206 | 0 |
+| 100,000 | 17, 9, 2 | 20,300 to 21,200 | 4, 2, 0 | 0 |
+| 50,000 | 17, 9 | 10,300 | 0 | 0 |
+
+So waits are judged at 100,000 trips, which still keeps more than 20,000 vehicles on the road; overlaps are looked for at 1,000,000.
+
+**In saved cities** it is the same: the street near the camera is sent more cars than its lanes can take. The traffic model counts each car three times,
+since the map is about a third as wide as a real city (`Purpose.rush` in `src/travel.blood`), and the street takes that number as it is. Ten minutes, one
+seed each, `jams 6000 CITY.city X Z RULE SHARE`:
+
+| Streets around | Cars sent | Vehicles at the end | Standing over a minute | Longest wait |
+|---|---|---|---|---|
+| million city, 512.5 512.5 | all | 3,941 | 500 | 286 s |
+| | a third | 1,482 | 62 | 172 s |
+| | a third, lights where the model has them | 1,431 | 99 | 160 s |
+| Velmouth, 470 437.5 | all | 919 | 24 | 273 s |
+| | a third | 261 | 15 | 76 s |
+| | a third, lights where the model has them | 223 | 0 | 49 s |
+
+With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
+roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
+
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
 their stops, land, rules, undo and redo), flies from place to place at street level, and half the time also presses keys and clicks at random. After every order
