@@ -16,9 +16,9 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
-| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames |
+| `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it and who waits |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
-| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine |
+| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
 
 ## Reading the code
 Ask the compiler before you read a file: it answers in seconds, and a whole file or long ranges of one fill your memory.
