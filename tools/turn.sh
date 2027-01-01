@@ -5,9 +5,12 @@
 #   everything else:         up to six at a time, and only while 5 GB of memory are free: a compiler takes up to 2.5 GB,
 #                            and too many at once end in "out of memory", which has already stopped an agent
 # In each lane, whoever came first goes first. `tools/turn.sh` alone shows who has a turn.
+# Each gets two threads, unless BLOOD_THREADS and BLOOD_JOBS say otherwise: a compiler left alone takes all twelve.
+export BLOOD_THREADS="${BLOOD_THREADS:-2}" BLOOD_JOBS="${BLOOD_JOBS:-2}"
+came=$(date +%s)
 turns=${TURNS:-/tmp/millionfold-turn}
 if [ $# -eq 0 ]; then
-  sed -n 2,7p "$0"
+  sed -n 2,8p "$0"
   for f in "$turns".q? "$turns".[1-6]; do
     [ -e "$f" ] && ! flock -n "$f" true && echo "${f##*.}: $(cat "$f.who" 2> /dev/null)"
   done
@@ -37,6 +40,8 @@ while :; do
       if free; then
         echo "$(date +%H:%M) $(basename "$PWD") $*" | cut -c1-150 > "$turns.$k.who"
         exec 7>&-
+        waited=$(($(date +%s) - came))
+        [ $waited -lt 3 ] || echo "waited $waited s for the turn" >&2
         exec nice -n "$kind" "$@"
       fi
       flock -u 9
