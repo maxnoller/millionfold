@@ -1,0 +1,1 @@
+- **Choosing a land**: its picture and the founding of a city on it come up in about a third of the time
