@@ -1,1 +1,1 @@
-- **Cables of large bridges no longer flicker** when they are seen from far away.
+- **Cables of large bridges no longer flicker** and no longer fall into dots when they are seen from a distance.

@@ -15,7 +15,7 @@ program=""
 kind=measure; [ -z "${PICTURES:-}" ] || kind=picture
 queue=${QUEUE:-tools/card.sh}
 turn() { # turn picture|measure COMMAND...
-    if [ -x "$queue" ]; then "$queue" "$@"; else shift; flock /tmp/millionfold-gpu.lock "$@"; fi
+    if [ -x "$queue" ]; then "$queue" "$@"; else shift; MILLIONFOLD_TURN=1 flock /tmp/millionfold-gpu.lock "$@"; fi
 }
 # Programs that ask for the card by themselves do so for each view and load the town once. An older one has the card from its start to
 # its end, so it starts for each view, that others get at the card in between; then the other one does the same, to be compared.
