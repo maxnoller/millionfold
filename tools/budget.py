@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """budget.py BEFORE AFTER [VIEW...]   Does a picture keep to the time that docs/realism.md gives each level?
 
-Takes million, night, towers and avenue (or the views named) at Best, High and Middle with two programs in turns, PAIRS=2 times, and
-prints the table for docs/views.md. Exit code 1: AFTER is over a limit. Each view of each round is one turn at the card of about a
-minute and a half. Both programs must know `millionfold views`; what each pass takes is told by those from January 2027 on.
-URGENT=1 lets `million` go before others at the card.
+Takes million, night, towers and pavement (or the views named) at Best, High and Middle with two programs, PAIRS=2 times, and prints the
+table for docs/views.md. Exit code 1: AFTER is over a limit. Both programs must know `millionfold views`; what each pass takes is told
+by those from January 2027 on. URGENT=1 lets `million` go before others at the card.
 Without a card, or beside another program on it, the figures say nothing.
 """
 import os
@@ -12,32 +11,30 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LIMITS = {"best": 16.0, "high": 11.0, "middle": 7.0}
-VIEWS = ["million", "night", "towers", "avenue"]
+VIEWS = ["million", "night", "towers", "pavement"]
 NAMED = 4  # so many passes, the dearest first
 FULL = 75  # from card.sh: the card's memory was nearly full, the times do not count
 
 
-def turn(before, after, view, out):
-    """One turn at the card: all levels, both programs one right after the other."""
-    for level in LIMITS:
-        for which, program in (("before", before), ("after", after)):
-            to = Path(out, which, level)
-            to.mkdir(parents=True, exist_ok=True)
-            load = Path("/proc/loadavg").read_text().split()[0]
-            told = subprocess.run([program, "views", to, view, "--level", level, "--hidden"], capture_output=True, text=True)
-            if told.returncode:
-                sys.exit(f"{program} {view} {level}: {told.stderr.strip()}")
-            with Path(out, "load").open("a") as f:
-                f.write(load + "\n")
-
-
-def ask(before, after, view, out):
-    """Stands in line at the card for one turn."""
-    env = {k: v for k, v in os.environ.items() if k != "URGENT" or view == "million"}
-    return subprocess.Popen(["tools/card.sh", "measure", sys.executable, "tools/budget.py", "--turn", before, after, view, out], env=env)
+def take(program, out, level, views):
+    """One program at one level, called directly, so that it asks for the card by itself if it can. Answers the load of the computer."""
+    out.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k != "URGENT" or "million" in views}
+    for _ in range(3):
+        told = subprocess.run(["tools/card.sh", "measure", program, "views", out, *views, "--level", level, "--hidden"],
+                              capture_output=True, text=True, env=env)
+        if told.returncode == 0:
+            return float(Path("/proc/loadavg").read_text().split()[0])
+        if told.returncode != FULL:
+            break
+    # Told at once, for the others may wait at the card for a long time yet.
+    print(f"{program} {' '.join(views)} {level}: exit code {told.returncode}\n{told.stderr.strip()}", file=sys.stderr, flush=True)
+    sys.exit("a measurement failed, see above")
 
 
 def read(text, view):
@@ -63,34 +60,36 @@ def row(view, level, before, after):
 
 
 def main(args):
-    if args[:1] == ["--turn"]:
-        return turn(*args[1:])
     if len(args) < 2 or args[0].startswith("-"):
         sys.exit(__doc__)
-    before, after = (str(Path(p).resolve()) for p in args[:2])
+    programs = {"before": str(Path(args[0]).resolve()), "after": str(Path(args[1]).resolve())}
     os.chdir(Path(__file__).resolve().parent.parent)
     views = args[2:] or VIEWS
     rounds = int(os.environ.get("PAIRS", "2"))
     for name in ("DISPLAY", "WAYLAND_DISPLAY"):
         os.environ.pop(name, None)
-    subprocess.run([after, "views", "--grow", *views], check=True)
-    with tempfile.TemporaryDirectory() as work:
-        # All ask at once, in the order of the rounds: others get their turn between two views.
-        turns = [(v, f"{work}/{r}/{v}") for r in range(rounds) for v in views]
-        for _ in range(3):
-            waiting = [(t, ask(before, after, *t)) for t in turns]
-            codes = [(t, w.wait()) for t, w in waiting]
-            if any(code not in (0, FULL) for _, code in codes):
-                sys.exit("a measurement failed, see above")
-            turns = [t for t, code in codes if code == FULL]
-        if turns:
-            sys.exit("the card's memory was full three times, see above")
-        loads = [float(x) for p in Path(work).glob("*/*/load") for x in p.read_text().split()]
+    subprocess.run([programs["after"], "views", "--grow", *views], check=True)
+    # One start for each town: loading it takes longer than the pictures.
+    towns = [part for part in ([v for v in views if v == "million"], [v for v in views if v != "million"]) if part]
+    with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(64) as line:
+        asked = []
+        for r in range(rounds):
+            for town in towns:
+                for level in LIMITS:
+                    for which, program in programs.items():
+                        asked.append(line.submit(take, program, Path(work, str(r), which, level, town[0]), level, town))
+                        time.sleep(0.05)  # they stand in line in this order
+        loads = [a.result() for a in asked]
+
+        def found(r, which, level, view):
+            first = next(t[0] for t in towns if view in t)
+            return read(Path(work, str(r), which, level, first, "times.txt").read_text(), view)
+
         print("| View | Level | Limit, ms | Before | After | Fits | Dearest passes after |\n|---|---|---|---|---|---|---|")
         good = True
         for v in views:
             for level in LIMITS:
-                got = [[read(Path(work, str(r), v, w, level, "times.txt").read_text(), v) for r in range(rounds)] for w in ("before", "after")]
+                got = [[found(r, w, level, v) for r in range(rounds)] for w in programs]
                 line, fits = row(v, level, *got)
                 good = good and fits
                 print(line)
