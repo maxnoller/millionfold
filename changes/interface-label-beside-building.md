@@ -1,1 +1,2 @@
-- **The label leaves the building in sight**: what a building in hand costs and reaches now stands beside it, no longer over it.
+- **The label leaves the building in sight**: what a building in hand costs and reaches now stands beside it.
+- **Notices and the legend of a map**: notices no longer cover the legend, in small windows or with large text.
