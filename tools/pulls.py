@@ -91,13 +91,12 @@ def again(number):
                 break
             time.sleep(3)
         else:
-            sys.exit(f"#{number} IS CLOSED and does not open again: gh pr reopen {number}")
+            sys.exit(f"#{number} IS CLOSED and does not open again: {' '.join(turn)} state=open")
         if good or last or not newest(number, 30):
             break
     # GitHub forgets this when a pull request is closed.
-    if pull["auto_merge"]:
-        out("gh", "pr", "merge", number, "--squash", "--auto")
-    print(f"#{number} starts anew{'' if good else ', perhaps not on the newest state'}" + (", and merges by itself as before" if pull["auto_merge"] else ""))
+    merges = pull["auto_merge"] and merge(pull | {"state": "running"})
+    print(f"#{number} starts anew{'' if good else ', perhaps not on the newest state'}" + (", and merges by itself as before" if merges else ""))
 
 
 def all_tests():
@@ -112,6 +111,26 @@ def all_tests():
             print(f"ALL TESTS ON MAIN FAILED at {run['head_sha'][:8]}: {run['html_url']}")
         if end in ("success", "failure"):
             return
+
+
+def merge(pull):
+    """Lets GitHub squash it as soon as it is green. Only GraphQL can do that, so without it this says how else, and ends with False."""
+    n, sha = pull["number"], pull["head"]["sha"]
+    run = subprocess.run(["gh", "pr", "merge", str(n), "--squash", "--auto", "--match-head-commit", sha], capture_output=True, text=True)
+    if run.returncode == 0:
+        return True
+    if "rate limit" not in run.stderr.lower():
+        sys.exit(f"#{n} does not merge: {run.stderr.strip()}")
+    until = time.strftime("%H:%M", time.localtime(ask_limit()))
+    print(f"#{n} DOES NOT MERGE: the questions of this hour that `gh pr` needs are used up, until about {until}.")
+    if pull["state"] == "green":
+        print(f"    It is green, so this merges it at once: gh api -X PUT {API}/pulls/{n}/merge -f merge_method=squash -f sha={sha}")
+    return False
+
+
+def ask_limit():
+    """When GitHub counts the questions of `gh pr` from nothing again. This one is free."""
+    return json.loads(out("gh", "api", "rate_limit"))["resources"]["graphql"]["reset"]
 
 
 def one(number):
@@ -195,8 +214,8 @@ def main():
             print(f"#{n} waits for #{before}, then its author merges origin/main: {', '.join(p['with'][before])}")
         else:
             taken.append(n)
-            if not dry:
-                out("gh", "pr", "merge", str(n), "--squash", "--auto", "--match-head-commit", p["head"]["sha"])
+            if not dry and not merge(p):
+                continue
             print(f"#{n} {'would merge' if dry else 'merges'} as soon as its checks are green ({p['say']}): {p['title']}")
 
 
