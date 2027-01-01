@@ -31,7 +31,7 @@ Tried on 1 January 2027 with Blood 0.0.28, so that nobody has to try it again:
   never ran.
 
 ## Nor does another setting of the memory
-Each copy of a city is some fifty megabytes of fresh pages. Larger pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) halve what the system
+Each copy of a city is more than 75 megabytes of fresh pages. Larger pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) halve what the system
 spends on them, but that is 5 % of the tests on one thread and 2 s of 60 with four jobs. Keeping freed memory brings nothing.
 
 What would help is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
