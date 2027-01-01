@@ -207,8 +207,15 @@ places near streets. Before, undo copied the city and compared all of it; now wh
 | clear | 7.9 ms | 0.6 ms | 7.0 ms | 0.02 ms |
 | ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
 
-The worst of nine is an order at a shore, where the water of the whole map is worked out anew: lower 60 ms (78 before), ramp 64 (70), level 29 (34).
-Together with the quicker search for drowned houses and roads (measured later, load 19): lower 39, ramp 36, smooth 23, level 21.
+**At a shore** the water of the whole map is worked out anew. 1 January, load about 25, both versions twice in turn, nine orders of each sort within three
+tiles of water; the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all:
+
+| | Before | Since the map is looked at twice, not four times |
+|---|---|---|
+| an order | 31 to 39 ms, worst 68 | 22 to 28 ms, worst 35 |
+| taking it back | 31 to 40 ms, worst 63 | 22 to 31 ms, worst 53 |
+
+What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
 
 ## Blood 0.0.28 against 0.0.26
 
