@@ -1,0 +1,2 @@
+- **Works**: two plants side by side are never the same, unless the district has a style of its own, and then seldom
+- **Service buildings**: no more flicker on the yard of the clinic, the garage, the university's dome and parked buses
