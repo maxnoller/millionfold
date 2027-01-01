@@ -28,7 +28,7 @@ views instead of writing a loop. Programs built before January 2027 cannot ask; 
 end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
 `tools/views.sh` measures once more by itself.
 "DISTURBED" at its end says that the card also worked for the desktop or for a program outside the queue, for 10 % of its time or more:
-`million` then took 5 to 16 % longer, above all near meshes, plants and near light. Without that, nine starts stay within 1 %. All such
+`million` then took 5 to 16 % longer, above all near meshes, plants and near light. Without that, 24 starts lay within 1.3 %. All such
 errors go upwards, so measure again and compare the fastest rounds.
 Each sheet has before on the left and after on the right: above the whole picture, below a piece of it at full size.
 `/tmp/sheets/table.md` holds the table with times. Instead of a program, a folder of an earlier run will do.
