@@ -347,9 +347,14 @@ both started with the same number. Rented machines cannot show a few percent: th
 | the same, other seeds | 13 to 24 | 31, in 4 meetings | 0 | 0 | 933 s |
 | bicycles stay behind a tail (#94), long waits end (#104), and nobody comes out of a drive into which somebody turns | 1 to 24 | 4, in 1 meeting | 0 | 0 | 864 s |
 | the same with the cycle lane counted at drives (#113, #123) | 1 to 24 | 5, in 2 meetings | 0 | 0 | 886 s |
+| long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
+| **lorries out of a bend, short pieces of a ring, where bicycles wait (#170)** | 1 to 24 | **0** | 0 | 0 | 834 s |
 
-**Not reached yet:** the aim is no overlap at all. In seed 14 a taxi touched a car that left the same lane more slowly on a long fork, in seed 22 a lorry that
-left a roundabout touched a bicycle. Both are repaired since, and the twenty-four seeds have yet to show it. Some vehicles stand for more than ten minutes.
+**No overlap in twenty-four cities**, 24,130 to 37,471 vehicles. This is no promise for every city: two versions on the way to this one were clean in 23 of 24,
+each with another seed, for any change of the rules gives every city another course. So these seeds run again after each change of how vehicles drive.
+**Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
+not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
+`streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
 
 **Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
 pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after

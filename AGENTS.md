@@ -27,8 +27,8 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - `blood test --all-reaching src/land.blood --list`: the tests that a change of this file can reach (a minute; GitHub does it for you)
 - [docs/blood.md](docs/blood.md): what everybody got wrong in Blood at first, and what works. `blood guide list` has the rest,
   for the version that `package.blood` names: `blood` runs that one in each checkout. Signatures: `blood map --sig std.Vec.push`
-- Shaders: `python3 tools/shaders.py` translates them all in five seconds without a build, `tools/shaders.py soft` as a computer
-  without a graphics card does. Whatever is drawn fills a `Surface` (`surface(...)` in `src/surfaces.blood`) and ends in
+- Shaders: `python3 tools/shaders.py` translates them all in seconds without a build, as a computer without a graphics card does;
+  `tools/card.sh picture python3 tools/shaders.py card` does it on the card. Whatever is drawn fills a `Surface` (`surface(...)` in `src/surfaces.blood`) and ends in
   `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
 - `src/app.blood` is the game with its window, `scene` the picture, `city` a day of the simulation, `world` the map, `save` the files,
   `words` all texts in both languages. What is measured stands in [docs/scale.md](docs/scale.md)
@@ -55,9 +55,11 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - Times that matter: whatever draws takes `tools/card.sh measure`, everything else `tools/bench.sh`, never both. Both serve in the order
   of asking, end a run that takes too long, and keep the compilers of the others away from it. Compare two versions in turn, A B A B, and never
   with times from another hour: beside the others the same game has been 60 % slower. Of frames, compare the fastest runs that
-  `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)).
+  `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)). Times of frames without its line "others used up to N % of the
+  card" (older than #176) do not count: programs drew beside them without a turn. Measure again before anybody decides on them.
 - Never open a window on the user's display and never play sound on the user's speakers. Programs draw without a window unless told
-  `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop. In your own viewer:
+  `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop, and
+  without it a hidden program refuses (exit code 77). In your own viewer:
   `let hidden = millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`, and a line in
   `src/orders.blood`. Without the card, one at a time and with `--window`, which is the one of `xvfb-run`:
   `flock /tmp/millionfold-render.lock env -u DISPLAY LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program … --window`.
