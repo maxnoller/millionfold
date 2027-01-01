@@ -1,2 +1,2 @@
-- **Large cities are drawn faster**: houses more than four hundred metres away no longer pay for rooms, doors and letters
-  that nobody can see from there.
+- **Cities are drawn faster**: only houses close by pay for rooms behind the glass, scanned stones and streaks of rain. The
+  levels "Plain" and "Simple" do without them altogether and need much less of the graphics card.
