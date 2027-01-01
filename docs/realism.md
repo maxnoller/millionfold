@@ -15,7 +15,8 @@ What we keep: a million residents in a picture, levels of detail for everything,
 - **Compared with photographs, not with last week.** For each view: what gives it away as computed within one second? That
   is the next thing to do: [the ranked list](realism-list.md). Look at the picture at full size, and at pieces of it.
 - **Moving.** A film of forty frames in which nothing shimmers, pops, swims or leaves trails.
-- **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents:
+- **Fast.** Measured on a middle-class card of 2016 (8 GB, no ray tracing) at 1920×1080, 1,000,000 residents
+  ([how, and where we stand](views.md#the-time-a-frame-may-take)):
 
 | Level | Time on the card, at most | What it is |
 |---|---|---|
@@ -57,11 +58,11 @@ after `shaders.LIGHT`. `python3 tools/shaders.py` translates all shaders in seco
 **3. Vertices stay twelve floats** (`mesh.blood`): place and material, normal and glow, `u` and `v` in metres, tint, and the twelfth, which was 0:
 **variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. In the
 meshes of houses and decoration it already holds the pattern of windows and covers; there variety comes from the copy, `fract(plan.y)`. For
-`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. The one exception is
-`Marking`: paint on roads has no use for variety and keeps the shape of its line there and how worn the asphalt below it is, as a whole
-number (`roadmesh.Coat`). Tangents are derived in the shader.
+`LeafCard`, `u` and `v` are 0..1 within a picture of the leaf sheet, and variety picks the picture. The one exception are
+carriageways, `Asphalt` and `Marking` with a tint of 1 and more: tint, glow and variety tell there which road it is, how old it is, where one
+stands on it and which line is painted (`roadwear.blood`). Tangents are derived in the shader.
 
-**4. Materials** are added at the end of `mesh.Material`, never renumbered. The library decides which scan, size and roughness a material has.
+**4. Materials** are added to `mesh.Material`, never renumbered; the table there says who may take which numbers. The library decides which scan, size and roughness a material has.
 
 **5. Pictures bound for all programs** (`binding`): 0 to 13 as today, but 9 becomes the table of trees. 14 surfaces, colour. 15 surfaces, relief,
 roughness and openness. 16 leaves. 17 sky around the camera. 18 light of the sky from every direction, blurred by roughness. 19 air between here and
@@ -71,7 +72,8 @@ free: ask the lead.
 Uniforms for all programs go into `Frame`, at its end.
 
 **6. A frame** runs in this order: shadows, depth with normals and movement, occlusion and indirect light, opaque surfaces, sky and clouds, water and glass, air,
-reflections, smoothing over time, glow, exposure and tone, interface. Everything that moves says where it was in the frame before.
+reflections, smoothing over time, glow, exposure and tone, interface. Whatever moves by itself draws with stencil 1, so that smoothing does not
+mix it with what was there before (see `src/steady.blood`).
 
 **7. Levels of detail** stay the business of whoever owns the model, and each step is measured. A thing that is smaller than a pixel must
 have the average colour, roughness and brightness of the thing near by.
