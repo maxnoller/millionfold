@@ -51,7 +51,8 @@ Each sheet has before on the left and after on the right: above the whole pictur
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
   `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
   `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other, and twelve each of
-  a quick turn, of the first moments after a jump of the camera, of a street that goes on before a camera that stands, and of a map laid over it.
+  a quick turn, of the first moments after a jump of the camera, of a street that goes on before a camera that stands, and of a map laid over it
+  and taken off again.
 
 ## The time a frame may take
 
