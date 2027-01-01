@@ -1,0 +1,243 @@
+/// Roads from far away. From the first coarser level on, kerbs, lanes, planted strips and lines are narrower than a point of
+/// the picture, and whatever falls between its samples would sparkle as the camera moves. So a road is one surface there,
+/// and what lies across it is a table of colours: each point of the picture takes the mean of all that it covers.
+namespace millionfold.roadmesh
+
+/// The table has so many cells from one edge of the road to the other. `shaders.MESH_F` knows this number as well.
+pub const CELLS: u64 = 128
+/// Metres at either end of a road, near a joint, where the lines and the planted strips are missing.
+const BARE: f32 = 6.0
+
+/// The floats of one table: two times four for every edge of a cell, and four times four for the plan of the road.
+const TABLE: u64 = (CELLS + 1) * 8 + 16
+
+/// A colour as light, how much of it is grass, whose colour the season gives, and how much asphalt, whose colour comes from
+/// `road_mean` in `roadglsl.STREET`.
+@derive(Copy, Eq, Show)
+pub struct Tone { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0, grass: f32 = 0.0, tar: f32 = 0.0 }
+
+fn Tone.plus(a: Tone, b: Tone, k: f32) -> Tone { Tone { r: a.r + b.r * k, g: a.g + b.g * k, b: a.b + b.b * k, grass: a.grass + b.grass * k, tar: a.tar + b.tar * k } }
+
+/// As `lin` in the shaders.
+priv fn lit(r: f32, g: f32, b: f32) -> Tone { Tone { r: r * r * (0.3 + 0.7 * r), g: g * g * (0.3 + 0.7 * g), b: b * b * (0.3 + 0.7 * b) } }
+
+/// What a material comes to on the whole, with its grain left out: the numbers are those of `shaders.MESH_F`.
+fn tone(s: Skin) -> Tone {
+    match s.of {
+        .Asphalt => Tone { tar: 1.0 }
+        .Paving => lit(std.f32.lerp(0.72, 0.64, s.tint), std.f32.lerp(0.69, 0.60, s.tint), std.f32.lerp(0.64, 0.55, s.tint))
+        .Grass => Tone { grass: 1.0 }
+        .Soil => lit(std.f32.lerp(0.49, 0.35, s.tint), std.f32.lerp(0.38, 0.27, s.tint), std.f32.lerp(0.27, 0.205, s.tint))
+        .Timber => lit(0.70, 0.57, 0.41)
+        .Paint => lit(0.18, 0.21, 0.25)
+        // White paint has yellowed and is dusty.
+        .Marking => Tone { r: 0.50, g: 0.485, b: 0.445 }
+        _ => lit(0.70, 0.69, 0.66)
+    }
+}
+
+/// What lies left and right between the kerb and the footpaths, and the footpaths themselves.
+fn dressing(p: Profile, form: millionfold.roads.Form, bare: bool) -> (Skin, Skin, Skin) {
+    let slab = Skin { of: .Paving }
+    if form != .Ground {
+        let path = if p.k > 0.0 { slab } else { stone(0.5) }
+        return (path, path, path)
+    }
+    let left = if bare && p.k > 0.0 { slab } else if p.l.verge == .Grass { lawn(0.5) } else { Skin { of: p.l.verge } }
+    let right = if bare && p.k > 0.0 { slab } else if p.r.verge == .Grass { lawn(0.5) } else { Skin { of: p.r.verge } }
+    (left, right, Skin { of: p.path })
+}
+
+/// The strips of a carriageway that have a colour of their own, by their middle and half their width. `STREET` finds the same
+/// ones in the plan of the road.
+fn dyes(p: Profile) -> Vec<(f32, f32, Tone)> {
+    let v: Vec<(f32, f32, Tone)> = []
+    if p.plaza || p.walk { return v }
+    for side in [-1.0f32, 1.0f32] {
+        let f = if side > 0.0 { p.r } else { p.l }
+        if f.cycle > 0.0 { v.push((side * (f.drive + f.park + f.cycle * 0.5), f.cycle * 0.5, Tone { r: 0.045, g: 0.094, b: 0.059, tar: 0.25 })) }
+        if bussed(f) { v.push((side * (f.drive - p.lane * 0.5), p.lane * 0.5, Tone { r: 0.15, g: 0.047, b: 0.034, tar: 0.25 })) }
+        if trammed(f) { v.push((p.split + side * (p.med * 0.5 + p.lane * 0.5), 1.2, Tone { r: 0.255, g: 0.245, b: 0.222 })) }
+    }
+    v
+}
+
+priv fn bussed(f: Flank) -> bool { f.lanes > 0 && f.has(millionfold.roads.SIDE_BUS_LANE) }
+priv fn trammed(f: Flank) -> bool { f.lanes > 0 && f.has(millionfold.roads.SIDE_TRAM) && !(bussed(f) && f.lanes == 1) }
+
+priv fn flags(f: Flank) -> f32 { (if bussed(f) { 1.0f32 } else { 0.0 }) + (if trammed(f) { 2.0f32 } else { 0.0 }) }
+
+/// Where lanes and strips lie across a road, in the order that `STREET` reads. The fourth is the class of the road from 1 to
+/// 4, negative where traffic keeps left.
+priv fn plan(p: Profile) -> [f32; 16] {
+    [
+        p.lane, p.med * 0.5, p.split, p.hand * (class_of(p.kind) + 1).to_f32(), p.r.c, p.l.c, p.r.lanes.to_f32(), p.l.lanes.to_f32()
+        p.r.drive, p.r.park, p.r.cycle, flags(p.r), p.l.drive, p.l.park, p.l.cycle, flags(p.l)
+    ]
+}
+
+/// Everything painted or planted along a road: its middle, half its width, what it is and how much of its length it covers.
+priv fn overlay_of(p: Profile) -> Vec<(f32, f32, Skin, f32)> {
+    let v: Vec<(f32, f32, Skin, f32)> = []
+    if p.kind == .Lane || p.kind == .None || p.plaza || p.walk { return v }
+    // What wear leaves of paint, as in `street`.
+    let age = usual_age(p.worn)
+    let full = 1.0 - std.f32.smoothstep(0.1, 1.1, 0.13 + 0.30 * age + 0.45 * age * age)
+    let part = full / 3.0
+    if p.med > 0.0 {
+        if p.kind == .Highway { v.push((p.split, 0.25, stone(0.8), 1.0)) } else {
+            v.push((p.split, p.med * 0.5 - 0.1, stone(0.7), 1.0))
+            if p.med * 0.5 - 0.1 > 0.6 { v.push((p.split, p.med * 0.5 - 0.38, lawn(0.5), 1.0)) }
+        }
+    }
+    if p.kind == .Highway {
+        v.push((- p.l.drive, 0.07, white(), full))
+        v.push((p.r.drive, 0.07, white(), full))
+    }
+    if p.r.lanes > 0 && p.l.lanes > 0 {
+        if p.med > 0.0 || p.r.lanes + p.l.lanes > 2 {
+            let off = if p.med > 0.0 { p.med * 0.5 + 0.12 } else { 0.14 }
+            v.push((p.split - off, 0.06, white(), full))
+            v.push((p.split + off, 0.06, white(), full))
+        } else { v.push((p.split, 0.06, white(), part)) }
+    }
+    for k in 1..std.num.max(p.l.lanes, 1) { v.push((p.split - p.med * 0.5 - k.to_f32() * p.lane, 0.06, white(), part)) }
+    for k in 1..std.num.max(p.r.lanes, 1) { v.push((p.split + p.med * 0.5 + k.to_f32() * p.lane, 0.06, white(), part)) }
+    for side in [-1.0f32, 1.0f32] {
+        let f = if side > 0.0 { p.r } else { p.l }
+        if f.park > 0.0 { v.push((side * f.drive, 0.06, white(), full)) }
+        if f.cycle > 0.0 { v.push((side * (f.drive + f.park), 0.06, white(), full)) }
+        if f.lanes > 0 && f.has(millionfold.roads.SIDE_BUS_LANE) { v.push((side * (f.drive - p.lane + 0.06), 0.06, white(), full)) }
+        if f.lanes > 0 && f.has(millionfold.roads.SIDE_TRAM) {
+            let mid = p.split + side * (p.med * 0.5 + p.lane * 0.5)
+            for x in [mid - 0.72, mid + 0.72] { v.push((x, 0.05, dark(), 1.0)) }
+        }
+    }
+    v
+}
+
+/// The colours across a road from its left edge to its right one, each cell the mean of what lies in it.
+fn colours(p: Profile, form: millionfold.roads.Form, bare: bool) -> Vec<Tone> {
+    let (left, right, path) = dressing(p, form, bare)
+    let ribs = cross_section(p, 0, left, right, path)
+    let cell = p.w * 2.0 / CELLS.to_f32()
+    let out = Vec.filled<Tone>(CELLS, Tone {})
+    // The strips of the surface fill every cell in full together, what lies on them covers a share of it.
+    for k in 0..ribs.len() - 1 {
+        let t = tone(ribs[k].skin)
+        for i in 0..CELLS {
+            let x = i.to_f32() * cell - p.w
+            let share = (std.f32.min(ribs[k + 1].off, x + cell) - std.f32.max(ribs[k].off, x)) / cell
+            if share > 0.0 { out[i] = out[i].plus(t, share) }
+        }
+    }
+    let over: Vec<(f32, f32, Tone, f32)> = [(d.0, d.1, d.2, 1.0) for d in dyes(p)]
+    if !bare { for q in overlay_of(p) { over.push((q.0, q.1, tone(q.2), q.3)) } }
+    for q in over {
+        for i in 0..CELLS {
+            let x = i.to_f32() * cell - p.w
+            let share = std.f32.min((std.f32.min(q.0 + q.1, x + cell) - std.f32.max(q.0 - q.1, x)) / cell, 1.0) * q.3
+            if share > 0.0 { out[i] = Tone {}.plus(out[i], 1.0 - share).plus(q.2, share) }
+        }
+    }
+    out
+}
+
+/// Tells apart whatever looks different across.
+priv fn look_key(p: Profile, form: millionfold.roads.Form, bare: bool) -> u64 {
+    let kind: u64 = match p.kind { .None => 0, .Lane => 1, .Street => 2, .Avenue => 3, .Highway => 4 }
+    let h = fold(p.worn << 8 | kind << 4 | (if form == .Ground { 0u64 } else { 1 }) << 3 | (if bare { 1u64 } else { 0 }) << 2 | (if p.walk { 1u64 } else { 0 }) << 1 | (if p.plaza { 1u64 } else { 0 }), p.path.id().to_u64())
+    for f in [p.l, p.r] {
+        h = fold(h, f.lanes << 32 | f.bits.to_u64() << 8 | f.verge.id().to_u64())
+        for x in [f.drive, f.park, f.cycle, f.c, f.m] { h = bits(h, x) }
+    }
+    // Minus nothing is nothing.
+    for x in [p.w, p.k, p.edge, p.lane, p.med, p.split + 0.0, p.hand] { h = bits(h, x) }
+    h
+}
+
+/// All tables one after the other. Each has a sum up to every edge of its cells, so that two of them give the mean of any
+/// stretch at once: `CELLS + 1` times red, green, blue, grass, asphalt and three free ones. After them comes the plan.
+pub struct Looks {
+    data: Vec<f32>
+    known: Map<u64, u32>
+    /// Changes whenever the tables do.
+    sum: u64 = 0
+}
+
+pub fn Looks.new() -> Looks { Looks { data: [], known: Map.new() } }
+
+/// Makes the tables a road needs. They stay where they are: meshes know them by their numbers.
+fn Looks.learn(mut k: Looks, p: Profile, form: millionfold.roads.Form) {
+    // Junctions see a road from either end.
+    for (p, bare) in [(p, false), (p, true), (p.turned(), false), (p.turned(), true)] {
+        let key = look_key(p, form, bare)
+        if k.known.contains(key) { continue }
+        k.known.insert(key, (k.data.len() / TABLE).to_u32())
+        k.sum = fold(k.sum, key)
+        let up = Tone {}
+        let all = colours(p, form, bare)
+        for i in 0..=CELLS {
+            let row: [f32; 8] = [up.r, up.g, up.b, up.grass, up.tar, 0.0, 0.0, 0.0]
+            for f in row { k.data.push(f) }
+            if i < CELLS { up = up.plus(all[i], 1.0) }
+        }
+        for f in plan(p) { k.data.push(f) }
+    }
+}
+
+fn Looks.number(k: Looks, p: Profile, form: millionfold.roads.Form, bare: bool) -> Option<f32> {
+    if (try k.known.get(look_key(p, form, bare))) is .Ok(n) { .Some(n.to_f32()) } else { .None }
+}
+
+/// A road's surface from far away, one table for all of it. It has the shape its joints expect, but takes the light as if it
+/// were flat: the sides of kerbs would only glitter.
+fn Pen.far_surface(mut o: Pen, w: Works, st: [Station], p: Profile, form: millionfold.roads.Form, level: u64, bare: bool) {
+    if st.len() < 2 { return }
+    let any = stone(0.5)
+    let ribs = cross_section(p, level, any, any, any)
+    let look = w.looks.number(p, form, bare) ?? 0.0
+    let scale = CELLS.to_f32() / (p.w * 2.0)
+    for k in 0..st.len() - 1 {
+        let (a, b) = (st[k], st[k + 1])
+        let n = cross(less(a.at(p.w, 0.0), a.at(- p.w, 0.0)), less(b.at(- p.w, 0.0), a.at(- p.w, 0.0)))
+        if size(n) < 0.0004 { continue }
+        let up = unit(n)
+        for i in 0..ribs.len() - 1 {
+            let (e, f) = (ribs[i], ribs[i + 1])
+            o.sector([a.at(e.off, e.up), a.at(f.off, f.up), b.at(f.off, f.up), b.at(e.off, e.up)], up, look, (e.off + p.w) * scale, (f.off + p.w) * scale)
+        }
+    }
+}
+
+/// Four corners of a far road's surface: the first and the last lie at `xa` across it, the others at `xb`.
+fn Pen.sector(mut o: Pen, c: [Spot; 4], up: Spot, look: f32, xa: f32, xb: f32) {
+    let one = Skin { of: .Section, tint: look, glow: xa, lay: .Plain }
+    let two = Skin { glow: xb, ..one }
+    if size(cross(less(c[1], c[0]), less(c[2], c[0]))) >= 0.0004 {
+        o.vertex(c[0], up, one)
+        o.vertex(c[1], up, two)
+        o.vertex(c[2], up, two)
+    }
+    if size(cross(less(c[2], c[0]), less(c[3], c[0]))) >= 0.0004 {
+        o.vertex(c[0], up, one)
+        o.vertex(c[2], up, two)
+        o.vertex(c[3], up, one)
+    }
+}
+
+/// The pavement round a corner of a junction, column `q` of it: from far away it takes its colours from the road it belongs
+/// to. False where that has none, or the corner is not like it.
+fn Pen.far_corner(mut o: Pen, w: Works, c: Corner, q: u64, level: u64) -> bool {
+    let first = q * 2 < c.wide
+    let own = if first { c.a } else { c.b }
+    if own.k <= 0.0 || own.walk { return false }
+    let .Some(look) = w.looks.number(own, .Ground, true) else { return false }
+    let scale = CELLS.to_f32() / (own.w * 2.0)
+    let rows: Vec<u64> = if level > 1 { [0, 4] } else { [0, 1, 2, 3, 4] }
+    for i in 0..rows.len() - 1 {
+        let at: Vec<f32> = [if first { own.w + step(own, own.r, rows[k]).0 } else { own.w - step(own, own.l, rows[k]).0 } for k in i..i + 2]
+        o.sector([c.at(rows[i], q + 1), c.at(rows[i + 1], q + 1), c.at(rows[i + 1], q), c.at(rows[i], q)], spot(0.0, 1.0, 0.0), look, at[0] * scale, at[1] * scale)
+    }
+    true
+}
