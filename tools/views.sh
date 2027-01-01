@@ -21,16 +21,16 @@ take() { # take WHICH SOURCE VIEW...
     which=$1; from=$2; shift 2
     if [ -d "$from" ]; then ln -s "$(realpath "$from")" "$work/$which"; return; fi
     program=$(realpath "$from")
-    # A few views at a time, so that others get at the card in between and the desktop does not stand still.
+    # One view for each turn, so that others get at the card in between and the desktop does not stand still.
     # shellcheck disable=SC2046 # one word for each view
     [ $# -gt 0 ] || set -- $(sed -n 's/^\([a-z][a-z-]*\) .*/\1/p' assets/views.txt)
-    while [ $# -gt 0 ]; do
-        some=""
-        for _ in 1 2 3 4; do [ $# -eq 0 ] || { some="$some $1"; shift; }; done
+    for view; do
         # shellcheck disable=SC2086
-        turn "$kind" "$program" views "$work/$which" $some --level "${LEVEL:-best}" ${PICTURES:+--pictures} ${FILM:+--film} --hidden
+        turn "$kind" "$program" views "$work/$which" "$view" --level "${LEVEL:-best}" ${PICTURES:+--pictures} ${FILM:+--film} --hidden
     done
 }
+# The towns are grown before the card is asked for. Programs from before January 2027 cannot do that alone: they do it with the first view.
+if [ -f "$after" ] && grep -q "views --grow" "$after"; then "$(realpath "$after")" views --grow "$@"; fi
 take before "$before" "$@"
 take after "$after" "$@"
 [ -n "$program" ] || { echo "one of the two has to be a program" >&2; exit 2; }
