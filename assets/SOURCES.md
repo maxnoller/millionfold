@@ -14,6 +14,9 @@ ambientCG assets are provided under the Creative Commons CC0 1.0 Universal Licen
 height. When the game prepares them for the graphics card it splits the colour into its average and what differs from it, and takes
 slow changes of brightness out of surfaces without a pattern (`src/scans.blood`).
 
+The colour of `slabs` was changed by hand: the broad bands of the stone are a quarter as strong, for from a few metres they looked like wood, and
+the joints are darker.
+
 | File | Name there | Covers | What the pixels show |
 |---|---|---|---|
 | `asphalt` | [Asphalt033](https://ambientcg.com/a/Asphalt033) | 2.5 × 2.5 m | 2.4 mm |
