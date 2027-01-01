@@ -17,6 +17,11 @@ slow changes of brightness out of surfaces without a pattern (`src/scans.blood`)
 | File | Name there | Covers | What the pixels show |
 |---|---|---|---|
 | `asphalt` | [Asphalt033](https://ambientcg.com/a/Asphalt033) | 2.5 × 2.5 m | 2.4 mm |
+| `asphalt-old` | [Asphalt020S](https://ambientcg.com/a/Asphalt020S) | 1.85 × 1.85 m | 1.8 mm |
 | `brick` | [Bricks085](https://ambientcg.com/a/Bricks085) | 2.4 × 1.2 m | 2.3 × 1.2 mm; squeezed to a square |
+| `slabs` | [PavingStones126A](https://ambientcg.com/a/PavingStones126A) | 3.5 × 3.5 m | 3.4 mm |
+| `pavers` | [PavingStones108](https://ambientcg.com/a/PavingStones108) | 2.4 × 2.4 m | 2.3 mm |
+| `setts` | [PavingStones151](https://ambientcg.com/a/PavingStones151) | 5.4 × 5.4 m | 5.3 mm |
+| `clinker` | [PavingStones118](https://ambientcg.com/a/PavingStones118) | 1.75 × 1.75 m | 1.7 mm |
 
 Before a scan goes in, somebody looks at it at full size: no brands, no readable text, no shadows of a sun in the colour.
