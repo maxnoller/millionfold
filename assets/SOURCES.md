@@ -32,7 +32,7 @@ are darker. Grain, holes and the tone of each slab are as they were.
 | `plaster-old` | [Plaster005](https://ambientcg.com/a/Plaster005) | 2.5 × 2.5 m (estimated) | 2.4 mm |
 | `concrete` | [Concrete046](https://ambientcg.com/a/Concrete046) | 2.4 × 2.4 m | 2.3 mm |
 | `boards` | [Planks023A](https://ambientcg.com/a/Planks023A) | 1.7 × 1.7 m (estimated) | 1.7 mm |
-| `tiles` | [RoofingTiles014A](https://ambientcg.com/a/RoofingTiles014A) | 2.9 × 2.9 m | 2.8 mm |
+| `tiles` | [RoofingTiles014A](https://ambientcg.com/a/RoofingTiles014A) | 2.9 × 2.9 m, laid as 3.5 × 3.5 m | 3.4 mm |
 | `slate` | [RoofingTiles003](https://ambientcg.com/a/RoofingTiles003) | 3.0 × 3.0 m (estimated) | 2.9 mm |
 
 Before a scan goes in, somebody looks at it at full size: no brands, no readable text, no shadows of a sun in the colour.
