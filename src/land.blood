@@ -732,6 +732,8 @@ pub fn paint(c: millionfold.city.City, flows: [f32], overlay: millionfold.scene.
         .Mail => c.f.cover[millionfold.city.MAIL * t + i]
         .Phone => c.f.cover[millionfold.city.PHONE * t + i]
         .Help => c.f.cover[millionfold.city.CARE * t + i]
+        // These colours run from worst to best.
+        .Condition => millionfold.quarters.painted(match millionfold.quarters.condition(c, i) { .Some(v) => .Some(1.0 - v), .None => .None })
         .Age | .Schooling | .Income => millionfold.quarters.painted(millionfold.quarters.share(c, overlay, i))
     }
 }
@@ -864,8 +866,10 @@ fn Land.look(mut l: Land, c: millionfold.city.City, row: u64, now: f32) -> Vec<u
                     let lit: u32 = if b.used == 0 { 0 } else if b.used.to_u32() * 2 < b.cap.to_u32() { 1 } else { 2 }
                     h = stir(h, (b.flags & 56).to_u32() << 8 | l.side[id].to_u32() << 20)
                     tones[k] = stir(tones[k], b.level.to_u32() | (b.flags & 1).to_u32() << 8 | lit << 16)
-                    // Whoever is done up shows it the same day, and all others grow older together, once in `OLDER` days.
-                    tones[k] = stir(tones[k], std.i32.cast_unsigned(b.kept) ^ ((c.w.day + k * 7 + row * 5) / OLDER).to_u32() << 20)
+                    // Whoever is done up shows it the same day. All others show the age they had on the last day of their chunk, which comes
+                    // once in `OLDER` days, so that a chunk is only drawn anew for a house that looks different.
+                    let old = millionfold.architecture.weathered(c.age_of(id, (c.w.day + k * 7 + row * 5) % OLDER), b.seed)
+                    tones[k] = stir(tones[k], std.i32.cast_unsigned(b.kept) ^ std.f32.round(old * millionfold.architecture.AGES).to_u32() << 20)
                     if l.gutted.contains(id.to_u32()) { h = stir(h, 1) }
                     if b.zone != .None && c.works_until(id) is .Some(_) {
                         let has = l.sites.any({ s => s.0.to_u64() == id })
@@ -990,7 +994,20 @@ priv fn px_lot(mut v: Vec<u8>, a: u8, b: u8, c: u8) {
     v.push(255)
 }
 
-priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: millionfold.buildings.Buildings, stand_in: bool, mut stock: millionfold.render.Stock, mut flora: millionfold.flora.Flora) needs { millionfold.gl.G } {
+/// What stands in a chunk, before the card has it. `garden` and `sheet` are there if its plots have changed.
+struct Model {
+    id: u64
+    maker: millionfold.models.Maker
+    pieces: Vec<millionfold.render.Piece> = []
+    lamps: Vec<millionfold.render.Lamp> = []
+    low: f32 = 100.0
+    garden: Option<millionfold.yards.Plan> = .None
+    sheet: Vec<u32> = []
+    placing: u64 = 0
+}
+
+/// Notes that a chunk is being built, so that nobody does it twice.
+priv fn Land.take_up(mut l: Land, id: u64) {
     l.rebuilt += 1
     if l.dirty[id] {
         l.dirty[id] = false
@@ -1000,18 +1017,46 @@ priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: 
         l.stale[id] = false
         l.stales -= 1
     }
-    l.maker.clear()
-    l.lamps.clear()
-    let pieces: Vec<millionfold.render.Piece> = []
+}
+
+priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: millionfold.buildings.Buildings, stand_in: bool, mut stock: millionfold.render.Stock, mut flora: millionfold.flora.Flora) needs { millionfold.gl.G } {
+    l.take_up(id)
+    let m = Model { id, maker: std.mem.replace(mut l.maker, millionfold.models.Maker.new()), lamps: std.mem.take(mut l.lamps) }
+    l.model(c, buildings, stand_in, mut m)
+    l.lay(c, buildings, mut m, mut stock, mut flora)
+    l.maker = m.maker
+    l.lamps = m.lamps
+}
+
+/// The same for many chunks: threads work them out side by side, and the card gets them in the order of the list.
+priv fn Land.rebuild_all(mut l: Land, c: millionfold.city.City, list: [u64], buildings: millionfold.buildings.Buildings, stand_in: bool, mut stock: millionfold.render.Stock, mut flora: millionfold.flora.Flora) needs { millionfold.gl.G, std.tasks.Tasks } {
+    let done: u64 = 0
+    while done < list.len {
+        // A part of them at a time, so that a large city does not lie in memory twice.
+        let next = std.num.min(done + 128, list.len)
+        let made = std.tasks.par_map_dynamic(list[done..next], 1) { id =>
+            let m = Model { id, maker: millionfold.models.Maker.new() }
+            l.model(c, buildings, stand_in, mut m)
+            m
+        }
+        for m in mut made { l.lay(c, buildings, mut m, mut stock, mut flora) }
+        done = next
+    }
+}
+
+/// Works out what stands in the chunk `m.id`. This needs no card.
+priv fn Land.model(l: Land, c: millionfold.city.City, buildings: millionfold.buildings.Buildings, stand_in: bool, mut m: Model) {
+    let id = m.id
+    m.maker.clear()
+    m.lamps.clear()
     let x0 = id % ACROSS * SIDE
     let y0 = id / ACROSS * SIDE
-    let low: f32 = 100.0
     for y in y0..y0 + SIDE {
         for x in x0..x0 + SIDE {
             let i = y * N + x
-            low = std.f32.min(low, l.corner[y * CORNERS + x])
-            l.maker.glow = 0.0
-            l.maker.decay = 0.0
+            m.low = std.f32.min(m.low, l.corner[y * CORNERS + x])
+            m.maker.glow = 0.0
+            m.maker.decay = 0.0
             if c.w.road[i] != .None && c.w.plot[i] == 0 { continue }
             if c.w.plot[i] != 0 {
                 let slot = c.w.plot[i].to_u64() - 1
@@ -1020,26 +1065,24 @@ priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: 
                 let pose = millionfold.roadcity.stance(c.w, slot.to_u32())
                 for s in l.sites { if s.0.to_u64() == slot && s.1 < millionfold.buildings.OPEN_END { b.flags |= millionfold.models.BUILDING_SITE } }
                 let (hi, lo) = l.footing(b, pose)
-                if stand_in { millionfold.models.build(mut l.maker, b, hi, hi - lo, pose.side()) } else {
+                if stand_in { millionfold.models.build(mut m.maker, b, hi, hi - lo, pose.side()) } else {
                     let t = std.perf.now_ns()
-                    let from = pieces.len()
+                    let from = m.pieces.len()
                     let looks = b
                     if l.gutted.contains(slot.to_u32()) { looks.flags |= millionfold.world.BURNING | millionfold.world.DAMAGED }
-                    buildings.stand_in_city(c, slot.to_u32(), looks, hi, pose, mut l.maker, mut pieces, mut l.lamps)
-                    l.placing += std.perf.now_ns() - t
+                    buildings.stand_in_city(c, slot.to_u32(), looks, hi, pose, mut m.maker, mut m.pieces, mut m.lamps)
+                    m.placing += std.perf.now_ns() - t
                     let dye = millionfold.tints.pack(c.w.style.tints.of(.Building, millionfold.tints.house(b)))
-                    if dye > 0.0 { for k in from..pieces.len() { pieces[k].tint = std.f32.max(dye, 2.0) } }
+                    if dye > 0.0 { for k in from..m.pieces.len() { m.pieces[k].tint = std.f32.max(dye, 2.0) } }
                 }
                 if (b.flags & 8) != 0 {
-                    l.lamps.push(millionfold.render.Lamp {
+                    m.lamps.push(millionfold.render.Lamp {
                         x: pose.x, y: hi, z: pose.z, red: 1.0, green: 0.42, blue: 0.10, power: 2.6, reach: b.size.to_f32() + 1.2
                     })
                 }
                 continue
             }
-            let corner = std.mem.take(mut l.corner)
-            millionfold.pits.furnish(mut l.maker, c, x, y) { px, pz => between(corner, px, pz) }
-            l.corner = move corner
+            millionfold.pits.furnish(mut m.maker, c, x, y) { px, pz => between(l.corner, px, pz) }
             if c.w.zone[i] != .None && !c.w.roads.live && shared(c.w, x, y) {
                 let r = millionfold.world.mix(i.to_u32() + 9)
                 for k in 0u32..2 {
@@ -1048,39 +1091,47 @@ priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: 
                     let px = x.to_f32() + 0.2 + 0.6 * (q >> 8 & 255).to_f32() / 255.0
                     let pz = y.to_f32() + 0.2 + 0.6 * (q >> 16 & 255).to_f32() / 255.0
                     let size = 0.36 + (q >> 24).to_f32() / 700.0
-                    l.maker.stand(px, l.level(px, pz) - 0.01, pz, 0.0)
-                    l.maker.tree(0.0, 0.0, size, (q >> 24).to_f32() / 255.0)
+                    m.maker.stand(px, l.level(px, pz) - 0.01, pz, 0.0)
+                    m.maker.tree(0.0, 0.0, size, (q >> 24).to_f32() / 255.0)
                 }
             }
         }
     }
-    stock.light(l.layer, id, l.lamps)
     if l.wild[id] {
-        l.wild[id] = false
         let yards = millionfold.yards.plots_around(c.w, x0, y0, SIDE)
-        l.gardens[id] = millionfold.yards.plan(c.w, yards, x0, y0, SIDE)
+        m.garden = .Some(millionfold.yards.plan(c.w, yards, x0, y0, SIDE))
+        m.sheet = millionfold.yards.sheet(c.w, yards, x0, y0, SIDE)
+    }
+    match m.garden {
+        .Some(g) => millionfold.yards.furnish(mut m.maker, g) { x, z => between(l.corner, x, z) }
+        .None => millionfold.yards.furnish(mut m.maker, l.gardens[id]) { x, z => between(l.corner, x, z) }
+    }
+}
+
+/// Hands a chunk to the card.
+priv fn Land.lay(mut l: Land, c: millionfold.city.City, buildings: millionfold.buildings.Buildings, mut m: Model, mut stock: millionfold.render.Stock, mut flora: millionfold.flora.Flora) needs { millionfold.gl.G } {
+    let id = m.id
+    stock.light(l.layer, id, m.lamps)
+    if m.garden is .Some(g) {
+        l.wild[id] = false
+        l.gardens[id] = g.clone()
         millionfold.gl.G.active(0x84DA)
         millionfold.gl.G.bind_texture(0x0DE1, l.yards)
-        millionfold.gl.G.tex_u32(0x0DE1, 0, x0.to_i32(), y0.to_i32(), SIDE.to_i32(), SIDE.to_i32(), 0x8228, 0x1405, millionfold.yards.sheet(c.w, yards, x0, y0, SIDE))
+        millionfold.gl.G.tex_u32(0x0DE1, 0, (id % ACROSS * SIDE).to_i32(), (id / ACROSS * SIDE).to_i32(), SIDE.to_i32(), SIDE.to_i32(), 0x8228, 0x1405, m.sheet)
     }
-    let corner = std.mem.take(mut l.corner)
-    millionfold.yards.furnish(mut l.maker, l.gardens[id]) { x, z => between(corner, x, z) }
-    l.corner = move corner
     let t = std.perf.now_ns()
-    stock.stand(buildings.layer, id, pieces)
-    l.stood[id] = move pieces
-    l.placing += std.perf.now_ns() - t
-    let trees = std.mem.take(mut l.maker.trees)
-    flora.plant(0, id, trees)
-    l.maker.trees = move trees
-    l.top[id] = l.maker.top
-    l.low[id] = low
+    stock.stand(buildings.layer, id, m.pieces)
+    l.stood[id] = std.mem.take(mut m.pieces)
+    l.placing += m.placing + std.perf.now_ns() - t
+    flora.plant(0, id, m.maker.trees)
+    l.top[id] = m.maker.top
+    l.low[id] = m.low
     let per = millionfold.models.PER
     let total: u64 = 0
     let base = id * (millionfold.models.BINS + 1)
     for k in 0..millionfold.models.BINS {
         l.starts[base + k] = total.to_u32()
-        total += l.maker.bins[k].len() / per
+        total += m.maker.bins[k].len() / per
     }
     l.starts[base + millionfold.models.BINS] = total.to_u32()
     if total > l.cap[id] {
@@ -1089,10 +1140,10 @@ priv fn Land.rebuild(mut l: Land, c: millionfold.city.City, id: u64, buildings: 
     }
     millionfold.gl.G.bind_buffer(0x8892, l.buffer)
     for k in 0..millionfold.models.BINS {
-        let bytes = (l.maker.bins[k].len() * 4).to_i64()
+        let bytes = (m.maker.bins[k].len() * 4).to_i64()
         if bytes > 0 {
             let at = ((l.at[id] + l.starts[base + k].to_u64()) * per * 4).to_i64()
-            millionfold.gl.G.sub_data(0x8892, at, bytes, l.maker.bins[k])
+            millionfold.gl.G.sub_data(0x8892, at, bytes, m.maker.bins[k])
         }
     }
 }
@@ -1236,6 +1287,8 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
     let limit = budget + (std.f32.clamp(l.waiting.to_f32() - 12.0, 0.0, 60.0) * 40_000.0).to_u64()
     let started = std.perf.now_ns()
     l.took = [carved - began, cut - carved, started - cut, 0]
+    // The whole map at once is work for all threads. They get a list of it.
+    let list: Vec<u64> = []
     for ring in 0..last {
         if l.waiting == 0 || (!whole && std.perf.now_ns() - started > limit) { break }
         for cz in std.num.max(hz - ring, 0)..std.num.min(hz + ring + 1, last) {
@@ -1243,7 +1296,9 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
                 if std.num.max((cx - hx).abs(), (cz - hz).abs()) != ring { continue }
                 let id = (cz * last + cx).to_u64()
                 if !l.dirty[id] || (!whole && std.perf.now_ns() - started > limit) { continue }
-                l.rebuild(c, id, buildings, stand_in, mut stock, mut flora)
+                if !whole { l.rebuild(c, id, buildings, stand_in, mut stock, mut flora); continue }
+                l.take_up(id)
+                list.push(id)
             }
         }
     }
@@ -1254,7 +1309,9 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
             for cx in std.num.max(hx - ring, 0)..std.num.min(hx + ring + 1, last) {
                 let id = (cz * last + cx).to_u64()
                 if l.stales == 0 || !l.stale[id] || (!whole && std.perf.now_ns() - rest > CALM) { continue }
-                l.rebuild(c, id, buildings, stand_in, mut stock, mut flora)
+                if !whole { l.rebuild(c, id, buildings, stand_in, mut stock, mut flora); continue }
+                l.take_up(id)
+                list.push(id)
             }
         }
     }
@@ -1262,8 +1319,12 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
         if l.stales == 0 || (!whole && (!l.quiet || std.perf.now_ns() - rest > CALM)) { break }
         let id = l.next
         l.next = (l.next + 1) % CHUNKS
-        if l.stale[id] { l.rebuild(c, id, buildings, stand_in, mut stock, mut flora) }
+        if !l.stale[id] { continue }
+        if !whole { l.rebuild(c, id, buildings, stand_in, mut stock, mut flora); continue }
+        l.take_up(id)
+        list.push(id)
     }
+    l.rebuild_all(c, list, buildings, stand_in, mut stock, mut flora)
     l.took[3] = std.perf.now_ns() - started
     l.begun = true
 }
