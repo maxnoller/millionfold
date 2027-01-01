@@ -1,0 +1,2 @@
+- **Drives**: nobody comes out of a drive any more while somebody else is turning into it, by car or by bicycle
+- **Lorries beside each other**: one that leaves room for a bicycle lets the other turn first, so they no longer touch
