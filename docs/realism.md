@@ -94,6 +94,24 @@ Measured in `million` on a GTX 1080, 1920×1080, in ms a frame. Nobody needs to 
 - **Near shade from a small copy of the distances**, half as wide and high: making the copy costs more than reading it saves, the pass goes
   from 0.81 to 0.86 at High.
 - **Lines of near shade that turn from frame to frame**: the smoothing takes them for movement, and whole pavements flicker.
+- **No look into the sun's shadow for walls that face away from the sun**: saves nothing at High nor at Middle (0.01, less than the noise).
+- **A single look instead of four for the houses of a whole city**, with a shorter formula for light: 0.25 at High, nothing at Middle, and shadows get hard edges.
+
+What the parts of a wall cost there, each left out in turn in one and the same run, near meshes only, in ms (noise 0.06):
+
+| Left out | High, of 6.21 | Middle, of 3.85 |
+|---|---|---|
+| all light | 1.57 | 1.97 |
+| the pattern of the wall: windows, bricks, stains | 1.24 | 1.22 |
+| shadow of the sun | 0.69 | 0.84 |
+| near shade | 0.29 | 0.53 |
+| what panes mirror | 0.27 | 0.46 |
+| haze | 0.21 | 0.46 |
+| three of the four cascades of the sun's shadow | 0.37 | 0.06 |
+
+So no single part is the one to blame. What costs as much as any of them is code that never runs: a program that could draw windows in depth, doors and letters
+but meets none near enough for them pays 0.85 of 3.06 at Middle for having them, because all its points need more registers. Programs for far things must
+not contain what only near things need (`AWAY` in `arch_glsl.blood`).
 
 ## Who does what
 | Field | Work |
