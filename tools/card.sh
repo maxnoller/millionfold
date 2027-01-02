@@ -9,9 +9,9 @@
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  a line of its own, for measurements of the large town (`million` in the command) that an open pull request waits for
 # The lines take turns, one of each: urgent, measure, up to three pictures. In each line the agents take turns, whatever number of runs they
-# have there, each with its oldest. An urgent turn goes on with further urgent runs until a minute is used, first with the next one
-# of the same script, and with those for two minutes, so that A and B stand together. A program that got ready while others drew goes
-# before all of them at the next change, for it needs seconds.
+# have there, each with its oldest. An urgent turn of a script goes on with further urgent runs until a minute is used, first with the
+# next one of the same script, and with those for two minutes, so that A and B stand together. A program that got ready while others drew
+# goes before all of them at the next change, for it needs seconds. Those have two lines for loading, urgent and not, which take turns too.
 # Everything that draws goes through this script. `tools/card.sh picture PROGRAM views …` (or measure), without a script of your own in
 # between, gets ready while others draw and has the card only for its pictures, a second or two for each.
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
@@ -137,8 +137,8 @@ if [ "$kind" = queue ]; then
     fi
     echo "$what $since $rest"
   done 9> "$g.who/.$$" | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
-    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
-    function more(l, at) { return l == "loads" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
+    function line(text) { return text ~ /^[a-z]+, urgent, ready before/ ? "hurry" : text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
+    function more(l, at) { return l == "loads" || l == "hurry" ? at * took["loads"] * (many["loads"] && many["hurry"] ? 2 : 1) : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
     BEGIN {
       took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["loads"] = 40
       while ((getline row < turns) > 0) { split(row, t, " "); sum[t[1]] += t[2]; n[t[1]]++ }
@@ -149,9 +149,9 @@ if [ "$kind" = queue ]; then
     { what[NR] = $1; age[NR] = now - $2; sub(/^[^ ]+ [^ ]+ /, ""); text[NR] = $0; of[NR] = line($0)
       if (what[NR] == "waits") place[NR] = ++many[of[NR]] }
     END {
-      for (l in many) round += l == "loads" ? 20 : took[l]
+      for (l in many) round += l == "loads" || l == "hurry" ? 20 : took[l]
       for (i = 1; i <= NR; i++) if (what[i] != "waits") printf "%-7s %4d s               %s\n", what[i], age[i], text[i]
-      split("urgent loads ready picture measure", order, " ")
+      split("urgent hurry loads picture measure", order, " ")
       for (k = 1; k <= 5; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
         printf "%-7s %4d s, %3d min more  %s\n", "waits", age[i], more(order[k], place[i]) / 60 + 0.5, text[i]
     }'
@@ -234,8 +234,7 @@ exec 6> "$g.who/$$"
 flock 6
 trap 'rm -f "$g.who/$$"' EXIT
 # A program that asks by itself: it says so with this name, and no script stands around it.
-# Who is urgent comes next anyway, and has the card like the others of the line.
-case "${URGENT:+.sh }${1##*/} ${2:-}" in
+case "${1##*/} ${2:-}" in
 *.sh\ * | *.py\ *) asks="" ;;
 *\ views) asks=$(grep -qs CARD_TURN_VIEWS "$(command -v "$1")" && [[ " $* " != *" --pair "* ]] && [[ " $* " != *" --grow "* ]] && echo yes) ;;
 *) asks="" ;;
@@ -244,7 +243,6 @@ esac
 line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=loads
 doing="$kind${URGENT:+, urgent,}${asks:+, ready before,} in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' ' | cut -c1-120)"
 note() { echo "$1 $(date +%s) $doing" > "$g.who/$$"; }
-note waits
 # Said when it asks, for who waits for an hour may rather end it, and again with the times.
 program=$(command -v "$1")
 newest_state() {
@@ -253,6 +251,8 @@ newest_state() {
   echo "card.sh: NOT THE NEWEST, this program is $commit of $branch, which has $since more of its own commits that change the game" >&2
 }
 newest_state
+# tools/budget.py starts the next run as soon as it sees this, so nothing that takes time may stand between it and the line.
+note waits
 
 # The locks: `lock` is the card itself, and the kernel serves those who wait for it in the order they came. One of each line stands
 # there at a time, so the lines take turns: one from `urgent` and whoever holds `next`. Both give the card on at once if somebody is ready
@@ -376,8 +376,8 @@ start=$SECONDS
 ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; newest_state; }
 
 if [ "$asks" ]; then
-  # One loads its town at a time, and holds `loads` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
-  # two have a town on the card at most. A program takes about 2.4 of the card's eight gigabytes with its town, with `million` up to 4.2,
+  # One loads its town at a time, and holds `loading` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
+  # two have a town on the card at most. A program takes about 1.5 of the card's eight gigabytes with its town, with `million` up to 2.5,
   # and beside it there has to be room for the desktop and for one of the others. Whoever loads as the second looks for its room
   # only when the one who has the card has taken his.
   second() { ! flock -n "$g.ready" true; }
@@ -388,17 +388,22 @@ if [ "$asks" ]; then
       exec 7> "$g.held"
       flock 7 6>&-
     else
-      exec 9> "$(of loads)" 7> "$g.loads"
+      # Who is urgent has a line of his own for that.
+      theirs=loads; [ -z "${URGENT:-}" ] || theirs=hurry
+      exec 9> "$(of $theirs)" 7> "$g.$theirs"
       flock 9 6>&-
       flock 7 6>&-
       exec 9>&-
     fi
+    # The first of each line stands here, so the lines take turns.
+    exec 4> "$g.loading"
+    flock 4 6>&-
   fi
   start=$SECONDS
   for _ in $(seq 600); do
     need=3000 young=""
     if [ -z "$again" ] && second; then
-      case " $* " in *million*) need=4500 ;; esac
+      case " $* " in *million*) need=3500 ;; esac
       young=$(cat "$g".who/* 2> /dev/null | awk -v now="$(date +%s)" '$1 == "has" && now - $2 < 15')
     fi
     free=$(room)
@@ -419,7 +424,7 @@ if [ "$asks" ]; then
   fi
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
-  timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- 9>&- <&0 &
+  timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 7>&- 8>&- 9>&- <&0 &
   run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
   trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
@@ -443,7 +448,7 @@ if [ "$asks" ]; then
             exec 9> "$g.ready"
             flock 9 6>&- & lock=$!
             wait $lock
-            exec 7>&-
+            exec 7>&- 4>&-
           fi
           exec 3> "$g.first"
           flock 3 6>&- & lock=$!
