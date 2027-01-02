@@ -191,13 +191,16 @@ Since then houses have programs of their own, without streets, paving, signs and
 |---|---|---|---|
 | `house` | 5,100 | 41 | houses close by, from High on |
 | `house_plain` | 4,230 | 34 | the same at Low and Middle, without rooms and scanned stones |
-| `house_away` | 3,010 | 25 | houses from nine tiles on |
+| `house_away` | 2,970 | 25 | houses from nine tiles on |
+| `house_away_melt` | 3,010 | 25 | the same while they fade |
 | `mesh` | 7,850 | 35 | streets and things close by, from High on |
 | `mesh_plain` | 7,090 | 28 | the same farther away, and at Low and Middle |
 | `mesh_far` | 4,940 | 25 | distant quarters, all in one list |
 
-That is 32,200 instructions, where the five programs before had 42,500. What fades from one level of detail into the next had programs of its own, a second copy of nearly
-everything; now the same ones do both. All of them are made before the first picture: made later, one would stop the game for a second or more.
+That is 35,200 instructions, where the five programs before had 42,500. What fades from one level of detail into the next had programs of its own, a second copy of
+nearly everything; now the same ones do both wherever that takes no longer. In `million` at High, two rounds: a copy for each program 11.72 ms, none for streets and near
+houses 0.0 more, none for houses farther away 0.18 more, so these keep theirs. All of them are made before the first picture: made later, one would stop the game
+for a second or more.
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
