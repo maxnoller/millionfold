@@ -19,9 +19,9 @@ over 20 years, "better" has a quarter more, and a renewal is paid over ten years
 | run down to 30 % | −13 % and −30 % in the same two towns | not compared |
 
 **Not built, because**
-- "better" does not show by more than luck does, even as a gift. Nobody would choose it, for no town lacks room in old age.
-- "as it was" is a bill without a choice. It breaks the poor town and takes only 4 to 10 % of the full till of three others, so it
-  punishes the wrong player.
+- "better" does not show by more than luck does, even as a gift, and costs thousands a day.
+- "as it was" is a bill without a choice. It breaks the poor town and takes only 4 to 10 % of the full till of three others, where
+  it was meant to be felt.
 - "run down" is not noticed in three towns of five. In the others it is a slow loss with a cause that is hard to see.
 - Farther or shorter reach in place of more or less room changed nothing that could be told from luck.
 
