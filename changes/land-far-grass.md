@@ -1,0 +1,1 @@
+- **Faster large cities**: lawns and meadows seen from far above take less of the graphics card
