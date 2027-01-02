@@ -71,6 +71,15 @@ def asks(program):
     return b"CARD_TURN_VIEWS" in Path(program).read_bytes()
 
 
+def behind(programs):
+    """Says of which of these, by name and path, the branch has gone on since, for a pull request is judged by its newest state."""
+    told = subprocess.run(["tools/built.sh", *programs.values()], capture_output=True, text=True, check=False).stdout
+    for line in told.splitlines():
+        since, commit, branch, path = line.split(" ", 3)
+        for name in (n for n, p in programs.items() if p == path):
+            print(f"{name} is not the newest: {commit} of {branch}, which has {since} more of its own commits that change the game.\n")
+
+
 def start(*command, env):
     """Starts card.sh, and waits until it stands in line: whoever starts two at once, or after a short while, does not know which is first."""
     run = subprocess.Popen(["tools/card.sh", *command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -187,6 +196,7 @@ def main(args):
                 good = good and fits
                 print(line)
         print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds." + (f" {bad} of {len(taken)} measurements were disturbed each time, so their times may be too long." if bad else ""))
+        behind(programs)
     return 0 if good else 1
 
 
