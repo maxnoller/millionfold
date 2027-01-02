@@ -151,14 +151,53 @@ fn Sea.blocks(s: Sea, i: u64, k: u64, inbound: bool, ahead: f32, other: (million
     false
 }
 
-/// Tiles a ship under way may sail before it has to let others pass, whatever is ahead of it on its own course.
-fn Sea.clear_ahead(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> f32 {
-    std.f32.min(s.till_join(i, inbound, poses), s.till_crossing(i, inbound, poses))
+/// Tiles a ship under way may sail because of all others, and the one that keeps it from sailing farther.
+fn Sea.way_ahead(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> (f32, u32) {
+    let (gap, who) = s.gap_ahead(i, inbound, poses)
+    let best = (gap - 13.0, who)
+    for other in [s.till_join(i, inbound, poses), s.till_crossing(i, inbound, poses)] { if other.0 < best.0 { best = other } }
+    best
+}
+
+/// Seconds after which ships look whether they wait for one another in a circle.
+const PATIENCE: f64 = 8.0
+
+/// Where ships wait for one another in a circle, one of them goes first, past the very one that is in its way.
+fn Sea.untangle(mut s: Sea, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) {
+    let n = s.ships.len()
+    let by = Vec.filled<u32>(n, NONE)
+    let stand: u64 = 0
+    for i in 0..n {
+        let past = s.ships[i].past
+        let sails = s.ships[i].alive && (s.ships[i].state == .Inbound || s.ships[i].state == .Outbound)
+        if past != 0 && (!sails || !s.ships[past - 1].alive || s.ships[past - 1].state == .Away || poses[i].0.gap(poses[past - 1].0) > 24.0) { s.ships[i].past = 0 }
+        if !sails || s.ships[i].speed > 0.01 { continue }
+        let (room, who) = s.way_ahead(i, s.ships[i].state == .Inbound, poses)
+        let basin = s.harbours[s.routes[s.ships[i].route].harbour].basin
+        by[i] = if room < 0.5 { who } else if s.ships[i].state == .Inbound && basin != 0 && basin != i.to_u32() + 1 { basin - 1 } else { NONE }
+        if by[i] != NONE { stand += 1 }
+    }
+    if stand < 2 { return }
+    let seen = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        // Along those who are waited for, until one is not waiting or was met before.
+        let k = i
+        while by[k] != NONE && seen[k] == 0 { seen[k] = i.to_u32() + 1; k = by[k].to_u64() }
+        if by[k] == NONE || seen[k] != i.to_u32() + 1 { continue }
+        let first = NONE
+        let j = k
+        for _ in 0..n {
+            if s.ships[j].past == 0 && s.ships[j].route != s.ships[by[j]].route && j.to_u32() < first { first = j.to_u32() }
+            j = by[j].to_u64()
+            if j == k { break }
+        }
+        if first != NONE { s.ships[first].past = by[first] + 1 }
+    }
 }
 
 /// Tiles a ferry may still sail on its own course: to where it joins the freighters', as long as one of them is close there.
-fn Sea.till_join(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> f32 {
-    let free: f32 = 1.0e9
+fn Sea.till_join(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> (f32, u32) {
+    let free = (1.0e9f32, NONE)
     let me = s.ships[i]
     let r = s.routes[me.route]
     let total = r.lane.length()
@@ -172,13 +211,13 @@ fn Sea.till_join(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point
     let (p, h) = if inbound { r.lane.spot(at) } else { about(r.lane.spot(at)) }
     for k in 0..s.ships.len() {
         let o = s.ships[k]
-        if !o.alive || !s.routes[o.route].freight || o.state != me.state { continue }
+        if !o.alive || !s.routes[o.route].freight || o.state != me.state || me.past == k.to_u32() + 1 { continue }
         let (q, g) = poses[k]
         if h.x * g.x + h.z * g.z < 0.5 { continue }
         let ahead = (q.x - p.x) * h.x + (q.z - p.z) * h.z
         let aside = std.f32.abs((q.z - p.z) * h.x - (q.x - p.x) * h.z)
         // One that lies still behind it waits for something else.
-        if aside < 8.0 && ahead < PAST && ahead > 0.0 - BEHIND && (ahead > 0.0 || o.speed > 0.05) { return left }
+        if aside < 8.0 && ahead < PAST && ahead > 0.0 - BEHIND && (ahead > 0.0 || o.speed > 0.05) { return (left, k.to_u32()) }
     }
     free
 }
@@ -215,14 +254,14 @@ const SETTING_OFF: f32 = 0.35
 /// Tiles a ship may sail before it crosses the course of one from another lane, where the two come close to each other. Ferries
 /// give way to freighters, and of two alike the later one gives way: it waits off the other's course until that is past. The
 /// other one stops only for a ship that already lies before its bow.
-fn Sea.till_crossing(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> f32 {
+fn Sea.till_crossing(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> (f32, u32) {
     let me = s.ships[i]
     let r = s.routes[me.route]
-    let room: f32 = 1.0e9
+    let (room, who) = (1.0e9f32, NONE)
     let wary = r.is_wary(inbound, me.along)
     for k in 0..s.ships.len() {
         let o = s.ships[k]
-        if k == i || !o.alive || o.route == me.route || o.state == .Away || o.state == .Berthed { continue }
+        if k == i || !o.alive || o.route == me.route || o.state == .Away || o.state == .Berthed || me.past == k.to_u32() + 1 { continue }
         let sails = o.state == .Inbound || o.state == .Outbound
         if sails && !wary { continue }
         let (x, z) = (poses[k].0.x - poses[i].0.x, poses[k].0.z - poses[i].0.z)
@@ -244,17 +283,17 @@ fn Sea.till_crossing(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.P
                 }
                 if !met { continue }
                 // Whoever is in the way already had better go on.
-                if d > 0 { room = std.f32.min(room, on - 2.0) }
+                if d > 0 && on - 2.0 < room { room = on - 2.0; who = k.to_u32() }
                 break
             }
-        } else if !yields {
+        } else {
             let other = afloat(poses[k], q.freight)
             for d in 1..LOOKOUT / 3 {
                 let on = d.to_f32() * 2.0
                 if on > room { break }
-                if afloat(r.course(inbound, me.along + on), r.freight).meets(other) { room = on - 2.0; break }
+                if afloat(r.course(inbound, me.along + on), r.freight).meets(other) { room = on - 2.0; who = k.to_u32(); break }
             }
         }
     }
-    room
+    (room, who)
 }
