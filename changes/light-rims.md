@@ -1,0 +1,1 @@
+- **Calmer streets beside cars**: houses, pavements and trees right beside cars and people no longer shimmer while the view turns
