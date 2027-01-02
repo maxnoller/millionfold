@@ -1,0 +1,1 @@
+- **Lists are lists**: scenarios, maps and the lands of the map editor are plain rows, and the chosen one is filled.
