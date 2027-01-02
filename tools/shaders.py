@@ -82,4 +82,8 @@ prog('smooth',full('',0,sh('FULL_V')),full('',0,const('nearby','SMOOTH_F')))
 prog('widen',full('',0,sh('FULL_V')),full('',0,const('nearby','WIDEN_F')))
 prog('wet',full('',0,sh('FULL_V')),full('',1,const('wet','WET_F')))
 prog('steady',full('',0,sh('FULL_V')),full('',0,const('steady','STEADY_F')))
+# The region's things and hazards take `shaders.LIGHT` for their corners as well, where there are no derivatives.
+def region(define,body): return full(define,0,const('sky','READ')+sh('LIGHT')+const('regionlink','WORDS')+body)
+prog('region',region('',const('regionview_shaders','SOLID_V')),region('',const('regionview_shaders','SOLID_F')))
+for n,v,f in (('stains','PATCH_V','STAIN_F'),('puffs','PUFF_V','PUFF_F')): prog(n,region('float river(vec2 p){ return 0.0; }\n' if v=='PATCH_V' else '',const('hazardview',v)),region('',const('hazardview',f)))
 print('errors',bad); sys.exit(bad>0)
