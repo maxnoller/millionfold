@@ -1,0 +1,8 @@
+- **From a notice to its cure**: a click on “38 buildings without water” shows what helps, the next flies there.
+- **From unlocking to building**: whatever you unlock has a “Build” button in its row and is in your hand at once.
+- **The question that stops the game notices your cure**, and a wood on fire stops it only where the city could burn.
+- **Land where you need it**: a plan over the border names the price of all the land it needs, and one click buys it.
+- **Return finishes a line or a road** with all its stops, instead of picking up another tool.
+- **“Most urgent” lists only services that need help**, and says so when everything is running.
+- Repaired: turbines at sea no longer count as buildings without power.
+- Repaired: a key without a sign, as some keyboards have, no longer sets off a dozen things at once.

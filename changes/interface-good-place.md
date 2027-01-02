@@ -1,0 +1,1 @@
+- **A good place nearby is shown on the map** with its price when a building is refused, and Return builds it there.

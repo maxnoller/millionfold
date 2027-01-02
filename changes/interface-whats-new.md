@@ -1,0 +1,1 @@
+- **What is new** stands on a small card once, when you open a town from an older version for the first time.

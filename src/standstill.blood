@@ -5,7 +5,17 @@ namespace millionfold.app
 pub const HALTS: [(u32, str); 4] = [(1, "A fire breaks out"), (2, "A disaster is near"), (4, "The treasury is empty"), (8, "Power or water runs short")]
 
 /// Why time stands still.
-pub struct Halt { bit: u32, text: str, spot: Option<(u16, u16)> }
+///
+/// `days` fills the gap in the text, and `wide` is how far the trouble reaches, in tiles.
+/// `topic` is the trouble itself, and `cured` is set once enough has been built against it; `built` is how the city stood when that
+/// was last reckoned.
+pub struct Halt {
+    bit: u32, text: str, spot: Option<(u16, u16)>, days: u16 = 0, wide: f32 = 0.0
+    topic: millionfold.notices.Topic = .NoPower, cured: bool = false, built: Option<(u64, u64, u64)> = .None
+}
+
+/// So much of the need may stay uncovered after a cure: one house beyond the last wire is a nuisance.
+const LEFT_OVER: f32 = 0.05
 
 /// All that is serious in a city now, as the same bits.
 pub fn alarms(c: millionfold.city.City) -> u32 {
@@ -16,11 +26,32 @@ pub fn alarms(c: millionfold.city.City) -> u32 {
         all += 1
         if (b.flags & 8) != 0 { out |= 1 }
     }
-    if c.disaster is .Some(_) { out |= 2 }
+    if c.disaster is .Some(d) { if in_reach(c, d) { out |= 2 } }
     if c.w.money < 0 && !c.w.unlimited { out |= 4 }
     // One house beyond the last pipe is a nuisance; a tenth of the city in the dark is serious.
     for n in c.notices { if n.topic is .NoPower | .NoWater && n.count >= std.num.max(10, all / 10) { out |= 8 } }
     out
+}
+
+/// Whether a disaster can hurt the city: a building in its circle, or a building or a road of the city that the fire can get to
+/// before it burns out. Storms, floods and quakes are made for a place in the city; a wood burns where it stands.
+pub fn in_reach(c: millionfold.city.City, d: millionfold.city.Disaster) -> bool {
+    if d.kind != .Wildfire { return true }
+    // The fire goes one tile a day, from wood to wood.
+    let front = c.blaze.clone()
+    let seen: Set<u32> = Set.new()
+    for i in front { let _ = seen.insert(i) }
+    for _day in 0..d.days_left {
+        let next: Vec<u32> = []
+        for i in front { for k in 0u64..4 {
+            let j = millionfold.traffic.beside(i.to_u64(), k)
+            if j == millionfold.traffic.NONE.to_u64() { continue }
+            if c.w.plot[j] != 0 || (c.w.road[j] != .None && millionfold.estate.owns(c, millionfold.estate.piece_at(j % millionfold.world.N, j / millionfold.world.N))) { return true }
+            if c.w.trees[j] > 40 && seen.insert(j.to_u32()) { next.push(j.to_u32()) }
+        } }
+        front = move next
+    }
+    false
 }
 
 /// After a day: stops time when something chosen has begun since the day before. What lasts does not stop it again.
@@ -41,18 +72,23 @@ fn App.mind_alarms(mut a: App) {
 priv fn App.halt_for(a: App, bit: u32) -> Halt {
     let tile: Option<u64> = .None
     let text = ""
+    let (days, wide): (u16, f32) = (0, 0.0)
+    let topic: millionfold.notices.Topic = .Debt
     match bit {
         1 => {
             text = "A fire has broken out"
-            for b in a.city.w.buildings { if b.alive && (b.flags & 8) != 0 { return Halt { bit, text, spot: .Some((b.x, b.y)) } } }
+            for b in a.city.w.buildings { if b.alive && (b.flags & 8) != 0 { return Halt { bit, text, topic: .Fire, spot: .Some((b.x, b.y)) } } }
         }
         2 => {
             if a.city.disaster is .Some(d) {
                 tile = .Some(d.tile.to_u64())
-                let near = d.starts_in > 0
+                days = d.starts_in
+                // A flood is as wide as the map, and has its own picture.
+                if d.kind != .Flood { wide = d.radius }
+                topic = match d.kind { .Storm => .Storm, .Flood => .Flood, .Wildfire => .Wildfire, .Quake => .Quake }
                 text = match d.kind {
-                    .Storm => if near { "A storm is coming" } else { "A storm has struck" }
-                    .Flood => if near { "A flood is coming" } else { "A flood has struck" }
+                    .Storm => if days > 1 { "A storm strikes in {} days" } else if days == 1 { "A storm strikes tomorrow" } else { "A storm has struck" }
+                    .Flood => if days > 1 { "A flood comes in {} days" } else if days == 1 { "A flood comes tomorrow" } else { "A flood has struck" }
                     .Wildfire => "A wood is on fire"
                     .Quake => "The earth has shaken"
                 }
@@ -63,12 +99,31 @@ priv fn App.halt_for(a: App, bit: u32) -> Halt {
             for n in a.city.notices {
                 if text.len() > 0 { continue }
                 if n.topic == .NoPower { text = "There is not enough power" } else if n.topic == .NoWater { text = "There is not enough water" }
-                if text.len() > 0 { tile = .Some(n.tile.to_u64()) }
+                if text.len() > 0 {
+                    tile = .Some(n.tile.to_u64())
+                    topic = n.topic
+                }
             }
         }
     }
     let n = millionfold.world.N
-    Halt { bit, text, spot: if tile is .Some(i) { .Some(((i % n).to_u16(), (i / n).to_u16())) } else { .None } }
+    Halt { bit, text, days, wide, topic, spot: if tile is .Some(i) { .Some(((i % n).to_u16(), (i / n).to_u16())) } else { .None } }
+}
+
+/// Whether the lack that stopped time is over, now that something has been built, signed or borrowed. A city of millions is reckoned
+/// through only after such a change.
+priv fn App.mind_cure(mut a: App, h: Halt) -> bool {
+    if h.bit == 4 { return a.city.w.money >= 0 }
+    if h.bit != 8 { return false }
+    let water = h.topic == .NoWater
+    let bought: u64 = 0
+    for d in a.city.province.deals { if d.alive && !d.selling && d.what == (if water { millionfold.regional.Utility.Water } else { .Power }) { bought += d.amount.to_u64() } }
+    let built = (a.city.w.build_rev, a.city.w.road_rev, bought)
+    if h.built == .Some(built) { return h.cured }
+    let cured = false
+    if h.built is .Some(_) { cured = millionfold.foresight.Mains.new(mut a.city).lack(water, bought.to_f32()) <= LEFT_OVER }
+    a.halt = .Some(Halt { built: .Some(built), cured, ..h.clone() })
+    cured
 }
 
 /// The card that says why time stands still. Answers the room it takes.
@@ -80,31 +135,82 @@ fn App.halt_card(mut a: App, y: f32) -> f32 {
     let (from, to) = a.open_strip()
     let w = std.f32.clamp(to - from, 250.0, 430.0)
     let mid = a.message_middle(w)
-    let r = millionfold.ui.rect(mid - w / 2.0, y, w, 82.0)
+    let r = millionfold.ui.rect(mid - w / 2.0, y, w, 104.0)
     a.ui.panel(r)
-    a.ui.fill(millionfold.ui.rect(r.x + 14.0, r.y + 14.0, 4.0, 14.0), millionfold.ui.BRICK)
-    a.ui.fill(millionfold.ui.rect(r.x + 21.0, r.y + 14.0, 4.0, 14.0), millionfold.ui.BRICK)
-    let size = 16.0 * std.f32.min((w - 48.0) / std.f32.max(a.ui.measure(17.5, h.text), 1.0), 1.0)
-    let _ = a.ui.bold(r.x + 34.0, r.y + 21.0, size, millionfold.ui.INK, h.text)
-    let each = (w - 28.0 + 6.0) / 3.0
-    let on = millionfold.ui.rect(r.x + 14.0, r.y + 40.0, each - 6.0, 30.0)
-    let look = millionfold.ui.Rect { x: on.x + each, ..on }
-    let never = millionfold.ui.Rect { x: on.x + each * 2.0, ..on }
+    let cured = a.mind_cure(h)
+    let bars = if cured { millionfold.ui.MOSS } else { millionfold.ui.BRICK }
+    a.ui.fill(millionfold.ui.rect(r.x + 14.0, r.y + 14.0, 4.0, 14.0), bars)
+    a.ui.fill(millionfold.ui.rect(r.x + 21.0, r.y + 14.0, 4.0, 14.0), bars)
+    let told = if !cured { h.text.clone() } else if h.bit == 4 { "There is money again" } else if h.topic == .NoWater { "There will be enough water" } else { "There will be enough power" }
+    let text = if h.days > 1 { a.ui.sentence(told, ["${h.days}"]) } else { a.ui.told(told) }
+    let size = 16.0 * std.f32.min((w - 48.0) / std.f32.max(a.ui.measure(17.5, text), 1.0), 1.0)
+    let _ = a.ui.bold(r.x + 34.0, r.y + 21.0, size, millionfold.ui.INK, text)
+    // First what helps, last what leaves it as it is.
+    let n: f32 = if h.spot is .Some(_) { 3.0 } else { 2.0 }
+    let each = (w - 28.0 + 6.0) / n
+    let first = millionfold.ui.rect(r.x + 14.0, r.y + 40.0, each - 6.0, 30.0)
+    let look = millionfold.ui.Rect { x: first.x + each, ..first }
+    let on = millionfold.ui.Rect { x: first.x + each * (n - 1.0), ..first }
+    if h.bit == 4 { if a.ui.button(first, "Halt budget", "See the budget", !cured) { a.panel = .Budget } }
+    else if a.ui.button(first, "Halt help", "What helps", !cured) {
+        // Against a storm the advisor can do nothing, but the handbook tells what shelters and crews do.
+        if h.bit == 8 || a.knows_cure(h.topic) { a.answer_first(h.topic) } else { a.open_page(millionfold.handbook.about(h.topic, h.days > 0)) }
+    }
     if h.spot is .Some(p) {
         if a.ui.button(look, "Halt look", "Look there", false) {
             a.go_to(p.0.to_f32() + 0.5, p.1.to_f32() + 0.5)
-            a.aim.dist = std.f32.min(a.aim.dist, 40.0)
+            a.aim.dist = if h.wide > 20.0 { h.wide * 1.2 / millionfold.scene.HALF_FOV } else { std.f32.min(a.aim.dist, 40.0) }
         }
-    } else if h.bit == 4 {
-        if a.ui.button(look, "Halt budget", "See the budget", false) { a.panel = .Budget }
     }
-    if a.ui.button(on, "Halt over", "Go on", true) { a.set_speed(0) }
-    if a.ui.button(never, "Halt never", "Not for this", false) {
+    if a.ui.button(on, "Halt over", "Go on", cured) { a.set_speed(0) }
+    let never = millionfold.ui.rect(r.x + 14.0, r.y + 74.0, w - 28.0, 24.0)
+    let q = a.ui.hit(never, "Halt never")
+    let _ = a.ui.text(never.x, never.y + 12.0, 13.0, if q.hover { millionfold.ui.TEAL } else { millionfold.ui.FADED }, "Don't stop for this again")
+    if q.hover { a.ui.tip = "The settings bring it back." }
+    if q.clicked {
         a.settings.halts &= ~h.bit
         a.set_speed(0)
     }
-    if never.holds(a.ui.x, a.ui.y) { a.ui.tip = "Time no longer stops for this. The settings bring it back." }
-    90.0
+    112.0
+}
+
+/// Whether the advisor has an answer to a trouble today.
+fn App.knows_cure(a: App, t: millionfold.notices.Topic) -> bool {
+    let rules = cures(t)
+    a.mentor.advice.any({ d => rules.contains(d.rule) })
+}
+
+/// Opens the advisor with what helps against a trouble at the top, also where that advice rests.
+fn App.answer_first(mut a: App, t: millionfold.notices.Topic) {
+    a.mentor.asked = .Some(t)
+    a.panel = .Advisor
+    a.ui.rewind("Advisor")
+    a.keep_answer()
+}
+
+/// Keeps it there while the sheet is open, whatever a new day brings. The marks on the map are numbered by the same list.
+fn App.keep_answer(mut a: App) {
+    let .Some(t) = a.mentor.asked else { return }
+    if a.panel != .Advisor {
+        a.mentor.asked = .None
+        a.mentor.advice = millionfold.advisor.behind(millionfold.advisor.advise(a.mentor.facts), a.mentor.said)
+        return
+    }
+    let rules = cures(t)
+    if a.mentor.advice.len() == 0 || rules.contains(a.mentor.advice[0].rule) { return }
+    let (fits, rest): (Vec<millionfold.advisor.Advice>, Vec<millionfold.advisor.Advice>) = ([], [])
+    for d in a.mentor.advice { if rules.contains(d.rule) { fits.push(d) } else { rest.push(d) } }
+    fits.sort_by { (x: millionfold.advisor.Advice, y: millionfold.advisor.Advice) -> Ordering => y.weight.cmp(x.weight) }
+    fits.append_move(rest)
+    a.mentor.advice = move fits
+}
+
+/// The line around the land that an announced storm will strike.
+fn App.storm_marks(mut a: App, l: Lens) {
+    let .Some(d) = a.city.disaster else { return }
+    if d.starts_in == 0 || d.kind != .Storm { return }
+    let n = millionfold.world.N
+    a.circle(l, (d.tile.to_u64() % n).to_f32() + 0.5, (d.tile.to_u64() / n).to_f32() + 0.5, d.radius, millionfold.ui.BRICK)
 }
 
 /// The switches on the page of the settings, two in a row.
