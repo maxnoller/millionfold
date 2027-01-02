@@ -9,9 +9,9 @@
 #             processors as well (tools/bench.sh), so it needs no other lock
 #   URGENT=1  a line of its own, for measurements of the large town (`million` in the command) that an open pull request waits for
 # The lines take turns, one of each: urgent, measure, up to three pictures. In each line the agents take turns, whatever number of runs they
-# have there, each with its oldest. An urgent turn goes on with further urgent runs until a minute is used, first with the next one
-# of the same script, and with those for two minutes, so that A and B stand together. A program that got ready while others drew goes
-# before all of them at the next change, for it needs seconds.
+# have there, each with its oldest. An urgent turn of a script goes on with further urgent runs until a minute is used, first with the
+# next one of the same script, and with those for two minutes, so that A and B stand together. A program that got ready while others drew
+# goes before all of them at the next change, for it needs seconds. Those have two lines for loading, urgent and not, which take turns too.
 # Everything that draws goes through this script. `tools/card.sh picture PROGRAM views …` (or measure), without a script of your own in
 # between, gets ready while others draw and has the card only for its pictures, a second or two for each.
 # Everything else has it from its start to its end, so load and build before, if you can. The limit counts from the moment the
@@ -77,6 +77,7 @@ if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
 fi
 unset CARD_SCRIPT
 [ $# -ge 2 ] || [ "$kind" = queue ] || [ "$kind" = hold ] || kind=help
+mkdir -p "$g.who" "$g.of"
 # The checkout in which somebody stands, or the folder if it is none.
 checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
 # Who waits: each agent has a group of processes of its own, whatever folder it works in and whatever it leaves running. Without one, the checkout.
@@ -137,8 +138,8 @@ if [ "$kind" = queue ]; then
     fi
     echo "$what $since $rest"
   done 9> "$g.who/.$$" | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
-    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
-    function more(l, at) { return l == "loads" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
+    function line(text) { return text ~ /^[a-z]+, urgent, ready before/ ? "hurry" : text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
+    function more(l, at) { return l == "loads" || l == "hurry" ? at * took["loads"] * (many["loads"] && many["hurry"] ? 2 : 1) : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
     BEGIN {
       took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["loads"] = 40
       while ((getline row < turns) > 0) { split(row, t, " "); sum[t[1]] += t[2]; n[t[1]]++ }
@@ -149,9 +150,9 @@ if [ "$kind" = queue ]; then
     { what[NR] = $1; age[NR] = now - $2; sub(/^[^ ]+ [^ ]+ /, ""); text[NR] = $0; of[NR] = line($0)
       if (what[NR] == "waits") place[NR] = ++many[of[NR]] }
     END {
-      for (l in many) round += l == "loads" ? 20 : took[l]
+      for (l in many) round += l == "loads" || l == "hurry" ? 20 : took[l]
       for (i = 1; i <= NR; i++) if (what[i] != "waits") printf "%-7s %4d s               %s\n", what[i], age[i], text[i]
-      split("urgent loads ready picture measure", order, " ")
+      split("urgent hurry loads picture measure", order, " ")
       for (k = 1; k <= 5; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
         printf "%-7s %4d s, %3d min more  %s\n", "waits", age[i], more(order[k], place[i]) / 60 + 0.5, text[i]
     }'
@@ -198,7 +199,6 @@ if [ "$kind" = more ]; then
 fi
 # In each line stands one run of each agent, the oldest. The others wait behind it, in the order they came, and the next one joins the end
 # of the line when that one has its turn. So whoever has one short run waits for one turn of every other agent, not for all of their runs.
-mkdir -p "$g.who" "$g.of"
 of() { echo "$g.of/$1.$(owner $$)"; }
 if [ "$kind" = hold ]; then
   # For tools/budget.py: has the line of those who get ready until its input ends, and says so. Its runs get CARD_LINE=held meanwhile.
@@ -234,15 +234,14 @@ exec 6> "$g.who/$$"
 flock 6
 trap 'rm -f "$g.who/$$"' EXIT
 # A program that asks by itself: it says so with this name, and no script stands around it.
-# Who is urgent comes next anyway, and has the card like the others of the line.
-case "${URGENT:+.sh }${1##*/} ${2:-}" in
+case "${1##*/} ${2:-}" in
 *.sh\ * | *.py\ *) asks="" ;;
 *\ views) asks=$(grep -qs CARD_TURN_VIEWS "$(command -v "$1")" && [[ " $* " != *" --pair "* ]] && [[ " $* " != *" --grow "* ]] && echo yes) ;;
 *) asks="" ;;
 esac
 
 line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=loads
-doing="$kind${URGENT:+, urgent,}${asks:+, ready before,} in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' ' | cut -c1-120)"
+doing="$kind${URGENT:+, urgent}${asks:+, ready before}$([ -z "${URGENT:-}$asks" ] || echo ,) in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' ' | cut -c1-120)"
 note() { echo "$1 $(date +%s) $doing" > "$g.who/$$"; }
 # Said when it asks, for who waits for an hour may rather end it, and again with the times.
 program=$(command -v "$1")
@@ -287,7 +286,7 @@ eldest() {
   own=$(cut -d' ' -f22 "/proc/$$/stat")
   for f in "$g".who/[0-9]*; do
     read -r what _ rest 2> /dev/null < "$f" || continue
-    [ "$what" = waits ] && [[ "$rest" == "measure, urgent,"* ]] && [ "$(session "${f##*/}")" = "$mine" ] || continue
+    [ "$what" = waits ] && [[ "$rest" == "measure, urgent, in "* ]] && [ "$(session "${f##*/}")" = "$mine" ] || continue
     began=$(cut -d' ' -f22 "/proc/${f##*/}/stat" 2> /dev/null) && [ "$began" -lt "$own" ] && return 1
   done
   return 0
@@ -401,7 +400,9 @@ if [ "$asks" ]; then
       exec 7> "$g.held"
       flock 7 6>&-
     else
-      exec 9> "$(of loads)" 7> "$g.loads"
+      # Who is urgent has a line of his own for that. The first of each stands at `town` below, so they take turns.
+      theirs=loads; [ -z "${URGENT:-}" ] || theirs=hurry
+      exec 9> "$(of $theirs)" 7> "$g.$theirs"
       flock 9 6>&-
       flock 7 6>&-
       exec 9>&-
@@ -455,11 +456,10 @@ if [ "$asks" ]; then
         if [ "$n" = 1 ]; then
           # Loaded: the next one may begin, and the card is ours at the next change. Later views stand in line like all others.
           if [ -z "$again" ]; then
-            exec 5>&-
             exec 9> "$g.ready"
             flock 9 6>&- & lock=$!
             wait $lock
-            exec 7>&-
+            exec 5>&- 7>&-
           fi
           exec 3> "$g.first"
           flock 3 6>&- & lock=$!
@@ -534,7 +534,7 @@ else
   exec 5>&-
   # Before they take the card, so that whoever is ready goes on meanwhile and gives its memory back; and once more when they have it, one
   # after the other, for another picture may have begun. After a minute the old measure has to do: three gigabytes free.
-  enough() { [ "$(room)" -ge $((SECONDS - asked < 60 ? 3200 + $(still_to_come) : 3000)) ] || [ $((SECONDS - asked)) -ge 120 ]; }
+  enough() { free=$(room); [ "${free:-99999}" -ge $((SECONDS - asked < 60 ? 3200 + $(still_to_come) : 3000)) ] || [ $((SECONDS - asked)) -ge 120 ]; }
   asked=$SECONDS
   while :; do
     until enough; do sleep 1 6>&-; done
