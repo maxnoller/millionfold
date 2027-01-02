@@ -108,6 +108,10 @@ While it is being built, the building in `like` shows as a shell.
 which counts as 1; and `[[style.part]]`. Houses that stand already take the look as well, and lose it when the mod is switched off.
 Beside a bend, where lots are narrower, the model is made smaller to fit.
 
+A house for `homes_low` gets a lawn, a fence or hedge, a path to its front, bushes, and a drive where there is room, as its neighbours have: the
+front is at south (z), and the drive at the side with more room. For that the house has to leave 1.3 m free all round, and no part flatter than
+0.5 m may cover more than two fifths of the lot: a mod that lays its own ground has its own garden. `garden = "none"` leaves it out, too.
+
 ### Policies: `[[policy]]`
 
 `name`, `text`, `cost` a day, `cost_per_1000` residents a day, and `effects`:
