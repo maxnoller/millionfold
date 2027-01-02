@@ -456,11 +456,10 @@ if [ "$asks" ]; then
         if [ "$n" = 1 ]; then
           # Loaded: the next one may begin, and the card is ours at the next change. Later views stand in line like all others.
           if [ -z "$again" ]; then
-            exec 5>&-
             exec 9> "$g.ready"
             flock 9 6>&- & lock=$!
             wait $lock
-            exec 7>&-
+            exec 5>&- 7>&-
           fi
           exec 3> "$g.first"
           flock 3 6>&- & lock=$!
