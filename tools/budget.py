@@ -2,8 +2,9 @@
 """budget.py BEFORE AFTER [VIEW...]   Does a picture keep to the time that docs/realism.md gives each level?
 
 Takes million, night, towers and pavement (or the views named) at Best, High and Middle with two programs, PAIRS=2 times, and prints the
-table for docs/views.md. Exit code 1: a line of AFTER is not 3 % under its limit in every round. Both programs must know `millionfold views`; what each pass takes is told
-by those from January 2027 on. URGENT=1 lets `million` go before others at the card.
+table for docs/views.md. Exit code 1: a line of AFTER is not 3 % under its limit in every round, or a measurement was disturbed each time. Both programs must know `millionfold views`; what each pass takes is told
+by those from January 2027 on. A last line, which has no limit, is `million` at High with all points of the picture drawn in each frame
+(AFTER alone, `--sharp 100`): High and Middle draw fewer, and the passes themselves shall go on getting cheaper. URGENT=1 lets `million` go before others at the card.
 Without a card, or beside another program on it, the figures say nothing.
 """
 import os
@@ -195,34 +196,44 @@ def main(args):
                     held.may_go()
             finally:
                 held.may_go(0)
-            return [a.result() for a in asked]
+            return asked
 
         # Who is urgent, or has the card from its start to its end, has other lines: all stand there at once, in this order.
         alone = [p for p in pairs if not beside or ("URGENT" in os.environ and p[1] == ["million"])]
         asked = [a for pair in alone for a in stand(pair)]
         rest = line.submit(in_one_line, [p for p in pairs if p not in alone])
-        try:
-            loads = [t.load for t in [a.result() for a in asked] + rest.result()]
-        except Lost as why:
-            sys.exit(f"no table: {why}")
+        # High and Middle draw fewer points than are shown. This shows whether the passes themselves get cheaper.
+        full = [Path(work, str(r), "all") for r in range(rounds if "million" in views else 0)]
+        loads, lost = [], []
+        for run in asked + rest.result() + [line.submit(take, programs["after"], out, "high", ["million"], ("--sharp", "100")) for out in full]:
+            try:
+                loads.append(run.result().load)
+            except Lost as why:
+                lost.append(str(why))
 
-        def found(r, which, level, view):
-            first = next(t[0] for t in towns if view in t)
-            return read(Path(work, str(r), which, level, first, "times.txt").read_text(), view)
+        def found(out, view):
+            """What was measured; nothing, if it was disturbed each time."""
+            return read((out / "times.txt").read_text(), view) if (out / "times.txt").exists() else None
 
         print("| View | Level | Limit, ms | Before | After | Fits | Dearest passes after |\n|---|---|---|---|---|---|---|")
         good = True
         for v in views:
+            first = next(t[0] for t in towns if v in t)
             for level in LIMITS:
-                got = [[found(r, w, level, v) for r in range(rounds)] for w in programs]
-                line, fits = row(v, level, *got)
+                got = [[g for r in range(rounds) if (g := found(Path(work, str(r), w, level, first), v))] for w in programs]
+                line, fits = row(v, level, *got) if all(got) else (f"| {v} | {level.capitalize()} | {LIMITS[level]:.0f} | | | **not measured** | |", False)
                 good = good and fits
                 print(line)
-        print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds.")
+        if whole := [g for out in full if (g := found(out, "million"))]:
+            dear = sorted(whole[-1].passes.items(), key=lambda p: -p[1])[:NAMED]
+            print(f"| million | High, 100 % | – | | {' '.join(f'{r.ms:.2f}' for r in whole)} | | {', '.join(f'{n} {t:.2f}' for n, t in dear) or '–'} |")
+        print(f"\nLoad {min(loads, default=0):.0f} to {max(loads, default=0):.0f}, {rounds} rounds.")
+        for why in lost:
+            print(f"Left out: {why}.")
         for states in other_towns(programs, ["velmouth", "million"]).values():
             print(f"The two show different towns ({states}): each says whether it keeps the limits, and their difference says nothing.")
         behind(programs)
-    return 0 if good else 1
+    return 0 if good and not lost else 1
 
 
 if __name__ == "__main__":
