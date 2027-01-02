@@ -20,7 +20,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, for about how long, and in its last line how many runs of each workspace wait. In each line the agents take turns, so many runs at once bring nobody forward. `tools/card.sh drop TEXT` ends your waiting runs of a state that no longer matters. A program built with `tools/turn.sh` says by itself if its branch has gone on since (`BEHIND` in the queue). `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it. In every checkout the `card.sh` of `origin/main` runs, unless the branch changes it |
 | `tools/ab.py VIEW[,VIEW...] OLD NEW...` | compares programs by the time of their frames, in turns, and prints the table; never write a script for it |
 | `tools/bench.sh COMMAND` | most of the processors for a minute, for all other times |
-| `tools/cloud.sh run 'COMMAND'` | long simulations, on a rented machine; `join RUN` follows one again after a lost connection |
+| `tools/runs.py run 'COMMAND' ...`, `test FILE...` | long simulations and many tests, each command on a machine of GitHub: free, up to three hours, and no load here; `join RUN` brings the output of one later |
 
 ## Reading the code
 Ask the compiler before you read a file: it answers in seconds, and a whole file or long ranges of one fill your memory.
@@ -68,9 +68,10 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
 - Temporary files go in a `mktemp -d -p /var/tmp` directory (`/tmp` is memory) and are deleted afterwards. Sources stay in one checkout:
   the compiler starts from nothing in each new folder and with each new `--db`, which takes a minute and up to 1 GB.
 - Rented machines (`tools/cloud.sh`): **none until 26 January 2027, unless the lead says otherwise.** The hours that the plan includes are used
-  up, and every further one would cost the owner money, so the script refuses (exit code 75). Run it here or on GitHub. Otherwise there are
-  60 starts an hour and 200 a day for all of us (`tools/cloud.sh pool` shows what is left): send there what takes long, not every small build.
-  Never start one in another way, change the account or switch on paid starts. They have no graphics card, and their times say nothing.
+  up, and every further one would cost the owner money, so the script refuses (exit code 75). `tools/runs.py` does the same on GitHub for
+  nothing. Later, all of us together have 18 counted hours a day, and a machine counts six when it starts, until it ends: two for each of its
+  three hours (`tools/cloud.sh pool` shows what is left). Never start one in another way, change the account or switch on paid starts.
+  Neither kind has a graphics card, and their times say nothing.
 - One worktree per agent; own your files, touch others' files with a few lines at most, and report each such edit.
 
 ## Pull requests

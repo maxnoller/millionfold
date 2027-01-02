@@ -3,7 +3,8 @@
 
 Takes million, night, towers and pavement (or the views named) at Best, High and Middle with two programs, PAIRS=2 times, and prints the
 table for docs/views.md. Exit code 1: a line of AFTER is not 3 % under its limit in every round. Both programs must know `millionfold views`; what each pass takes is told
-by those from January 2027 on. URGENT=1 lets `million` go before others at the card.
+by those from January 2027 on. A last line, which has no limit, is `million` at High with all points of the picture drawn in each frame
+(AFTER alone, `--sharp 100`): High and Middle draw fewer, and the passes themselves shall go on getting cheaper. URGENT=1 lets `million` go before others at the card.
 Without a card, or beside another program on it, the figures say nothing.
 """
 import os
@@ -192,6 +193,9 @@ def main(args):
         asked = [a for pair in alone for a in stand(pair)]
         rest = line.submit(in_one_line, [p for p in pairs if p not in alone])
         taken = [a.result() for a in asked] + rest.result()
+        # High and Middle draw fewer points than are shown. This shows whether the passes themselves get cheaper.
+        full = [Path(work, str(r), "all") for r in range(rounds if "million" in views else 0)]
+        taken += [take(programs["after"], out, "high", ["million"], ("--sharp", "100")) for out in full]
         loads, bad = [t.load for t in taken], sum(t.disturbed for t in taken)
 
         def found(r, which, level, view):
@@ -206,6 +210,10 @@ def main(args):
                 line, fits = row(v, level, *got)
                 good = good and fits
                 print(line)
+        if full:
+            whole = [read((out / "times.txt").read_text(), "million") for out in full]
+            dear = sorted(whole[-1].passes.items(), key=lambda p: -p[1])[:NAMED]
+            print(f"| million | High, 100 % | – | | {' '.join(f'{r.ms:.2f}' for r in whole)} | | {', '.join(f'{n} {t:.2f}' for n, t in dear) or '–'} |")
         print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds." + (f" {bad} of {len(taken)} measurements were disturbed each time, so their times may be too long." if bad else ""))
         for states in other_towns(programs, ["velmouth", "million"]).values():
             print(f"The two show different towns ({states}): each says whether it keeps the limits, and their difference says nothing.")

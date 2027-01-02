@@ -1,13 +1,14 @@
 # The reference views
 
-Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+Twenty places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
 looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
-street, seven from the height at which people play, one of a whole town, one of a city of a million.
+street, seven from the height at which people play, one of a whole town, one of a city of a million and one of three million
+people from as far up as the game goes.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
 ## Taking them
 
-    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--pictures] [--film] [--window]
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--sharp 70..100] [--pictures] [--film] [--window]
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
@@ -15,7 +16,7 @@ restless. Another column tells what each pass of the frame took on the card, in 
 streets in full detail), plants, near light and so on. The last three are the mean of all frames, and the frames a quarter and three
 quarters of the way from the quickest to the slowest. `DIR/VIEW-frames.txt` has a line for each of the 63 frames in their order, with its
 microseconds and those of its passes: some work is not done in every frame, so there can be two kinds of frames, and the middle one
-jumps when the number of each changes a little. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+jumps when the number of each changes a little. The towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
 only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
@@ -53,18 +54,25 @@ Each sheet has before on the left and after on the right: above the whole pictur
 - **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
   `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
-  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other.
+  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other, and twelve each of
+  a quick turn, of the first moments after a jump of the camera, of a street that goes on before a camera that stands, and of a map laid over it
+  and taken off again.
 
 ## The time a frame may take
 
 On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
-Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
-of these twelve lines is over its limit. One command measures them:
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. The limits stay, but a release,
+which comes every one or two days, may go out above one. Then its notes name the measured times of all three levels beside those of the
+last release, and whoever made a line slower than announced repairs that before anything new. One command measures the twelve lines:
 
     tools/budget.py BEFORE AFTER
 
 Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+Middle and High draw 0.8 and 0.85 of the points along each side in a frame, and smoothing over time gathers the rest from the frames before.
+The last line of the table is `million` at High with all of them (`--sharp 100`). It has no limit, but it shows whether the passes
+themselves get cheaper; whoever makes it dearer says why.
 
 While you work, compare two or more programs of your own, in the views that the change can touch:
 
