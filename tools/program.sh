@@ -25,7 +25,8 @@ case "$what" in
 main) commit=$(git rev-parse origin/main) branch=main ;;
 [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9] | [0-9][0-9][0-9][0-9][0-9])
   pull=$what
-  read -r commit branch < <(gh api "$api/pulls/$pull" --jq '"\(.head.sha) \(.head.ref)"') ;;
+  read -r commit branch from < <(gh api "$api/pulls/$pull" --jq '"\(.head.sha) \(.head.ref) \(.head.repo.full_name == .base.repo.full_name)"')
+  [ "$from" = true ] || { echo "pull request $pull comes from another repository. What is fetched here is run here, so its program is not taken" >&2; exit 1; } ;;
 *)
   commit=$(git rev-parse -q --verify "$what^{commit}") || { echo "no commit $what here" >&2; exit 2; }
   branch=-
@@ -36,9 +37,12 @@ esac
 exec 9> "$kept/.lock"
 flock 9
 
+# Anybody may open a pull request here, and GitHub packs that too. So only runs for a commit of our own repository count, whatever the
+# commit or the branch is called.
+ours='select(.head_repository.id == .repository.id)'
 # have COMMIT: the newest packed program of a run for this commit, as "RUN", or nothing
 have() {
-  for run in $(gh api "$api/actions/runs?head_sha=$1&per_page=50" --jq '.workflow_runs[].id'); do
+  for run in $(gh api "$api/actions/runs?head_sha=$1&per_page=50" --jq ".workflow_runs[] | $ours | .id"); do
     [ -z "$(gh api "$api/actions/runs/$run/artifacts?name=$name" --jq '.artifacts[] | select(.expired | not) | .id')" ] || { echo "$run"; return; }
   done
 }
@@ -58,12 +62,12 @@ if [ -z "$found" ]; then
 fi
 if [ -z "$found" ]; then
   echo "GitHub has no program of $what$([ "$what" = "${commit:0:${#what}}" ] || echo ", ${commit:0:8}")." >&2
-  [ -z "$(gh api "$api/actions/runs?head_sha=$commit&per_page=50" --jq '.workflow_runs[] | select(.status != "completed") | .id')" ] ||
+  [ -z "$(gh api "$api/actions/runs?head_sha=$commit&per_page=50" --jq ".workflow_runs[] | $ours | select(.status != \"completed\") | .id")" ] ||
     echo "It is at work on this commit: a program takes about three minutes from the merge, in a pull request six." >&2
   # The nearest on main: the fewest merges that change the game in between.
   from=$(git merge-base "$commit" origin/main 2> /dev/null || git rev-parse origin/main)
   best="" least=9999
-  for c in $(gh api "$api/actions/artifacts?name=$name&per_page=100" --jq '.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main") | .workflow_run.head_sha' | awk '!seen[$0]++'); do
+  for c in $(gh api "$api/actions/artifacts?name=$name&per_page=100" --jq '.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.head_sha' | awk '!seen[$0]++'); do
     between=$(git rev-list --first-parent --count "$c...$from" -- "${parts[@]}" 2> /dev/null) || continue
     [ "$between" -ge "$least" ] || { best=$c least=$between; }
   done
