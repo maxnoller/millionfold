@@ -17,7 +17,8 @@ def after_last(path: str, start: str, line: str):
 
 def main(town: str, number: str, commit: str, said: str):
     found = re.search(rf"^{town}: day (\d+), people (\d+), money (\d+), houses (\d+), road (\d+),", Path(said).read_text(), re.M)
-    if not found:
+    moves = re.search(rf"^{town}: on the next day prices move by ([\d.]+) percent", Path(said).read_text(), re.M)
+    if not found or not moves:
         sys.exit(f"{said} does not say what {town} is like")
     day, people, money, houses, road = map(int, found.groups())
     after_last("assets/old_saves/README.md", "| `old",
@@ -25,7 +26,8 @@ def main(town: str, number: str, commit: str, said: str):
     after_last("src/old_saves_tests.blood", "        Old { file:",
                f"        // Release {number}.\n"
                f'        Old {{ file: "{town}", people: {people}, money: {money:_}, buildings: {houses}, road: {road}, day: {day}, '
-               'lacks: ["quiet_streets", "tidewater", "town_steward"], left: true, knows: true }')
+               'lacks: ["quiet_streets", "tidewater", "town_steward"], left: true, knows: true, '
+               f'moves: {float(moves[1]):.1f} }}')
 
 
 if __name__ == "__main__":

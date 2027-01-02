@@ -23,6 +23,6 @@ From the first release on, `src/oldtown.blood` builds the town by the orders a p
 edge, bent roads, a district with two rules, a bus line, a loan, and a rule and a building of the mods that come with the game,
 after 40 days.
 
-Every release gets such a town, written in the state of its tag, with a row here and in the test:
-`blood build millionfold.oldtown.main -o oldtown --release && ./oldtown FOLDER oldN`. If a release brings something new that is
+Every release gets such a town, written by the program of the release, with a row here and in the test: `tools/release.sh prepare` does
+it. By hand: `blood build millionfold.oldtown.main -o oldtown --release && ./oldtown FOLDER oldN`. If a release brings something new that is
 saved, let `oldtown` build it, too. When the format of saves changes between two releases, add one as well.

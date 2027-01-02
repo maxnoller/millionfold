@@ -108,7 +108,10 @@ medals() {
             seen[s] = 1; gold[s] += g; if (/hands 1:/ && g * 2 >= n) print s " is free (gold in " g " of " n ")" }
         END { for (s in seen) if (!gold[s]) print "nobody won gold in " s; if (length(seen) < 10) print "only " length(seen) " scenarios have a line" }' "$kept" | paste -sd ';')
     if [ -z "$wrong" ]; then ok "gold can be won in every scenario and is not free, at $(short "$commit"), $(since "$commit") merges ago: $kept"
-    else look "medals at $(short "$commit"): $wrong; see $kept and the first lines of tools/medals.sh"; fi
+    else
+        case "$wrong" in *"nobody won"* | *only*) tell=no ;; *) tell=look ;; esac
+        $tell "medals at $(short "$commit"): $(echo "$wrong" | sed 's/;/; /g') ($kept, and the first lines of tools/medals.sh say what is right)"
+    fi
 }
 
 notes() {
