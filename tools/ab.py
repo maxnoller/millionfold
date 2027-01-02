@@ -19,7 +19,7 @@ from pathlib import Path
 from threading import Event
 from typing import NamedTuple
 
-from budget import LIMITS, MARGIN, Held, Reading, asks, behind, read, take
+from budget import LIMITS, MARGIN, Held, Reading, asks, behind, other_towns, read, take
 
 HERE = Path(__file__).resolve().parent
 
@@ -97,6 +97,9 @@ def main():
         if v not in known:
             sys.exit(f"there is no view {v}; there are {' '.join(known)}")
     large = [v for v in views if known[v] == "million"]
+    for states in other_towns({n: p for n, p in zip(names_of(a.programs), a.programs)}, [known[v] for v in views]).values():
+        sys.exit(f"These programs show different towns ({states}), so their times cannot be compared. Merge origin/main into the older one and "
+                 "build it again, or take both sides from before the change: see docs/views.md, \"Reading the numbers\".")
     # A copy, for it may be built anew while this waits, and then the rounds would be of two different programs.
     work = Path(tempfile.mkdtemp(prefix="ab.", dir="/var/tmp"))
     try:
