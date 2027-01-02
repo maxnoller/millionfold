@@ -427,17 +427,20 @@ hours of street time (seconds in which the vehicles move), ten people on each pa
 
 | Crossing | Come on each lane | Lights before | Lights now | Stop for all before | Stop now | Give way before | Give way now |
 |---|---|---|---|---|---|---|---|
-| two streets | 300 | 150, 186 | 266, 258 | 153, 150 | 249, 242 | 189, 108 | 261, 242 |
-| two streets | 900 | 117, 99 | 374, 372 | 102, 87 | 294, 304 | 141, 102 | 485, 226 |
-| avenue and street | 300 | 137, 198 | 250, 265 | 119, 96 | 226, 226 | 200, 87 | 266, 183 |
-| avenue and street | 900 | 138, 96 | 340, 354 | 126, 87 | 235, 266 | 122, 63 | 356, 217 |
-| two avenues | 300 | 194, 158 | 255, 244 | 117, 120 | 196, 183 | 182, 117 | 249, 167 |
-| two avenues | 900 | 138, 116 | 309, 309 | 111, 105 | 216, 201 | 104, 69 | 320, 182 |
+| two streets | 300 | 150, 186 | 262, 258 | 153, 150 | 237, 239 | 189, 108 | 263, 236 |
+| two streets | 900 | 117, 99 | 361, 350 | 102, 87 | 291, 285 | 141, 102 | 439, 187 |
+| avenue and street | 300 | 137, 198 | 258, 266 | 119, 96 | 205, 214 | 200, 87 | 262, 175 |
+| avenue and street | 900 | 138, 96 | 312, 351 | 126, 87 | 225, 256 | 122, 63 | 361, 196 |
+| two avenues | 300 | 194, 158 | 253, 246 | 117, 120 | 196, 178 | 182, 117 | 253, 156 |
+| two avenues | 900 | 138, 116 | 318, 306 | 111, 105 | 187, 211 | 104, 69 | 304, 176 |
 
-Two numbers are the first road and the second; where one gives way, it is the second. Before: ten minutes, now: an hour. At lights this size a lane has green for 24 s of 56. People set off together in
-the first six seconds and cross after 24 s on average, at most after 56 (before: 25 to 30, at most 106); over avenues, in two halves, at most after 163. Without
-anybody on foot, 380 to 420 pass on streets: that is what such a lane carries with a share of 28 % each way that turns. Longer greens (10 to 24 s more) and quicker
-bends brought nothing, and a place to wait inside the junction would lie only 3 m past the line on a street.
+Two numbers are the first road and the second; where one gives way, it is the second. Before: ten minutes, now: an hour. With 3,600 coming on each lane no fewer
+pass than with 900, and none of the vehicles touch. At lights this size a lane has green for 24 s of 56, and without anybody on foot it passes 380 on streets and
+330 to 340 on avenues, with 28 % turning each way: so people take less than a tenth of it now. Longer greens (10 to 24 s more) and quicker bends brought nothing,
+and a place to wait inside the junction would lie only 3 m past the line on a street. People set off together in the first six seconds of a light and cross a
+street after 24 s on average, at most after 56; over two avenues after 31 to 44, where it was up to 75.
+**What did not work:** to follow somebody through the junction who goes into the same lane, for both ways run side by side long before they meet; and to
+count on a car to leave a bend as fast as it came. Both together gave 10 vehicles an hour more, and overlaps in each of twelve seeds of `trials crowd`.
 **Not reached yet:** roundabouts pass 60 to 190 whatever comes, and some lock up for good: 8 of 30 runs before, 3 of 30 now.
 
 ## Random orders for hours
