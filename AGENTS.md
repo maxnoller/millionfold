@@ -34,6 +34,7 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
   `lit(surface, place)`; nobody else reckons sun, sky, shadow or haze. Texture units are listed in `shaders.FRAME`.
 - `src/app.blood` is the game with its window, `scene` the picture, `city` a day of the simulation, `world` the map, `save` the files,
   `words` all texts in both languages. What is measured stands in [docs/scale.md](docs/scale.md)
+- Before you write a panel, a sheet or a text in the game: the ten rules in [docs/interface.md](docs/interface.md)
 
 ## Agreements in the code
 - `src/roads.blood` (types `Point`, `Curve`, `Joint`, `Segment`, `Lot`, `Roads`) and `src/mesh.blood` (`Mesh`, `Vertex`,
