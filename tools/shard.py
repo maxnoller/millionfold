@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Shares the tests among several machines.
 usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2], and files
-       tools/shard.py build [BASE]             whether the game is to be built, packed and started. Needs no compiler
+       tools/shard.py build [BASE]             whether the game is to be built, packed and started, and whether on a second
+                                               system too. Needs no compiler
        tools/shard.py PART PARTS [FILE...]     runs one part of these test files, or of all
        tools/shard.py times [RUN]              writes tools/test-times.txt anew, from the last complete run on main or from this one
 With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
 read the sources as text. Whatever else has changed (assets, mods, the package, CI itself) brings all tests, and so does no BASE;
-texts and the tools for people bring none.
+texts and the tools for people bring none. `own` in the plan are the files with tests that the changes touch themselves.
 The files are dealt out by the seconds in tools/test-times.txt and by how many tests they hold. Both decide how many machines there
 are and who runs what, never whether a test runs: each machine counts that all of its tests were run. When the tests have become much
 faster or slower, `times` brings new ones. What a machine spends its time on stands in docs/tests.md."""
@@ -20,12 +21,24 @@ APART = r"(.*\.md|docs/pictures/.*|LICENSE.*|\.gitignore|\.github/(?!workflows/c
 # The packing has no tests but the build itself, and the game does not hold the tests.
 NO_TEST = re.compile(rf"{APART}|tools/(package|smoke)\.sh")
 NO_BUILD = re.compile(rf"{APART}|tools/shard\.py|src/\w+_tests\.blood")
+# What decides whether the packed game starts on another system: the packing, the package with its libraries and the version of Blood,
+# CI itself, and the sources that call the system (see `calls_system`). Everything else starts there as it does here.
+STARTS = re.compile(r"tools/(package|smoke)\.sh|package\.(blood|lock)|\.github/(workflows/ci\.yml|actions/.*)")
 
 # Blood puts at most so many tests into one program, and compiles the whole game for each of these programs. In seconds on a machine
 # of GitHub: that, and how many of the seconds in tools/test-times.txt pass in one, for it runs several tests at a time.
 PROGRAM, COMPILING, AT_ONCE = 512, 55, 3.3
 # One machine does everything when it answers in this time; it is about what building, packing and starting the game takes beside it.
 PATIENCE = 240
+# The limit for one test, in seconds alone on one thread. Beside others a test takes up to 2.3 times as long, so whoever takes more than
+# ASKED there is run again alone, and only that counts. The machines of GitHub differ by half, so 5 s on a slow one are 3.3 s on a fast
+# one: a test of 3 s never fails by chance. Only the files in $OWN are looked at, those that a pull request changes itself, or the test
+# of somebody else stops it on a slow machine. The exceptions stand in LONG with their reasons.
+LIMIT, ASKED, LONG = 5, 8, Path("tools/long-tests.txt")
+
+
+# A line of the compiler's list of the slowest tests.
+SLOW = r"^\s*(\d+) ms\s+(.*?)\s*$"
 
 
 def out(*command):
@@ -100,6 +113,33 @@ def changed(base):
     return [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", base, "HEAD").splitlines()]
 
 
+def calls_system(state, path):
+    """Whether this source binds functions of the system: the window, OpenGL, sound, gamepads. Of one that is gone nobody can say."""
+    return path.startswith("src/") and path.endswith(".blood") and (state == "D" or "extern service" in Path(path).read_text(encoding="utf-8"))
+
+
+def long_ones():
+    """The tests that may take longer, by name."""
+    return [line.split("  # ")[0].strip() for line in LONG.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+
+
+def too_long(each):
+    """Which of these tests, given with their milliseconds beside others, take longer than one test may."""
+    allowed = set(long_ones())
+    asked = [name for ms, name in each if int(ms) > ASKED * 1000 and name not in allowed]
+    if not asked:
+        return []
+    print(f"alone once more, for they took more than {ASKED} s beside others:", *asked, sep="\n  ", flush=True)
+    os.environ |= {"BLOOD_JOBS": "1", "BLOOD_THREADS": "1", "BLOOD_NO_VERDICT_CACHE": "1"}
+    code, text = blood("--release", "--timeout", "600", "--slowest", "100000", *asked)
+    alone = {name: int(ms) / 1000 for ms, name in re.findall(SLOW, text, re.M)}
+    if code or any(name not in alone for name in asked):
+        sys.exit(f"they passed beside others and not alone (exit {code}):\n{text[-4000:]}")
+    for name in asked:
+        print(f"{alone[name]:7.1f} s  {name}")
+    return [name for name in asked if alone[name] > LIMIT]
+
+
 def duration(seconds, tests):
     return seconds / AT_ONCE + COMPILING * -(-tests // PROGRAM)
 
@@ -123,8 +163,10 @@ def main():
         return times(sys.argv[2] if len(sys.argv) > 2 else None)
     if sys.argv[1:2] == ["build"]:
         # A text that is gone may be missing in the package.
-        build = len(sys.argv) < 3 or any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changed(sys.argv[2]))
-        print(f"build={str(build).lower()}")
+        everything, changes = len(sys.argv) < 3, changed(sys.argv[2]) if len(sys.argv) > 2 else []
+        build = everything or any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changes)
+        elsewhere = everything or build and any(STARTS.fullmatch(path) or calls_system(state, path) for state, path in changes)
+        print(f"build={str(build).lower()}", f"elsewhere={str(elsewhere).lower()}", sep="\n")
         return 0
     if len(sys.argv) < 2 or sys.argv[1] != "plan" and len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -132,12 +174,17 @@ def main():
     every = sorted(f for f, n in tests.items() if n)
     seconds = {path: int(s) for s, path in (line.split() for line in open("tools/test-times.txt"))}
     if sys.argv[1] == "plan":
-        files = reached(changed(sys.argv[2]), every) if len(sys.argv) == 3 else every
+        titles = {t for f in every for t in re.findall(r'^\s*test "(.*)" \{', Path(f).read_text(encoding="utf-8"), re.M)}
+        if gone := [n for n in long_ones() if not any(n.endswith("." + t) for t in titles)]:
+            sys.exit(f"{LONG} names tests that are gone: " + ", ".join(gone))
+        changes = changed(sys.argv[2]) if len(sys.argv) == 3 else []
+        files = reached(changes, every) if len(sys.argv) == 3 else every
         work = sum(seconds.get(f, 1) for f in files), sum(tests[f] for f in files)
         parts = 0 if not files else 1 if duration(*work) <= PATIENCE else 2
         print(f"{work[1]} tests in {len(files)} files, {work[0]} s: {parts} machines", file=sys.stderr)
         print(f"parts={json.dumps(list(range(1, parts + 1)))}")
         print(f"files={' '.join(files) if len(files) < len(every) else ''}")
+        print(f"own={' '.join(path for _, path in changes if path in every)}")
         return 0
     part, parts, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:] or every
     mine = dealt(files, seconds, tests, parts)[part - 1]
@@ -148,7 +195,7 @@ def main():
     code, text = blood("--release", "--timeout", "600", "--slowest", "100000", *mine)
     head, _, slow = text.partition("slowest tests")
     print(head)
-    each = re.findall(r"^\s*(\d+) ms\s+(.*?)\s*$", slow, re.M)
+    each = re.findall(SLOW, slow, re.M)
     print("slowest tests:", *(f"{int(ms) / 1000:7.1f} s  {name}" for ms, name in each[:5]), sep="\n")
     if code == 0:
         paths, sums = listed(mine), defaultdict(int)
@@ -163,6 +210,9 @@ def main():
         for f, ms in sorted(sums.items()):
             if f and ms >= 1500:
                 print(f"took {round(ms / 1000)} s {f}")
+        own = os.environ.get("OWN", "").split()
+        if slow := too_long([(ms, name) for ms, name in each if paths.get(name) in own]):
+            sys.exit(f"longer than {LIMIT} s alone on one thread (docs/tests.md says how to write a quick test, {LONG} holds the exceptions): " + ", ".join(slow))
     return code
 
 

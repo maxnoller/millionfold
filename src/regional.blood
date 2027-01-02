@@ -75,6 +75,8 @@ pub struct Town {
     /// Residents of the city staying there, and its people staying in the city.
     away: u32 = 0
     here: u32 = 0
+    /// How many more units of goods and travellers by any line it pays for in full. Grows by `FULL` a day, up to `SAVED`.
+    spare: [u32; 2] = FIRST
     /// Goods and people on its roads in the last day.
     goods: Flow = Flow {}
     folk: Flow = Flow {}
@@ -548,6 +550,20 @@ priv fn Region.travellers(r: Region, town: u32, people: u64, appeal: f32) -> (f3
     (leave, std.f32.sqrt(size * 40.0) * near * renown(people, t.km, r.habit) * (0.2 + 1.8 * std.f32.clamp(appeal, 0.0, 1.0)))
 }
 
+/// Units of goods and travellers a day for which a town pays in full, by every line together, and the part it pays for more.
+/// It is the average that counts, for a ship brings at once what has gathered for weeks.
+pub const FULL: [u32; 2] = [90_000, 500]
+pub const BEYOND: f32 = 0.1
+/// With seven days of `FULL` a town begins, and with 45 days, which is a full ship of goods, it stops saving up.
+const FIRST: [u32; 2] = [630_000, 3_500]
+const SAVED: [u32; 2] = [4_050_000, 22_500]
+
+/// What `n` count for when `full` of them are paid in full and the rest in `part`.
+pub fn counted(n: u32, full: u32, part: f32) -> u32 {
+    let whole = std.num.min(full, n)
+    whole + ((n - whole).to_f32() * part).to_u32()
+}
+
 /// What a line could find at most on a day, both ways together, and what all of that would bring.
 @derive(Copy, Eq, Show)
 pub struct Outlook { amount: u64 = 0, income: i64 = 0 }
@@ -559,12 +575,17 @@ pub fn Region.outlook(r: Region, mode: Mode, town: u32, freight: bool, c: CityDa
     if freight {
         let amount: u64 = 0
         for g in 0..GOODS { amount += c.sell[g].to_u64() + c.buy[g].to_u64() }
-        return Outlook { amount, income: amount.to_i64() * carriage(mode, km) / 1000 }
+        let pays = counted(std.num.min(amount, millionfold.siting.HEAP.to_u64()).to_u32(), FULL[0], r.beyond())
+        return Outlook { amount, income: pays.to_i64() * carriage(mode, km) / 1000 }
     }
     let (leave, come) = r.travellers(town, c.people, c.appeal)
     let amount = ((leave + come) * 2.0).to_u64()
-    Outlook { amount, income: (amount.to_f32() * fare(mode, km)).to_i64() }
+    let pays = counted(std.num.min(amount, millionfold.siting.HEAP.to_u64()).to_u32(), FULL[1], r.beyond())
+    Outlook { amount, income: (pays.to_f32() * fare(mode, km)).to_i64() }
 }
+
+/// The part of the price for what goes beyond `FULL`. Towns from older saves get used to it within a month.
+priv fn Region.beyond(r: Region) -> f32 { BEYOND + (1.0 - BEYOND) * std.f32.clamp(r.habit, 0.0, 1.0) }
 
 /// People or units of goods that fit into a plane. Until their town is used to the smaller ones, the old planes fly on.
 priv fn Region.plane_room(r: Region, freight: bool) -> u32 {
@@ -572,7 +593,7 @@ priv fn Region.plane_room(r: Region, freight: bool) -> u32 {
 }
 
 /// A party has got where it was going. Answers what it paid for the way.
-priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) -> i64 {
+pub fn Region.deliver(mut r: Region, p: Party, mode: Mode) -> i64 {
     let k = p.kind.to_u64()
     let n = p.amount
     let km = r.towns[p.town].km
@@ -581,16 +602,28 @@ priv fn Region.deliver(mut r: Region, p: Party, mode: Mode) -> i64 {
             r.landed[k] += n
             r.books.landed[k] += n.to_u64()
         } else { r.books.sent[k] += n.to_u64() }
-        let pays = n.to_i64() * carriage(mode, km) / 1000
+        let pays = r.counts(p.town, 0, n, mode).to_i64() * carriage(mode, km) / 1000
         r.carriage += pays
         return pays
     }
     if p.to >= TERMINALS { if k == RESIDENTS { r.guests.back += n } else { r.guests.came += n } }
     if (k == RESIDENTS) == (p.to >= TERMINALS) { r.books.back[k] += n.to_u64() }
     else if k == RESIDENTS { r.towns[p.town].away += n } else { r.towns[p.town].here += n }
-    let pays = (n.to_f32() * fare(mode, km)).to_i64()
+    let pays = (r.counts(p.town, 1, n, mode).to_f32() * fare(mode, km)).to_i64()
     r.fares += pays
     pays
+}
+
+/// A day is over, and the town will pay in full for more again.
+pub fn Town.rest(mut t: Town) { for k in 0u64..2 { t.spare[k] = std.num.min(t.spare[k] + FULL[k], SAVED[k]) } }
+
+/// How many of `n` that came by a line are paid for, after all that lines have carried for this town lately.
+priv fn Region.counts(mut r: Region, town: u32, kind: u64, n: u32, mode: Mode) -> u32 {
+    // The road brings no money, and takes nothing of what the town has saved up for the lines.
+    if mode == .Road { return 0 }
+    let spare = r.towns[town].spare[kind]
+    r.towns[town].spare[kind] = spare - std.num.min(spare, n)
+    counted(n, spare, r.beyond())
 }
 
 /// What a craft has room for, split in proportion to who and what is waiting.
@@ -1043,6 +1076,7 @@ pub fn Region.day(mut r: Region, c: CityDay) -> Outcome {
         t.last = t.today
         t.today = Handover { at: t.at }
     }
+    for t in mut r.towns { t.rest() }
     r.landed = [0u32; 16]
     r.returned = [0u32; 16]
     r.fares = 0
@@ -1066,23 +1100,21 @@ priv fn Region.close_tills(mut r: Region) {
     for i in 0..planes.len() { crafts[2] += planes[i] * millionfold.air.plane_upkeep(r.air.routes[i].freight); if r.air.routes[i].alive { lines[2] += 1 } }
     let all = [r.rail.upkeep(), r.sea.upkeep(), r.air.upkeep()]
     let shares = [(all[k] - crafts[k]) / std.num.max(lines[k], 1) for k in 0u64..3]
-    // A town from an older save hears early that a line no longer pays, while it still gets used to it.
-    let pace: u32 = if r.habit > 0.0 { 6 } else { 1 }
     let craft: i64 = 0
     for i in 0..trains.len() {
         let cost = trains[i] * millionfold.rail.train_upkeep(r.rail.lines[i].freight)
         let paid = r.rail.lines[i].stops.any { s => s.town }
-        r.rail.lines[i].till.close(cost, if paid { .Some(shares[0]) } else { .None }, pace)
+        r.rail.lines[i].till.close(cost, if paid { .Some(shares[0]) } else { .None })
         craft += cost
     }
     for i in 0..ships.len() {
         let cost = ships[i] * millionfold.sea.ship_upkeep(r.sea.routes[i].freight)
-        r.sea.routes[i].till.close(cost, .Some(shares[1]), pace)
+        r.sea.routes[i].till.close(cost, .Some(shares[1]))
         craft += cost
     }
     for i in 0..planes.len() {
         let cost = planes[i] * millionfold.air.plane_upkeep(r.air.routes[i].freight)
-        r.air.routes[i].till.close(cost, .Some(shares[2]), pace)
+        r.air.routes[i].till.close(cost, .Some(shares[2]))
         craft += cost
     }
     r.house = r.rail.upkeep() + r.sea.upkeep() + r.air.upkeep() - craft
@@ -1504,7 +1536,7 @@ pub fn Region.revive(mut r: Region) -> bool {
 priv fn Region.are_towns_sound(r: Region) -> bool {
     let g = r.grids
     for t in r.towns {
-        if t.people > millionfold.siting.HEAP || t.away > millionfold.siting.HEAP || t.here > millionfold.siting.HEAP || !millionfold.siting.within(t.km, 0.0, 1.0e5) { return false }
+        if t.people > millionfold.siting.HEAP || t.away > millionfold.siting.HEAP || t.here > millionfold.siting.HEAP || t.spare[0] > SAVED[0] || t.spare[1] > SAVED[1] || !millionfold.siting.within(t.km, 0.0, 1.0e5) { return false }
         if !millionfold.siting.is_near(t.road) || !millionfold.siting.is_near(t.rail) || t.queue.len() != 4 * CLASSES { return false }
         if t.water is .Some(p) { if !millionfold.siting.is_near(p) { return false } }
         for n in [t.queue.view_of(), t.wants, t.offers] { if !millionfold.siting.all_below(n, millionfold.siting.HEAP.to_u64()) { return false } }

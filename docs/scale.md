@@ -306,15 +306,18 @@ places near streets. Before, undo copied the city and compared all of it; now wh
 | clear | 7.9 ms | 0.6 ms | 7.0 ms | 0.02 ms |
 | ramp | 11.5 ms | 2.3 ms | 9.0 ms | 0.04 ms |
 
-**At a shore** the water of the whole map is worked out anew. 1 January, load about 25, both versions twice in turn, nine orders of each sort within three
-tiles of water; the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all:
+**At a shore** the water has to find its level anew. Nine orders of each sort within three tiles of water, both versions twice in turn;
+the range of the middle ones of raise, lower, level, smooth and ramp, and the worst of all. 2 January, load about 27:
 
-| | Before | Since the map is looked at twice, not four times |
+| | The whole map every time | A look around |
 |---|---|---|
-| an order | 31 to 39 ms, worst 68 | 22 to 28 ms, worst 35 |
-| taking it back | 31 to 40 ms, worst 63 | 22 to 31 ms, worst 53 |
+| an order that moves the waterline | 20 to 29 ms, worst 103 | 7.4 to 8.9 ms, worst 10.1 |
+| taking it back | 21 to 28 ms, worst 30 | 7.7 to 8.9 ms, worst 11.8 |
+| smoothing, which here leaves the waterline | 20 to 22 ms, worst 25 | 1.3 ms, worst 9.4 |
 
-What is left of it: where water comes to rest 7 to 10 ms, rivers and lakes 5 to 6, and looking at the map.
+Where all water stands as high as the sea, as on every map the game makes, it changes only where the ground crosses that level.
+`terraform.follow` finds the same as `terraform.settle`, to the last bit. The whole map is searched only with lakes and streams, and where
+a dam may have cut off a part. What is left is finding the rivers' reaches (4 ms) and looking at the map.
 
 ## Blood 0.0.28 against 0.0.26
 
