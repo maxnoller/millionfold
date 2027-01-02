@@ -36,6 +36,7 @@ def checks(pull):
     runs = ask(f"actions/workflows/ci.yml/runs?head_sha={pull['head']['sha']}&per_page=100")["workflow_runs"]
     pull["run"] = max((r["id"] for r in runs), default=None)
     jobs = ask(f"actions/runs/{pull['run']}/jobs?per_page=100")["jobs"] if runs else []
+    pull["jobs"] = jobs
     last = {j["name"]: (j["conclusion"] or "").upper() for j in jobs}
     if not set(last.values()) - {"SKIPPED"}:
         return "running", "not checked yet"
@@ -141,6 +142,10 @@ def one(number):
     state, say = checks(p)
     marks = ["draft"] * p["draft"] + ["merges by itself"] * bool(p["auto_merge"]) + [f"CONFLICTS with {p['base']['ref']}"] * (p["mergeable"] is False)
     why = f"\n    gh run view {p['run']} --log-failed" if say.startswith("failed") else ""
+    # What its changed tests cost, which tools/shard.py notes at the jobs that run tests.
+    for job in p["jobs"]:
+        if job["conclusion"] and "ests" in job["name"]:
+            why += "".join(f"\n    {a['message']}" for a in ask(f"check-runs/{job['id']}/annotations") if a["title"] == "What the changed tests cost")
     return f"#{number} {p['title']}  ({', '.join([p['head']['sha'][:8], say, *marks])}){why}"
 
 

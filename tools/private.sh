@@ -1,7 +1,9 @@
 #!/bin/sh
-# Keeps private things out of this public repository: mail addresses, paths of somebody's computer, keys.
+# Keeps private things out of this public repository: mail addresses, paths of somebody's computer, keys. It also refuses a state with the
+# marks of an unsolved conflict in any file, for every push and every pull request goes through here.
 #   private.sh            looks through the committed state (CI does this)
 #   private.sh COMMITS    looks through commits, for example origin/main..HEAD: contents, messages and authors
+#   private.sh text       looks through what comes in, for example a command that GitHub will show to everybody
 #   private.sh install    checks every push from this clone from now on, and refuses pushes to main
 set -eu
 mail='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[a-z]{2,}'
@@ -15,6 +17,10 @@ report() { # report WHAT FILE
     echo "private.sh: $1 must not be published:" >&2
     cut -c1-160 "$2" | head -n 10 >&2
     return 1
+}
+marks() { # marks COMMIT
+    git grep -InE '^(<<<<<<<|>>>>>>>)( |$)' "$1" > "$out/marks" || true
+    [ ! -s "$out/marks" ] || { echo "private.sh: a conflict is not solved:" >&2; cut -d: -f2- "$out/marks" | cut -c1-160 | head -n 10 >&2; return 1; }
 }
 commits() { # commits REVISIONS…
     git log --format='%h %ae %ce' "$@" | grep -vE '^[0-9a-f]+ [^ ]+@users\.noreply\.github\.com [^ ]*noreply[^ ]*$' > "$out/who" || true
@@ -37,11 +43,16 @@ push) # git gives "LOCAL_REF LOCAL REMOTE_REF REMOTE" for each branch
     while read -r _ new to _; do
         case "$new" in *[!0]*) ;; *) continue ;; esac
         if [ "$to" = refs/heads/main ]; then echo "private.sh: main only takes pull requests" >&2; exit 1; fi
+        marks "$new"
         commits "$new" --not --remotes=origin
     done ;;
+text)
+    grep -aE "$bad" | grep -avE "$fine" > "$out/text" || true
+    report "this" "$out/text" ;;
 '')
     # shellcheck disable=SC2086
     git grep -InE "$bad" HEAD -- . $others | grep -vE "$fine" > "$out/tree" || true
-    report "this line" "$out/tree" ;;
+    report "this line" "$out/tree"
+    marks HEAD ;;
 *) commits "$@" ;;
 esac

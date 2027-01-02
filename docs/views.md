@@ -1,8 +1,9 @@
 # The reference views
 
-Nineteen places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
+Twenty places in the game, always seen from the same spot, at the same hour and in the same weather. They tell whether a picture
 looks more like a photograph than it did a month ago, and what it costs. The list is `assets/views.txt`: ten views at eye level in the
-street, seven from the height at which people play, one of a whole town, one of a city of a million.
+street, seven from the height at which people play, one of a whole town, one of a city of a million and one of three million
+people from as far up as the game goes.
 They are honest places, not handsome ones: what looks bad there looks bad in the game.
 
 ## Taking them
@@ -15,7 +16,7 @@ restless. Another column tells what each pass of the frame took on the card, in 
 streets in full detail), plants, near light and so on. The last three are the mean of all frames, and the frames a quarter and three
 quarters of the way from the quickest to the slowest. `DIR/VIEW-frames.txt` has a line for each of the 63 frames in their order, with its
 microseconds and those of its passes: some work is not done in every frame, so there can be two kinds of frames, and the middle one
-jumps when the number of each changes a little. Both towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+jumps when the number of each changes a little. The towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
 only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
@@ -43,6 +44,9 @@ Each sheet has before on the left and after on the right: above the whole pictur
 
 - **The same twice**: people, vehicles, clouds and rain stand in the same places in every run, in whatever order the views are taken.
   Only birds and a few other small things far away differ, at most one point in a thousand. A larger difference comes from the program.
+- **The same town**: Velmouth is `velmouth-3` since 2 January 2027 (other people, newer ramps, lines in colour). A program from before
+  shows `velmouth-1` or `velmouth-2` and still finds it in its store. Compare two programs with the same one, both from before or both from after:
+  `tools/ab.py` refuses others, and measurements from before have to be taken anew on both sides once your branch has the new one.
 - **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
   and hardly touch the middle one.
 - **Memory** is what the driver counts for this program alone. Called without `tools/card.sh` it is what was free before the game
@@ -55,13 +59,22 @@ Each sheet has before on the left and after on the right: above the whole pictur
 ## The time a frame may take
 
 On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
-Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
-of these twelve lines is over its limit. One command measures them:
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. The limits stay, but a release,
+which comes every one or two days, may go out above one. Then its notes name the measured times of all three levels beside those of the
+last release, and whoever made a line slower than announced repairs that before anything new. One command measures the twelve lines:
 
     tools/budget.py BEFORE AFTER
 
 Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+While you work, compare two or more programs of your own, in the views that the change can touch:
+
+    tools/ab.py quarter,night OLD NEW [NEWER...] --level high
+
+They run in turns (A B A B), one right after the other, and the table for the pull request comes out: each round, the fastest, the
+difference, what others used of the card, and the passes that changed. It says "no difference shown" where the same program varies by
+as much from round to round. No script of your own can do that in the line of those that get ready beside others.
 
 Until #141 the fourth view was `avenue`. Since then houses stand at the edge of their road, and its camera would stand in the wall of a
 shop; `pavement` looks along the same street from its pavement, six metres beside it. #141 made `pavement` 0.4 ms dearer at Best
