@@ -59,8 +59,9 @@ Each sheet has before on the left and after on the right: above the whole pictur
 ## The time a frame may take
 
 On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
-Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
-of these twelve lines is over its limit. One command measures them:
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. The limits stay, but a release,
+which comes every one or two days, may go out above one. Then its notes name the measured times of all three levels beside those of the
+last release, and whoever made a line slower than announced repairs that before anything new. One command measures the twelve lines:
 
     tools/budget.py BEFORE AFTER
 

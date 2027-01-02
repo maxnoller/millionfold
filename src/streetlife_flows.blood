@@ -1,0 +1,133 @@
+/// How many vehicles a lane passes at a junction of its own, where as many come as one likes and every road beyond is free.
+///     blood run --release millionfold.streetlife.flows.main -- [RULE [ROAD ROAD [FLOW [WALK]]]] [why]
+/// RULE is `lights`, `stop`, `yield` or `ring`, ROAD is `lane`, `street`, `avenue` or `highway`; without them it goes through all.
+/// FLOW is how many vehicles an hour come on each lane, WALK the number of people on each pavement (10). The numbers are vehicles per
+/// hour and lane, in hours of street time: seconds in which the vehicles move, not hours of the city.
+/// `why` also tells what the first in line does while it does not go.
+namespace millionfold.streetlife.flows
+
+const NONE: u32 = 4294967295
+
+/// What went on at one junction.
+pub struct Passed {
+    /// Vehicles an hour for each lane, of the first road and of the second.
+    first: f32
+    second: f32
+    /// People an hour who crossed, and how long one of them waited on average and at most.
+    people: f32
+    /// Bicycles an hour, from all sides.
+    bikes: f32
+    wait: f32
+    longest: f32
+    /// Vehicles on each lane, on average.
+    queue: f32
+    /// How often two vehicles touched, looked at once a second.
+    hits: u64
+    /// What the first in line did, once a second.
+    idle: millionfold.streetlife.jams.Count
+}
+
+/// Lets `flow` vehicles an hour come on each lane towards a crossing of two roads, and counts who passes in `seconds`, after two minutes
+/// in which queues build up.
+pub fn passed(a: millionfold.world.Road, b: millionfold.world.Road, rule: millionfold.roads.Control, flow: f32, walk: f32, seconds: u64, seed: u64, asked: bool) -> Passed needs { std.tasks.Tasks, std.sys.Stdio } {
+    let r = millionfold.streetlife.samples.cross(a, b, rule, 11.0)
+    let d = millionfold.streetlife.Demand.none()
+    for i in 0..r.segments.len() * 2 { d.flow.push(flow * (if r.segments[i / 2].kind == .Avenue || r.segments[i / 2].kind == .Highway { 2.0 } else { 1.0 })) }
+    for _ in 0..r.segments.len() { d.walk.push(walk) }
+    let s = millionfold.streetlife.Street.new(seed, .{ radius: 150.0 })
+    let _ = s.look(r, d, millionfold.streetlife.samples.point(20.0, 20.0), 8.0)
+    for _ in 0u64..1200 { s.step(8.0, 0.1) }
+    let f = millionfold.streetlife.jams.Flow.new(s)
+    let idle = millionfold.streetlife.jams.Count {}
+    let waits: Map<u32, f32> = Map.new()
+    let (over, waited, longest, there): (u32, f32, f32, f32) = (0, 0.0, 0.0, 0.0)
+    let hits: u64 = 0
+    for step in 0..seconds * 10 {
+        s.step(8.0, 0.1)
+        f.pass(s)
+        if step % 10 != 0 { continue }
+        hits += millionfold.streetlife.trials.crashes(s, 0.02, false)
+        for l in 0..s.ways.lanes.len() { if leads(s, r, l) { there += (s.fleet.first[l + 1] - s.fleet.first[l]).to_f32() } }
+        for p in s.crowd.people {
+            if p.path == NONE { continue }
+            let on = s.ways.feet[p.path].sort == .Crossing
+            if p.act == .Wait {
+                let t = (waits.get(p.id) ?? 0.0) + 1.0
+                longest = std.f32.max(longest, t)
+                waited += 1.0
+                waits.insert(p.id, t)
+            } else if on && (waits.get(p.id) ?? 0.0) >= 0.0 {
+                over += 1
+                waits.insert(p.id, -1.0)
+            } else if !on { waits.insert(p.id, 0.0) }
+        }
+        if asked { look(s, mut idle) }
+    }
+    let sum: [(u32, u32); 2] = [(0, 0); 2]
+    for l in 0..s.ways.lanes.len() {
+        if !leads(s, r, l) { continue }
+        let e = s.ways.dirs[s.ways.lanes[l].dir].code / 2
+        let k = (e % 2).to_u64()
+        sum[k] = (sum[k].0 + 1, sum[k].1 + f.went[l])
+    }
+    let bikes: u32 = 0
+    for l in 0..s.ways.lanes.len() { if s.ways.lanes[l].sort == .Bike && s.ways.lanes[l].from == NONE { bikes += f.went[l] } }
+    let hour = 3600.0 / seconds.to_f32()
+    Passed {
+        first: sum[0].1.to_f32() * hour / std.num.max(sum[0].0, 1).to_f32(), second: sum[1].1.to_f32() * hour / std.num.max(sum[1].0, 1).to_f32()
+        bikes: bikes.to_f32() * hour, people: over.to_f32() * hour, wait: waited / std.num.max(over, 1).to_f32(), longest, queue: there / seconds.to_f32() / std.num.max(sum[0].0 + sum[1].0, 1).to_f32(), hits, idle
+    }
+}
+
+/// Whether lane `l` is one of those for cars that lead to the crossing.
+priv fn leads(s: millionfold.streetlife.Street, r: millionfold.roads.Roads, l: u64) -> bool {
+    let lane = s.ways.lanes[l]
+    if lane.sort != .Car || lane.from != NONE || lane.dir == NONE || lane.node == NONE || lane.many == 0 { return false }
+    let d = s.ways.dirs[lane.dir].code
+    let e = r.segments[d / 2]
+    (if d % 2 == 0 { e.to } else { e.from }) == 0
+}
+
+/// What the first of each lane does.
+priv fn look(s: millionfold.streetlife.Street, mut idle: millionfold.streetlife.jams.Count) {
+    for l in 0..s.ways.lanes.len() {
+        let lane = s.ways.lanes[l]
+        if lane.sort != .Car || lane.from != NONE || lane.node == NONE || s.fleet.first[l] == s.fleet.first[l + 1] { continue }
+        let k = s.fleet.first[l + 1].to_u64() - 1
+        let c = s.fleet.cars[k]
+        if c.next == NONE { continue }
+        let n = s.ways.nodes[lane.node]
+        let mine = s.ways.lanes[c.next]
+        if n.rule == .Signals && n.light(mine.group, s.fleet.time) != .Green { idle.add("red"); continue }
+        if c.v > 0.5 || c.pass { idle.add(if lane.len - c.s > 6.0 { "still coming" } else { "drives" }); continue }
+        if lane.len - c.s > 6.0 { idle.add("still coming"); continue }
+        let b = millionfold.streetlife.cars.blocker(s.fleet, s.ways, k)
+        let who = if b == NONE { "" } else { " for ${s.ways.lanes[b].sort} ${s.ways.lanes[b].turn} ${if n.rule != .Signals || s.ways.lanes[b].group == mine.group { "" } else { "of the phase before" }}" }
+        idle.add("${mine.turn} ${millionfold.streetlife.cars.why(s.fleet, s.ways, k)}$who")
+    }
+}
+
+priv fn road(name: str) -> millionfold.world.Road { match name { "lane" => .Lane, "avenue" => .Avenue, "highway" => .Highway, _ => .Street } }
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let args: Vec<str> = [x.clone() for x in std.os.args() if x != "why"]
+        let asked = args.len() < std.os.args().len()
+        let walk = if args.len() > 4 { std.num.parse_f32(args[4]) ?? 10.0 } else { 10.0 }
+        let all: [(str, millionfold.roads.Control); 4] = [("lights", .Signals), ("stop", .AllStop), ("yield", .GiveWay), ("ring", .Roundabout)]
+        let roads: [(str, str); 6] = [("street", "street"), ("avenue", "street"), ("avenue", "avenue"), ("lane", "street"), ("highway", "avenue"), ("highway", "street")]
+        for rule in all {
+            if args.len() > 0 && args[0] != rule.0 { continue }
+            for q in roads {
+                if args.len() > 2 && (args[1] != q.0 || args[2] != q.1) { continue }
+                let flows: Vec<f32> = if args.len() > 3 { [std.num.parse_f32(args[3]) ?? 600.0] } else { [150.0, 300.0, 450.0, 600.0, 900.0] }
+                for flow in flows {
+                    let p = passed(road(q.0), road(q.1), rule.1, flow, walk, 3600, 3, asked)
+                    std.sys.Stdio.eprintln("${rule.0} ${q.0} and ${q.1}, $flow come: pass ${p.first.round().to_u32()} and ${p.second.round().to_u32()}, ${p.queue.round().to_u32()} on each lane; ${p.bikes.round().to_u32()} bicycles, ${p.people.round().to_u32()} people cross after ${p.wait.round().to_u32()} s, at most ${p.longest.to_u32()}${if p.hits > 0 { "; TOUCHED ${p.hits}" } else { "" }}")
+                    if asked { std.sys.Stdio.eprintln("    ${p.idle.told()}") }
+                }
+            }
+        }
+    }
+    0
+}
