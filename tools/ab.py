@@ -4,7 +4,8 @@ Compares programs by the reference views of docs/views.md: all of them in turn, 
 for the text of a pull request: what each round took, and which passes differ between the first program and each other one.
 Use it instead of a script of your own. A script has the card from its start to its end; here each program loads and builds while
 others draw, and has the card for a second or two for each view. Programs built before January 2027 cannot do that, but work too.
-What the desktop or another program disturbed is measured again. Several views in one call cost little more than one, for a program
+What the desktop or another program disturbed, or what had too little of the card's memory, never counts and is measured again, five times at
+most. If that did not help, the round is left out and the rest goes on. Several views in one call cost little more than one, for a program
 loads its town only once. --film counts the restless points too. --out DIR keeps the pictures of the last round. Each measurement is told when
 it is there, and if this is ended before the last one, the table of the rounds that are complete comes out all the same."""
 import argparse
@@ -19,7 +20,7 @@ from pathlib import Path
 from threading import Event
 from typing import NamedTuple
 
-from budget import LIMITS, MARGIN, Held, Reading, asks, behind, other_towns, read, take
+from budget import LIMITS, MARGIN, Held, Lost, Reading, asks, behind, other_towns, read, take
 
 HERE = Path(__file__).resolve().parent
 
@@ -111,7 +112,7 @@ def main():
                 break
         # By view and level, program and round.
         got = {(v, level): {n: {} for n in names} for v in views for level in a.level.split(",")}
-        disturbed = []
+        lost = []
 
         def tables():
             """A table of each view, with the rounds that every program has."""
@@ -122,9 +123,12 @@ def main():
 
         def measured(standing, r, level, n, p, some):
             to = work / str(r) / n.replace("/", "-") / level / some[0]
-            went = take(p, to, level, some, ["--film"] if a.film else [], standing, together)
-            if went.disturbed:
-                disturbed.append(n)
+            try:
+                went = take(p, to, level, some, ["--film"] if a.film else [], standing, together)
+            except Lost as why:
+                lost.append(f"round {r + 1}, {n}: {why}")
+                print(lost[-1], file=sys.stderr, flush=True)
+                return
             for v in some:
                 one = got[v, level][n][r] = Round(read((to / "times.txt").read_text(), v), went.others)
                 print(f"round {r + 1} of {a.rounds}, {v} {level}, {n}: {one.reading.ms:.2f} ms, others used {one.others} % of the card", file=sys.stderr, flush=True)
@@ -171,14 +175,15 @@ def main():
                 held.may_go(0)
         tables()
         behind(dict(zip(names, programs)))
-        if disturbed:
-            print(f"{len(disturbed)} starts were disturbed each time by something else on the card, so their times may be too long.\n")
+        for one in lost:
+            print(f"Left out: {one}.\n")
         if a.out:
             for to in work.glob(f"{a.rounds - 1}/*/*/*"):
                 shutil.copytree(to, Path(a.out, *to.parts[-3:-1]), dirs_exist_ok=True)
     finally:
         shutil.rmtree(work)
+    return 1 if lost else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
