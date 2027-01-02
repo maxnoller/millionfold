@@ -140,6 +140,9 @@ pub struct Land {
     news: News = News {}
     /// A second sheet of water levels, filled while the first is shown, and the corners where it is out of date.
     spare: u32 = 0, behind: Vec<Part> = []
+    /// Goes up with every change of the ground that roads and orders leave; what it was when all of that was last taken in, and when
+    /// this sweep began.
+    ground: u64 = 0, known_ground: u64 = 0, swept: u64 = 0
     /// How often rivers have risen or fallen, and the most frames it took until that was shown, and for how many it is due now.
     rises: u64 = 0, slowest: u64 = 0, late: u64 = 0
 }
@@ -296,6 +299,7 @@ fn Land.dig(mut l: Land, w: millionfold.world.World, sea: millionfold.sea.Sea) {
     l.pits = move new
     // The next look at the ground finds these tiles changed.
     if l.taken.len() > 0 { for i in changed { l.taken[i] = MOVED } }
+    l.ground += 1
 }
 
 priv fn Land.pit_at(l: Land, i: u64) -> Option<Pit> {
@@ -337,6 +341,7 @@ pub fn Land.sense(mut l: Land, w: millionfold.world.World) {
         }
     }
     if x1 == 0 { return }
+    l.ground += 1
     for c in l.works.touch(x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32()) { l.cut.push(c) }
 }
 
@@ -367,7 +372,7 @@ fn Land.carve(mut l: Land, w: millionfold.world.World, all: bool = true) needs {
     l.carved = true
     if !all { l.cut_some(w); return }
     let chunks = std.mem.take(mut l.cut)
-    let _ = l.graded.update(l.works, w.roads, w.height, chunks)
+    if l.graded.update(l.works, w.roads, w.height, chunks).len() > 0 { l.ground += 1 }
 }
 
 /// Cuts some of the chunks where roads or land have moved; the next frames go on with the rest. On this thread alone, for
@@ -378,7 +383,7 @@ fn Land.cut_some(mut l: Land, w: millionfold.world.World) needs { std.tasks.Task
     let began = std.perf.now_ns()
     while std.perf.now_ns() - began < CUTS {
         let .Ok(c) = try l.cut.pop() else { break }
-        let _ = l.graded.update(l.works, w.roads, w.height, [c], true)
+        if l.graded.update(l.works, w.roads, w.height, [c], true).len() > 0 { l.ground += 1 }
     }
 }
 
@@ -390,7 +395,10 @@ fn Land.patch(mut l: Land, w: millionfold.world.World) needs { std.tasks.Tasks }
     while l.later.len() > 0 && std.perf.now_ns() - began < PATCH {
         // From all over the list, so that no part of the map is always last.
         let .Ok(c) = try l.later.swap_remove(l.rebuilt * 31 % l.later.len()) else { break }
-        if l.graded.update(l.works, w.roads, w.height, [c], true).len() > 0 { l.stirred = true }
+        if l.graded.update(l.works, w.roads, w.height, [c], true).len() > 0 {
+            l.stirred = true
+            l.ground += 1
+        }
     }
     if l.later.len() > 0 || !l.stirred { return }
     l.stirred = false
@@ -467,6 +475,8 @@ priv fn Land.work(mut l: Land, w: millionfold.world.World, what: Work, q: Part, 
     let from = y * CORNERS
     match what {
         .Survey => l.survey(w, q.x0, y, q.x1, y + 1)
+        // From here on nobody asks the world for its water. An order that has changed it until now comes before the rivers.
+        .Verify => { if l.drunk.view_of()[y * N..y * N + N] != w.water.view_of()[y * N..y * N + N] { l.news.crossed = true } }
         .Bound => l.bound(y)
         .Fill => {
             for k in from + q.x0..from + q.x1 {
@@ -506,9 +516,9 @@ priv fn Land.work(mut l: Land, w: millionfold.world.World, what: Work, q: Part, 
     }
 }
 
-/// What `work` does with a row. `Survey` to `Hide` go over corners, `Bound` and `Pools` over chunks. `true` is from the far end.
+/// What `work` does with a row. `Survey` to `Hide` go over corners, `Verify` over tiles, `Bound` and `Pools` over chunks. `true` is from the far end.
 @derive(Copy)
-enum Work { Survey, Bound, Fill, Shore, Open(bool, bool), Reach(bool), Hide, Pools }
+enum Work { Survey, Verify, Bound, Fill, Shore, Open(bool, bool), Reach(bool), Hide, Pools }
 
 /// The work on a part of the corners whose heights are known.
 priv fn News.plan(mut n: News, q: Part) {
@@ -607,6 +617,8 @@ struct News {
     on: bool = false
     /// Only rivers have moved. Then all that is changed for them is kept as it was, with the height the rivers had; `kept` once it is.
     rising: bool = false, kept: bool = false
+    /// An order has changed the water before all of it was read.
+    crossed: bool = false
     brim: Vec<f32> = [], apart: Vec<u16> = [], fetch: Vec<f32> = [], ebb: Vec<f32> = [], tide: u64 = 0
     /// The row of tiles to look for changes in, what has changed so far, and where that is for each chunk of this row.
     y: u64 = 0, parts: Vec<Part> = [], slot: Vec<u32> = []
@@ -697,13 +709,16 @@ fn Land.go_on(mut l: Land, w: millionfold.world.World) -> bool {
 priv fn Land.compare(mut l: Land, w: millionfold.world.World, y: u64) {
     let from = y * N
     if y % SIDE == 0 { l.news.slot = Vec.filled<u32>(ACROSS, NOWHERE) }
+    // Where only rivers have moved, whatever else is new waits for its own look.
     let rising = l.news.rising
-    let ground = l.taken.view_of()[from..from + N] != l.graded.height.view_of()[from..from + N]
-    let water = w.water.len() > 0 && l.drunk.view_of()[from..from + N] != w.water.view_of()[from..from + N]
+    let ground = !rising && l.taken.view_of()[from..from + N] != l.graded.height.view_of()[from..from + N]
+    let water = !rising && w.water.len() > 0 && l.drunk.view_of()[from..from + N] != w.water.view_of()[from..from + N]
     if !ground && !water && !rising { return }
     for x in 0..N {
         let i = from + x
-        if rising && l.sunk(i) != (if l.news.ebb.len() == 0 { 0.0 } else { l.news.ebb[i] }) {} else if l.taken[i] == l.graded.height[i] && (!water || l.drunk[i] == w.water[i]) { continue }
+        if rising {
+            if l.sunk(i) == (if l.news.ebb.len() == 0 { 0.0 } else { l.news.ebb[i] }) { continue }
+        } else if l.taken[i] == l.graded.height[i] && (!water || l.drunk[i] == w.water[i]) { continue }
         let tile = Part { x0: x, y0: y, x1: x + 1, y1: y + 1 }
         if l.news.slot[x / SIDE] == NOWHERE {
             l.news.slot[x / SIDE] = l.news.parts.len().to_u32()
@@ -712,7 +727,7 @@ priv fn Land.compare(mut l: Land, w: millionfold.world.World, y: u64) {
             let k = l.news.slot[x / SIDE]
             l.news.parts[k] = l.news.parts[k].with(tile)
         }
-        l.taken[i] = l.graded.height[i]
+        if !rising { l.taken[i] = l.graded.height[i] }
         if water { l.drunk[i] = w.water[i] }
         l.runs[i] = if l.wetness(w, i) == .Stream { 255 } else { 0 }
     }
@@ -726,6 +741,7 @@ priv fn News.arrange(mut n: News) {
         n.work.push((.Survey, Part { x0: p.x0, y0: p.y0, x1: p.x1 + 1, y1: p.y1 + 1 }))
         for row in (std.num.max(p.y0, 1) - 1) / SIDE..std.num.min(p.y1 / SIDE + 1, ACROSS) { rows[row] = true }
     }
+    if n.rising { n.work.push((.Verify, Part { x0: 0, y0: 0, x1: N, y1: N })) }
     for row in 0..ACROSS { if rows[row] { n.work.push((.Bound, Part { x0: 0, y0: row, x1: 1, y1: row + 1 })) } }
     // Wherever a shore has moved, all that shows of it lies close by: farther off the surface runs on below the ground as before, and
     // nothing there asks how far away its water is.
@@ -741,6 +757,7 @@ priv fn News.arrange(mut n: News) {
 /// Ends a look: from now on all of it counts. Returns the parts of the corners that are new.
 fn Land.close(mut l: Land) -> Vec<Part> {
     let n = std.mem.replace(mut l.news, News {})
+    if !n.rising { l.known_ground = l.ground }
     for p in n.pools {
         l.pools[p.0] = p.1
         l.shores[p.0] = p.2
@@ -754,20 +771,18 @@ fn Land.close(mut l: Land) -> Vec<Part> {
     n.list
 }
 
-/// Whether ground or water has changed by an order, and not only the height of the rivers.
-fn Land.strayed(l: Land, w: millionfold.world.World) -> bool {
-    l.unknown(w) || l.taken != l.graded.height || w.water.len() > 0 && l.drunk != w.water
-}
-
-/// Starts to look at what rivers have done that have risen or fallen, unless an order comes first.
+/// Starts to look at what rivers have done that have risen or fallen, unless ground that an order has moved comes first.
 fn Land.rise(mut l: Land, w: millionfold.world.World) {
-    if l.news.on || l.tide == w.rivers.rev || w.water.len() == 0 || l.strayed(w) { return }
+    if l.news.on || l.tide == w.rivers.rev || w.water.len() == 0 || l.unknown(w) || l.ground != l.known_ground { return }
     let new = Vec.filled<f32>(millionfold.world.TILES, 0.0)
     w.rivers.ebb(mut new)
     l.news = News { on: true, rising: true, tide: l.tide }
     l.news.ebb = std.mem.replace(mut l.ebb, move new)
     l.tide = w.rivers.rev
 }
+
+/// Every row has been looked at: what has not changed since the sweep began is taken in, or was the same again before anybody looked.
+fn Land.swept_all(mut l: Land) { if l.ground == l.swept { l.known_ground = l.ground } }
 
 /// Forgets what has been worked out for the rivers so far. An order comes first, and they begin anew after it.
 fn Land.give_up(mut l: Land) {
@@ -786,6 +801,7 @@ fn Land.give_up(mut l: Land) {
 /// Goes on with the rivers for a while. The new water shows in one frame, once all of it is there: until then it goes to the sheet that
 /// is not shown. An order of the player does not wait for that.
 priv fn Land.with_rivers(mut l: Land, w: millionfold.world.World) needs { millionfold.gl.G } {
+    let until = std.perf.now_ns() + TAKES
     l.late = if l.news.on || w.water.len() > 0 && l.tide != w.rivers.rev { l.late + 1 } else { 0 }
     if l.late > 0 && !l.news.on {
         l.rise(w)
@@ -794,15 +810,17 @@ priv fn Land.with_rivers(mut l: Land, w: millionfold.world.World) needs { millio
     }
     if !l.news.on { return }
     if l.spare == 0 { l.spare = millionfold.gl.texture(0x8815, CORNERS.to_i32(), CORNERS.to_i32(), 0x2601) }
-    if l.strayed(w) {
+    if l.news.crossed || l.unknown(w) || l.ground != l.known_ground {
         l.give_up()
         l.ask()
         return
     }
-    let until = std.perf.now_ns() + TAKES
     while std.perf.now_ns() < until {
         if !l.news.ready {
-            if l.go_on(w) { continue }
+            if l.go_on(w) {
+                if l.news.crossed { return }
+                continue
+            }
             for q in l.news.list { l.behind.push(q) }
             for q in joined(l.behind.clone()) { l.news.sheets.push(q) }
             l.news.ready = true
@@ -1468,6 +1486,7 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
     if l.quiet && !l.news.on && l.late < OVERDUE { l.patch(c.w) }
     if whole { l.shape(c.w) }
     if l.row == 0 {
+        l.swept = l.ground
         l.middle = hz.to_u64()
         l.beside = hx.to_u64()
     }
@@ -1483,13 +1502,14 @@ pub fn Land.step(mut l: Land, c: millionfold.city.City, mut buildings: millionfo
         let row = outward(l.row, l.middle)
         // An order moved ground or water: all of that is taken in at once. Rows already seen in this sweep get their turn in
         // the next.
-        if !whole && !l.news.on && l.moved(c.w, row) {
+        if !whole && l.moved(c.w, row) {
             l.sense(c.w)
             for q in l.take_in(c.w) { l.send(q) }
             l.again = true
         }
         l.scan(c, row, overlay, now, mut flora)
         l.row += 1
+        if l.row >= ACROSS { l.swept_all() }
         if l.row >= ACROSS && l.again {
             l.again = false
             if !whole { l.row = 0 }
