@@ -37,6 +37,19 @@ Nothing was lost in any of them. The whole year takes 1.8 s at a million and 6.8
 adds up to the unit and follows on the one before. The tests in `stress_year_tests` live through five towns for 200 days each, three of them
 while somebody builds, tears down and changes taxes.
 
+**On 2 January 2027**, 9db75bc, with the share of the processors that `tools/bench.sh` gives and a load of 30 to 32 from other work:
+
+| City | People | A day, fastest / usual | Memory at start / end / most | File | Saving, fastest / usual | Loading, fastest / usual |
+|---|---|---|---|---|---|---|
+| grown anew by the scripted player, valley, seed 7, a million on day 423 | 1,001,761 to 1,016,936 in 12 days | 199 / 218 ms | 334 / 342 / 392 MB | 23 MB | 0.59 / 0.61 s | 0.69 / 0.73 s |
+| generated | 3,296,389 to 3,442,542 in 5 days | 1,148 / 1,320 ms | 490 / 630 / 630 MB | 52 MB | 1.45 / 1.67 s | 1.66 / 1.67 s |
+
+Nothing was lost in either. A generated million went the same way on 1, 4 and 12 threads (`stress same`, 2 days, 51 digests). A day at three
+million looks slower than on 30 December (0.56 s), but only the load differs: in turns with 0.3.0, two rounds of 3 days at a load of 23 to 26, 0.3.0
+took 1.03 and 1.19 s and this version 0.96 and 1.20 s.
+**Saved and loaded again**, a city stays the same in every byte (`stress keep`, 2 days each, with the traffic lights saved since #322): 67,231 and 249,710 people
+at 48268b6e, 1,092,786 and 3,119,135 at ec80b3d6. In between, from 60,000 people on, the lights that the city puts up by itself were lost in the file.
+
 ## Saving and loading
 `stress keep`: saves to a file on the disk, loads it, and lets both cities live on side by side. They agreed after every one of the 25 phases
 of a day, and at the end in every byte that would be saved.
@@ -136,6 +149,29 @@ frame, also those in which other programs held the processor. Work of the proces
 | generated 1M, middle view, now | high | 10.4 to 10.5 ms | 22.2 to 23.1 ms | 45.0 ms | 212 of 2,125 (10 %) | | 14 to 25 |
 | generated 3M, middle view, morning | high | 12.1 to 13.0 ms | 28.0 to 32.1 ms | 45.9 ms | 408 of 1,920 (21 %) | | 14 to 25 |
 | generated 3M, middle view, now | high | 12.2 to 13.3 ms | 28.3 to 32.5 ms | 143.2 ms | 451 of 1,805 (25 %) | | 14 to 25 |
+| *2 January, 9db75bc, one flight of 20 s each, while the desktop used up to a third of the card:* | | | | | | | |
+| grown, 1.0 million, middle view | high | 7.6 ms | 15.3 ms | 33.1 ms | 5 of 1,147 (0.4 %) | | 30 |
+| generated, 3.3 million, middle view | high | 11.8 ms | 35.0 ms | 79.8 ms | 198 of 815 (24 %) | | 30 |
+
+**1 January, `main` and 0.3.0 in turn** (2 January, for 0.4.0). The generated city (1.2 million people), `pace 1 20 1600 900 from=FILE --hidden`, quality High, the order
+A B C C B A, load 21 to 30, others used at most 2 % of the card. First and second flight; means over all frames:
+
+| | 1 January (6d47be47) | main (734c9bd9) | 0.3.0, as published |
+|---|---|---|---|
+| median | 11.0, 10.4 ms | 10.7, 10.2 ms | 16.0, 14.8 ms |
+| over 16.7 ms | 14, 16 % | 20, 18 % | 44, 31 % |
+| one frame in a hundred | 24.3, 31.0 ms | 26.5, 26.1 ms | 29.8, 28.4 ms |
+| longest | 33, 123 ms | 31, 180 ms | 41, 40 ms |
+| simulation, mean | 1.1, 1.2 ms | 1.4, 1.2 ms | 2.2, 1.8 ms |
+| street life, mean | 3.4, 3.6 ms | 3.3, 3.2 ms | 3.1, 3.1 ms |
+| news of the city, mean | 3.3, 2.9 ms | 3.3, 3.6 ms | 7.9, 7.3 ms |
+| all drawing with that news, mean | 7.3, 7.5 ms | 7.6, 7.6 ms | 10.6, 10.1 ms |
+| the card, median | 6.7, 6.5 ms | 4.7, 5.1 ms | 5.0, 4.7 ms |
+
+The 123 ms were sleep in the card's driver. The 180 ms were one page of memory that had been put out and came back from the disk, in a step that cannot open files; that is the crowded
+computer. **P1 is met in the grown city and not in the generated one:** it allows 5 % of the frames over 16.7 ms and none over 33 ms. In the grown city, flown twice the same day with a
+program between the two (main at efa09fc3 with #342 and an early #359), 0.7 and 0.9 % took longer, the longest 32 ms. The share from 1 January in the table above, 8 to 10 %, was measured
+at another hour; flown beside today's main the program of that day has 14 to 16 %. Compare only what flew in turn.
 
 On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
 0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
@@ -175,7 +211,14 @@ Translating has two halves. One after the other, the programs that `tools/shader
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
 the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Another process can, if it is the only one
 and has ended before the game draws for the first time: the driver reads its store once, and of two processes that fill it at the same time it reads only one. So a
-helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). On a crowded computer (load 23, others drew on the card) the page alone took 23.9 s. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile.
+On 2 January 2027 (98be5e07, all 12 processors busy, load 20 to 28) nine first starts showed a saved city of a million after 20.6 to 23.2 s, of which the page took 15.2 to 18.3 s.
+
+While the helper works, the game must give the card nothing. Building the scene beside it, without making a single program, was tried: the driver then looks into its store too
+early and makes everything a second time (first picture after 37 to 40 s, `main` in turns 21 to 23 s). Which call does it is not known. Working out only what needs no card beside
+the page (houses, tables of the sky, farmland, grain) is safe, but saved 0.3 s of 21, less than two starts differ by, so it was left out.
+
+Making the code of the card is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
 
 | Program | Instructions | Both halves, alone | Code of the card |
 |---|---|---|---|
@@ -403,11 +446,13 @@ both started with the same number. Rented machines cannot show a few percent: th
 | long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
 | lorries out of a bend, short pieces of a ring, where bicycles wait (#170) | 1 to 24 | 0 | 0 | 0 | 834 s |
 | the same with the lights of #175, as it came to `main` | 1 to 24 | 2, in 1 meeting | 0 | 0 | 885 s |
-| **bicycles wait clear of lorries that cut a corner out of a roundabout (#238)** | 1 to 24 | **0** | 0 | 0 | 885 s |
+| bicycles wait clear of lorries that cut a corner out of a roundabout (#238) | 1 to 24 | 0 | 0 | 0 | 885 s |
+| junctions that pass more, as first tried (never on `main`) | 1 to 12 | 157 | 0 | 0 | 798 s |
+| **junctions that pass more, see below** | 1 to 24 | **0** | 0 | 0 | 821 s |
 
-**No overlap in twenty-four cities**, 24,130 to 37,589 vehicles. This is no promise for every city: any change of the rules gives every city another course, and
-three versions on the way to this one were clean in 23 of 24, each with another seed. So these seeds run again after each change of how vehicles drive, on the
-state that goes to `main`.
+**No overlap in twenty-four cities**, 24,130 to 34,149 vehicles. In these 1,000 seconds 446,349 vehicles arrive, and 406,398 before the junctions passed more.
+This is no promise for every city: any change of the rules gives every city another course, and three versions on the way to #238 were clean in 23 of 24, each
+with another seed. So these seeds run again after each change of how vehicles drive, on the state that goes to `main`.
 **Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
 not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
 `streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
@@ -441,6 +486,29 @@ seed each, `jams 6000 CITY.city X Z RULE SHARE`:
 
 With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
 roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
+
+## What junctions pass
+`blood run --release millionfold.streetlife.flows.main -- [RULE [ROAD ROAD [FLOW [WALK]]]] [why]` builds one junction whose roads are free beyond it, sends as many
+vehicles as one likes and counts for an hour who gets through; `why` also tells what the first of each queue waits for. Vehicles an hour for each lane, in
+hours of street time (seconds in which the vehicles move), ten people on each pavement, 2 January:
+
+| Crossing | Come on each lane | Lights before | Lights now | Stop for all before | Stop now | Give way before | Give way now |
+|---|---|---|---|---|---|---|---|
+| two streets | 300 | 150, 186 | 262, 258 | 153, 150 | 237, 239 | 189, 108 | 263, 236 |
+| two streets | 900 | 117, 99 | 361, 350 | 102, 87 | 291, 285 | 141, 102 | 439, 187 |
+| avenue and street | 300 | 137, 198 | 258, 266 | 119, 96 | 205, 214 | 200, 87 | 262, 175 |
+| avenue and street | 900 | 138, 96 | 312, 351 | 126, 87 | 225, 256 | 122, 63 | 361, 196 |
+| two avenues | 300 | 194, 158 | 253, 246 | 117, 120 | 196, 178 | 182, 117 | 253, 156 |
+| two avenues | 900 | 138, 116 | 318, 306 | 111, 105 | 187, 211 | 104, 69 | 304, 176 |
+
+Two numbers are the first road and the second; where one gives way, it is the second. Before: ten minutes, now: an hour. With 3,600 coming on each lane no fewer
+pass than with 900, and none of the vehicles touch. At lights this size a lane has green for 24 s of 56, and without anybody on foot it passes 380 on streets and
+330 to 340 on avenues, with 28 % turning each way: so people take less than a tenth of it now. Longer greens (10 to 24 s more) and quicker bends brought nothing,
+and a place to wait inside the junction would lie only 3 m past the line on a street. People set off together in the first six seconds of a light and cross a
+street after 24 s on average, at most after 56; over two avenues after 31 to 44, where it was up to 75.
+**What did not work:** to follow somebody through the junction who goes into the same lane, for both ways run side by side long before they meet; and to
+count on a car to leave a bend as fast as it came. Both together gave 10 vehicles an hour more, and overlaps in each of twelve seeds of `trials crowd`.
+**Not reached yet:** roundabouts pass 60 to 190 whatever comes, and some lock up for good: 8 of 30 runs before, 3 of 30 now.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
