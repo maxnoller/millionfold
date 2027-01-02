@@ -427,9 +427,14 @@ hours of street time (seconds in which the vehicles move), ten people on each pa
 
 | Crossing | Come on each lane | Lights before | Lights now | Stop for all before | Stop now | Give way before | Give way now |
 |---|---|---|---|---|---|---|---|
-@ROWS@
+| two streets | 300 | 150, 186 | 266, 258 | 153, 150 | 249, 242 | 189, 108 | 261, 242 |
+| two streets | 900 | 117, 99 | 374, 372 | 102, 87 | 294, 304 | 141, 102 | 485, 226 |
+| avenue and street | 300 | 137, 198 | 250, 265 | 119, 96 | 226, 226 | 200, 87 | 266, 183 |
+| avenue and street | 900 | 138, 96 | 340, 354 | 126, 87 | 235, 266 | 122, 63 | 356, 217 |
+| two avenues | 300 | 194, 158 | 255, 244 | 117, 120 | 196, 183 | 182, 117 | 249, 167 |
+| two avenues | 900 | 138, 116 | 309, 309 | 111, 105 | 216, 201 | 104, 69 | 320, 182 |
 
-Two numbers are the first road and the second; where one gives way, the second. At lights this size a lane has green for 24 s of 56. People set off together in
+Two numbers are the first road and the second; where one gives way, it is the second. Before: ten minutes, now: an hour. At lights this size a lane has green for 24 s of 56. People set off together in
 the first six seconds and cross after 24 s on average, at most after 56 (before: 25 to 30, at most 106); over avenues, in two halves, at most after 163. Without
 anybody on foot, 380 to 420 pass on streets: that is what such a lane carries with a share of 28 % each way that turns. Longer greens (10 to 24 s more) and quicker
 bends brought nothing, and a place to wait inside the junction would lie only 3 m past the line on a street.
