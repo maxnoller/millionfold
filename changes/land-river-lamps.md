@@ -1,0 +1,1 @@
+- Repaired: at night the lamps of a town lay on a river with dark stripes and a black block between them.
