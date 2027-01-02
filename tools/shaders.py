@@ -46,20 +46,20 @@ def prog(name,v,f):
 COV,SUR,PLA=(const('decor_draw',n) for n in('COVERS','SURFACE','PLACE'))
 M='#define MELT 0.25\n'; F='#define FAR\n'
 arch=''.join(re.findall(r'= r#"(.*?)"#',open('src/arch_glsl.blood').read(),re.S))
-arch='const vec3 ARCH_PAL[256]=vec3[256]('+','.join(['vec3(0.5)']*256)+');\nconst vec4 ARCH_OPEN[64]=vec4[64]('+','.join(['vec4(0.5)']*64)+');\n'+arch
+tables='const vec3 ARCH_PAL[256]=vec3[256]('+','.join(['vec3(0.5)']*256)+');\nconst vec4 ARCH_OPEN[64]=vec4[64]('+','.join(['vec4(0.5)']*64)+');\n'; arch=tables+arch
 houses=arch+COV+SUR+const('roadglsl','STREET')+const('roadglsl','PAVING')+sh('MESH_F'); st=PLA+'#ifdef LIVE\n'+const('people','BONES')+'#endif\n'+sh('MESH_V')
 prog('land',full('',0,sh('LAND_V')),full('',1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
 prog('land_bare',full('',0,sh('LAND_V')),full('#define BARE\n',1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
 prog('land_far',full('',0,sh('LAND_V')),full(F,1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
 prog('water',full('',0,const('waves','CORNERS')),full('',1,const('waves','SURFACE')+const('waves','FRAGMENT')))
 prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
-prog('mesh',full('',0,st),full('',1,houses))
-prog('mesh_melt',full(M,0,st),full(M,1,houses))
+prog('mesh',full(M,0,st),full(M,1,houses))
 P='#define PLAIN\n'
 prog('live',full('#define LIVE\n',0,st),full('#define LIVE\n',1,sh('LIVE_F')))
 prog('live_cast',full('#define LIVE\n#define CAST\n',0,st),full('',0,sh('DEPTH_F')))
 prog('mesh_plain',full(P,0,st),full(P,1,houses))
-prog('mesh_plain_melt',full(P+M,0,st),full(P+M,1,houses))
+H='#define HOUSE\n'; own=tables+const('arch_glsl','OWN')
+for n,d in ('house',H+M),('house_plain',H+P),('house_away',H+P+'#define AWAY\n'),('house_away_melt',H+P+'#define AWAY\n'+M): prog(n,full(d,0,own+st),full(d,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
 FL=lambda *n:''.join(const('flora_glsl',k) for k in n); T=M+'#define THIN 260.0\n#define PICTURES 22\n#define VIEWS 99\n'; K='#define CAST\n'
 prog('trees',full(T,0,FL('TREE','NEAR_V')),full(T,1,FL('YEAR','GREEN','NEAR_F')))
