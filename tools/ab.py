@@ -19,7 +19,7 @@ from pathlib import Path
 from threading import Event
 from typing import NamedTuple
 
-from budget import LIMITS, MARGIN, Held, Reading, asks, read, take
+from budget import LIMITS, MARGIN, Held, Reading, asks, behind, other_towns, read, take
 
 HERE = Path(__file__).resolve().parent
 
@@ -97,6 +97,9 @@ def main():
         if v not in known:
             sys.exit(f"there is no view {v}; there are {' '.join(known)}")
     large = [v for v in views if known[v] == "million"]
+    for states in other_towns({n: p for n, p in zip(names_of(a.programs), a.programs)}, [known[v] for v in views]).values():
+        sys.exit(f"These programs show different towns ({states}), so their times cannot be compared. Merge origin/main into the older one and "
+                 "build it again, or take both sides from before the change: see docs/views.md, \"Reading the numbers\".")
     # A copy, for it may be built anew while this waits, and then the rounds would be of two different programs.
     work = Path(tempfile.mkdtemp(prefix="ab.", dir="/var/tmp"))
     try:
@@ -154,10 +157,11 @@ def main():
                         standing = Event()
                         asked.append(waiting.submit(measured, standing, *start))
                         standing.wait(60)  # they stand in line in this order
-                        if together:
-                            asked.pop().result()
                     if together:
                         held.may_go()
+                    for one in asked:
+                        if one.done():
+                            one.result()  # what has failed ends the rest as well
                 for one in asked:
                     one.result()
             except SystemExit as why:
@@ -166,6 +170,7 @@ def main():
             finally:
                 held.may_go(0)
         tables()
+        behind(dict(zip(names, programs)))
         if disturbed:
             print(f"{len(disturbed)} starts were disturbed each time by something else on the card, so their times may be too long.\n")
         if a.out:

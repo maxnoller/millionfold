@@ -205,6 +205,8 @@ priv fn city_life(mut p: Pipe, mut c: millionfold.city.City) {
     p.whole(62, mut c.stats.unschooled)
     p.whole(197, mut c.stats.graduates_free)
     p.whole(198, mut c.stats.posts_held)
+    p.whole(326, mut c.stats.refused)
+    p.whole(327, mut c.stats.written_off)
     p.whole(63, mut c.stats.ill)
     p.whole(64, mut c.stats.homeless)
     p.whole(65, mut c.stats.singles)
@@ -250,10 +252,7 @@ priv fn city_life(mut p: Pipe, mut c: millionfold.city.City) {
     p.column(109, 1, mut c.places, { a => if a.open { 1 } else { 0 } }, { (mut a: millionfold.city.Place, x: u64) -> () => a.open = x != 0 })
     p.column(119, 1, mut c.places, { a => a.district.to_u64() }, { (mut a: millionfold.city.Place, x: u64) -> () => a.district = x.to_u8() })
     p.column(118, 1, mut c.places, { a => a.help.to_u64() }, { (mut a: millionfold.city.Place, x: u64) -> () => a.help = x.to_u8() })
-    if !p.saving { c.help_from = millionfold.city.NEVER }
     p.whole(96, mut c.help_from)
-    // A city from before there were care houses gets some time to build them.
-    if millionfold.city.CARE_HOUSES && c.help_from == millionfold.city.NEVER { c.help_from = c.w.day + millionfold.city.HELP_GRACE }
     p.words(110, mut c.doors, false)
     p.words(111, mut c.camps, false)
     p.words(112, mut c.blaze, false)
@@ -539,6 +538,8 @@ priv fn roads(mut p: Pipe, mut r: millionfold.roads.Roads) {
     p.column(103, 4, mut r.joints, { a => bits(a.y) }, { (mut a: millionfold.roads.Joint, x: u64) -> () => a.y = unbits(x) })
     p.names(104, mut r.joints, { a => a.control }, { (mut a: millionfold.roads.Joint, k: u64) -> () => a.control = std.Variants.at<millionfold.roads.Control>(k) ?? .Auto })
     p.column(105, 1, mut r.joints, { a => if a.alive { 1 } else { 0 } }, { (mut a: millionfold.roads.Joint, x: u64) -> () => a.alive = x != 0 })
+    // Hung up by the traffic itself. Missing in older cities, which have them again after a day.
+    p.column(106, 1, mut r.joints, { a => if a.lights { 1 } else { 0 } }, { (mut a: millionfold.roads.Joint, x: u64) -> () => a.lights = x != 0 })
     p.table(200, mut r.segments, millionfold.roads.Segment { from: 0, to: 0, curve: millionfold.roads.straight(point, point), kind: .Lane })
     p.column(201, 4, mut r.segments, { a => a.from.to_u64() }, { (mut a: millionfold.roads.Segment, x: u64) -> () => a.from = x.to_u32() })
     p.column(202, 4, mut r.segments, { a => a.to.to_u64() }, { (mut a: millionfold.roads.Segment, x: u64) -> () => a.to = x.to_u32() })
@@ -652,6 +653,7 @@ priv fn check(mut c: millionfold.city.City, mut s: Session, province: bool = tru
     if money_fault(c) is .Some(what) { fail Trouble.Damaged { what } }
     sum_up(mut c)?
     millionfold.style.settle(mut c.w)
+    c.province.sea.measure(c.w, c.w.day)
 }
 
 /// Control points may lie a little outside the map; not-a-number is never on it.
@@ -1020,18 +1022,12 @@ pub fn decode(data: [u8]) -> (millionfold.city.City, Session) needs { std.tasks.
     for i in 0..blocks.len() {
         if !empty[i] && parts[i].len() != blocks[i].3 { fail Trouble.Damaged { what: names[blocks[i].0].clone() } }
     }
-    let c = millionfold.city.City.new(0)
-    // Towns from before it start without it, see `City.choice`.
-    c.choice = 0.0
-    // A city that does not say how long its wells may lift as before is from the time when they all did.
-    if !head.land { c.grid.leave = millionfold.services.LEAVE }
+    let c = unread(head.land)
     let s = Session {}
-    let province = false
     for k in 0..names.len() {
         let known = false
         for name in SECTIONS { if name == names[k] { known = true } }
         if !known { continue }
-        if names[k] == "PROV" { province = true }
         let size: u64 = 0
         for b in blocks { if b.0 == k { size += b.3 } }
         let raw = Vec.filled<u8>(size, 0)
@@ -1043,10 +1039,62 @@ pub fn decode(data: [u8]) -> (millionfold.city.City, Session) needs { std.tasks.
         }
         taken(mut c, mut s, names[k], move raw)?
     }
+    complete(mut c, mut s, names)?
+    (move c, move s)
+}
+
+/// The fields in which two cities would be saved differently, each with its first row that differs. Nothing for twins.
+pub fn differences(mut c: millionfold.city.City, mut d: millionfold.city.City) -> Vec<str> needs { std.tasks.Tasks } {
+    let (s, t) = (Session {}, Session {})
+    let a = written(mut c, mut s)
+    let b = written(mut d, mut t)
+    let out: Vec<str> = []
+    for name in SECTIONS {
+        let p = Pipe.reader([])
+        let q = Pipe.reader([])
+        for x in a { if x.0 == name { p = Pipe.reader(x.1.clone()) } }
+        for x in b { if x.0 == name { q = Pipe.reader(x.1.clone()) } }
+        if p.data == q.data { continue }
+        if p.index.len() != q.index.len() { out.push("$name: number of fields"); continue }
+        for k in 0..p.index.len() {
+            let (f, g) = (p.index[k], q.index[k])
+            if f.id != g.id || f.count != g.count { out.push("$name ${f.id}: ${f.count} and ${g.count} rows"); continue }
+            let size = f.count * f.width.to_u64()
+            let (x, y) = (p.data.view_of()[f.from..(f.from + size)], q.data.view_of()[g.from..(g.from + size)])
+            if x == y { continue }
+            let first = f.count
+            let many: u64 = 0
+            for i in 0..f.count {
+                let same = true
+                for byte in 0..f.width.to_u64() { if x[byte * f.count + i] != y[byte * f.count + i] { same = false } }
+                if same { continue }
+                many += 1
+                first = std.num.min(first, i)
+            }
+            out.push("$name ${f.id}: $many of ${f.count} rows, the first is $first")
+        }
+    }
+    out
+}
+
+/// What a city is before any section is read: whatever its file does not say stays like this.
+priv fn unread(land: bool) -> millionfold.city.City {
+    let c = millionfold.city.City.new(0)
+    // Towns from before it start without it, see `City.choice`.
+    c.choice = 0.0
+    c.help_from = millionfold.city.NEVER
+    // A city that does not say how long its wells may lift as before is from the time when they all did.
+    if !land { c.grid.leave = millionfold.services.LEAVE }
+    c
+}
+
+/// What is done once all sections are read, whose `names` tell how old the file is.
+priv fn complete(mut c: millionfold.city.City, mut s: Session, names: Vec<str>) needs { std.tasks.Tasks } fails { Trouble } {
+    // A city from before there were care houses gets some time to build them.
+    if millionfold.city.CARE_HOUSES && c.help_from == millionfold.city.NEVER { c.help_from = c.w.day + millionfold.city.HELP_GRACE }
     // A city from before there was an economy: its firms move in tomorrow.
     if !names.contains("ECON") { millionfold.economy.settle_in(mut c) }
-    check(mut c, mut s, province)?
-    (move c, move s)
+    check(mut c, mut s, names.contains("PROV"))?
 }
 
 /// What the load menu shows about a file without reading all of it.
@@ -1163,7 +1211,33 @@ priv fn write(mut c: millionfold.city.City, mut s: Session, dir: str, name: str)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let ending = if s.land { MAP_ENDING } else { ENDING }
-    export(mut c, mut s, std.path.join(dir, "$name$ending"))?
+    let size = export(mut c, mut s, std.path.join(dir, "$name$ending"))?
+    clear_halves(dir, std.sys.Clock.wall().ns)
+    size
+}
+
+/// A day, in nanoseconds. No save takes so long.
+const DAY: i64 = 86_400_000_000_000
+
+/// Whether this is what remains of a game that was killed while it saved. A city is written beside the old one first, as
+/// `.NAME.city.blood-tmp-PROGRAM-NUMBER`, and takes its place only when it is whole.
+pub fn is_half(name: str) -> bool {
+    let parts = name.split(".blood-tmp-")
+    if parts.len() != 2 || !name.starts_with(".") || !(parts[0].ends_with(ENDING) || parts[0].ends_with(MAP_ENDING)) { return false }
+    let numbers = parts[1].split("-")
+    numbers.len() == 2 && numbers.all({ n => (std.num.parse_u64(n) ?? std.u64.MAX) != std.u64.MAX })
+}
+
+/// Removes such remains from a folder once they are a day old: another game may be saving there right now.
+pub fn clear_halves(dir: str, now: i64) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for e in list {
+        if !is_half(e.name) { continue }
+        let path = std.path.join(dir, e.name)
+        let written = try { std.sys.Fs.lstat(path)?.modified.ns } catch { std.sys.IoError { .. } => { continue } }
+        // One that cannot be removed does no harm but for its size.
+        if now - written > DAY { let _ = try std.sys.Fs.remove(path) }
+    }
 }
 
 /// Writes the city to a file anywhere, to be given to somebody else. Answers its size.

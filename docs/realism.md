@@ -55,6 +55,12 @@ vec3 lit(Surface s, vec3 p);                                                    
 `surface` measures the size of a pixel, so it only works in fragment shaders; a program that wants it adds `millionfold.surfaces.SURFACES`
 after `shaders.LIGHT`. `python3 tools/shaders.py` translates all shaders in seconds, without a build.
 
+What the long programs for houses and streets pay for is their code and the numbers they hold, also at points that never use them. So look a
+thing up in one place at the end instead of in each material, and work out behind the test what only few points need. Never index a constant
+array by a variable, for it is written into memory for each point: pack it into a number (`shaders.dry`) or choose with `?:`
+(`roadglsl.coat_of`). Smaller, about 0.1 ms: a function fills its result first and has one `return` at its end, or the driver keeps room for
+it from the first line on.
+
 **3. Vertices stay twelve floats** (`mesh.blood`): place and material, normal and glow, `u` and `v` in metres, tint, and the twelfth, which was 0:
 **variety**, 0..1, a different value for each building or thing, which shifts patterns, dirt and shade so that no two are alike. In the
 meshes of houses and decoration it already holds the pattern of windows and covers; there variety comes from the copy, `fract(plan.y)`. For
@@ -94,6 +100,26 @@ Measured in `million` on a GTX 1080, 1920×1080, in ms a frame. Nobody needs to 
 - **Near shade from a small copy of the distances**, half as wide and high: making the copy costs more than reading it saves, the pass goes
   from 0.81 to 0.86 at High.
 - **Lines of near shade that turn from frame to frame**: the smoothing takes them for movement, and whole pavements flicker.
+- **No look into the sun's shadow for walls that face away from the sun**: saves nothing at High nor at Middle (0.01, less than the noise).
+- **A single look instead of four for the houses of a whole city**, with a shorter formula for light: 0.25 at High, nothing at Middle, and shadows get hard edges.
+- **A third program for the ground**, without scans, between the full one and the lean one for far ground: saves 0.06 at Best (1.257 against 1.315
+  for the pass "land", one run each), and every program costs time at the start.
+
+What the parts of a wall cost there, each left out in turn in one and the same run, near meshes only, in ms (noise 0.06):
+
+| Left out | High, of 6.21 | Middle, of 3.85 |
+|---|---|---|
+| all light | 1.57 | 1.97 |
+| the pattern of the wall: windows, bricks, stains | 1.24 | 1.22 |
+| shadow of the sun | 0.69 | 0.84 |
+| near shade | 0.29 | 0.53 |
+| what panes mirror | 0.27 | 0.46 |
+| haze | 0.21 | 0.46 |
+| three of the four cascades of the sun's shadow | 0.37 | 0.06 |
+
+So no single part is the one to blame. What costs as much as any of them is code that never runs: a program that could draw windows in depth, doors and letters
+but meets none near enough for them pays 0.85 of 3.06 at Middle for having them, most likely because every point then needs more registers (36 instead of 28). Programs for far things must
+not contain what only near things need (`AWAY` in `arch_glsl.blood`).
 
 ## Who does what
 | Field | Work |
