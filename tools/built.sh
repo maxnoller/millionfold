@@ -39,7 +39,12 @@ note) # PROGRAM STATE, as `state` said it before the build
       [ "$(of_commit "$c")" != "$state" ] || { commit=$c; break; }
     done
     since=$(git rev-list --first-parent --no-merges --count "$commit..$head" ^origin/main -- "${parts[@]}" ':!src/*_tests.blood')
-    [ "${since:-0}" = 0 ] || echo "$since ${commit:0:8} $branch $program"
+    [ "${since:-0}" != 0 ] || continue
+    # A branch also builds `main`, to compare with it: its files in the folder of the branch, or a program whose content is the same.
+    for c in $(git merge-base "$commit" origin/main) $(git rev-list --first-parent -n 20 origin/main -- "${parts[@]}"); do
+      [ "$(of_commit "$c")" != "$state" ] || continue 2
+    done
+    echo "$since ${commit:0:8} $branch $program"
   done
   ;;
 esac
