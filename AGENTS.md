@@ -58,7 +58,9 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
   with times from another hour: beside the others the same game has been 60 % slower. Of frames, compare the fastest runs that
   `card.sh` does not call DISTURBED ([docs/views.md](docs/views.md)). Times of frames without its line "others used up to N % of the
   card" (older than #176) do not count: programs drew beside them without a turn. Measure again before anybody decides on them.
-- Never open a window on the user's display and never play sound on the user's speakers. Programs draw without a window unless told
+- Never open a window on the user's display and never play sound on the user's speakers; only the lead does, with `tools/play.sh`, when the
+  owner has asked. While the owner plays, the queue says so and your runs wait: a town that is loaded goes from the card and comes back
+  after the game, in the same place of the line. Do not end or repeat them. Programs draw without a window unless told
   `--window`; take a few seconds at a time and always `tools/card.sh`, for the card also draws the user's desktop, and
   without it a hidden program refuses (exit code 77). In your own viewer:
   `let hidden = millionfold.gl.wants_hidden(mut args)`, `millionfold.gl.Window.make(hidden, w, h)?`, `window.swap()`, and a line in
@@ -104,7 +106,7 @@ is green. Nobody pushes to `main`.
   `tools/blood_update.sh 0.0.29`, repair what `blood check` refuses, and compare `stress hash` and the times of both versions
   before it goes in. Nothing else belongs into that pull request.
 
-For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), tags, and
+For the lead alone: `tools/play.sh owner-asked` (builds the newest `main` before everybody else and starts it for the owner), `tools/pulls.py` (what is open, what collides, and merging), tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
 
 Before every release, in this order:

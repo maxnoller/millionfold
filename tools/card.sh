@@ -227,7 +227,9 @@ if [ -n "${URGENT:-}" ] && { [ "$kind" != measure ] || [[ " $* " != *million* ]]
 fi
 
 again=${AGAIN:-} disturbed="" waited=0
-unset AGAIN
+# The place in the line that a run has kept while the owner played: `loads` or `ready`.
+place=${CARD_PLACE:-}
+unset AGAIN CARD_PLACE
 # Tells the program that it is its turn, see `refusal` in src/gl.blood.
 export MILLIONFOLD_TURN=1
 exec 6> "$g.who/$$"
@@ -260,12 +262,13 @@ note waits
 # one from `long`, a measurement, takes turns with the pictures, which hold it together. They share the card too and could slip in
 # again and again, so they let those who hold `front` go first, for ten seconds at most.
 share=-x; [ "$kind" = measure ] || share=-s
+await() { wait "$lock"; }
 take_card() { # waits beside `flock`, so that a signal is heard at once
   exec 5> "$g.front"
   flock -s 5 6>&-
   exec 8>> "$g.lock"
   flock $share 8 6>&- & lock=$!
-  wait $lock
+  await "$@"
   exec 5>&-
 }
 # For those who may have to let somebody go first.
@@ -386,7 +389,30 @@ if [ "$asks" ]; then
     for f in $(grep -ls '^holds' "$g".who/[0-9]*); do [[ "$(readlink "/proc/${f##*/}/fd/7")" != *.loads ]] || return 0; done
     return 1
   }
-  if [ -z "$again" ]; then
+  # While the owner plays (tools/play.sh), nobody loads, and who has a town on the card and waits takes it off. The run keeps its place, and begins
+  # again with loading when the game is over.
+  playing() { ! flock -n -s "$g.play" true; }
+  away() {
+    kill "$run" "$lock" ${watcher:+"$watcher"} ${meter:+"$meter"} 2> /dev/null
+    wait "$run" 2> /dev/null
+    exec 3>&- 5>&- 8>&-
+    [ "$place" = ready ] || { place=loads; exec 9>&-; }
+    rm -rf "$turn" "$g.who/.$$" "$g.who/.$$.others"
+    note waits
+    flock -s "$g.play" true 6>&- & lock=$!
+    wait $lock
+    CARD_SCRIPT=$0 CARD_PLACE=$place exec "$0" "$kind" "$@"
+  }
+  await() { # until $lock has it
+    while kill -0 "$lock" 2> /dev/null; do
+      sleep 1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- & tick=$!
+      wait -n "$lock" $tick
+      kill $tick 2> /dev/null
+      ! playing || away "$@"
+    done
+  }
+  [ -z "$again" ] || place=ready
+  if [ -z "$place" ]; then
     # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
     if [ "${CARD_LINE:-}" = held ]; then
       # One after the other as well. Who stands behind them in `held` has his turn when all of them have loaded.
@@ -406,6 +432,7 @@ if [ "$asks" ]; then
       flock 4 6>&-
     fi
   fi
+  flock -s "$g.play" true 6>&-
   start=$SECONDS
   for _ in $(seq 600); do
     need=3000 young=""
@@ -436,8 +463,12 @@ if [ "$asks" ]; then
   # shellcheck disable=SC2086 # nothing, when nobody waits
   trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
   [ "$kind" != measure ] || watch_room
-  n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0
+  n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0 looked=$SECONDS
   while kill -0 "$run" 2> /dev/null; do
+    if [ $SECONDS != "$looked" ] && [ ! "$keeps" ]; then
+      looked=$SECONDS
+      ! playing || away "$@"
+    fi
     if [ -e "$turn/weigh.$m" ]; then
       # What this program alone has of the card's memory, in megabytes.
       pids=" $(pgrep -g "$run" | tr '\n' ' ')"
@@ -451,17 +482,18 @@ if [ "$asks" ]; then
         waited=$((waited - SECONDS))
         if [ "$n" = 1 ]; then
           # Loaded: the next one may begin, and the card is ours at the next change. Later views stand in line like all others.
-          if [ -z "$again" ]; then
+          if [ "$place" != ready ]; then
             exec 9> "$g.ready"
             flock 9 6>&- & lock=$!
-            wait $lock
+            await "$@"
             exec 7>&- 4>&-
+            place=ready
           fi
           exec 3> "$g.first"
           flock 3 6>&- & lock=$!
-          wait $lock
+          await "$@"
         fi
-        take_card
+        take_card "$@"
         exec 3>&-
         waited=$((waited + SECONDS))
         keeps=yes since=$SECONDS
