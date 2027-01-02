@@ -449,6 +449,7 @@ both started with the same number. Rented machines cannot show a few percent: th
 | bicycles wait clear of lorries that cut a corner out of a roundabout (#238) | 1 to 24 | 0 | 0 | 0 | 885 s |
 | junctions that pass more, as first tried (never on `main`) | 1 to 12 | 157 | 0 | 0 | 798 s |
 | **junctions that pass more, see below** | 1 to 24 | **0** | 0 | 0 | 821 s |
+| roundabouts that never lock up, see below | 1 to 24 | 0 | 0 | 0 | 979 s |
 
 **No overlap in twenty-four cities**, 24,130 to 34,149 vehicles. In these 1,000 seconds 446,349 vehicles arrive, and 406,398 before the junctions passed more.
 This is no promise for every city: any change of the rules gives every city another course, and three versions on the way to #238 were clean in 23 of 24, each
@@ -508,7 +509,28 @@ and a place to wait inside the junction would lie only 3 m past the line on a st
 street after 24 s on average, at most after 56; over two avenues after 31 to 44, where it was up to 75.
 **What did not work:** to follow somebody through the junction who goes into the same lane, for both ways run side by side long before they meet; and to
 count on a car to leave a bend as fast as it came. Both together gave 10 vehicles an hour more, and overlaps in each of twelve seeds of `trials crowd`.
-**Not reached yet:** roundabouts pass 60 to 190 whatever comes, and some lock up for good: 8 of 30 runs before, 3 of 30 now.
+
+**Roundabouts** of this size have room for one car between two exits. None locks up any more: 90 runs of an hour with three seeds, six pairs of roads and 150 to
+900 vehicles an hour on each lane, where it was 3 of 30 (8 of 30 before the lights were repaired). Vehicles an hour for each lane, mean of three seeds now, one seed before:
+
+| Roundabout | 300 come, now | 900 come, before | 900 come, now |
+|---|---|---|---|
+| two streets | 183, 192 | 163, 169 | 194, 200 |
+| avenue and street | 89, 181 | 71, 142 | 90, 191 |
+| two avenues | 81, 84 | 68, 59 | 81, 85 |
+| lane and street | 228, 194 | | 239, 191 |
+
+Vehicles follow each other round, even if they have to stop on the way. `ring_free` counts who could block a part of the ring if they had to wait, a long one
+for one part more, and never lets in so many that every part is blocked; who leaves at the next exit blocks nobody and gets in at once.
+**Not reached:** a roundabout still passes little more than half of what lights do, for it takes about 750 vehicles an hour from all sides together. Half of those
+at the line wait because the ring is full or the part before them taken, a fifth for people on foot. To let a car that comes round go first brought nothing.
+
+**What the panel foretells** has the order of the street again. With 75 on each lane both say: give way, roundabout, stop for all, lights. From 225 on a roundabout
+is the slowest on both. The seconds differ: the panel still reckons lights to pass more than twice what the street lets through.
+
+**The million city in the rush hour**, 900 m around its centre after ten minutes, mean of seeds 7 to 9: 1,172 of 4,601 vehicles had stood for more than a minute
+before junctions passed more, then 904 of 3,821, and 898 of 3,745 with these rules; over five minutes 197, 261 and 262. There are no roundabouts there. Its model
+sends up to 2,400 vehicles an hour towards a lane that passes 250 to 400.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
