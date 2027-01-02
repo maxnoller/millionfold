@@ -84,7 +84,7 @@ for a road without building land, which makes a one-way lane the ramp of a motor
 freight`, `harbour X Z ANGLE berths= freight within=`, `ships COUNT X Z town=`, `airport X Z ANGLE size=field\|strip\|hub`,
 `planes COUNT X Z town= freight`, `towns` (tells which towns lie around), `transformer X Z size=`, `wire X Z X Z ...
 buried\|trunk`, `knot X Z sewer tower\|pump`, `pipe X Z X Z ... sewer wide\|tunnel`, and
-`line Bus\|Tram\|Metro\|Ferry VEHICLES X Z X Z ... ring colour=RRGGBB` with its stops.
+`line Bus\|Tram\|Metro\|Ferry VEHICLES X Z X Z ... ring colour=RRGGBB` with its stops; without a colour each gets the next of eight.
 
 ## Gardens and names
 
