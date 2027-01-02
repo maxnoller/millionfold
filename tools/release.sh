@@ -2,7 +2,7 @@
 # A new version of the game. AGENTS.md says when there is one and what it waits for; the lead reads, merges and tags.
 #   tools/release.sh check 0.4.0           says of each condition whether it holds, from results that exist, in seconds
 #   tools/release.sh start soak|medals     starts what takes minutes: the long runs on GitHub (all, or those whose name fits a third
-#                                          word), or the medals of the scenarios on rented machines, whose table stays for `check`
+#                                          word), or the medals of the scenarios, also there, whose table stays for `check`
 #   tools/release.sh prepare 0.4.0         makes the branch release/0.4.0 from origin/main: the notes joined, the numbers of the
 #                                          README, the town for assets/old_saves, and the pictures if PICTURES=1 (they need the card).
 #                                          NOTES=FILE takes a finished text for the notes, see tools/notes.sh
@@ -161,7 +161,7 @@ start)
     case "${2:-}" in
     soak) gh workflow run soak.yml --ref main ${3:+-f only="$3"}; echo "the long runs begin: gh run list --workflow soak.yml" ;;
     medals)
-        # They belong to a commit, and the rented machines get the committed state.
+        # They belong to a commit, and GitHub gets the committed state.
         new=$(mktemp)
         git rev-parse HEAD > "$new"
         tools/medals.sh | tee -a "$new"
