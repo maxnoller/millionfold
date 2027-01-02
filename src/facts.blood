@@ -76,6 +76,30 @@ pub struct Place { known: bool = false, x: f32 = 0.0, y: f32 = 0.0 }
 @derive(Copy, Eq, Show)
 pub enum Source { Industry, Power, Landfill, Traffic, Fire }
 
+/// A service that a large town has too little of: too few places, or too far from those who need them.
+pub struct Want {
+    /// The layer of `millionfold.city`, and what to build for it.
+    layer: u64
+    kind: millionfold.world.Kind
+    /// The part of the need that is not met, the residents that comes to, and the same in the unit of the service, such as pupils.
+    unmet: f32 = 0.0
+    people: u64 = 0
+    missed: u64 = 0
+    /// How many are missing in all.
+    many: u64 = 1
+    /// Where the first few are missed most, in tiles, and how many of these, the last ones, have no free plot.
+    at: Vec<(f32, f32)> = []
+    full: u64 = 0
+    /// Where a few that stand should rather be extended: their numbers in the city, in the order of `at`. Price and upkeep are for that.
+    grow: Vec<u32> = []
+    /// Whether new ones are so few only because each is to be extended as soon as it stands, and what that costs for each.
+    then: bool = false
+    later: i64 = 0
+    /// What one costs, and what it costs each day from then on.
+    price: i64 = 0
+    keep: i64 = 0
+}
+
 /// A building that a quarter needs, the worst of the causes it would mend, and the points of mood that all of them cost.
 @derive(Copy)
 pub struct Help { kind: millionfold.world.Kind, cause: millionfold.causes.Cause, points: f32 }
@@ -195,9 +219,13 @@ pub struct Facts {
     hurt: Trouble = Trouble {}
     /// Homes among them that no emergency shelter reaches.
     adrift: Trouble = Trouble {}
-    /// Homes in whose street the dead wait for a funeral, and how many of them wait in the whole city.
+    /// Homes in whose street the dead wait for a funeral, each resident counted as far as it weighs on them, and how many of the
+    /// dead wait in the whole city.
     mourning: Trouble = Trouble {}
     unburied: u64 = 0
+    /// Funerals a day that are missing on the piece of road that misses most, and the tile to build at: see `City.farewell_missing`.
+    farewell_missing: f32 = 0.0
+    farewell_at: u64 = 0
     /// People over eighty whom nobody helps, the tile where most of them live, and the care houses that are missing for them.
     /// All zero as long as another house would stand half empty.
     helpless: u64 = 0
@@ -226,6 +254,8 @@ pub struct Facts {
     parks: Vec<(f32, f32)> = []
     /// So many of them, the last ones, have no free plot nearby, and lie on a house that would have to go.
     parks_full: u64 = 0
+    /// The services that a large town has too little of.
+    wants: Vec<Want> = []
     /// How far a new park reaches, in tiles.
     parks_reach: f32 = 16.0
     jam: Jam = Jam {}
@@ -392,6 +422,8 @@ pub struct Look {
     /// Homes that nobody wants, with their free beds, and what was built today and does not serve anybody yet.
     spare: Vec<(u32, u32)> = []
     young: Vec<(millionfold.world.Kind, f32, f32)> = []
+    /// Free beds in homes where somebody could live, by the cells of the services.
+    vacant: Vec<f32> = Vec.filled<f32>(millionfold.services.CELLS, 0.0)
 }
 
 /// Buildings a frame has time for, and how many tiles take as long as one of them.
@@ -432,6 +464,9 @@ pub fn Look.begin(c: millionfold.city.City) -> Look {
     f.avenue_near = millionfold.progress.can_open(c, millionfold.progress.node_of_road(.Avenue))
     f.larder = c.eco.larder
     f.unburied = c.stats.unburied.to_u64()
+    let (more, spot) = c.farewell_missing()
+    f.farewell_missing = more
+    f.farewell_at = spot
     f.care_missing = c.care_missing()
     if f.care_missing > 0 {
         let (alone, spot) = c.unhelped()
@@ -583,12 +618,13 @@ priv fn Look.see(mut l: Look, c: millionfold.city.City, from: u64, to: u64) {
         if b.zone == .None && b.since.to_u64() > c.w.day && !home { l.young.push((b.kind, b.x.to_f32() + b.size.to_f32() / 2.0, b.y.to_f32() + b.size.to_f32() / 2.0)) }
         if home && b.cap > b.used && (b.flags & (7 | SPOILT)) == 7 {
             l.f.shunned.free += (b.cap - b.used).to_u64()
+            l.vacant[millionfold.services.cell_of(at)] += (b.cap - b.used).to_f32()
             if c.shunned(i) { l.spare.push((i.to_u32(), (b.cap - b.used).to_u32())) }
         }
         if !home || used == 0 { continue }
         if (b.flags & millionfold.world.REFUSE) != 0 { l.f.piled.add(i, b, used) }
-        // One of them in eight by eight tiles already weighs half as much as many.
-        if c.grid.bodies[millionfold.services.cell_of(at)] >= 1.0 { l.f.mourning.add(i, b, used) }
+        let grave = (used.to_f32() * c.mourning(millionfold.services.cell_of(at))).to_u32()
+        if grave > 0 { l.f.mourning.add(i, b, grave) }
         l.f.x += b.x.to_f32() * used.to_f32()
         l.f.y += b.y.to_f32() * used.to_f32()
         l.sum += used.to_f32()
@@ -689,13 +725,22 @@ priv fn Look.sum_up(mut l: Look, c: millionfold.city.City, k: u64, whole: bool) 
             if l.f.jam.load <= 1.0 || l.f.jam.capacity < millionfold.world.Road.Avenue.capacity() { return .Nothing }
             while !l.find_second(c) { if !whole { return .Part } }
         }
-        _ => if !l.find_gap(c, k - 9) { return .Nothing }
+        x if x < 15 => if !l.find_gap(c, k - 9) { return .Nothing }
+        _ => {
+            let layer = LARGE_NEEDS[k - 15]
+            let old = layer == millionfold.city.CARE
+            if old && l.f.care_missing == 0 || !l.find_want(c, layer) {
+                // A large town that cannot bear one more house is not told to build dozens.
+                if old && c.stats.people >= LARGE { l.f.care_missing = 0 }
+                return .Nothing
+            }
+        }
     }
     .All
 }
 
-/// The pieces of the sum: nine things, and then the six gaps.
-const SUMS: u64 = 15
+/// The pieces of the sum: nine things, then the six gaps, and the services of a large town.
+const SUMS: u64 = 24
 
 /// How well a service reaches a tile. The map of the services is painted anew every fourth day only, and would let the
 /// advisor ask again for what has been open for days.
@@ -776,6 +821,177 @@ priv fn Look.find_shunned(mut l: Look, c: millionfold.city.City) {
     }
 }
 
+/// Residents from which on a town fills its services, so that it counts how much they can do, and not only how far they reach.
+pub const LARGE: u64 = 20_000
+
+/// The part of the need for a service that goes unmet from which on a large town should build.
+pub const UNMET: f32 = 0.15
+
+/// More places than this are not marked at once.
+pub const MARKED: u64 = 6
+
+/// The services that are counted in a large town, by the layers of `millionfold.city`.
+const LARGE_NEEDS: [u64; 9] = [
+    millionfold.city.HEALTH, millionfold.city.FIRE, millionfold.city.POLICE, millionfold.city.SCHOOL, millionfold.city.LEISURE, millionfold.city.WASTE
+    millionfold.city.MAIL, millionfold.city.PHONE, millionfold.city.CARE
+]
+
+/// What serves a layer, the smallest first.
+pub fn sizes(layer: u64) -> Vec<millionfold.world.Kind> {
+    if layer == millionfold.city.HEALTH { [.Clinic, .Hospital] } else if layer == millionfold.city.FIRE { [.FireHouse] }
+    else if layer == millionfold.city.POLICE { [.Police] } else if layer == millionfold.city.SCHOOL { [.School] }
+    else if layer == millionfold.city.LEISURE { [.Park, .Plaza, .Museum, .Arena] } else if layer == millionfold.city.WASTE { [.Recycler] }
+    else if layer == millionfold.city.CARE { [.CareHouse] } else if layer == millionfold.city.MAIL { [.PostOffice] } else { [.PhoneMast] }
+}
+
+/// What it costs each day to run so much more of what serves a layer, at today's budget.
+priv fn Look.keeps(l: Look, c: millionfold.city.City, kind: millionfold.world.Kind, more: i64) -> i64 {
+    let service = millionfold.ledger.service_of(kind)
+    let base = std.num.max(l.base[service], 1)
+    std.num.max((millionfold.ledger.bill(c, service, base + more) - millionfold.ledger.bill(c, service, base)) / 100, 1)
+}
+
+/// How many of these the town can pay for and keep at once; zero if it can bear none.
+priv fn Look.bears(l: Look, c: millionfold.city.City, price: i64, keep: i64) -> u64 {
+    // No more than half of the money in hand should go into one service at once, nor more than half of what is left over each day:
+    // a town that goes into the red for its clinics would hear next that it loses money.
+    if c.w.unlimited { return MARKED }
+    let over = l.f.net()
+    if c.w.money < price || over <= keep { return 0 }
+    std.num.clamp(std.num.min(c.w.money / (2 * price), over / (2 * keep)), 1, MARKED.to_i64()).to_u64()
+}
+
+/// Takes off the list whom the large buildings will serve as soon as they have found their staff, and answers how many that are.
+/// Otherwise the advisor would ask for the next one in the days after the first.
+priv fn Look.take_coming(l: Look, c: millionfold.city.City, layer: u64, mut open: Vec<millionfold.coverplan.Need>) -> f32 {
+    let kind = sizes(layer)[0]
+    let (Some(addon), Some(duty)) = (millionfold.catalogue.growth(millionfold.catalogue.sort_of(kind)), millionfold.services.duty(kind)) else { return 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if !b.alive || b.kind != kind || b.used >= b.cap || (b.flags & millionfold.world.POWER) == 0 || !c.bureau.facilities.has(i, b, addon) { continue }
+        let does = c.bureau.facilities.does(i, b)
+        let (x, y) = middle(b)
+        sum += millionfold.coverplan.serve(mut open, x, y, duty.radius * does.reach, duty.room * does.room * (1.0 - millionfold.city.strength(b)))
+    }
+    sum
+}
+
+priv fn middle(b: millionfold.world.Building) -> (f32, f32) { (b.x.to_f32() + b.size.to_f32() / 2.0, b.y.to_f32() + b.size.to_f32() / 2.0) }
+
+/// Where it is better to extend what stands than to build anew: a large one costs as much for each place, and needs no land, but it is
+/// a waste unless most of its places are missed around it.
+const FILLED: f32 = 0.8
+
+/// Whether some of the buildings that stand should be extended, and which. Only on the piece of road on which most is missing.
+priv fn Look.find_growth(l: Look, c: millionfold.city.City, open: Vec<millionfold.coverplan.Need>, cells: Vec<u64>, mut w: Want) -> bool {
+    let .Some(id) = millionfold.catalogue.growth(millionfold.catalogue.sort_of(w.kind)) else { return false }
+    let (Some(a), Some(duty)) = (millionfold.catalogue.addon(id), millionfold.services.duty(w.kind)) else { return false }
+    if c.stats.people < a.people { return false }
+    let keep = l.keeps(c, w.kind, a.upkeep)
+    let most = l.bears(c, a.price, keep)
+    if most == 0 { return false }
+    let missed = Vec.filled<f32>(c.net.pieces + 1, 0.0)
+    for k in 0..open.len() { let p = c.grid.piece[cells[k]].to_u64(); if p < c.net.pieces { missed[p] += open[k].people } }
+    let piece: u64 = 0
+    for p in 0..missed.len() { if missed[p] > missed[piece] { piece = p } }
+    let needs = [open[k] for k in 0..open.len() if c.grid.piece[cells[k]].to_u64() == piece]
+    let hosts: Vec<u32> = []
+    for i in 0..c.w.buildings.len() {
+        let b = c.w.buildings[i]
+        if b.alive && b.kind == w.kind && c.piece_of(i).to_u64() == piece && (try c.bureau.facilities.offer(c.w, i.to_u32(), id, c.stats.people)).is_ok() { hosts.push(i.to_u32()) }
+    }
+    let mods = c.bureau.facilities.tuned_kind(w.kind)
+    let room = duty.room * a.room * mods.skill
+    let chosen = millionfold.coverplan.grow(needs, [middle(c.w.buildings[i]) for i in hosts], duty.radius * mods.reach * (1.0 + a.reach), room, room * FILLED, most)
+    if chosen.len() == 0 { return false }
+    w.grow = [hosts[k] for k in chosen]
+    w.at = [middle(c.w.buildings[i]) for i in w.grow]
+    w.many = w.at.len()
+    w.price = a.price
+    w.keep = keep
+    true
+}
+
+/// Where so much is missing that large ones are the answer but too few stand that could be extended: the places for new ones, as far
+/// apart as large ones need it. Planned for small ones they would stand so close that only some could ever be extended.
+priv fn Look.find_sites(l: Look, c: millionfold.city.City, open: Vec<millionfold.coverplan.Need>, standing: Vec<(f32, f32)>, need: f32, mut w: Want) -> bool {
+    let .Some(id) = millionfold.catalogue.growth(millionfold.catalogue.sort_of(w.kind)) else { return false }
+    let (Some(a), Some(duty)) = (millionfold.catalogue.addon(id), millionfold.services.duty(w.kind)) else { return false }
+    if c.stats.people < a.people { return false }
+    let most = l.bears(c, w.price + a.price, w.keep + l.keeps(c, w.kind, a.upkeep))
+    let mods = c.bureau.facilities.tuned_kind(w.kind)
+    let (radius, room) = (duty.radius * mods.reach * (1.0 + a.reach), duty.room * mods.skill * (1.0 + a.room))
+    if most == 0 || w.missed.to_f32() < room * FILLED { return false }
+    let size = w.kind.footprint()
+    let p = millionfold.coverplan.places(open, standing, radius, room, need, { x, y => free_plot(c.w, x, y, size, 24) }, most)
+    // Only those that would be full, in the order of the plan.
+    let full = millionfold.coverplan.grow(open, p.free, radius, room, room * FILLED, most)
+    if full.len() == 0 { return false }
+    w.at = [p.free[k] for k in 0..p.free.len() if full.contains(k)]
+    w.many = w.at.len() + std.f32.ceil(p.left / room).to_u64()
+    w.then = true
+    w.later = a.price
+    true
+}
+
+/// How much of a service is missing, and where it is missed most. Who would live in the empty homes counts as well, or a new
+/// quarter would have to fill without any.
+priv fn Look.find_want(mut l: Look, c: millionfold.city.City, layer: u64) -> bool {
+    let people = c.stats.people.to_f32()
+    if c.stats.people < LARGE { return false }
+    let base = layer * millionfold.services.CELLS
+    let (need, miss) = (0.0f32, 0.0f32)
+    for i in 0..millionfold.services.CELLS { need += c.grid.need[base + i] }
+    let each = need / people
+    need = 0.0
+    let open: Vec<millionfold.coverplan.Need> = []
+    let cells: Vec<u64> = []
+    let side = millionfold.services.SIDE
+    let wide = millionfold.services.CELL.to_f32()
+    for i in 0..millionfold.services.CELLS {
+        let n = c.grid.need[base + i] + l.vacant[i] * each
+        let without = n * (1.0 - std.f32.min(c.grid.access[base + i], 1.0))
+        need += n
+        miss += without
+        if without > 0.0 { cells.push(i); open.push(millionfold.coverplan.Need { x: ((i % side).to_f32() + 0.5) * wide, y: ((i / side).to_f32() + 0.5) * wide, people: without }) }
+    }
+    miss -= l.take_coming(c, layer, mut open)
+    // Whether care houses are missing is known already.
+    if need <= 0.0 || layer != millionfold.city.CARE && miss < UNMET * need { return false }
+    // The smallest building of which a few are enough, or the largest that the city may build.
+    let kind = sizes(layer)[0]
+    let d = millionfold.services.duty(kind)
+    for k in sizes(layer) {
+        if k != kind && !millionfold.progress.allows_kind(c, k) { continue }
+        let .Some(may) = millionfold.services.duty(k) else { continue }
+        let mods = c.bureau.facilities.tuned_kind(k)
+        kind = k
+        d = .Some(millionfold.services.Duty { layer, radius: may.radius * mods.reach, room: may.room * mods.skill })
+        if miss <= may.room * mods.skill * MARKED.to_f32() { break }
+    }
+    let .Some(duty) = d else { return false }
+    // What opened today serves nobody yet.
+    let standing = [(o.1, o.2) for o in l.young if millionfold.city.reach(o.0).0 == layer]
+    let size = kind.footprint()
+    let near = std.num.clamp((duty.radius / 2.0).to_u64(), 8, 24)
+    let price = kind.price()
+    let keep = l.keeps(c, kind, millionfold.city.running_cost(kind))
+    let w = Want { layer, kind, unmet: miss / need, people: (miss / need * people).to_u64(), missed: miss.to_u64(), price, keep }
+    if l.find_growth(c, open, cells, mut w) { l.f.wants.push(w); return true }
+    if l.find_sites(c, open, standing, need, mut w) { l.f.wants.push(w); return true }
+    let most = l.bears(c, price, keep)
+    if most == 0 { return false }
+    let p = millionfold.coverplan.places(open, standing, duty.radius, duty.room, need, { x, y => free_plot(c.w, x, y, size, near) }, most)
+    w.full = p.full.len()
+    w.at = p.free.clone()
+    w.at.append_copy(p.full)
+    if w.at.len() == 0 { return false }
+    w.many = w.at.len() + std.f32.ceil(p.left / duty.room).to_u64()
+    l.f.wants.push(w)
+    true
+}
+
 /// Where parks are missing, today and once the marked land is full.
 priv fn Look.find_parks(mut l: Look, c: millionfold.city.City) {
     let needs = std.mem.take(mut l.dull)
@@ -808,6 +1024,15 @@ priv fn Look.find_parks(mut l: Look, c: millionfold.city.City) {
         }
         l.f.parks.push(best)
     }
+}
+
+/// Where somebody who chooses the marked place `k` may build now: there, or as near as it goes if that has been built on since.
+pub fn Want.spot(w: Want, map: millionfold.world.World, k: u64) -> Option<(f32, f32)> {
+    let size = w.kind.footprint()
+    let (x, y) = w.at[k]
+    let half = size.to_f32() / 2.0
+    if x >= half && y >= half && (try millionfold.facilities.may_stand(map, w.kind, (x - half).to_u64(), (y - half).to_u64(), size)).is_ok() { return .Some((x, y)) }
+    free_plot(map, x, y, size, 24)
 }
 
 /// The nearest plot at a street where a building of this size fits. Land that is marked for something else comes second.

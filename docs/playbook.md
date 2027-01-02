@@ -84,7 +84,7 @@ for a road without building land, which makes a one-way lane the ramp of a motor
 freight`, `harbour X Z ANGLE berths= freight within=`, `ships COUNT X Z town=`, `airport X Z ANGLE size=field\|strip\|hub`,
 `planes COUNT X Z town= freight`, `towns` (tells which towns lie around), `transformer X Z size=`, `wire X Z X Z ...
 buried\|trunk`, `knot X Z sewer tower\|pump`, `pipe X Z X Z ... sewer wide\|tunnel`, and
-`line Bus\|Tram\|Metro\|Ferry VEHICLES X Z X Z ... ring colour=RRGGBB` with its stops.
+`line Bus\|Tram\|Metro\|Ferry VEHICLES X Z X Z ... ring colour=RRGGBB` with its stops; without a colour each gets the next of eight.
 
 ## Gardens and names
 
@@ -95,7 +95,7 @@ X Z ... area radius= soft=`, `name place\|building\|street X Z : TEXT`.
 
 ## City hall, time and the flight
 
-`taxes HOMES SHOPS WORKS OFFICES` in percent, `budget SERVICE PERCENT`, `rule N`, `style N`, `disasters off\|rare\|normal\|often`,
+`taxes HOMES SHOPS WORKS OFFICES` in percent, `purse MONEY` in hand from now on, `budget SERVICE PERCENT`, `rule N`, `style N`, `disasters off\|rare\|normal\|often`,
 `level Gentle\|Fair\|Harsh free open wide`, `days N`, and `stop X Z TURN TILT DISTANCE seconds=` for each stop of the flight
 that shows the city; the first is also where the visitor stands at the end.
 
