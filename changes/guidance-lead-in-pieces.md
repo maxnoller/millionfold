@@ -1,0 +1,1 @@
+- Repaired: a town without water near by no longer makes the picture stop while the advisor looks for a street to the water
