@@ -1,0 +1,1 @@
+- **Lamps in rain and snow**: the wet air around every street lamp shines
