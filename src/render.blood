@@ -109,6 +109,9 @@ pub struct Piece {
     tint: f32 = 0.0, glow: f32 = 1.0, pitch: f32 = 0.0, sway: f32 = 0.0, look: f32 = 0.0
 }
 
+/// Whether `arch_surface` paints it: houses carry their wear, age and seed, things of the town and of roads do not.
+fn Piece.home(p: Piece) -> bool { p.look > 0.5 }
+
 /// A light over the ground. `reach` is in tiles. With a `cone` it shines ahead along `turn`, like headlights.
 @derive(Copy)
 pub struct Lamp {
@@ -127,9 +130,9 @@ struct Layer {
     far: Vec<f32>
     casts: bool
     meshes: Vec<Span>
-    /// Pieces of each chunk, sorted by model, and the runs of equal models: model, first, how many.
+    /// Pieces of each chunk, sorted by model, and the runs of equal models: model, first, how many, and whether all of them are houses.
     stands: Vec<Span>
-    runs: Vec<Vec<(u32, u32, u32)>>
+    runs: Vec<Vec<(u32, u32, u32, bool)>>
     /// The coarsest levels of all pieces of a chunk as one list of corners, and the distance from which on it serves.
     baked: Vec<Span> = [], beyond: Vec<f32> = []
     lamps: Vec<Span>
@@ -144,8 +147,11 @@ pub struct Stock {
     lists: Pool = Pool { buffer: 0, bytes: 8, room: 0, gaps: [] }, bakes: bool = false
     /// Orders for such lists, from the last plan.
     distant: Vec<u32> = []
-    /// Orders for what lies beyond `full` altogether, and the distance from which on the program without rooms draws.
+    /// Orders for what lies beyond `full` altogether, and the distance from which on the lean program draws.
     plain: Vec<u32> = [], full: f32 = 0.0
+    /// Houses have programs of their own, which know nothing of streets and things and so are half as long: the orders for those nearer than `full`, and
+    /// for the others. Shadows are the same for all.
+    homes: Vec<u32> = [], homes_plain: Vec<u32> = []
     vao: u32 = 0, live_vao: u32 = 0, lamp_vao: u32 = 0
     live_buffer: u32, live_room: i64 = 0
     models: Vec<Vec<Level>>
@@ -194,7 +200,7 @@ priv fn lay(mut v: Vec<f32>, p: Piece) {
 
 /// Reserves a layer whose chunk meshes come in as many levels as `far` has distances (in tiles, rising).
 pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
-    let runs: Vec<Vec<(u32, u32, u32)>> = []
+    let runs: Vec<Vec<(u32, u32, u32, bool)>> = []
     for i in 0..CHUNKS { runs.push([]) }
     s.layers.push(Layer {
         far: far.clone(), casts
@@ -281,15 +287,16 @@ pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) nee
         s.layers[layer].stands[chunk] = old
     }
     let data: Vec<f32> = []
-    let runs: Vec<(u32, u32, u32)> = []
+    let runs: Vec<(u32, u32, u32, bool)> = []
     for k in 0..sorted.len() {
         let p = sorted[k]
         lay(mut data, p)
         s.low[chunk] = std.f32.min(s.low[chunk], p.y - 0.5)
         s.high[chunk] = std.f32.max(s.high[chunk], p.y + s.tops[p.model] * p.sy)
-        if k == 0 || sorted[k - 1].model != p.model { runs.push((p.model, (old.at + k).to_u32(), 1)) } else {
+        if k == 0 || sorted[k - 1].model != p.model { runs.push((p.model, (old.at + k).to_u32(), 1, p.home())) } else {
             let last = runs.len() - 1
             runs[last].2 += 1
+            runs[last].3 = runs[last].3 && p.home()
         }
     }
     s.pieces.write(old.at, data)
@@ -443,16 +450,16 @@ pub fn Stock.deep(s: Stock, chunk: u64) -> f32 { DEEP + std.f32.max(s.over[chunk
 
 /// Orders whose things show between two distances and melt away at both ends. `mesh` tells chunk meshes, whose
 /// distance counts for each corner, from library copies, which melt as a whole.
-pub struct Melting { near: f32, far: f32, mesh: bool, orders: Vec<u32> }
+pub struct Melting { near: f32, far: f32, mesh: bool, home: bool, orders: Vec<u32> }
 
-priv fn Stock.melt(mut s: Stock, near: f32, far: f32, mesh: bool, count: u64, many: u64, first: u64, from: u64) {
+priv fn Stock.melt(mut s: Stock, near: f32, far: f32, mesh: bool, home: bool, count: u64, many: u64, first: u64, from: u64) {
     for i in 0..s.melting.len() {
-        if s.melting[i].near == near && s.melting[i].far == far && s.melting[i].mesh == mesh {
+        if s.melting[i].near == near && s.melting[i].far == far && s.melting[i].mesh == mesh && s.melting[i].home == home {
             order(mut s.melting[i].orders, count, many, first, from)
             return
         }
     }
-    s.melting.push(Melting { near, far, mesh, orders: [] })
+    s.melting.push(Melting { near, far, mesh, home, orders: [] })
     order(mut s.melting[s.melting.len() - 1].orders, count, many, first, from)
 }
 
@@ -465,6 +472,8 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
     s.triangles = 0
     s.distant.clear()
     s.plain.clear()
+    s.homes.clear()
+    s.homes_plain.clear()
     // While shadows are planned, `fading` takes the place of `melting`.
     if casting { std.mem.swap(mut s.melting, mut s.fading) }
     for i in 0..s.melting.len() { s.melting[i].orders.clear() }
@@ -484,9 +493,9 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
                 if near > 0.0 && deep <= near { break }
                 // What is cut to shape goes to the program that can. Neither that nor what lies flat throws a shadow.
                 let whole = m.count - m.cut - (if casting { m.flat } else { 0u64 })
-                if whole > 0 { s.give(near, l.far[k], d, deep, true, whole, 1, m.at, 0, mut orders) }
+                if whole > 0 { s.give(near, l.far[k], d, deep, true, false, whole, 1, m.at, 0, mut orders) }
                 if m.cut > 0 && !casting {
-                    s.melt(near, l.far[k], true, m.cut, 1, m.at + m.count - m.cut, 0)
+                    s.melt(near, l.far[k], true, false, m.cut, 1, m.at + m.count - m.cut, 0)
                     s.parts += 1
                     s.triangles += m.cut / 3
                 }
@@ -504,7 +513,7 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
                 for q in models[r.0] {
                     if q.count == 0 || d >= q.far * (1.0 + MELT) { continue }
                     if near > 0.0 && deep <= near { break }
-                    s.give(near, q.far, d, deep, false, q.count, r.2.to_u64(), q.at, r.1.to_u64(), mut orders)
+                    s.give(near, q.far, d, deep, false, r.3 && !casting, q.count, r.2.to_u64(), q.at, r.1.to_u64(), mut orders)
                     near = q.far
                 }
             }
@@ -516,11 +525,12 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
 }
 
 /// Orders one level for things from `d` to `deep` away.
-priv fn Stock.give(mut s: Stock, near: f32, far: f32, d: f32, deep: f32, mesh: bool, count: u64, many: u64, first: u64, from: u64, mut orders: Vec<u32>) {
+priv fn Stock.give(mut s: Stock, near: f32, far: f32, d: f32, deep: f32, mesh: bool, home: bool, count: u64, many: u64, first: u64, from: u64, mut orders: Vec<u32>) {
     if d >= near * (1.0 + MELT) && deep <= far {
-        if d >= s.full { order(mut s.plain, count, many, first, from) } else { order(mut orders, count, many, first, from) }
+        if home { if d >= s.full { order(mut s.homes_plain, count, many, first, from) } else { order(mut s.homes, count, many, first, from) } }
+        else if d >= s.full { order(mut s.plain, count, many, first, from) } else { order(mut orders, count, many, first, from) }
     }
-    else { s.melt(near, far, mesh, count, many, first, from) }
+    else { s.melt(near, far, mesh, home, count, many, first, from) }
     s.parts += many
     s.triangles += many * count / 3
 }
