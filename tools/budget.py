@@ -24,6 +24,7 @@ VIEWS = ["million", "night", "towers", "pavement"]
 NAMED = 4  # so many passes, the dearest first
 GATE = os.environ.get("CARD", "/tmp/millionfold-gpu")  # where the locks of card.sh are
 FULL = 75  # from card.sh: the card's memory was nearly full, the times do not count
+TRIES = 5  # so often a measurement is made until nothing disturbed it
 
 
 class Reading(NamedTuple):
@@ -36,11 +37,9 @@ class Reading(NamedTuple):
 
 
 class Taken(NamedTuple):
-    """How a measurement went: the load of the computer, the percent of the card that others used meanwhile, mostly the desktop ("?" if the driver did not say), and
-    whether that was so much that the times may be too long."""
+    """How a measurement went: the load of the computer, and the percent of the card that others used meanwhile, mostly the desktop ("?" if the driver did not say)."""
     load: float
     others: str
-    disturbed: bool
 
 
 class Held:
@@ -101,25 +100,36 @@ def start(*command, env):
     return run
 
 
+class Lost(Exception):
+    """A measurement that could not be made undisturbed."""
+
+
 def take(program, out, level, views, more=(), standing=None, held=False):
-    """One program at one level, called directly, so that it asks for the card by itself if it can. What was disturbed
-    card.sh measures again by itself; if that did not help, it is tried once more here, and then counts as it is. `standing` is an event for
-    the moment when it stands in line."""
+    """One program at one level, called directly, so that it asks for the card by itself if it can. What was disturbed, or had too little of the
+    card's memory, never counts: it is measured again, and after TRIES this raises Lost. `standing` is an event for the moment when it stands
+    in line."""
     out.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k != "URGENT" or "million" in views}
     if held:
         env["CARD_LINE"] = "held"
-    for left in (1, 0):
+    for left in range(TRIES, 0, -1):
         run = start("measure", program, "views", out, *views, "--level", level, "--hidden", *more, env=env)
         if standing:
             standing.set()
         _, wrong = run.communicate()
         said = re.findall(r"card.sh: (DISTURBED, )?others used up to (\d+) %", wrong) or [("", "?")]
         disturbed = bool(said[-1][0])
-        if run.returncode == 0 and not (disturbed and left):
-            return Taken(float(Path("/proc/loadavg").read_text().split()[0]), said[-1][1], disturbed)
+        if run.returncode == 0 and not disturbed:
+            return Taken(float(Path("/proc/loadavg").read_text().split()[0]), said[-1][1])
         if run.returncode not in (0, FULL):
             break
+        why = "others used the card" if disturbed else "the card's memory was nearly full"
+        name = f"{Path(program).name} {' '.join(views)} {level}"
+        if left == 1:
+            raise Lost(f"{name}: {why} each of {TRIES} times, so there is no time of it")
+        print(f"{name}: {why}, so it is measured again", file=sys.stderr, flush=True)
+        # Its times are added to the file, and the last ones would be read anyway.
+        (out / "times.txt").unlink(missing_ok=True)
     # Told at once, for the others may wait at the card for a long time yet.
     print(f"{program} {' '.join(views)} {level}: exit code {run.returncode}\n{wrong.strip()}", file=sys.stderr, flush=True)
     sys.exit("a measurement failed, see above")
@@ -191,8 +201,10 @@ def main(args):
         alone = [p for p in pairs if not beside or ("URGENT" in os.environ and p[1] == ["million"])]
         asked = [a for pair in alone for a in stand(pair)]
         rest = line.submit(in_one_line, [p for p in pairs if p not in alone])
-        taken = [a.result() for a in asked] + rest.result()
-        loads, bad = [t.load for t in taken], sum(t.disturbed for t in taken)
+        try:
+            loads = [t.load for t in [a.result() for a in asked] + rest.result()]
+        except Lost as why:
+            sys.exit(f"no table: {why}")
 
         def found(r, which, level, view):
             first = next(t[0] for t in towns if view in t)
@@ -206,7 +218,7 @@ def main(args):
                 line, fits = row(v, level, *got)
                 good = good and fits
                 print(line)
-        print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds." + (f" {bad} of {len(taken)} measurements were disturbed each time, so their times may be too long." if bad else ""))
+        print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds.")
         for states in other_towns(programs, ["velmouth", "million"]).values():
             print(f"The two show different towns ({states}): each says whether it keeps the limits, and their difference says nothing.")
         behind(programs)
