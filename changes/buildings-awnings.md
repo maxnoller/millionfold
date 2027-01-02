@@ -1,0 +1,1 @@
+- Awnings over shops have a box, arms and a front bar; some are striped or cut in waves at the front, and a few are rolled in.

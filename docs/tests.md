@@ -41,16 +41,34 @@ Tried on 1 January 2027 with Blood 0.0.28, so that nobody has to try it again:
 - **The store also holds the results of tests.** Whoever shares it must set `BLOOD_NO_VERDICT_CACHE=1`, or a test may count as passed that
   never ran.
 
-## Nor does another setting of the memory
-Each copy of a city is more than 75 megabytes of fresh pages. Larger pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) halve what the system
-spends on them, but that is 5 % of the tests on one thread and 2 s of 60 with four jobs. Keeping freed memory brings nothing.
+## Large pages and memory that is kept, but only together
+Each copy of a city is more than 75 megabytes of fresh pages, and making them took a sixth of all tests. `tools/shard.py` therefore sets
+`GLIBC_TUNABLES` so that the system hands out large pages and freed memory stays for the next copy. Measured on 2 January 2027, all tests, each
+variant twice in turn on the same machines:
 
-What would help is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
+| | one at a time | four at a time |
+|---|---|---|
+| without | 442 s | 728 s |
+| large pages alone | 385 s | |
+| keeping freed memory alone | 444 s | |
+| **both** | **367 s** | **667 s** |
+
+Whoever waits for a program of tests gets it 3 to 9 s sooner. A test takes 15 % more memory. `tools/check.sh` runs
+without the setting, for the computer of the agents hands out large pages to everybody.
+
+## What would help the compiler
+That is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
 
 ## No test takes longer than 5 s
 Alone on one thread of a machine of GitHub. These differ by half, so aim at 3 s at most. `tools/shard.py` looks at the files with tests that a
 pull request changes itself: whoever takes more than 8 s there beside the others is run once more alone, and only that time counts. So neither
 a busy machine nor the test of somebody else stops a change. The few that may take longer stand in `tools/long-tests.txt`, each with its reason.
+
+**What your tests cost.** Every pull request that changes files with tests says at its checks, and in `tools/pulls.py NUMBER`, for example
+"these tests: 12.4 s, on main 7.1 s". Both are the seconds of every test in those files beside the others, and the time on `main`, from
+`tools/test-times.txt`, is set right for the speed of the machine. It stops nobody. But new tests have taken back in one day four fifths of
+what the quicker ones had saved, so look at it: can the new case be one more question to a town that a test there has grown already?
+
 A long run that looks for the unexpected belongs into `soak.yml`, with a short test here that finds the same mistakes.
 
 ## Writing a quick test
@@ -62,3 +80,8 @@ A long run that looks for the unexpected belongs into `soak.yml`, with a short t
 - The same seed finds the same faults every time. A few rounds belong here, other seeds each time into the long runs (`soak.yml`).
 - Before you make a test quicker, plant faults: break the code in ten places, one at a time, and see that the quick test finds what the slow
   one found.
+- A rule between two vehicles needs no town in which they meet by chance: put both in their places, at every junction of a small one, and ask
+  the rule itself (`src/siren_rules_tests.blood`, a tenth of a second each).
+
+## What no test finds yet
+- Sirens: whoever sets off does not see the rear of one, and cars turn towards one that is on their side of the road.
