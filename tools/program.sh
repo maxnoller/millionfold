@@ -57,13 +57,13 @@ if [ -z "$found" ]; then
   for c in $states; do run=$(have "$c"); [ -z "$run" ] || { found=$c; break; }; done
 fi
 if [ -z "$found" ]; then
-  echo "GitHub has no program of ${what}, ${commit:0:8}." >&2
+  echo "GitHub has no program of $what$([ "$what" = "${commit:0:${#what}}" ] || echo ", ${commit:0:8}")." >&2
   [ -z "$(gh api "$api/actions/runs?head_sha=$commit&per_page=50" --jq '.workflow_runs[] | select(.status != "completed") | .id')" ] ||
     echo "It is at work on this commit: a program takes about three minutes from the merge, in a pull request six." >&2
   # The nearest on main: the fewest merges that change the game in between.
   from=$(git merge-base "$commit" origin/main 2> /dev/null || git rev-parse origin/main)
   best="" least=9999
-  for c in $(gh api "$api/actions/artifacts?name=$name&per_page=100" --jq '.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main") | .workflow_run.head_sha' | sort -u); do
+  for c in $(gh api "$api/actions/artifacts?name=$name&per_page=100" --jq '.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main") | .workflow_run.head_sha' | awk '!seen[$0]++'); do
     between=$(git rev-list --first-parent --count "$c...$from" -- "${parts[@]}" 2> /dev/null) || continue
     [ "$between" -ge "$least" ] || { best=$c least=$between; }
   done
