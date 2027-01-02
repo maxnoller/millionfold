@@ -154,6 +154,26 @@ frame, also those in which other programs held the processor. Work of the proces
 | grown, 1.0 million, middle view | high | 7.6 ms | 15.3 ms | 33.1 ms | 5 of 1,147 (0.4 %) | | 30 |
 | generated, 3.3 million, middle view | high | 11.8 ms | 35.0 ms | 79.8 ms | 198 of 815 (24 %) | | 30 |
 
+**1 January, `main` and 0.3.0 in turn** (2 January, for 0.4.0). The generated city (1.2 million people), `pace 1 20 1600 900 from=FILE --hidden`, quality High, the order
+A B C C B A, load 21 to 30, others used at most 2 % of the card. First and second flight; means over all frames:
+
+| | 1 January (6d47be47) | main (734c9bd9) | 0.3.0, as published |
+|---|---|---|---|
+| median | 11.0, 10.4 ms | 10.7, 10.2 ms | 16.0, 14.8 ms |
+| over 16.7 ms | 14, 16 % | 20, 18 % | 44, 31 % |
+| one frame in a hundred | 24.3, 31.0 ms | 26.5, 26.1 ms | 29.8, 28.4 ms |
+| longest | 33, 123 ms | 31, 180 ms | 41, 40 ms |
+| simulation, mean | 1.1, 1.2 ms | 1.4, 1.2 ms | 2.2, 1.8 ms |
+| street life, mean | 3.4, 3.6 ms | 3.3, 3.2 ms | 3.1, 3.1 ms |
+| news of the city, mean | 3.3, 2.9 ms | 3.3, 3.6 ms | 7.9, 7.3 ms |
+| all drawing with that news, mean | 7.3, 7.5 ms | 7.6, 7.6 ms | 10.6, 10.1 ms |
+| the card, median | 6.7, 6.5 ms | 4.7, 5.1 ms | 5.0, 4.7 ms |
+
+The 123 ms were sleep in the card's driver. The 180 ms were one page of memory that had been put out and came back from the disk, in a step that cannot open files; that is the crowded
+computer. **P1 is met in the grown city and not in the generated one:** it allows 5 % of the frames over 16.7 ms and none over 33 ms. In the grown city, flown twice the same day with a
+program between the two (main at efa09fc3 with #342 and an early #359), 0.7 and 0.9 % took longer, the longest 32 ms. The share from 1 January in the table above, 8 to 10 %, was measured
+at another hour; flown beside today's main the program of that day has 14 to 16 %. Compare only what flew in turn.
+
 On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
 0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
 people). At three million one frame in eight is still too long; before, on a machine as quiet, it was 557 of 950 (59 %), with a median of 17.6 ms.
