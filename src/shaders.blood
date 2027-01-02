@@ -65,6 +65,9 @@ float blown(){ return (drift.x-0.3*zenith.w)/2.4; }
 layout(binding=22) uniform sampler2D cloud_shade;
 float clouds_leave(vec2 p){ return textureLod(cloud_shade,(p-MAP*0.5)/(2.0*CLOUDS_REACH)+0.5,0.0).r; }
 float ground(vec2 p){ return texture(heights,(clamp(p,0.0,MAP)+0.5)/(MAP+1.0)).r; }
+// A low sun makes the sky around it several times as bright as white. A film would wash it all out to one pale patch; here it keeps its colour and still grows brighter towards the sun.
+vec3 tame(vec3 c){ const vec3 L=vec3(0.3,0.59,0.11); float l=dot(c,L),low=smoothstep(0.42,0.12,sun.y); if(l<=0.5||low<=0.0) return c;
+  float less=mix(l,0.5+0.3*log(1.0+(l-0.5)/0.3),low); vec3 k=c*pow(c/l,vec3(0.7*(1.0-less/l))); return k*(less/dot(k,L)); }
 "#
 
 pub const LIGHT: str = r#"
@@ -78,7 +81,7 @@ float band(float x,float lo,float hi,float w){ w=max(w,1e-4); return clamp((x-lo
 float shadow_in(int i,vec3 p,vec3 n){
   float slack=once.w; vec3 q=p+n*(0.006+0.02*float(i*i)); vec3 c=thrown(i,q).xyz*0.5+0.5;
   if(any(lessThan(c.xy,vec2(0.01)))||any(greaterThan(c.xy,vec2(0.99)))) return -1.0;
-#ifdef FAR
+#if defined(FAR)||defined(LENDS)
   return texture(shadows,vec4(c.xy,i,c.z-slack));
 #endif
   if(pool.w>1.5) return texture(shadows,vec4(c.xy,i,c.z-slack));
@@ -126,10 +129,25 @@ float glossy(Surface s){ return clamp((1.0-s.rough)/0.96,0.0,1.0); }
 // they leave open. One look only, for from far away many surfaces lie over each other in every pixel. What was hidden a frame ago
 // borrows the shade of what was there.
 vec4 closeness(vec3 p){ if(once.x<0.5) return vec4(0,0,0,1); vec4 q=last*vec4(p,1); vec2 uv=q.xy/q.w*0.5+0.5; if(q.w<=0.0||any(greaterThan(abs(uv-0.5),vec2(0.4975)))) return vec4(0,0,0,1); return textureLod(nearby,uv,0.0); }
+// Small things far away borrow from their corners what hardly changes across them: air, clouds, what is near and whether the sun
+// shines there. That is most of the cost of a point. The program for the corners defines LENDS and calls `lend`, the one for points LENT.
+#ifdef LENDS
+out vec4 lent_air; out vec4 lent_by; out vec3 lent_sun;
+void lend(vec3 p,vec3 sunlit){ lent_air=air_to(p); lent_by=closeness(p); lent_sun=vec3(vec2(1.0,shadow(sunlit,lamp.xyz))*clouds_leave(p.xz),smoothstep(30.0,130.0,distance(eye.xyz,p))); }
+#endif
+#ifdef LENT
+in vec4 lent_air; in vec4 lent_by; in vec3 lent_sun;
+#endif
 // Sun or moon, sky, reflections and the air between: nobody else reckons these. What a surface mirrors it does not scatter as well.
 vec3 lit(Surface s,vec3 p){ if(any(isnan(s.n))) s.n=vec3(0,1,0); if(any(isnan(s.flat_n))) s.flat_n=s.n; vec3 n=s.n;
-  float clouds=clouds_leave(p.xz),sunny=shadow(p,s.flat_n)*clouds; vec3 amb=mix(bounce.rgb,dome.rgb,n.y*(0.5-0.35*s.through)+0.5); // Leaves pass on the light of both sides.
-  vec4 by=closeness(p); vec3 round=amb*s.open*by.a+by.rgb; float nl=max(dot(n,lamp.xyz),0.0); vec3 sun_=beam.rgb*sunny*nl,dull=s.base*(1.0-s.metal),c;
+#ifdef LENT
+  // What a thing shades of itself no corner knows: the deeper a point lies, the less sun it has. Far away the gaps are finer than a point.
+  float clouds=lent_sun.x,sunny=lent_sun.y*mix(0.45+0.50*s.open,0.78+0.38*s.open,lent_sun.z),behind=sunny; vec4 by=lent_by;
+#else
+  float clouds=clouds_leave(p.xz),sunny=shadow(p,s.flat_n)*clouds,behind=s.through>0.0?shadow(p,-s.flat_n)*clouds:0.0; vec4 by=closeness(p);
+#endif
+  vec3 amb=mix(bounce.rgb,dome.rgb,n.y*(0.5-0.35*s.through)+0.5); // Leaves pass on the light of both sides.
+  vec3 round=amb*s.open*by.a+by.rgb; float nl=max(dot(n,lamp.xyz),0.0); vec3 sun_=beam.rgb*sunny*nl,dull=s.base*(1.0-s.metal),c;
   if(mode.y>0.5||((s.rough>0.97||(pool.w>1.5&&s.rough>0.5))&&s.metal<0.5)) c=dull*(sun_+round); // On maps, and for dull things without a card.
   else { vec3 e=normalize(eye.xyz-p); float nv=clamp(abs(dot(n,e)),0.02,1.0),smooth_=1.0-s.rough;
     // A pane has several faces, so it throws back more than one face of plastic or paint.
@@ -141,8 +159,14 @@ vec3 lit(Surface s,vec3 p){ if(any(isnan(s.n))) s.n=vec3(0,1,0); if(any(isnan(s.
     vec3 r=reflect(-e,n); vec3 around=s.rough>0.6?round:mix(mirror(r),round,smoothstep(0.1,0.6,s.rough));
     c=dull*(1.0-back)*(sun_+round)+back*around*clamp(s.open*by.a*1.3,0.0,1.0)+min(f*(a*a/(d*d)*vis),vec3(40.0))*sun_; }
   // What shines through is brightest for whoever looks towards the light.
-  if(s.through>0.0) c+=dull*beam.rgb*s.through*clouds*(max(-dot(n,lamp.xyz),0.0)*shadow(p,-s.flat_n)+1.1*sunny*pow(max(dot(normalize(p-eye.xyz),lamp.xyz),0.0),4.0));
-  return haze(c+s.glow,p); }
+  if(s.through>0.0) c+=dull*beam.rgb*s.through*(max(-dot(n,lamp.xyz),0.0)*behind+1.1*clouds*sunny*pow(max(dot(normalize(p-eye.xyz),lamp.xyz),0.0),4.0));
+  c+=s.glow;
+#ifdef LENT
+  return c*lent_air.a+lent_air.rgb;
+#else
+  return haze(c,p);
+#endif
+}
 // How rough each material of `surface` is while it is dry, in hundredths: 90 85 80 80, 40 5 75 90, 82 75 60 100, 70 100 100 30, 40 10.
 // Materials after the last one say it themselves, by their gloss. Packed, because a constant array is written into memory for each point.
 float dry(int m){ return m<0||m>17?1.0:float(((m<4?0x5050555Au:m<8?0x5A4B0528u:m<12?0x643C4B52u:m<16?0x1E646446u:0x0A28u)>>uint((m&3)*8))&255u)*0.01; }
@@ -168,6 +192,12 @@ vec3 lamplight(vec2 p,float y){ return lamps(vec3(p.x,max(ground(p),sea(p))+y,p.
 float blossom(){ return smoothstep(0.20,0.28,air.x)*smoothstep(0.40,0.31,air.x)*smoothstep(0.12,0.0,max(air.z,air.w)); } // Never under snow.
 vec3 season(vec3 summer){ float t=air.x; float autumn=smoothstep(0.66,0.8,t)*smoothstep(1.0,0.88,t); float winter=max(smoothstep(0.86,0.97,t),smoothstep(0.17,0.06,t)); float spring=smoothstep(0.12,0.25,t)*smoothstep(0.45,0.3,t);
   summer=mix(summer,summer*vec3(1.35,0.98,0.75),autumn); summer=mix(summer,vec3(dot(summer,vec3(0.4)))*vec3(1.15,1.0,0.72),winter*0.75); return mix(summer,summer*vec3(0.95,1.07,0.88),spring); }
+// Clipped hedges and the green in tubs keep their leaves, which are duller and darker in the cold half of the year. `c` as `lin` takes it.
+#define YEARLY
+vec3 dulled(vec3 c){ float cold=smoothstep(0.0,0.8,cos(6.2831853*air.x)); return mix(c,vec3(dot(c,vec3(0.25,0.65,0.10)))*vec3(0.96,1.0,0.80),0.50*cold)*(1.0-0.20*cold); }
+// Leaves that stand out of a side catch snow, in patches; `dress` covers what faces up. g runs in metres along the side.
+vec3 dusted(vec3 c,vec2 g){ return air.z>0.0?mix(c,vec3(0.85,0.88,0.93),air.z*0.60*smoothstep(0.36,0.66,0.5*texture(grain,g*0.14).g+0.5*texture(grain,g*0.57).b)):c; }
+vec3 dusted(vec3 c,vec3 p){ return dusted(c,vec2(p.x+0.6*p.z,p.y+0.2*p.z)*16.0); }
 // Two turned layers of the same noise at sizes that never line up.
 vec4 wide(vec2 g,float s){ return clamp((texture(grain,g/s)+texture(grain,vec2(g.x*0.83-g.y*0.56,g.x*0.56+g.y*0.83)/(s*2.37)+0.37)-1.0)*0.72+0.5,0.0,1.0); }
 // As the seasons turn it; duller than leaves, and green for most of the autumn.
@@ -592,10 +622,9 @@ void main(){
   else if(st==9) c=vec3(.70,.69,.66)*(0.9+0.2*grit.g);
   else if(st==10){ if(part==1&&spare>1.5){ c=spare>30.0?boards(s,along,px):pick(s,vec3(.70,.40,.30),vec3(.80,.62,.46),vec3(.56,.36,.31),vec3(.86,.78,.66),vec3(.62,.47,.38)); } else if(part==1){ c=pick(spare,vec3(.93,.87,.76),vec3(.86,.70,.55),vec3(.90,.91,.87),vec3(.76,.80,.72),vec3(.93,.78,.60)); } else {
      c=pick(s,vec3(.66,.33,.23),vec3(.42,.38,.38),vec3(.74,.45,.30),vec3(.33,.42,.44),vec3(.52,.30,.25)); float rows=up*2.6; c*=1.0-0.2*(1.0-smoothstep(0.05,0.25,px))*(1.0-band(fract(rows),0.12,1.0,px*2.6)); c*=0.9+0.2*grit.g; } }
-  else if(st==11){ float fir=spare; float t=air.x; float autumn=smoothstep(0.64,0.8,t)*smoothstep(1.0,0.88,t); float winter=max(smoothstep(0.86,0.95,t),smoothstep(0.24,0.15,t)); float spring=blossom();
-     if(part==1){ c=vec3(.36,.28,.21); } else if(fir>0.5){ c=mix(vec3(.16,.31,.20),vec3(.24,.37,.21),s)*(0.72+0.42*loc.y); }
-     else { c=pick(s,vec3(.31,.46,.18),vec3(.40,.53,.21),vec3(.25,.41,.19),vec3(.47,.54,.23),vec3(.34,.49,.24)); c=mix(c,pick(s*1.7,vec3(.82,.46,.14),vec3(.72,.28,.12),vec3(.86,.64,.20),vec3(.60,.38,.16),vec3(.78,.52,.16)),autumn);
-       c=mix(c,vec3(.44,.37,.31),winter*0.9); if(fract(s*13.7)<0.22) c=mix(c,vec3(.95,.74,.78),spring); else c=mix(c,c*vec3(1.05,1.2,0.75),smoothstep(0.10,0.18,t)*smoothstep(0.42,0.30,t)); c*=0.66+0.46*loc.y; c*=0.86+0.28*texture(grain,pos.xz*1.3+pos.y*1.9).g; if(winter>0.5&&hash(floor(gl_FragCoord.xy*0.5)+s*77.0)<0.45*winter&&dist<90.0) discard; } open=0.62+0.38*loc.y; }
+  else if(st==11){ // Clipped hedges, low bushes and beds: two thirds stay green, the others are of beech, which turns and keeps its dry leaves until spring.
+     c=pick(s,vec3(.30,.42,.21),vec3(.36,.47,.23),vec3(.26,.38,.21),vec3(.39,.47,.25),vec3(.31,.44,.25)); float t=air.x; if(fract(s*5.3)<0.34) c=mix(c,vec3(.50,.36,.24),max(smoothstep(0.68,0.82,t),smoothstep(0.26,0.17,t)));
+     c*=0.66+0.46*loc.y; c*=0.86+0.28*texture(grain,pos.xz*1.3+pos.y*1.9).g; c=dusted(dulled(c),pos); open=0.62+0.38*loc.y; }
   else if(st==12){ if(part==3) c=pick(s,vec3(.93,.93,.92),vec3(.24,.52,.55),vec3(.90,.66,.26),vec3(.55,.60,.64),vec3(.80,.38,.28)); else c=pick(s,vec3(.90,.90,.90),vec3(.20,.23,.27),vec3(.72,.22,.18),vec3(.25,.42,.52),vec3(.62,.64,.64));
      gloss=0.5; if(part==1||(part==3&&fract(info.y)>0.6&&band(loc.y,0.5,0.85,0.02)>0.5)){ c=vec3(.10,.13,.16); gloss=0.9; g=vec3(1.0,.8,.5)*night*0.25*step(0.6,fract(info.y)); } if(part==2){ c=vec3(.10); gloss=0.0; }
      if(spare<0.5&&part!=2&&loc.y>0.2&&loc.y<0.5){ if(loc.z>0.47&&abs(loc.x)>0.22) g=vec3(1.0,.93,.78)*night*9.0; if(loc.z<-0.47&&abs(loc.x)>0.25) g=vec3(1.0,.06,.03)*(night*3.0+0.15); } open=0.5+0.5*loc.y; }
@@ -685,12 +714,15 @@ out vec2 uv; void main(){ uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position
 pub const SKY_F: str = r#"
 in vec2 uv; out vec4 o; layout(binding=27) uniform sampler2D clouds; // light, and what is left of what lies behind; a single point without them
 void main(){ vec2 s=uv*2.0-1.0; vec3 d=normalize(ray_z.xyz+ray_x.xyz*s.x+ray_y.xyz*s.y); vec3 c=heaven(d);
-  float a=dot(d,sun.xyz); float disc=smoothstep(0.999980,0.999984,a); c+=min(beam.rgb*lamp.w*400.0,vec3(60.0))*disc*(1.0-sun.w*sun.w)*smoothstep(-0.004,0.002,d.y);
+  float a=dot(d,sun.xyz); vec3 blaze=vec3(0);
+  // The disc, and the glow that the finest dust and every lens put around it. Cloud spreads its light, so the disc goes before the cloud is thick.
+  if(a>0.95) blaze=(min(beam.rgb*lamp.w*400.0,vec3(60.0))*smoothstep(0.999980,0.999984,a)+beam.rgb*lamp.w*max(1.2e-4/(1.0-a+6e-5)-0.0024,0.0))*(1.0-sun.w*sun.w)*smoothstep(-0.004,0.002,d.y);
   vec3 q=d-moon.xyz; float m=smoothstep(0.022,0.0205,length(q)); if(m>0.0){ vec2 e=q.xy*30.0; c+=vec3(0.80,0.86,1.0)*m*moon.w*1.3*(0.65+0.5*texture(grain,e*0.21).g); } c+=vec3(0.25,0.32,0.5)*moon.w*0.10*pow(max(dot(d,moon.xyz),0.0),90.0);
   float dark=moon.w*smoothstep(0.050,0.012,dot(zenith.rgb,vec3(0.3333))); if(dark>0.0&&d.y>0.0){ vec3 k=d*170.0; vec3 i=floor(k); float h=hash(i.xy+i.z*57.0); vec3 w=fract(k)-0.5; c+=vec3(0.9,0.95,1.0)*step(0.985,h)*smoothstep(0.22,0.0,length(w))*dark*smoothstep(0.0,0.35,d.y)*(0.3+2.0*fract(h*871.0)); }
-  if(textureSize(clouds,0).x>1){ vec4 k=texture(clouds,uv); c=c*k.a+k.rgb; }
+  if(textureSize(clouds,0).x>1){ vec4 k=texture(clouds,uv); c=c*k.a+k.rgb; blaze*=k.a*k.a; }
   else if(d.y>0.01){ vec2 p=d.xz/(d.y+0.09)*0.11+blown()*0.0011; float k=texture(grain,p*0.5).r*0.62+texture(grain,p*1.9+3.1).g*0.27+texture(grain,p*6.0).b*0.11; float cover=smoothstep(0.66-0.42*sun.w,0.88-0.30*sun.w,k);
-    float thick=smoothstep(0.6-0.4*sun.w,1.05-0.3*sun.w,k); vec3 light=beam.rgb*(0.42+0.25*pow(max(a,0.0),8.0))+zenith.rgb*0.55+rim.rgb*0.35; vec3 body=mix(light,light*0.52+rim.rgb*0.1,thick); body+=vec3(1.0,.62,.38)*0.014*beam.w; c=mix(c,body,cover*0.9*smoothstep(0.01,0.16,d.y)); }
+    float thick=smoothstep(0.6-0.4*sun.w,1.05-0.3*sun.w,k); vec3 light=beam.rgb*(0.42+0.25*pow(max(a,0.0),8.0))+zenith.rgb*0.55+rim.rgb*0.35; vec3 body=mix(light,light*0.52+rim.rgb*0.1,thick); body+=vec3(1.0,.62,.38)*0.014*beam.w; cover*=0.9*smoothstep(0.01,0.16,d.y); c=mix(c,body,cover); blaze*=1.0-cover; }
+  c=tame(c)+blaze;
   // Broken up a little: the picture has few steps of blue.
   o=vec4(c*(1.0+0.03*(hash(gl_FragCoord.xy)-0.5)),1); }"#
 
