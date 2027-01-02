@@ -1,0 +1,1 @@
+- **Gardens around houses from mods**: they stand on a lawn with fence, path, drive and trees, like their neighbours.
