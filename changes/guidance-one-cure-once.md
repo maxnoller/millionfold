@@ -1,0 +1,3 @@
+- Repaired: a fire that no engine reaches and the missing fire station are one piece of advice, and not two
+- Repaired: the numbers of the advisor's places no longer stay on the map once its list is covered
+- Repaired: the advisor no longer tells for how many thousand days the money lasts
