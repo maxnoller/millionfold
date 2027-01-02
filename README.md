@@ -28,7 +28,7 @@ It is playable and still in development.
 <table>
 <tr>
 <td width="50%"><img src="docs/pictures/market.jpg" alt="Striped stalls with fruit on a cobbled square, with people buying"><br><sub>Market day in the old centre</sub></td>
-<td width="50%"><img src="docs/pictures/street.jpg" alt="People walk past shops, trees stand between the pavement and the road"><br><sub>Everybody on the street is on the way to somewhere</sub></td>
+<td width="50%"><img src="docs/pictures/street.jpg" alt="People walk past shops, trees stand between the pavement and the road"><br><sub>As many walk and drive here as the trips of the residents ask for</sub></td>
 </tr>
 <tr>
 <td><img src="docs/pictures/bay.jpg" alt="A river bay with a bridge on cables, an old town on one side and towers on the other"><br><sub>Velmouth, the city to visit, with its river and its bay</sub></td>
@@ -39,7 +39,7 @@ It is playable and still in development.
 <td><img src="docs/pictures/museum.jpg" alt="A museum with columns and a glass roof on its square"><br><sub>Every building is made by rules, in four styles</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/snow.jpg" alt="Houses, pines and a bending road under snow"><br><sub>Winter: snow on roofs, trees and roads, and higher use of power</sub></td>
+<td><img src="docs/pictures/snow.jpg" alt="Houses, pines and a road under snow, the towers far behind"><br><sub>Winter: snow on roofs, trees and roads, and higher use of power</sub></td>
 <td><img src="docs/pictures/night.jpg" alt="Lit windows and street lamps around a crossing with trees"><br><sub>Lamps, windows and headlights after dark</sub></td>
 </tr>
 <tr>
@@ -55,7 +55,7 @@ It is playable and still in development.
 ![The same crossing at four hours of a day, and in spring, summer, autumn and winter](docs/pictures/hours-and-seasons.jpg)
 
 <sub>All pictures come straight from the game at its level "Best", made smaller and not retouched. All but the million show
-Velmouth, a city of some PEOPLE people on a river bay that a script built with a player's own orders: "Visit a city" on the start
+Velmouth, a city of more than 170,000 people on a river bay that a script built with a player's own orders: "Visit a city" on the start
 screen takes you there.</sub>
 
 ## What you can do
@@ -76,7 +76,7 @@ screen takes you there.</sub>
 ## A million, measured
 
 A scripted player took an empty map to a million residents with the city's own money. Measured on 2 January 2027 with the
-state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080 that had some thirty other programs to run as well:
+state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080, while some thirty other programs kept both busy:
 
 | | The grown city, 1.0 million | A generated city, 3.3 million |
 |---|---|---|

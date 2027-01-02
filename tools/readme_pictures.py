@@ -22,8 +22,8 @@ bay       velmouth over 520 600 60 turn=10 tilt=14 hour=17.5 season=0.5 cloud=0.
 harbour   velmouth over 592 724 9 turn=300 tilt=12 hour=17.5 season=0.5 cloud=0.4
 farmland  velmouth over 460 280 16 turn=170 tilt=14 hour=17 season=0.6 cloud=0.55
 museum    velmouth over 460 588 4.5 turn=20 tilt=18 hour=13 season=0.5 cloud=0.35
-snow      velmouth over 744 434 5 turn=60 tilt=18 hour=10 season=0 cover=1 cloud=0.3
-night     velmouth over 576 560 7 turn=20 tilt=19 hour=20.9 season=0.5 cloud=0.3
+snow      velmouth over 742 434.5 5 turn=252 tilt=16 hour=10 season=0 cover=1 cloud=0.3
+night     velmouth over 610 560 6 turn=86 tilt=14 hour=20.9 season=0.5 cloud=0.3
 million   million over 512 512 25 turn=40 tilt=13 hour=17.8 season=0.5 cloud=0.45
 """
 
@@ -117,7 +117,10 @@ def main():
     for n in only:
         if n not in known:
             sys.exit(f"no picture is called {n}; there are {' '.join(known)}")
-    wanted = lambda n: not only or n in only or (n == BEHIND and SOCIAL in only)
+
+    def wanted(n):
+        return not only or n in only or (n == BEHIND and SOCIAL in only)
+
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env.setdefault("BLOOD_THREADS", "4")
     with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
