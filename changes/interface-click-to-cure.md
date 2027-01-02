@@ -4,3 +4,4 @@
 - **Land where you need it**: a plan over the border names the price of the parcel, and one click buys it.
 - **Return finishes a line or a road** with all its stops, instead of picking up another tool.
 - **“Most urgent” lists only services that need help**, and says so when everything is running.
+- Repaired: turbines at sea no longer count as buildings without power.
