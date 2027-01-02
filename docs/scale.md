@@ -185,20 +185,19 @@ helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the t
 | land | 5,600 | 2.1 s | 1.3 s |
 | solids | 3,600 | 1.0 s | 0.3 s |
 
-Since then houses have programs of their own, without streets, paving, signs and things, which are half as long. What the driver made of them in January 2027:
+Since then houses have programs of their own, without streets, paving, signs and things. What the driver made of them in January 2027:
 
-| Program | Instructions | Registers | Needed at |
+| Program | Instructions | Registers | Draws |
 |---|---|---|---|
-| houses close by (`house`, `house_melt`) | 5,324 and 5,369 | 42 | High and up |
-| the same without rooms and scanned stones (`house_plain`, `house_plain_melt`) | 4,161 and 4,206 | 33 | Low, Middle |
-| houses from nine tiles on (`house_away`, `house_away_melt`) | 3,144 and 3,189 | 23 | all |
-| streets and things (`mesh`, `mesh_melt`) | 7,726 and 7,810 | 35 and 36 | High and up |
-| the same without scanned stones (`mesh_plain`) | 7,072 | 28 | all |
-| the same while it fades (`mesh_plain_melt`) | 7,153 | 29 | Low, Middle |
-| distant quarters, all in one list (`mesh_far`) | 4,963 | 25 | all |
+| `house` | 5,100 | 41 | houses close by, from High on |
+| `house_plain` | 4,230 | 34 | the same at Low and Middle, without rooms and scanned stones |
+| `house_away` | 3,010 | 25 | houses from nine tiles on |
+| `mesh` | 7,850 | 35 | streets and things close by, from High on |
+| `mesh_plain` | 7,090 | 28 | the same farther away, and at Low and Middle |
+| `mesh_far` | 4,940 | 25 | distant quarters, all in one list |
 
-All together that would be 60,000 instructions, where the five programs before had 43,000. So the start and the helper only make what the chosen quality needs: 45,000 at High, 34,000 at
-Middle and Low. The others are made when a player changes the quality for the first time, no more than one in a frame, and until then the city keeps the houses it has (`Scene.catch_up`).
+That is 32,200 instructions, where the five programs before had 42,500. What fades from one level of detail into the next had programs of its own, a second copy of nearly
+everything; now the same ones do both. All of them are made before the first picture: made later, one would stop the game for a second or more.
 
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
@@ -289,6 +288,9 @@ city of a million that `views` and `pace` use is young: it stands for 400 days a
 
 So the rises calm down, and the queue does not: later it is people who move in and out. Nor do the rises and falls undo each other: of 50,400 houses at most 502 in a month rose within 90 days
 after a fall. Since then, chunks more than a kilometre away take up such news once in ten days (`SELDOM`) and only a failure of power at once: 182 chunks a day instead of 617.
+
+Played at the fastest speed for 45 s on the card, the same city with and without that rule: a chunk waits for its new light and level 77 frames instead of 551 (median; of a
+hundred, one waits longer than 143 instead of 687). A frame does not get shorter by it, 9.8 and 9.9 ms of work: each builds as much as its quiet time allows, in both.
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the
