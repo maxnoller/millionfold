@@ -70,7 +70,7 @@ prog('tree_portrait',FL('TAKE_V'),FL('TAKE_F')); prog('tree_copy',FL('COPY_V'),F
 A='#define ABOVE\n'+const('sward','ABOVE'); sw=lambda n:const('sward',n)
 prog('land from above',full('',0,A+sh('LAND_V')),full('',1,A+COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
 prog('lawns from above',full('',0,A+PLA+sh('MESH_V')),full('',1,A+COV+const('roadglsl','STREET')+const('roadglsl','PAVING')+sw('ABOVE_F')))
-prog('blades',full('',0,'#define LENDS\n'+const('sky','READ')+sh('LIGHT')+'#define BLOCK 0.1\n#define REACH 0.94\n#define BLADES 2304.0\n'+sw('ABOVE')+sw('BLADE_V')),full('#define LENT\n',1,sw('BLADE_F')))
+prog('blades',full('',0,'#define LENDS\n'+const('sky','READ')+sh('LIGHT')+'#define BLOCK 0.1\n#define REACH 0.94\n#define BLADES 6000.0\n'+sw('ABOVE')+sw('BLADE_V')),full('#define LENT\n',1,sw('BLADE_F')))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
 prog('sky',full('',0,sh('FULL_V')),full('',1,sh('SKY_F')))
 HEAD='#define AIR vec3(1)\n#define DUST vec3(1)\n#define OZONE vec3(1)\n#define AIR_HIGH 8.0\n#define DUST_HIGH 1.2\n#define DUST_KEEPS 0.9\n#define DUST_G 0.7\n'
