@@ -453,9 +453,12 @@ both started with the same number. Rented machines cannot show a few percent: th
 **No overlap in twenty-four cities**, 24,130 to 34,149 vehicles. In these 1,000 seconds 446,349 vehicles arrive, and 406,398 before the junctions passed more.
 This is no promise for every city: any change of the rules gives every city another course, and three versions on the way to #238 were clean in 23 of 24, each
 with another seed. So these seeds run again after each change of how vehicles drive, on the state that goes to `main`.
-**Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
-not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
-`streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
+**Not reached yet:** some vehicles stand for more than ten minutes. One touch outside of these cities is known and not repaired: a lorry and a bicycle on hairpins
+shorter than 10 m. These cities have nobody who is called out.
+
+**With sirens** nothing touches any more either: in 200 towns with calls (`trials sirens 5000 200`, two of them had a touch before), in 48 races of a fire engine
+through a street full of cars, in 112 dead ends where sirens turn round, and in 360 meetings of a fire engine and a patrol, all of which end (356 before). The
+engine takes 52.9 s on average (53.1 s before) and is faster than the quickest car in all 48.
 
 **Why they stand** (`streetlife.jams`, 1 January): this town is asked for far more than its lights can pass. In six seeds no ring of lanes blocked itself, and
 pieces under 40 m between two junctions hardly occur. In green, the first of a queue mostly waits because the road beyond is full. With fewer trips, after
