@@ -68,3 +68,8 @@ A long run that looks for the unexpected belongs into `soak.yml`, with a short t
 - The same seed finds the same faults every time. A few rounds belong here, other seeds each time into the long runs (`soak.yml`).
 - Before you make a test quicker, plant faults: break the code in ten places, one at a time, and see that the quick test finds what the slow
   one found.
+- A rule between two vehicles needs no town in which they meet by chance: put both in their places, at every junction of a small one, and ask
+  the rule itself (`src/siren_rules_tests.blood`, a tenth of a second each).
+
+## What no test finds yet
+- Sirens: whoever sets off does not see the rear of one, and cars turn towards one that is on their side of the road.
