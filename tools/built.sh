@@ -1,7 +1,8 @@
 #!/bin/bash
 # usage: tools/built.sh PROGRAM…   Of which commit a program is, and whether its branch has gone on since.
 # Prints for each program whose branch has: NUMBER COMMIT BRANCH PROGRAM, the number of own commits since that change the game. Nothing for a
-# program that is up to date, came from `main` or from no branch, or was not built with tools/turn.sh, which notes each one (`state`, `note`).
+# program that is up to date, came from `main` or from no branch, or was not noted by tools/turn.sh, which
+# built it, or tools/program.sh, which brought it (`state` or `commit`, `note`).
 # A program is known by its content, so copies and other names do not matter. Of the sources count all that end up in a program, and
 # not their commit alone: who builds first and commits the same afterwards is up to date, and so is who only brings in `main`.
 built=${BUILT:-${XDG_CACHE_HOME:-$HOME/.cache}/millionfold/built}
@@ -19,6 +20,9 @@ state) # COMMIT BRANCH STATE of the sources here, also of what is not committed
       cat - <(while read -r f; do [ ! -f "$f" ] || echo "$(git hash-object "$f") $f"; done <<< "$changed") | what
   )
   echo "$head $(git symbolic-ref -q --short HEAD || echo -) $state $(git rev-parse --path-format=absolute --git-common-dir)"
+  ;;
+commit) # COMMIT BRANCH MADE_OF: the same line for a program that was built elsewhere, of the sources of MADE_OF
+  echo "$2 $3 $(of_commit "$4") $(git rev-parse --path-format=absolute --git-common-dir)"
   ;;
 note) # PROGRAM STATE, as `state` said it before the build
   [ -f "$2" ] && [ "${3:-}" ] && mkdir -p "$built" || exit 1
