@@ -381,6 +381,14 @@ Where all water stands as high as the sea, as on every map the game makes, it ch
 `terraform.follow` finds the same as `terraform.settle`, to the last bit. The whole map is searched only with lakes and streams, and where
 a dam may have cut off a part. What is left is finding the rivers' reaches (4 ms) and looking at the map.
 
+**The gardens of a part of the ground** are planned anew for a building only if something near it has changed (2 January, 1.2 million
+people, two flights each in turn, load 28): 107 and 111 µs for each part built, before 227 and 248; all work for one 362 and 405 µs,
+before 558 and 561.
+
+**Two ways to write the buffer of all meshes that bring nothing** (2 January, 180 writes of each size from 1 to 256 kB, the card busy 77 ms):
+- Handing the bytes over by a second buffer: 20 to 55 µs for a write instead of 14 to 47; the rare longest take 2 to 3 ms either way.
+- Growing it in several pieces: five growths of up to 29 ms instead of three of up to 20, for making a buffer of 600 MB is what takes the time.
+
 ## Blood 0.0.28 against 0.0.26
 
 30 December and 1 January, the same sources built with both versions, in turns. Digests were identical: three cities of 200,000 people after four
