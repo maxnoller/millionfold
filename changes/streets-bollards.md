@@ -1,0 +1,1 @@
+- **Bollards**: steel posts guard the corners of crossings with signals, so that no car cuts them or parks there.
