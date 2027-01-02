@@ -1,0 +1,4 @@
+- Repaired: an old town says which mod it misses, by name, and nothing when a mod is only newer.
+- Repaired: in a large town where nothing was ever unlocked, whatever stands counts as unlocked.
+- Repaired: a city with money without end is no longer told of debts.
+- Repaired: a refused building gives its reason once, at the pointer, and no longer in a message as well.
