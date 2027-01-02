@@ -107,6 +107,8 @@ pub struct Piece {
     turn: f32 = 0.0
     sx: f32 = 1.0, sy: f32 = 1.0, sz: f32 = 1.0
     tint: f32 = 0.0, glow: f32 = 1.0, pitch: f32 = 0.0, sway: f32 = 0.0, look: f32 = 0.0
+    /// Whose copy it is, if it moves: the same number in each frame, so that `muster` knows the level it had before.
+    who: u32 = 0
 }
 
 /// Whether `arch_surface` paints it: houses carry their wear, age and seed, things of the town and of roads do not.
@@ -125,7 +127,20 @@ pub struct Lamp {
 
 /// A level of detail in the library: which vertices, and up to what distance.
 @derive(Copy)
-struct Level { at: u64, count: u64, far: f32 }
+struct Level {
+    at: u64, count: u64, far: f32
+    /// Where the floor and the main volume end, as in `Mesh`.
+    floor: u64 = 0, bulk: u64 = 0
+}
+
+/// Walls of a chunk's list that look nearly the same way: where they end, and the two outermost directions, x and z each.
+@derive(Copy)
+struct Side { end: u32 = 0, left: [f32; 2] = [0.0; 2], right: [f32; 2] = [0.0; 2] }
+
+/// Into so many directions the walls are sorted.
+const SIDES: u64 = 8
+/// Houses up to this high, in tiles, have their walls behind those of all others.
+pub const LOW: f32 = 0.65
 
 struct Layer {
     /// How far each level of the chunk meshes shows.
@@ -137,6 +152,11 @@ struct Layer {
     runs: Vec<Vec<(u32, u32, u32, bool)>>
     /// The coarsest levels of all pieces of a chunk as one list of corners, and the distance from which on it serves.
     baked: Vec<Span> = [], beyond: Vec<f32> = []
+    /// In each such list the floors of all lots come first, then all main volumes, then what is smaller: where the first two end.
+    ends: Vec<(u32, u32)> = []
+    /// The main volumes of a list begin with their roofs, which end at the first number. Then come their walls by direction, for
+    /// half of them cannot be seen from where the camera stands: first those of high buildings, then those of low houses.
+    sides: Vec<(u32, [Side; 16])> = []
     lamps: Vec<Span>
     /// Whether some of them are to be seen from far away.
     heads: bool = false
@@ -161,6 +181,12 @@ pub struct Stock {
     models: Vec<Vec<Level>>
     /// How high each model rises above its origin, and how far any corner is from it.
     tops: Vec<f32>, reach: Vec<f32>
+    /// Of each triangle in the main volume of each model's coarsest level: where it looks if it is a wall, x and z, or nothing.
+    walls: Vec<Vec<(f32, f32)>> = []
+    /// Where the next plan is seen from: x, z and 1, or for shadows the direction of the light and 0. All 0 keeps every wall.
+    from: [f32; 3] = [0.0; 3]
+    /// The next plan for shadows does without the walls of low houses, because what they add to the shadow of the roof is too narrow.
+    brief: bool = false
     /// Models whose coarsest level may still change.
     loose: Vec<bool> = []
     layers: Vec<Layer>
@@ -172,12 +198,18 @@ pub struct Stock {
     live_data: Vec<f32>
     /// Copies of this frame that are drawn by themselves, see-through, and their orders.
     faint: Vec<Piece> = [], faint_orders: Vec<u32> = []
+    /// Orders for the shadows of this frame's copies, see `muster`, and the models that throw none.
+    cast_orders: Vec<u32> = [], hushed: Vec<bool> = []
+    /// The level of each copy with a name in the last frame, see `until`.
+    levels: Vec<u32> = []
     lamps_rev: u64 = 1
     /// What the last picture's plan found lying across a change of level.
     melting: Vec<Melting>
     /// The same of the last plan for shadows.
     fading: Vec<Melting> = []
     parts: u64 = 0, triangles: u64 = 0
+    /// The triangles of the last plan before each layer, for measurements.
+    weights: Vec<u64> = []
 }
 
 pub fn Stock.new() -> Stock needs { millionfold.gl.G } {
@@ -209,7 +241,7 @@ pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
     s.layers.push(Layer {
         far: far.clone(), casts
         meshes: Vec.filled<Span>(CHUNKS * far.len(), Span {}), stands: Vec.filled<Span>(CHUNKS, Span {})
-        runs: move runs, baked: Vec.filled<Span>(CHUNKS, Span {}), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
+        runs: move runs, baked: Vec.filled<Span>(CHUNKS, Span {}), ends: Vec.filled<(u32, u32)>(CHUNKS, (0, 0)), sides: Vec.filled<(u32, [Side; 16])>(CHUNKS, (0, [Side {}; 16])), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
     })
     s.layers.len() - 1
 }
@@ -239,6 +271,28 @@ pub fn Stock.put(mut s: Stock, layer: u64, chunk: u64, level: u64, m: millionfol
     s.widest = std.f32.max(s.widest, s.over[chunk])
 }
 
+/// Where the triangles in the main volume of a building look, as `Stock.walls` keeps it. Only main volumes are closed boxes.
+priv fn walls(m: millionfold.mesh.Mesh) -> Vec<(f32, f32)> {
+    let list: Vec<(f32, f32)> = []
+    for k in m.floor / 3..m.bulk / 3 {
+        let at = k * 3 * PER
+        let (x, y, z) = (m.data[at + 4], m.data[at + 5], m.data[at + 6])
+        list.push(if std.f32.abs(y) < 0.001 { (x, z) } else { (0.0, 0.0) })
+    }
+    list
+}
+
+/// Whether something that looks into a direction between these two can be seen from `from`, if it stands in this square.
+priv fn faces(s: Side, from: [f32; 3], x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+    for x in [x0, x1] {
+        for z in [z0, z1] {
+            let (dx, dz) = (from[0] - from[2] * x, from[1] - from[2] * z)
+            if s.left[0] * dx + s.left[1] * dz >= 0.0 || s.right[0] * dx + s.right[1] * dz >= 0.0 { return true }
+        }
+    }
+    false
+}
+
 /// Adds a model to the library: meshes from fine to coarse, each with the distance it is good for.
 pub fn Stock.model(mut s: Stock, levels: Vec<(millionfold.mesh.Mesh, f32)>) -> u32 needs { millionfold.gl.G } {
     let list: Vec<Level> = []
@@ -255,8 +309,9 @@ pub fn Stock.model(mut s: Stock, levels: Vec<(millionfold.mesh.Mesh, f32)>) -> u
         let count = l.0.vertices()
         let at = if count == 0 { 0 } else { s.vertices.claim(count) }
         s.vertices.write(at, l.0.data)
-        list.push(Level { at, count, far: l.1 })
+        list.push(Level { at, count, far: l.1, floor: l.0.floor, bulk: if l.0.bulk > 0 { l.0.bulk } else { count } })
     }
+    s.walls.push(if levels.len() == 0 { [] } else { walls(levels[levels.len() - 1].0) })
     s.loose.push(list.len() == 0 || list[list.len() - 1].count == 0)
     s.models.push(move list)
     s.tops.push(top)
@@ -273,6 +328,7 @@ pub fn Stock.refine(mut s: Stock, model: u32, level: u64, m: millionfold.mesh.Me
     let at = if count == 0 { 0 } else { s.vertices.claim(count) }
     s.vertices.write(at, m.data)
     s.models[model][level] = Level { at, count, far: old.far }
+    if level + 1 == s.models[model].len() { s.walls[model] = [] }
 }
 
 /// Lets a level show the first `count` vertices of the next finer one, which takes no room of its own.
@@ -310,26 +366,73 @@ pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) nee
     if s.bakes && !same { s.bake(layer, chunk, sorted, old.at) }
 }
 
+/// The corners of the coarsest levels of some pieces, sorted: floors, roofs of the main volumes, their walls by direction, and the rest.
+pub struct Lots { list: Vec<u32>, floor: u64, roofs: u64, bulk: u64, sides: [Side; 16] }
+
+/// Sorts them; the first piece is number `first` in `pieces` of the card.
+pub fn Stock.sorted(s: Stock, pieces: Vec<Piece>, first: u64) -> Lots {
+    let list: Vec<u32> = []
+    let ends: [u64; 3] = [0; 3]
+    let roofs: u64 = 0
+    let sides: [Side; 16] = [Side {}; 16]
+    for part in 0u64..3 {
+        // The walls of the main volumes wait until all roofs are in the list.
+        let waiting: [Vec<u32>; 16] = [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []]
+        let widest: [(f32, f32); 16] = [(1.0, -1.0); 16]
+        for k in 0..pieces.len() {
+            let p = pieces[k]
+            let levels = s.models[p.model]
+            let q = levels[levels.len() - 1]
+            let (from, to) = match part { 0 => (0u64, q.floor), 1 => (q.floor, q.bulk), _ => (q.bulk, q.count) }
+            let (sin, cos) = (std.f32.sin(p.turn), std.f32.cos(p.turn))
+            for i in from..to {
+                let wall: (f32, f32) = if part == 1 && (i - from) / 3 < s.walls[p.model].len() { s.walls[p.model][(i - from) / 3] } else { (0.0, 0.0) }
+                if wall.0 == 0.0 && wall.1 == 0.0 {
+                    list.push((q.at + i).to_u32())
+                    list.push((first + k).to_u32())
+                    continue
+                }
+                // As the shader turns it, in eighths of a full turn.
+                let (x, z) = (wall.0 / p.sx, wall.1 / p.sz)
+                let way = std.f32.atan2(cos * z - sin * x, cos * x + sin * z) / std.f32.PI * 4.0 + 8.0
+                let whole = std.f32.floor(way + 0.5)
+                let side = whole.to_u64() % SIDES + if s.tops[p.model] * p.sy <= LOW { SIDES } else { 0 }
+                waiting[side].push((q.at + i).to_u32())
+                waiting[side].push((first + k).to_u32())
+                widest[side] = (std.f32.min(widest[side].0, way - whole), std.f32.max(widest[side].1, way - whole))
+            }
+        }
+        if part == 1 {
+            roofs = list.len() / 2
+            for k in 0u64..SIDES * 2 {
+                for i in waiting[k] { list.push(i) }
+                let (left, right) = ((k.to_f32() + widest[k].0) * std.f32.PI / 4.0, (k.to_f32() + widest[k].1) * std.f32.PI / 4.0)
+                sides[k] = Side { end: (list.len() / 2).to_u32(), left: [std.f32.cos(left), std.f32.sin(left)], right: [std.f32.cos(right), std.f32.sin(right)] }
+            }
+        }
+        ends[part] = list.len() / 2
+    }
+    Lots { list: move list, floor: ends[0], roofs, bulk: ends[1], sides }
+}
+
 /// Lists the corners of the coarsest levels of a chunk's pieces, the first of which is number `first`.
 priv fn Stock.bake(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>, first: u64) needs { millionfold.gl.G } {
-    let list: Vec<u32> = []
+    let sound = true
     let beyond: f32 = 0.0
     for k in 0..pieces.len() {
         let m = pieces[k].model
         if s.loose[m] {
-            list.clear()
+            sound = false
             break
         }
         let levels = s.models[m].len()
-        let q = s.models[m][levels - 1]
         if levels > 1 { beyond = std.f32.max(beyond, s.models[m][levels - 2].far) }
-        for i in q.at..q.at + q.count {
-            list.push(i.to_u32())
-            list.push((first + k).to_u32())
-        }
     }
+    let lots = s.sorted(if sound { pieces } else { [] }, first)
+    s.layers[layer].ends[chunk] = (lots.floor.to_u32(), lots.bulk.to_u32())
+    s.layers[layer].sides[chunk] = (lots.roofs.to_u32(), lots.sides)
     let old = s.layers[layer].baked[chunk]
-    let count = list.len() / 2
+    let count = lots.list.len() / 2
     if count != old.count {
         s.lists.release(old.at, old.count)
         old = if count == 0 { Span {} } else { Span { at: s.lists.claim(count), count } }
@@ -338,7 +441,7 @@ priv fn Stock.bake(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>, fir
     s.layers[layer].beyond[chunk] = beyond
     if count == 0 { return }
     millionfold.gl.G.bind_buffer(0x8892, s.lists.buffer)
-    millionfold.gl.G.sub_words(0x8892, (old.at * 8).to_i64(), (count * 8).to_i64(), list)
+    millionfold.gl.G.sub_words(0x8892, (old.at * 8).to_i64(), (count * 8).to_i64(), lots.list)
 }
 
 /// Replaces the lamps of a chunk.
@@ -443,6 +546,9 @@ pub fn order(mut o: Vec<u32>, count: u64, many: u64, first: u64, from: u64) {
     o.push(from.to_u32())
 }
 
+/// From so many tiles on a pixel covers more than 6 m of the ground, and only the main volume of each building is drawn.
+pub const SPECK: f32 = 450.0
+
 /// Levels of detail melt into each other over this share of the distance at which they change.
 pub const MELT: f32 = 0.12
 /// How much farther than its nearest point a chunk's farthest may be, in tiles, if nothing reaches out of it.
@@ -484,7 +590,9 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
     for i in 0..s.melting.len() { s.melting[i].orders.clear() }
     let layers = std.mem.take(mut s.layers)
     let models = std.mem.take(mut s.models)
+    s.weights.clear()
     for l in layers {
+        s.weights.push(s.triangles)
         if casting && !l.casts { continue }
         let levels = l.far.len()
         for v in visible {
@@ -508,9 +616,25 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
             }
             let list = l.baked[id]
             if list.count > 0 && d >= l.beyond[id] * (1.0 + MELT) {
-                order(mut s.distant, list.count, 1, list.at, 0)
-                s.parts += 1
-                s.triangles += list.count / 3
+                // A floor throws no shadow, and from very far a house is its main volume.
+                let from = if casting { l.ends[id].0.to_u64() } else { 0 }
+                let end = if d >= SPECK { l.ends[id].1.to_u64() } else { list.count }
+                if l.sides.len() == 0 || s.from == [0.0; 3] { s.list(list.at, from, end) } else {
+                    // Walls on the far side of every house cost nothing: the list has them by where they look.
+                    let reach = s.over[id] + 1.0
+                    let (x, z) = ((id % ACROSS).to_f32() * SIDE.to_f32(), (id / ACROSS).to_f32() * SIDE.to_f32())
+                    let (begin, past) = (from, l.sides[id].0.to_u64())
+                    for k in 0u64..SIDES * 2 {
+                        let side = l.sides[id].1[k]
+                        let next = side.end.to_u64()
+                        if next > past && (casting && s.brief && k >= SIDES || !faces(side, s.from, x - reach, z - reach, x + SIDE.to_f32() + reach, z + SIDE.to_f32() + reach)) {
+                            s.list(list.at, begin, past)
+                            begin = next
+                        }
+                        past = next
+                    }
+                    s.list(list.at, begin, end)
+                }
                 continue
             }
             for r in l.runs[id] {
@@ -529,6 +653,14 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
     if casting { std.mem.swap(mut s.melting, mut s.fading) }
 }
 
+/// Orders a part of a chunk's list.
+priv fn Stock.list(mut s: Stock, at: u64, from: u64, to: u64) {
+    if to <= from { return }
+    order(mut s.distant, to - from, 1, at + from, 0)
+    s.parts += 1
+    s.triangles += (to - from) / 3
+}
+
 /// Orders one level for things from `d` to `deep` away.
 priv fn Stock.give(mut s: Stock, near: f32, far: f32, d: f32, deep: f32, mesh: bool, home: bool, count: u64, many: u64, first: u64, from: u64, mut orders: Vec<u32>) {
     if d >= near * (1.0 + MELT) && deep <= far {
@@ -545,9 +677,46 @@ priv fn write(mut data: Vec<f32>, at: u64, q: Piece) {
     for f in 0u64..12 { data[at + f] = item[f] }
 }
 
-/// Sorts the copies of this frame by model and level, sends them to the card and orders them drawn.
-pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: f32, mut orders: Vec<u32>) needs { millionfold.gl.G } {
+/// Copies of this model throw no shadow.
+pub fn Stock.hush(mut s: Stock, model: u32) {
+    while s.hushed.len() <= model.to_u64() { s.hushed.push(false) }
+    s.hushed[model] = true
+}
+
+/// Up to where level `k` that ends at `far` serves a copy that had level `was` in the last frame, all in tiles. It keeps a level three
+/// metres longer near by and eight a hundred metres away, so what goes back and forth on a border does not change each time.
+pub fn until(far: f32, k: u64, was: Option<u64>) -> f32 { if was is .Some(p) && p <= k { far * 1.05 + 0.15 } else { far } }
+
+const SLOTS: u64 = 65536
+
+/// What the levels of the last frame are remembered by: a place, and a name that tells whether it is the same copy.
+@derive(Copy)
+struct Mark { at: u64, name: u32 }
+
+priv fn mark(p: Piece) -> Mark {
+    let h = millionfold.world.mix(p.who ^ p.model.wrapping_mul(2654435761))
+    Mark { at: h.to_u64() % SLOTS, name: h >> 16 << 8 }
+}
+
+fn Stock.recall(s: Stock, p: Piece) -> Option<u64> {
+    if p.who == 0 || s.levels.len() == 0 { return .None }
+    let m = mark(p)
+    let was = s.levels[m.at]
+    if was >> 8 << 8 == m.name && (was & 255) > 0 { .Some((was & 255).to_u64() - 1) } else { .None }
+}
+
+fn Stock.note(mut s: Stock, p: Piece, level: u64) {
+    if p.who == 0 { return }
+    if s.levels.len() == 0 { s.levels = Vec.filled<u32>(SLOTS, 0) }
+    let m = mark(p)
+    s.levels[m.at] = m.name | (level + 1).to_u32()
+}
+
+/// Sorts the copies of this frame by model and level, sends them to the card and orders them drawn. Up to `reach` tiles away they
+/// throw shadows, each that of its next rougher level: nobody sees the folds of a coat in them.
+pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: f32, reach: f32, mut orders: Vec<u32>) needs { millionfold.gl.G } {
     s.live_data.clear()
+    s.cast_orders.clear()
     let most: u64 = 1
     for m in s.models { most = std.num.max(most, m.len()) }
     let bins = Vec.filled<u32>(s.models.len() * most + 1, 0)
@@ -563,13 +732,17 @@ pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: 
         let dz = p.z - eye[2]
         let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz) * coarse
         let m = p.model.to_u64()
-        for k in 0..s.models[m].len() {
-            if d >= s.models[m][k].far || s.models[m][k].count == 0 { continue }
-            let bin = m * most + k
-            bins[bin + 1] += 1
-            picks.push((i.to_u32(), bin.to_u32()))
-            break
-        }
+        let was = s.recall(p)
+        let k: u64 = 0
+        while k < s.models[m].len() && d >= until(s.models[m][k].far, k, was) { k += 1 }
+        if k == s.models[m].len() { continue }
+        s.note(p, k)
+        // What is not made yet looks as from further away.
+        while k < s.models[m].len() && s.models[m][k].count == 0 { k += 1 }
+        if k == s.models[m].len() { continue }
+        let bin = m * most + k
+        bins[bin + 1] += 1
+        picks.push((i.to_u32(), bin.to_u32()))
     }
     for k in 1..bins.len() { bins[k] += bins[k - 1] }
     for m in 0..s.models.len() {
@@ -579,6 +752,11 @@ pub fn Stock.muster(mut s: Stock, planes: [[f32; 4]; 5], eye: [f32; 3], coarse: 
             let q = s.models[m][k]
             if many > 0 && q.count > 0 {
                 order(mut orders, q.count, many, q.at, from)
+                let near = if k == 0 { 0.0 } else { s.models[m][k - 1].far }
+                if near < reach * coarse && !(m < s.hushed.len() && s.hushed[m]) {
+                    let c = if k + 1 < s.models[m].len() && s.models[m][k + 1].count > 0 { s.models[m][k + 1] } else { q }
+                    order(mut s.cast_orders, c.count, many, c.at, from)
+                }
                 s.parts += many
                 s.triangles += many * q.count / 3
             }
