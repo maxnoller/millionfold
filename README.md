@@ -81,7 +81,7 @@ state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080 that had some thir
 | A day in the city, usual | 0.22 s | 1.3 s |
 | Memory of the simulation, at most | 392 MB | 630 MB |
 | Saving, and size of the file | 0.6 s, 23 MB | 1.7 s, 52 MB |
-| A picture at 1600 × 900, level "High", usual | PACE1 | PACE3 |
+| A picture at 1600 × 900, level "High", usual | 8 ms | 12 ms |
 
 In these days every resident, every coin and every piece of goods was counted, and none was lost. The same start gives the
 same city on 1, 4 or 12 threads. Single pictures still take much longer than the usual ones; [scale.md](docs/scale.md) has
