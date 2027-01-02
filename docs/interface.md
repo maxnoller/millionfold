@@ -14,4 +14,8 @@ Whatever stands on the screen tells the player a state, a place or the next step
 9. **No text runs under another**: measure with `Ui.measure`, shorten the sentence rather than the letters, in both languages.
 10. **See it** in both languages at 1280 x 720, once with letters at 130 %: `build/panels DIR/ 1280 720 de 130 STATE...`.
 
-Tests that hold this: `app_audit` (texts nobody uses, advertising, cut texts), `sheets` (every sheet settles), `toolbox` (drawers).
+Tests that hold this: `app_audit` (texts nobody uses, advertising, cut texts), `sheets` (every sheet settles), `toolbox` (drawers),
+`contrast` (letters stand out from their ground by 4.5, large ones and signs by 3). Its list of exceptions may only get shorter.
+
+**Play it** without the graphics card: `build/panels DIR/ 1280 720 en 100 -` reads the commands of `src/handplay.blood` line by line
+(`press Roads`, `drag 330 372 342 372`, `days 5`, `shot NAME`). The interface is the game's, the land behind it a sketch.
