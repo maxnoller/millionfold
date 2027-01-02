@@ -14,6 +14,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 |---|---|
 | `tools/check.sh` | types, lint and the tests of what you changed; `tools/check.sh land save` only those tests |
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
+| `tools/program.sh "$(git merge-base HEAD origin/main)" build/before` | the "before" program of your branch in seconds: GitHub has built it. Also `main`, any commit of it, or the number of a pull request. Never build a state of `main` here to compare pictures or times of the card: both are the same. For times of the processor both programs come from the same side, for the compilers differ |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
 | `tools/turn.sh blood build millionfold.panel_shots.main -o build/panels --release` | then `build/panels DIR/ 1280 720 en 100 start budget`: windows and panels alone as PNG, in seconds, without the graphics card and its queue |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
