@@ -1,0 +1,372 @@
+/// Events of the town: markets on its squares, matches in its arenas, and a summer festival in a large park whose mayor wants one.
+///
+/// When something is on follows from the map, the place and the day alone, so the same town has the same events however it is
+/// played or computed. Each morning `morning` writes down what is held today, and what bad weather or a broken place calls off.
+/// Everybody else asks `today`: the looks, the people in the streets and the sheets.
+namespace millionfold.events
+
+@derive(Copy, Eq, std.Show, std.Variants)
+pub enum Event { Market, Festival, Match }
+
+/// Why an event is called off.
+@derive(Copy, Eq, std.Show, std.Variants)
+pub enum Reason { Nothing, Fire, Damage, Flood, Storm, Cut, Power, Frost }
+
+/// A place where something can be held, and whether the player wants it.
+@derive(Copy)
+pub struct Ground {
+    /// The first tile of its building; for a festival one of the tiles of its park.
+    at: u32
+    kind: Event
+    on: bool
+    /// Which of the days it takes. Given once, so that what is built later does not move it.
+    turn: u8
+}
+
+/// An event that is or was to be held on a day.
+pub struct Held {
+    day: u64
+    at: u32
+    kind: Event
+    off: Reason
+    tiles: Vec<u32>
+    /// Guests expected in the morning, and residents who came; see `event_guests.blood`.
+    guests: u32 = 0
+    came: u32 = 0
+    /// Who lived around a market in the morning. Counted once, for it takes a look at every house.
+    living: u32 = 0
+}
+
+pub struct Calendar {
+    grounds: Vec<Ground> = []
+    /// Those of today and of yesterday.
+    held: Vec<Held> = []
+    /// A bit for each kind the town has held before, by its index.
+    known: u32 = 0
+    /// The state of the buildings that `grounds` knows. Not saved.
+    rev: u64 = 0
+}
+
+/// An event as all others see it. Hours count from midnight at the beginning of the day that is asked about, so one that began
+/// yesterday has hours below zero.
+pub struct Show {
+    place: u32
+    tiles: Vec<u32>
+    kind: Event
+    /// The same as long as the event lasts, and another one for the next.
+    seed: u32
+    setup: f32
+    from: f32
+    to: f32
+    cleared: f32
+    /// Of the whole day, and at its height, as expected in the morning.
+    guests: u32 = 0
+    at_once: u32 = 0
+    called_off: bool
+}
+
+/// People a town needs before traders come, and before a festival fills a park.
+pub const TRADERS: u64 = 2_000
+pub const REVELLERS: u64 = 10_000
+/// Parks of one tile that must lie side by side for a festival.
+pub const LAWN: u64 = 6
+/// A square has its market on one day in so many, and an arena a match.
+pub const MARKETS: u64 = 3
+pub const MATCHES: u64 = 2
+/// Markets closer than this, in tiles, take different days: about a kilometre.
+const APART: u64 = 63
+/// Nobody puts up a tent or plays in more wind than this, in metres per second; then the wind farms stop as well.
+const GALE: f32 = 21.0
+
+pub fn Event.index(e: Event) -> u64 { match e { .Market => 0, .Festival => 1, .Match => 2 } }
+
+/// When building up begins, when it opens, when it closes and when all is gone, in hours from midnight.
+pub fn Event.hours(e: Event) -> (f32, f32, f32, f32) {
+    match e { .Market => (6.0, 8.0, 16.0, 17.0), .Festival => (6.0, 12.0, 23.0, 27.0), .Match => (17.0, 18.0, 20.0, 21.0) }
+}
+
+/// What can be held in a kind of building.
+pub fn held_in(k: millionfold.world.Kind) -> Option<Event> {
+    match k { .Plaza => .Some(.Market), .Park => .Some(.Festival), .Arena => .Some(.Match), _ => .None }
+}
+
+/// The building on a tile, if an event of this kind can be held there.
+priv fn venue(w: millionfold.world.World, tile: u32, e: Event) -> Option<u32> {
+    let id = w.plot[tile]
+    if id == 0 { return .None }
+    let b = w.buildings[id - 1]
+    if b.alive && held_in(b.kind) is .Some(k) && k == e { .Some(id - 1) } else { .None }
+}
+
+priv fn corner(b: millionfold.world.Building) -> u32 { millionfold.world.at(b.x.to_u64(), b.y.to_u64()).to_u32() }
+
+/// All tiles of the place around a tile: a building, or the parks that touch each other. `marks` are tiles taken before. They are a set
+/// and no map of all tiles, for every morning asks this of a few hundred places.
+priv fn gather(w: millionfold.world.World, from: u32, e: Event, mut marks: Set<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if marks.contains(from) || venue(w, from, e).is_none() { return out }
+    let n = millionfold.world.N.to_u32()
+    let own = w.plot[from]
+    let _ = marks.insert(from)
+    out.push(from)
+    let k: u64 = 0
+    while k < out.len() {
+        let t = out[k]
+        k += 1
+        let (x, y) = (t % n, t / n)
+        for side in 0u64..4 {
+            let to = match side {
+                0 => if x > 0 { t - 1 } else { t }
+                1 => if x + 1 < n { t + 1 } else { t }
+                2 => if y > 0 { t - n } else { t }
+                _ => if y + 1 < n { t + n } else { t }
+            }
+            if marks.contains(to) || (if e == .Festival { venue(w, to, e).is_none() } else { w.plot[to] != own }) { continue }
+            let _ = marks.insert(to)
+            out.push(to)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The tiles of the place that a building belongs to, or none if nothing can be held there.
+pub fn tiles_of(w: millionfold.world.World, id: u32) -> Vec<u32> {
+    let b = w.buildings[id]
+    let .Some(e) = held_in(b.kind) else { return [] }
+    if !b.alive { return [] }
+    let marks: Set<u32> = Set.new()
+    gather(w, corner(b), e, mut marks)
+}
+
+/// Brings the list of places up to date when something was built or torn down. What the player chose stays with the place.
+pub fn survey(mut c: millionfold.city.City) {
+    if c.calendar.rev == c.w.build_rev { return }
+    c.calendar.rev = c.w.build_rev
+    let (squares, arenas, parks): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    for b in c.w.buildings {
+        if !b.alive { continue }
+        match b.kind { .Plaza => squares.push(corner(b)), .Arena => arenas.push(corner(b)), .Park => parks.push(corner(b)), _ => {} }
+    }
+    squares.sort()
+    arenas.sort()
+    parks.sort()
+    let old = std.mem.take(mut c.calendar.grounds)
+    let now: Vec<Ground> = []
+    for g in old {
+        if g.kind == .Festival || !(if g.kind == .Market { has(squares, g.at) } else { has(arenas, g.at) }) { continue }
+        now.push(g)
+    }
+    for (kind, list) in [(Event.Market, squares), (Event.Match, arenas)] {
+        for at in list {
+            if now.any({ g => g.kind == kind && g.at == at }) { continue }
+            now.push(Ground { at, kind, on: true, turn: turn_for(c, now, kind, at) })
+        }
+    }
+    lawns(c, old, parks, mut now)
+    c.calendar.grounds = move now
+}
+
+/// The parks that are large enough, each with what was chosen for it when it was smaller, larger or two.
+priv fn lawns(c: millionfold.city.City, old: [Ground], parks: [u32], mut now: Vec<Ground>) {
+    let chosen: Vec<Ground> = [g for g in old if g.kind == .Festival]
+    if parks.len() < LAWN && chosen.len() == 0 { return }
+    let marks: Set<u32> = Set.new()
+    for at in parks {
+        let lawn = gather(c.w, at, .Festival, mut marks)
+        if lawn.len() == 0 { continue }
+        let found: Option<Ground> = .None
+        for g in chosen {
+            // The tile it was kept by may have been built over since.
+            let near = has(lawn, g.at) || (c.w.plot[g.at] == 0 || venue(c.w, g.at, .Festival).is_none()) && lawn.any({ t => gap(t, g.at) <= 1 })
+            if !near { continue }
+            found = .Some(match found {
+                .Some(f) => Ground { on: f.on || g.on, ..f }
+                .None => Ground { at: if has(lawn, g.at) { g.at } else { lawn[0] }, ..g }
+            })
+        }
+        if found is .Some(g) { now.push(g) } else if lawn.len() >= LAWN { now.push(Ground { at: lawn[0], kind: .Festival, on: false, turn: 0 }) }
+    }
+}
+
+/// Whether a sorted list has a tile.
+priv fn has(tiles: Vec<u32>, t: u32) -> bool { (try tiles.binary_search(t)).is_ok() }
+
+/// How far two tiles are apart along the longer side.
+priv fn gap(a: u32, b: u32) -> u64 {
+    let n = millionfold.world.N.to_u32()
+    let (ax, ay, bx, by) = (a % n, a / n, b % n, b / n)
+    std.num.max(std.num.max(ax, bx) - std.num.min(ax, bx), std.num.max(ay, by) - std.num.min(ay, by)).to_u64()
+}
+
+/// The day that the fewest neighbours have taken. Arenas are so few that all of them are neighbours.
+priv fn turn_for(c: millionfold.city.City, now: [Ground], kind: Event, at: u32) -> u8 {
+    let days = if kind == .Market { MARKETS } else { MATCHES }
+    let taken: [u64; 3] = [0, 0, 0]
+    for g in now { if g.kind == kind && (kind == .Match || gap(g.at, at) <= APART) { taken[g.turn] += 1 } }
+    let first = dice(c, at, 0) % days
+    let best = first
+    for k in 1..days { if taken[(first + k) % days] < taken[best] { best = (first + k) % days } }
+    best.to_u8()
+}
+
+/// The same number for the same map, place and day.
+priv fn dice(c: millionfold.city.City, at: u32, day: u64) -> u64 {
+    millionfold.world.mix(c.w.seed.to_u32() ^ millionfold.world.mix(at ^ millionfold.world.mix(day.to_u32() ^ 0x6d61726b))).to_u64()
+}
+
+/// Whether a place has its event on a day, whatever the weather brings and the player wants.
+pub fn due(c: millionfold.city.City, g: Ground, day: u64) -> bool {
+    match g.kind {
+        .Market => day % MARKETS == g.turn.to_u64()
+        .Match => day % MATCHES == g.turn.to_u64() && millionfold.weather.season(day) != .Winter
+        // One of the three days of summer, and not the same one each year.
+        .Festival => day % 12 == 3 + dice(c, g.at, day / 12) % 3
+    }
+}
+
+/// Whether the town is large enough, and the park.
+pub fn ready(c: millionfold.city.City, g: Ground) -> bool {
+    match g.kind {
+        .Market => c.stats.people >= TRADERS
+        .Match => c.stats.people > 0
+        .Festival => c.stats.people >= REVELLERS && (if venue(c.w, g.at, .Festival) is .Some(id) { tiles_of(c.w, id).len() >= LAWN } else { false })
+    }
+}
+
+/// Which entry of `grounds` a building belongs to.
+pub fn ground_of(c: millionfold.city.City, id: u32) -> Option<u64> {
+    let tiles = tiles_of(c.w, id)
+    let .Some(e) = held_in(c.w.buildings[id].kind) else { return .None }
+    for k in 0..c.calendar.grounds.len() { if c.calendar.grounds[k].kind == e && has(tiles, c.calendar.grounds[k].at) { return .Some(k) } }
+    .None
+}
+
+/// The player decides whether a place holds its event. What is on today goes on. Answers whether there is anything to decide.
+pub fn choose(mut c: millionfold.city.City, id: u32, on: bool) -> bool {
+    survey(mut c)
+    let .Some(k) = ground_of(c, id) else { return false }
+    c.calendar.grounds[k].on = on
+    true
+}
+
+/// In how many days the next event of a place is, 0 for today. None while the player does not want it or the town is too small.
+pub fn next(c: millionfold.city.City, id: u32) -> Option<u64> {
+    let .Some(k) = ground_of(c, id) else { return .None }
+    let g = c.calendar.grounds[k]
+    if !g.on || !ready(c, g) { return .None }
+    for d in 0u64..24 { if due(c, g, c.w.day + d) { return .Some(d) } }
+    .None
+}
+
+/// Writes down what is held today. `was` is the disaster as it stood before this morning: a storm can be over on the day it strikes.
+pub fn morning(mut c: millionfold.city.City, was: Option<millionfold.city.Disaster>) {
+    survey(mut c)
+    let day = c.w.day
+    c.calendar.held.retain({ h => h.day + 1 == day && h.off == .Nothing })
+    if c.calendar.grounds.len() == 0 { return }
+    let peril: Option<millionfold.city.Disaster> = if c.disaster.is_some() { c.disaster } else { was }
+    if peril is .Some(d) { if d.kind == .Flood { c.hollows.survey(c.w) } }
+    for k in 0..c.calendar.grounds.len() {
+        let g = c.calendar.grounds[k]
+        if !g.on || !due(c, g, day) || !ready(c, g) { continue }
+        let .Some(id) = venue(c.w, g.at, g.kind) else { continue }
+        let tiles = tiles_of(c.w, id)
+        let off = trouble(c, g.kind, tiles, peril)
+        c.calendar.held.push(Held { day, at: g.at, kind: g.kind, off, tiles: move tiles })
+    }
+    expect(mut c)
+    report(mut c)
+}
+
+/// What keeps an event from being held today.
+priv fn trouble(c: millionfold.city.City, kind: Event, tiles: [u32], peril: Option<millionfold.city.Disaster>) -> Reason {
+    let (broken, cut, dark): (u64, u64, u64) = (0, 0, 0)
+    for t in tiles {
+        let b = c.w.buildings[c.w.plot[t] - 1]
+        if (b.flags & millionfold.world.BURNING) != 0 { return .Fire }
+        if (b.flags & millionfold.world.DAMAGED) != 0 { broken += 1 }
+        if (b.flags & millionfold.world.ROAD) == 0 { cut += 1 }
+        if (b.flags & millionfold.world.POWER) == 0 { dark += 1 }
+    }
+    // A festival can do without a corner of its park.
+    if broken * 2 > tiles.len() { return .Damage }
+    if peril is .Some(d) {
+        if d.kind == .Storm && tiles.any({ t => reaches(d, t) }) { return .Storm }
+        let level = c.flood_crest()
+        if d.kind == .Flood && tiles.any({ t => if c.hollows.flooded(t.to_u64(), level, d.force) is .Some(up) { c.w.height[t] < up } else { false } }) { return .Flood }
+    }
+    if c.weather.wind > GALE { return .Storm }
+    if cut == tiles.len() { return .Cut }
+    if kind == .Match && dark > 0 { return .Power }
+    // Fruit freezes and nobody stands still.
+    if kind == .Market && c.weather.temperature < 0.0 { return .Frost }
+    .Nothing
+}
+
+priv fn reaches(d: millionfold.city.Disaster, tile: u32) -> bool {
+    let n = millionfold.world.N.to_u32()
+    let dx = (tile % n).to_f32() - (d.tile % n).to_f32()
+    let dy = (tile / n).to_f32() - (d.tile / n).to_f32()
+    dx * dx + dy * dy < d.radius * d.radius
+}
+
+/// Tells of the first market, the first match and each festival, and of what was called off. Frost is no news in winter.
+priv fn report(mut c: millionfold.city.City) {
+    let day = c.w.day
+    for k in 0..c.calendar.held.len() {
+        let (at, kind, off, when) = { let h = c.calendar.held[k]; (h.at, h.kind, h.off, h.day) }
+        if when != day { continue }
+        let bit = 1u32 << kind.index().to_u32()
+        if off == .Nothing {
+            let first = (c.calendar.known & bit) == 0
+            c.calendar.known = c.calendar.known | bit
+            if first || kind == .Festival { c.news.note(day, .Festive, at + 1, 0, code(kind, off)) }
+        } else if off != .Frost {
+            millionfold.chronicle.tell(mut c, .CalledOff, millionfold.chronicle.GAP, at + 1, 0, code(kind, off))
+        }
+    }
+}
+
+/// An event and what became of it in one number, for a message.
+pub fn code(e: Event, off: Reason) -> i64 {
+    let all = std.Variants.values<Reason>()
+    for k in 0..all.len() { if all[k] == off { return (e.index() * 16 + k).to_i64() } }
+    (e.index() * 16).to_i64()
+}
+
+/// Its parts again, whatever a damaged save made of it.
+pub fn of_code(n: i64) -> (Event, Reason) {
+    let k = std.num.max(n, 0).to_u64()
+    (std.Variants.at<Event>(k / 16) ?? .Market, std.Variants.at<Reason>(k % 16) ?? .Nothing)
+}
+
+/// What is on today, also what was called off, and what is still being cleared away from yesterday.
+pub fn today(c: millionfold.city.City) -> Vec<Show> {
+    let out: Vec<Show> = []
+    for h in c.calendar.held {
+        let back: f32 = if h.day == c.w.day { 0.0 } else if h.day + 1 == c.w.day { 24.0 } else { continue }
+        let (setup, from, to, cleared) = h.kind.hours()
+        if cleared <= back { continue }
+        let tiles: Vec<u32> = [t for t in h.tiles if venue(c.w, t, h.kind).is_some()]
+        if tiles.len() == 0 { continue }
+        let .Some(place) = venue(c.w, if tiles.contains(h.at) { h.at } else { tiles[0] }, h.kind) else { continue }
+        out.push(Show {
+            place, tiles: move tiles, kind: h.kind, seed: (dice(c, h.at, h.day + 1) & 0xffffffff).to_u32()
+            setup: setup - back, from: from - back, to: to - back, cleared: cleared - back, called_off: h.off != .Nothing
+            guests: h.guests, at_once: h.kind.at_once(h.guests)
+        })
+    }
+    out
+}
+
+/// Another number whenever `today` has another answer: on a new day, or when part of a place was torn down.
+pub fn rev(c: millionfold.city.City) -> u32 {
+    let n = millionfold.world.mix(c.w.day.to_u32())
+    for h in c.calendar.held {
+        let left: u32 = 0
+        for t in h.tiles { if venue(c.w, t, h.kind).is_some() { left += 1 } }
+        n = millionfold.world.mix(n ^ h.at ^ (left << 20) ^ (if h.off == .Nothing { 0 } else { 0x80000000 }))
+    }
+    n
+}
