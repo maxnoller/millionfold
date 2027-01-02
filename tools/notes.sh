@@ -2,7 +2,7 @@
 # What has changed for the player. Every pull request that a player notices brings a file of its own, changes/AREA-TOPIC.md,
 # with one or more points ("- **Bold name**: what is different"), so that no two of them write in the same place.
 #   tools/notes.sh next           shows them all, and says which file is not a list of points (CI does this)
-#   tools/notes.sh join 0.4.0     moves them into CHANGELOG.md as the section of this version, before its tag
+#   tools/notes.sh join 0.4.0     moves them into CHANGELOG.md as the section of this version, sorted by area (tools/release.sh does it)
 #   tools/notes.sh v0.4.0         prints the text of a release: that section, and how to start and check the archive
 set -eu
 cd "$(dirname "$0")/.."
@@ -21,15 +21,16 @@ next)
 join)
     number=${2:?which version?}
     [ -z "$(section "$number")" ] || { echo "CHANGELOG.md has $number already" >&2; exit 1; }
+    "$0" next > /dev/null
     new=$(mktemp)
     trap 'rm -f "$new"' EXIT
-    # What was written under "Next" itself stays, apart from the sentences that say there is nothing.
-    { section Next | grep -vxF -e "$idle" -e "Nothing a player would notice yet." | sed '/./,$!d' || true; "$0" next; } > "$new"
+    # shellcheck disable=SC2046 # the names have no spaces
+    [ -z "$(points)" ] || tools/notes_join.py $(points) > "$new"
     [ -s "$new" ] || { echo "nothing has changed" >&2; exit 1; }
     awk -v file="$new" -v number="$number" -v idle="$idle" '
         $0 == "## Next" { print; print ""; print idle; print ""; print "## " number; print ""
-            while ((getline line < file) > 0) if (line != "") print line
-            print ""; skip = 1; next }
+            while ((getline line < file) > 0) print line
+            skip = 1; next }
         /^## / { skip = 0 }
         !skip' CHANGELOG.md > "$new.all"
     mv "$new.all" CHANGELOG.md
