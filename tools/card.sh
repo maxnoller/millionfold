@@ -606,6 +606,8 @@ exec 4>&-
 # `timeout` holds the locks and the program does not, so the card is free as soon as either ends, whatever is left behind.
 # It makes a group of processes of its own and ends all of it; a signal for this script goes there too.
 trap 'kill "$run" 2> /dev/null' TERM INT HUP
+# Too late to be replaced, and `wait` must not hear of it.
+trap '' USR1
 note has
 # shellcheck disable=SC2016 # for the inner shell
 timeout -k 5 "$limit" bash -c 'exec 6>&- 7>&- 8>&-; exec "$@"' card.sh "$@" <&0 &
