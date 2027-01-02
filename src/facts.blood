@@ -426,7 +426,7 @@ pub struct Look {
     summed: u64 = 0
     /// What the wells lift for good, and how far the searches for water have come.
     draw: millionfold.services.Draw = millionfold.services.Draw {}
-    banks: Rings = Rings {}, wells: Rings = Rings {}
+    banks: Rings = Rings {}, wells: Rings = Rings {}, ways: Ways = Ways {}
     /// Places tried for a second avenue.
     tries: u64 = 0
     /// Homes without a park nearby.
@@ -722,7 +722,7 @@ priv fn Look.sum_up(mut l: Look, c: millionfold.city.City, k: u64, whole: bool) 
         }
         5 => {
             if !short || !l.fresh || l.f.bank.known || !l.f.shore.known { return .Nothing }
-            l.f.find_lead(c.w, c.net, l.main.to_u32())
+            while !l.f.seek_lead(c.w, c.net, l.main.to_u32(), mut l.ways, if whole { std.u64.MAX } else { MEASURED }) { if !whole { return .Part } }
             if l.f.lead_foreign.known {
                 let first = millionfold.estate.piece_at(l.f.lead_foreign.x.to_u64(), l.f.lead_foreign.y.to_u64())
                 l.f.lead_land = millionfold.estate.survey(c, first).price
@@ -1224,13 +1224,33 @@ priv fn Facts.takes_pump(f: Facts, w: millionfold.world.World, from: millionfold
 /// dozens of wells that a town far from any water needs.
 priv const LEAD: f32 = 90.0
 priv const LONG_LEAD: f32 = 240.0
-/// So many long ways are tried at most, the shortest first, for a look at the town must not hold up a frame.
+/// So many long ways are tried at most, the shortest first. Where none of them can be laid no street is found, also if a longer one
+/// could be, and the advisor asks for wells or for water from another town.
 priv const LEAD_TRIES: u64 = 600
+/// What a frame has time for in this search, counted in distances, and how many of them take as long as the try of one way.
+const MEASURED: u64 = 200_000
+priv const TRY: u64 = 800
 
-/// Looks for the cheapest street from a piece of the network to open water, over dry land without buildings. Land on the way that the
-/// city has yet to buy counts with its price.
-pub fn Facts.find_lead(mut f: Facts, w: millionfold.world.World, net: millionfold.traffic.Net, piece: u32) {
-    // Water in growing squares around the middle, thinned out: a pond of a few tiles more or less makes no difference.
+/// A way from the middle of a road to the water next to it, and how long it is.
+@derive(Copy)
+struct Way { far: f32, from: millionfold.roads.Point, to: millionfold.roads.Point }
+
+/// How far the search for a street to the water has come.
+pub struct Ways {
+    begun: bool = false
+    /// Places in the water around the middle of the city.
+    banks: Vec<millionfold.roads.Point> = []
+    /// What a piece of land costs at most, in tiles of a street, and the best way so far.
+    dear: f32 = 0.0, least: f32 = 1.0e9
+    /// The road, the place on it and the bank that come next.
+    edge: u64 = 0, spot: u64 = 0, bank: u64 = 0
+    /// No short way was found, and the long ones are next: first all of them, then in turn.
+    long: bool = false, sorted: bool = false
+    ways: Vec<Way> = [], tried: u64 = 0
+}
+
+/// Water in growing squares around the middle, thinned out: a pond of a few tiles more or less makes no difference.
+priv fn Facts.waters(f: Facts, w: millionfold.world.World) -> Vec<millionfold.roads.Point> {
     let n = millionfold.world.N.to_i64()
     let (cx, cy) = (f.x.to_i64(), f.y.to_i64())
     let banks: Vec<millionfold.roads.Point> = []
@@ -1244,36 +1264,77 @@ pub fn Facts.find_lead(mut f: Facts, w: millionfold.world.World, net: millionfol
         }
         if banks.len() > 200 { break }
     }
-    let held: u64 = 0
-    for mine in w.estate { if mine { held += 1 } }
-    // What a piece of land costs at most, in tiles of a street.
-    let dear = millionfold.estate.most(held).to_f32() / TILE_PRICE
-    let least: f32 = 1.0e9
-    let stride = net.edges.len() / 3_000 + 1
-    for e in 0..net.edges.len() {
-        if e % stride != 0 || net.piece[net.edges[e].to] != piece || net.edges[e].road == .Highway { continue }
-        for s in [0.0f32, 0.5, 1.0] {
-            let p = net.curves[e].at(s)
-            for q in banks {
-                let far = p.gap(q)
-                if far < std.f32.min(least, LEAD) { least = f.try_lead(w, p, q, dear, least) }
+    banks
+}
+
+/// Looks for the cheapest street from a piece of the network to open water, over dry land without buildings. Land on the way that the
+/// city has yet to buy counts with its price.
+pub fn Facts.find_lead(mut f: Facts, w: millionfold.world.World, net: millionfold.traffic.Net, piece: u32) {
+    let s = Ways {}
+    while !f.seek_lead(w, net, piece, mut s, std.u64.MAX) { }
+}
+
+/// The same a little at a time, with as much work as `most` distances are. True once the search is over.
+pub fn Facts.seek_lead(mut f: Facts, w: millionfold.world.World, net: millionfold.traffic.Net, piece: u32, mut s: Ways, most: u64) -> bool {
+    if !s.begun {
+        s.banks = f.waters(w)
+        let held: u64 = 0
+        for mine in w.estate { if mine { held += 1 } }
+        s.dear = millionfold.estate.most(held).to_f32() / TILE_PRICE
+        s.begun = true
+        return s.banks.len() == 0
+    }
+    let left = most
+    let all = net.edges.len()
+    let stride = all / 3_000 + 1
+    while s.edge < all {
+        let e = s.edge
+        if net.piece[net.edges[e].to] != piece || net.edges[e].road == .Highway { s.edge += stride; continue }
+        if s.long {
+            if left == 0 { return false }
+            let p = net.curves[e].at(0.5)
+            let best = Way { far: LONG_LEAD, from: p, to: p }
+            for q in s.banks { let far = p.gap(q); if far < best.far { best = Way { far, from: p, to: q } } }
+            if best.far < LONG_LEAD { s.ways.push(best) }
+            left -= std.num.min(left, s.banks.len())
+        } else {
+            while s.spot < 3 {
+                let p = net.curves[e].at([0.0f32, 0.5, 1.0][s.spot])
+                while s.bank < s.banks.len() {
+                    if left == 0 { return false }
+                    let q = s.banks[s.bank]
+                    s.bank += 1
+                    if p.gap(q) < std.f32.min(s.least, LEAD) {
+                        s.least = f.try_lead(w, p, q, s.dear, s.least)
+                        left -= std.num.min(left, TRY)
+                    } else { left -= 1 }
+                }
+                s.bank = 0
+                s.spot += 1
             }
+            s.spot = 0
         }
+        s.edge += stride
     }
-    if f.lead.known { return }
-    let ways: Vec<(f32, millionfold.roads.Point, millionfold.roads.Point)> = []
-    for e in 0..net.edges.len() {
-        if e % stride != 0 || net.piece[net.edges[e].to] != piece || net.edges[e].road == .Highway { continue }
-        let p = net.curves[e].at(0.5)
-        let (near, end) = (LONG_LEAD, p)
-        for q in banks { let far = p.gap(q); if far < near { near = far; end = q } }
-        if near < LONG_LEAD { ways.push((near, p, end)) }
+    if !s.long {
+        if f.lead.known { return true }
+        s.long = true
+        s.edge = 0
+        return false
     }
-    ways.sort_by { (a: (f32, millionfold.roads.Point, millionfold.roads.Point), b: (f32, millionfold.roads.Point, millionfold.roads.Point)) -> std.Ordering => a.0.cmp(b.0) }
-    for way in ways[0..std.num.min(ways.len(), LEAD_TRIES)] {
-        if way.0 >= least { return }
-        least = f.try_lead(w, way.1, way.2, dear, least)
+    if !s.sorted {
+        s.ways.sort_by { (a: Way, b: Way) -> std.Ordering => a.far.cmp(b.far) }
+        s.sorted = true
     }
+    while s.tried < std.num.min(s.ways.len(), LEAD_TRIES) {
+        if left == 0 { return false }
+        let way = s.ways[s.tried]
+        if way.far >= s.least { return true }
+        s.tried += 1
+        s.least = f.try_lead(w, way.from, way.to, s.dear, s.least)
+        left -= std.num.min(left, TRY)
+    }
+    true
 }
 
 /// Takes the street between a road and some water if it can be laid and costs less than `least`, counted in tiles of a street. A
