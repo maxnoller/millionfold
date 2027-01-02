@@ -37,5 +37,6 @@ are darker. Grain, holes and the tone of each slab are as they were.
 | `grass` | [Grass004](https://ambientcg.com/a/Grass004) | 1.4 × 1.4 m | 1.4 mm |
 | `earth` | [Ground048](https://ambientcg.com/a/Ground048) | 1.4 × 1.4 m | 1.4 mm |
 | `sand` | [Ground054](https://ambientcg.com/a/Ground054) | 3.5 × 3.5 m | 3.4 mm |
+| `gravel` | [Gravel033](https://ambientcg.com/a/Gravel033) | 2.0 × 2.0 m | 2.0 mm |
 
 Before a scan goes in, somebody looks at it at full size: no brands, no readable text, no shadows of a sun in the colour.
