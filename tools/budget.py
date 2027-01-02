@@ -71,6 +71,17 @@ def asks(program):
     return b"CARD_TURN_VIEWS" in Path(program).read_bytes()
 
 
+def other_towns(programs, towns):
+    """Of these towns, those of which the programs, by name and path, do not all show the same state; each with the state in every program."""
+    found = {}
+    for town in sorted(set(towns)):
+        states = {n: b" ".join(sorted(set(re.findall(rb"\b%s-\d+\b" % town.encode(), Path(p).read_bytes())))).decode() for n, p in programs.items()}
+        # A program from before the towns had numbers says nothing.
+        if len({s for s in states.values() if s}) > 1:
+            found[town] = ", ".join(f"{n} {s or '?'}" for n, s in states.items())
+    return found
+
+
 def behind(programs):
     """Says of which of these, by name and path, the branch has gone on since, for a pull request is judged by its newest state."""
     told = subprocess.run(["tools/built.sh", *programs.values()], capture_output=True, text=True, check=False).stdout
@@ -196,6 +207,8 @@ def main(args):
                 good = good and fits
                 print(line)
         print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds." + (f" {bad} of {len(taken)} measurements were disturbed each time, so their times may be too long." if bad else ""))
+        for states in other_towns(programs, ["velmouth", "million"]).values():
+            print(f"The two show different towns ({states}): each says whether it keeps the limits, and their difference says nothing.")
         behind(programs)
     return 0 if good else 1
 
