@@ -1,2 +1,0 @@
-- **Drivers in left-hand traffic** sit on the right, with their steering wheel and instruments
-- **The beds of pickups** have boxes over the wheels, where a dark hollow stood in the floor

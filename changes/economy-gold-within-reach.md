@@ -1,1 +1,0 @@
-- **Gold can be won again**: in “Low roofs” it is for 51 days instead of 48, in “Room for woods” for 47 instead of 45

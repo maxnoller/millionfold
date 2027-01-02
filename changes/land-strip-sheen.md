@@ -1,1 +1,0 @@
-- **Grass between plots**: strips of open land no longer look pale and bluish beside gardens when the sun is low.

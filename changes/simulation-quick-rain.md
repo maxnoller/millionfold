@@ -1,1 +1,0 @@
-- **First rain**: the first rain over a city, and the first after its land was changed, no longer holds up the day as long

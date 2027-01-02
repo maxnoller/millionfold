@@ -1,1 +1,0 @@
-- **Digging at a shore**: brushes and ramps beside a river, a lake or the sea take a third less time, and so does undoing them

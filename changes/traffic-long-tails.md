@@ -1,1 +1,0 @@
-- **Lorries and buses at junctions**: nobody changes lanes beside one that is turning any more, so its tail hits no one

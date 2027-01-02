@@ -1,1 +1,0 @@
-- **The right house goes**: a house that collapses or makes way for a larger one no longer takes the neighbour on its corner along.

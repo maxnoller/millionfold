@@ -1,2 +1,0 @@
-- **Quicker orders in large cities**: signs, signals, stops, hours and vehicles of a line no longer hold up the picture
-- **Undo**: a house that comes back no longer gives its ground to another house far away

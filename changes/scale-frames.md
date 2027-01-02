@@ -1,1 +1,0 @@
-- **Very large cities** move more smoothly: with three million people one picture in eight is late, before it was six in ten

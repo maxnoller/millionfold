@@ -1,2 +1,0 @@
-- **Pages are words**: drawers, services, records and the map editor show their pages as underlined words, not buttons.
-- **One reason, once**: if all tools of a page are locked, its head says why, and each row says what the tool does.

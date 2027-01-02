@@ -1,1 +1,0 @@
-- **New cities open sooner**: laying out the land for a new city takes between a fifth and a half less time.
