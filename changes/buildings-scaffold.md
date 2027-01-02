@@ -1,0 +1,1 @@
+- Homes that are done up have scaffolding around them, often with nets, until the work is over.
