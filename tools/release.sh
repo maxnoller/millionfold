@@ -167,12 +167,20 @@ start)
 prepare)
     version "${2:-}"
     [ -z "$(git status --porcelain)" ] || { echo "this checkout has changes of its own" >&2; exit 2; }
+    from=$(git branch --show-current)
+    from=${from:-$(git rev-parse HEAD)}
     git switch -q --no-track -c "release/$number" "$main"
     commit=$(git rev-parse --short=7 HEAD)
     echo "-- the town that $number leaves"
     work=$(mktemp -d -p /var/tmp release.XXXX)
-    trap 'rm -rf "$work"' EXIT
     n=$(($(ls assets/old_saves/old*.city | sed 's/.*old\([0-9]*\)\.city/\1/' | sort -n | tail -1) + 1))
+    # What ends half way leaves nothing behind.
+    undo() {
+        rm -rf "$work"
+        [ -z "$from" ] || { rm -f "assets/old_saves/old$n.city"; git checkout -qf "$from"; git branch -qD "release/$number"; echo "nothing was prepared" >&2; }
+    }
+    trap undo EXIT
+    trap 'exit 130' INT TERM HUP
     tools/turn.sh blood build millionfold.oldtown.main -o "$work/oldtown" --release
     "$work/oldtown" "$work" "old$n" 2>&1 | tee "$work/said"
     python3 tools/release_town.py "old$n" "$number" "$commit" "$work/said"
@@ -187,6 +195,7 @@ prepare)
     fi
     git add -A
     git commit -qm "Version $number"
+    from=""
     cat <<N
 release/$number is ready here. What is left:
   1. CHANGELOG.md: shorten the section $number by hand to what a player wants to know; the largest areas stand first
