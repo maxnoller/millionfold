@@ -201,6 +201,22 @@ helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the t
 | land | 5,600 | 2.1 s | 1.3 s |
 | solids | 3,600 | 1.0 s | 0.3 s |
 
+Since then houses have programs of their own, without streets, paving, signs and things. What the driver made of them on 2 January 2027:
+
+| Program | Instructions | Registers | Draws |
+|---|---|---|---|
+| `house` | 5,400 | 41 | houses close by, from High on |
+| `house_plain` | 4,400 | 34 | the same at Low and Middle, without rooms and scanned stones |
+| `house_away` | 3,200 | 25 | houses from nine tiles on |
+| `house_away_melt` | 3,200 | 25 | the same while they fade |
+| `mesh` | 8,200 | 35 | streets and things close by, from High on |
+| `mesh_plain` | 7,400 | 28 | the same farther away, and at Low and Middle |
+
+That is 31,900 instructions. The four programs before, which drew everything and had two for what fades, had 47,900 and up to 46 registers on the same day; `mesh_far`, for
+distant quarters, has 5,100 as before. What fades from one level of detail into the next had programs of its own, a second copy of nearly everything; now the same ones do
+both wherever that takes no longer. In `million` at High a copy for none but houses farther away takes as long as one for each (two rounds, 11.87 and 11.97 ms against 11.90 and
+11.96), and no copy at all 0.18 more. All programs are made before the first picture: made later, one would stop the game for a second or more.
+
 **One report.** `millionfold pace PEOPLE SECONDS 1600 900 report=FILE` prints the time of each phase of a day and of each part of a frame, names what the slow frames
 spent their time on, and compares everything with the report that FILE held before.
 
@@ -290,6 +306,9 @@ city of a million that `views` and `pace` use is young: it stands for 400 days a
 
 So the rises calm down, and the queue does not: later it is people who move in and out. Nor do the rises and falls undo each other: of 50,400 houses at most 502 in a month rose within 90 days
 after a fall. Since then, chunks more than a kilometre away take up such news once in ten days (`SELDOM`) and only a failure of power at once: 182 chunks a day instead of 617.
+
+Played at the fastest speed for 45 s on the card, the same city with and without that rule: a chunk waits for its new light and level 77 frames instead of 551 (median; of a
+hundred, one waits longer than 143 instead of 687). A frame does not get shorter by it, 9.8 and 9.9 ms of work: each builds as much as its quiet time allows, in both.
 
 **Roads under the pointer.** While a road or an interchange is being placed, the game tries it out whenever the pointer moves. `roadbench hover CITY.city`
 does so at 96 places near streets for each sort of order, 1 January, 2 threads, alone on the computer (`tools/bench.sh`). Milliseconds, the middle one and the

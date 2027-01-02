@@ -5,4 +5,7 @@ One file for each change that a player notices, named `AREA-TOPIC.md`, so that n
   of at most 120 characters
 ```
 
-`tools/notes.sh next` shows them all. Before a release the lead moves them into `CHANGELOG.md` with `tools/notes.sh join 0.4.0`.
+What only repairs a fault begins with `- Repaired: ` and has one sentence: such notes stand in short at the end of a version. The others
+stand by area, the largest first.
+
+`tools/notes.sh next` shows them all. Before a release `tools/release.sh prepare 0.4.0` moves them into `CHANGELOG.md`.

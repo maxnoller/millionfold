@@ -2,7 +2,9 @@
 # What has changed for the player. Every pull request that a player notices brings a file of its own, changes/AREA-TOPIC.md,
 # with one or more points ("- **Bold name**: what is different"), so that no two of them write in the same place.
 #   tools/notes.sh next           shows them all, and says which file is not a list of points (CI does this)
-#   tools/notes.sh join 0.4.0     moves them into CHANGELOG.md as the section of this version, before its tag
+#   tools/notes.sh join 0.4.0     moves them into CHANGELOG.md as the section of this version, sorted by area (tools/release.sh does it)
+#   tools/notes.sh join 0.4.0 FILE   takes the text in FILE for it, which a person has written from them. Its first line says what it knows:
+#                                 <!-- notes up to COMMIT -->. If a note is newer than that commit, this names it and does nothing
 #   tools/notes.sh v0.4.0         prints the text of a release: that section, and how to start and check the archive
 set -eu
 cd "$(dirname "$0")/.."
@@ -21,22 +23,31 @@ next)
 join)
     number=${2:?which version?}
     [ -z "$(section "$number")" ] || { echo "CHANGELOG.md has $number already" >&2; exit 1; }
+    "$0" next > /dev/null
     new=$(mktemp)
     trap 'rm -f "$new"' EXIT
-    # What was written under "Next" itself stays, apart from the sentences that say there is nothing.
-    { section Next | grep -vxF -e "$idle" -e "Nothing a player would notice yet." | sed '/./,$!d' || true; "$0" next; } > "$new"
+    # shellcheck disable=SC2046 # the names have no spaces
+    if [ -n "${3:-}" ]; then
+        known=$(sed -n '1s/^<!-- notes up to \([0-9a-f]*\) -->$/\1/p' "$3")
+        { [ -n "$known" ] && git merge-base --is-ancestor "$known" HEAD 2> /dev/null; } ||
+            { echo "the first line of $3 has to be <!-- notes up to COMMIT -->, with a commit of this branch" >&2; exit 1; }
+        later=$(git diff --name-only --diff-filter=d "$known" -- changes ':!changes/README.md')
+        [ -z "$later" ] || { echo "$3 does not know of these notes yet:" >&2; echo "$later" >&2; exit 1; }
+        sed -e 1d -e "/^## $number\$/d" "$3" | sed '/./,$!d' > "$new"
+        echo >> "$new"
+    elif [ -n "$(points)" ]; then tools/notes_join.py $(points) > "$new"; fi
     [ -s "$new" ] || { echo "nothing has changed" >&2; exit 1; }
     awk -v file="$new" -v number="$number" -v idle="$idle" '
         $0 == "## Next" { print; print ""; print idle; print ""; print "## " number; print ""
-            while ((getline line < file) > 0) if (line != "") print line
-            print ""; skip = 1; next }
+            while ((getline line < file) > 0) print line
+            skip = 1; next }
         /^## / { skip = 0 }
         !skip' CHANGELOG.md > "$new.all"
     mv "$new.all" CHANGELOG.md
     for f in $(points); do rm "$f"; done
     exit ;;
 v*) tag=$1 ;;
-*) sed -n 2,6p "$0"; exit 2 ;;
+*) sed -n 2,8p "$0"; exit 2 ;;
 esac
 
 number=${tag#v}
