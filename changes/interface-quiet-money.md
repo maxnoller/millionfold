@@ -1,0 +1,2 @@
+- **Colour means something is wrong**: income and costs as usual are black, and in the news only complaints are red.
+- **Landmarks say what they need**: a rank, an unlock before them, or points, with the way to the page for it.

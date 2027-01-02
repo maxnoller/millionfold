@@ -139,7 +139,7 @@ two mods translate the same text, the first in the load order has the word.
 ```toml
 [german]
 "Tide mill" = "Gezeitenmühle"
-"{} That was {}." = "{} Das macht {}."     # {} stands for whatever a script puts there
+"{} That was €{}." = "{} Das macht {} €."     # {} stands for whatever a script puts there
 ```
 
 Both sides need the same number of gaps. What fills a gap is looked up in the table as well. A line that does not fit is
