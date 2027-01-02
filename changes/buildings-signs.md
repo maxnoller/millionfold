@@ -1,0 +1,1 @@
+- Shops have signs to read: names in several typefaces, painted, raised or lit, on boards with mouldings and lamps, and the paint wears off.
