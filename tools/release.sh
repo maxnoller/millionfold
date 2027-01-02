@@ -129,6 +129,16 @@ notes() {
     else no "$wrong"; fi
 }
 
+# What the window "What is new" says, as it stands on main. Its form is for the tests: src/whatsnew_tests.blood.
+news() {
+    text=$(git show "$main:assets/news.txt" 2> /dev/null || true)
+    top=$(echo "$text" | sed -n 's/^# //p' | head -1)
+    lines=$(echo "$text" | awk '/^# / {n++; next} n == 1 && NF {k++} END {print k + 0}')
+    if [ "$top" != "$number" ]; then no "assets/news.txt begins with ${top:-nothing} and not with $number: somebody writes its one to five lines"
+    elif [ "$lines" = 0 ]; then no "assets/news.txt has no line for $number"
+    else ok "the window \"What is new\" has lines for $number: $lines"; fi
+}
+
 readme() {
     if wrong=$(python3 tools/readme_numbers.py); then ok "numbers of the README: $wrong"; else todo "numbers of the README: $(echo "$wrong" | paste -sd ';')"; fi
     look "the table \"A million, measured\" is written by hand, and was last changed $(git log -1 --format=%cs -G'A day in the city|A picture, usual|Memory of the simulation' -- README.md)"
@@ -150,9 +160,9 @@ check)
     echo "$number: $(since "$(released)") merges in $hours hours since $last; this checkout is at $(git rev-parse --short HEAD), main at $(git rev-parse --short "$main")"
     # GitHub takes seconds to answer, so all are asked side by side.
     said=$(mktemp -d)
-    for part in tests soak towns faults medals notes readme; do $part > "$said/$part" 2>&1 & done
+    for part in tests soak towns faults medals notes news readme; do $part > "$said/$part" 2>&1 & done
     wait
-    (cd "$said" && cat tests soak towns faults medals notes readme) | tee "$said/all"
+    (cd "$said" && cat tests soak towns faults medals notes news readme) | tee "$said/all"
     bad=$(grep -c '^NO ' "$said/all" || true)
     [ "$(grep -cE '^(ok|NO|prepare|look) ' "$said/all")" = "$(wc -l < "$said/all")" ] || { echo "a part of this check did not work" >&2; bad=1; }
     rm -rf "$said"
@@ -172,6 +182,8 @@ start)
 prepare)
     version "${2:-}"
     [ -z "$(git status --porcelain)" ] || { echo "this checkout has changes of its own" >&2; exit 2; }
+    said=$(news)
+    case "$said" in NO*) echo "$said" >&2; exit 2 ;; esac
     work=$(mktemp -d -p /var/tmp release.XXXX)
     trap 'rm -rf "$work"' EXIT
     [ -z "${NOTES:-}" ] || cp "$NOTES" "$work/notes"
