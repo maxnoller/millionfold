@@ -109,7 +109,13 @@ is green. Nobody pushes to `main`.
 For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
 
-Before every release, in this order:
-1. `tools/medals.sh` (two minutes on rented machines): can gold in the scenarios still be won, and is it still not free? The economy
-   moves these days, and gold lies right at the quickest games. Its first lines say what is right; the days stand in `Scenario.rules`.
-2. `tools/notes.sh join 0.4.0`, then the tag.
+### Releases
+- **When:** a new version every one or two days while as much comes in as now, otherwise when players would notice something. It does
+  not wait for unfinished work: what is not ready goes into the next one.
+- **What it waits for**, and nothing else: everybody's saved towns open; no crash and no loss of a town is known; the last complete run on
+  `main` is green; the long runs are clean; the medals can still be won and are not free; pictures and README are right.
+- `tools/release.sh check 0.4.0` says in seconds which of these hold and what is missing. It starts nothing: `tools/release.sh start soak`
+  and `start medals` do, an hour or two before.
+- `tools/release.sh prepare 0.4.0` makes the branch: notes joined by area, the numbers of the README, the town for `assets/old_saves`, with
+  `PICTURES=1` the pictures. A person then shortens the notes by hand and looks at the pictures. The lead reads, merges and tags.
+- The economy moves these days, and gold lies right at the quickest games: if the medals are wrong, the days stand in `Scenario.rules`.
