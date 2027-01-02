@@ -7,7 +7,8 @@ others draw, and has the card for a second or two for each view. Programs built 
 What the desktop or another program disturbed, or what had too little of the card's memory, never counts and is measured again, five times at
 most. If that did not help, the round is left out and the rest goes on. Several views in one call cost little more than one, for a program
 loads its town only once. --film counts the restless points too. --out DIR keeps the pictures of the last round. Each measurement is told when
-it is there, and if this is ended before the last one, the table of the rounds that are complete comes out all the same."""
+it is there, and if this is ended before the last one, the table of the rounds that are complete comes out all the same.
+REPLACE=NAME ends the comparison that this checkout started with that name before, with its table so far and the exit code 76."""
 import argparse
 import os
 import shutil
@@ -144,6 +145,11 @@ def main():
 
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, lambda which, _: ended(128 + which))
+        if "REPLACE" in os.environ:
+            signal.signal(signal.SIGUSR1, lambda *_: (print(f"ab.py: REPLACED by a newer comparison with REPLACE={name}", flush=True), ended(76)))
+            subprocess.run(["tools/replace.sh", str(os.getpid())], check=True)
+            # It is for all of this, not for one of its programs.
+            name = os.environ.pop("REPLACE")
         # One place in the line for all programs, so that they come within seconds of each other. After two minutes others get their turn,
         # but not between two programs. An older program would hold up everybody from there, and who is urgent goes by another line. So
         # in both cases all starts stand in line at once: one after the other, each would wait for a whole round of the queue.
