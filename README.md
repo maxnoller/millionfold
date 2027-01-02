@@ -59,30 +59,31 @@ the town with the interface was played by a script.</sub>
 ## What you can do
 
 - **Roads as you like them.** Bends, arcs, grids at any angle, bridges, tunnels, roundabouts and interchanges, on lots that
-  follow the street. Bend and move them later, and keep right or left.
+  follow the street. Bend and move them later. Traffic keeps right or left.
 - **An economy that adds up.** Goods travel from field and mine through works to the shops. The budget books every coin and
   says why it changed.
 - **A city that moves.** Buses, trams, metro, trains and ferries, lorries, taxis, bicycles, harbours and
   airports. Speed limits by road and by district.
-- **Services with limits.** Beds, school places, hearses, ploughs, cables and pipes, each with its own vehicles and queues.
+- **Services with limits.** Beds, school places, care for the very old, hearses, ploughs, cables and pipes: what is short has a queue.
 - **People with lives.** Follow anyone through the day, read their story, and see what lifts or spoils their mood.
+- **Somebody to ask.** The advisor names what the city lacks, how much of it and where, and 28 maps show the rest.
 - **Land to shape.** Six kinds of land 16 km across, rivers that flow and flood, forests that grow, and a map editor.
-- **Districts, policies, scenarios**, disasters if you want them, a photo studio, camera flights and time-lapses.
+- **Districts with wishes, policies, scenarios**, disasters as often as you choose, a photo studio, camera flights and time-lapses.
 - **Mods** with buildings, rules, land and Lua scripts. English and German. A full set of adjustable keys.
 
 ## A million, measured
 
-A scripted player took an empty map to a million residents with the city's own money. On a six-core Ryzen 5 2600X with a
-GTX 1080, at 1600 × 900 and high quality:
+A scripted player took an empty map to a million residents with the city's own money. Measured on 2 January 2027 with the
+state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080 that had some thirty other programs to run as well:
 
-| | A grown city of 1.0 million | A generated city of 3.0 million |
+| | The grown city, 1.0 million | A generated city, 3.3 million |
 |---|---|---|
-| A day in the city, usual | 0.25 s | 1.7 s |
-| Memory of the simulation, at most | 371 MB | 647 MB |
-| A picture, usual | 4 to 6 ms | about 14 ms |
-| Size of a saved city | 18 MB | 50 MB |
+| A day in the city, usual | 0.22 s | 1.3 s |
+| Memory of the simulation, at most | 392 MB | 630 MB |
+| Saving, and size of the file | 0.6 s, 23 MB | 1.7 s, 52 MB |
+| A picture at 1600 × 900, level "High", usual | PACE1 | PACE3 |
 
-Over a year every resident, every coin and every piece of goods was counted, and none was lost. The same start gives the
+In these days every resident, every coin and every piece of goods was counted, and none was lost. The same start gives the
 same city on 1, 4 or 12 threads. Single pictures still take much longer than the usual ones; [scale.md](docs/scale.md) has
 all figures, the bad ones too.
 
@@ -105,7 +106,7 @@ build/millionfold
 ```
 
 - `blood check` and `blood test --release` must pass. `tools/shard.py 1 8` runs an eighth of the tests, of which there are
-  more than 1,800. CI runs them all, and starts the packed game on a machine without a screen.
+  about 1,950. CI runs them all, and starts the packed game on machines without a screen.
 - [docs/features.md](docs/features.md) names every ability, the tests that prove it, and the gaps that are left.
 - [AGENTS.md](AGENTS.md) has the rules for working on the code. Most of the game was written by AI agents that follow them.
 
