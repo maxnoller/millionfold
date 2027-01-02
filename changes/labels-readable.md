@@ -1,0 +1,1 @@
+- Repaired: street names stood upside down from some directions; now each turns to where the camera stands, and stays so while the view sways
