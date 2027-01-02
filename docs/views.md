@@ -29,8 +29,8 @@ Each program loads its town once, builds what a view shows while others draw, an
 three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
 VIEW...` shares it, if no script of your own stands in between. A script around the program has the card from its start to its end, so name several
 views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
-end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
-`tools/views.sh` measures once more by itself.
+end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75. `tools/views.sh`
+then measures once more, `tools/ab.py` and `tools/budget.py` up to five times; they keep what they have and name what they had to leave out.
 The last line of a measurement says how much of the card others used meanwhile, the desktop above all; `DIR/others.txt` keeps it.
 If that was a program of ours without a turn, the line names it and its folder: write to whoever works there.
 From 10 % on it is DISTURBED: 24 starts of `million` below that lay within 1.3 %, with the desktop at 26 and 42 % it took 5 and 16 %
