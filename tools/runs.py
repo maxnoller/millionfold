@@ -14,6 +14,7 @@ is ended, the run goes on. The machines share their processors, so times from th
 import fcntl
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,9 +44,11 @@ def api(path: str, *args: str, patience=900):
 
 
 def machines(run):
-    """How many machines a run has at most at a time; its name says it."""
+    """How many machines a run still needs: those of its commands that have not ended. Before it has any, its name says how many come."""
     found = re.search(r"\((\d+)\)$", run["display_title"])
-    return min(int(found[1]), MOST) if found else 1
+    jobs = api(f"repos/{{owner}}/{{repo}}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+    left = sum(j["status"] != "completed" for j in jobs) if jobs else int(found[1]) if found else 1
+    return min(left, MOST)
 
 
 def start(commands: list[str]):
@@ -99,6 +102,9 @@ def bring(name: str):
     while run["status"] != "completed":
         time.sleep(30)
         run = api(f"repos/{{owner}}/{{repo}}/actions/runs/{run['id']}")
+    for old in Path("/var/tmp").glob("millionfold-run.*"):
+        if old.owner() == Path.home().owner() and time.time() - old.stat().st_mtime > 3 * 86400:
+            shutil.rmtree(old, ignore_errors=True)
     to = Path(tempfile.mkdtemp(prefix="millionfold-run.", dir="/var/tmp"))
     subprocess.run(["gh", "run", "download", str(run["id"]), "-D", str(to)], capture_output=True, check=False)
     codes = []
