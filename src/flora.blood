@@ -75,8 +75,9 @@ pub struct Flora {
     at: Vec<u64>, cap: Vec<u64>
     /// How many trees a chunk holds that show from afar, how many in all, and the runs of equal models: model, first, how many.
     distant: Vec<u32>, all: Vec<u32>
-    runs: Vec<Vec<(u32, u32, u32)>>
-    high: Vec<f32>
+    runs: Vec<Vec<Run>>
+    /// The highest top of each chunk, its lowest foot, its largest tree, and how far its trees stand beyond its edges.
+    high: Vec<f32>, low: Vec<f32> = [], tall: Vec<f32> = [], over: Vec<f32> = []
     seen: Vec<u32>, dirty: Vec<bool>, waiting: u64 = 0
     /// Trees planted by others, four lists for each chunk.
     planted: Vec<Vec<Tree>>
@@ -230,7 +231,7 @@ pub fn Flora.new() -> Flora needs { millionfold.gl.G, std.tasks.Tasks } fails { 
         pool: millionfold.render.Pool.new(400_000, 16), shapes, first: move first, count: move count
         at: Vec.filled<u64>(CHUNKS, 0), cap: Vec.filled<u64>(CHUNKS, 0), distant: Vec.filled<u32>(CHUNKS, 0), all: Vec.filled<u32>(CHUNKS, 0)
         runs: [[] for _ in 0..CHUNKS]
-        high: Vec.filled<f32>(CHUNKS, 1.0), seen: Vec.filled<u32>(CHUNKS, 0), dirty: Vec.filled<bool>(CHUNKS, false)
+        high: Vec.filled<f32>(CHUNKS, 1.0), low: Vec.filled<f32>(CHUNKS, 0.0), tall: Vec.filled<f32>(CHUNKS, 1.6), over: Vec.filled<f32>(CHUNKS, 0.0), seen: Vec.filled<u32>(CHUNKS, 0), dirty: Vec.filled<bool>(CHUNKS, false)
         planted: move planted, sheet, table: trees, views, studio: Studio.new(shapes)?, sat: Vec.filled<bool>(VIEWS, false), sizes: move sizes
     }
 }
@@ -310,20 +311,33 @@ priv fn model_of(code: f32) -> u32 { code.to_u32() & 255 }
 
 /// What grows in a chunk: its trees as they stand and sorted by model, how many of them show from afar, the runs of equal
 /// models and the highest top.
-struct Bed { chunk: u64, wood: Vec<f32>, sorted: Vec<f32>, distant: u32, runs: Vec<(u32, u32, u32)>, high: f32 }
+struct Bed { chunk: u64, wood: Vec<f32>, sorted: Vec<f32>, distant: u32, runs: Vec<Run>, high: f32, low: f32, tall: f32, over: f32 }
+
+/// The trees of one model in a chunk: the first, how many, and how many of them stand in each of its squares.
+@derive(Copy)
+struct Run { model: u32, first: u32, many: u32, nooks: [u16; 16] }
+
+/// The side of such a square in tiles: a chunk near by needs its finest trees in few of them.
+const NOOK: f32 = 4.0
+const NOOKS: u64 = 16
+
+/// The place of a tree among the squares of all models.
+priv fn bin(id: u64, v: Vec<f32>, i: u64) -> u64 { model_of(v[i * 4 + 3]).to_u64() * NOOKS + millionfold.render.nook(id, v[i * 4], v[i * 4 + 2], NOOK) }
 
 /// Works out the trees of a chunk. This needs no card, so many threads can do it side by side.
 priv fn Flora.sow(f: Flora, w: millionfold.world.World, land: millionfold.land.Land, id: u64) -> Bed {
     let v: Vec<f32> = []
-    let low: Vec<f32> = []
+    let shrubs: Vec<f32> = []
     let x0 = id % ACROSS * SIDE
     let y0 = id / ACROSS * SIDE
     let high: f32 = 0.0
+    let tall: f32 = 1.6
     for slot in 0u64..4 {
         for t in f.planted[id * 4 + slot] {
             // Nobody misses a shrub from far away.
-            if t.kind == SHRUB { put(mut low, t) } else { put(mut v, t) }
+            if t.kind == SHRUB { put(mut shrubs, t) } else { put(mut v, t) }
             high = std.f32.max(high, t.y + t.size)
+            tall = std.f32.max(tall, t.size)
         }
     }
     for layer in 0..LAYERS {
@@ -336,27 +350,42 @@ priv fn Flora.sow(f: Flora, w: millionfold.world.World, land: millionfold.land.L
             }
         }
     }
-    let distant = v.len() / 4
-    v.append_copy(low)
+    let distant = (v.len() / 4).to_u32()
+    v.append_copy(shrubs)
+    bedded(id, move v, distant, high, tall)
+}
+
+/// The bed of a chunk's trees, of which the first `distant` show from afar.
+priv fn bedded(id: u64, move v: Vec<f32>, distant: u32, high: f32, tall: f32) -> Bed {
     let many = v.len() / 4
-    // Sorted by model for close by: counted first, then each put in its place.
-    let start = Vec.filled<u32>(MODELS + 1, 0)
-    for i in 0..many { start[model_of(v[i * 4 + 3]).to_u64() + 1] += 1 }
-    let runs: Vec<(u32, u32, u32)> = []
+    // Sorted by model and square for close by: counted first, then each put in its place.
+    let start = Vec.filled<u32>(MODELS * NOOKS + 1, 0)
+    let low: f32 = high
+    let over: f32 = 0.0
+    for i in 0..many {
+        start[bin(id, v, i) + 1] += 1
+        low = std.f32.min(low, v[i * 4 + 1])
+        let (x, z) = (v[i * 4] - (id % ACROSS * SIDE).to_f32(), v[i * 4 + 2] - (id / ACROSS * SIDE).to_f32())
+        over = std.f32.max(over, std.f32.max(std.f32.max(- x, - z), std.f32.max(x, z) - SIDE.to_f32()))
+    }
+    for b in 0..MODELS * NOOKS { start[b + 1] += start[b] }
+    let runs: Vec<Run> = []
     for m in 0..MODELS {
-        let n = start[m + 1]
-        start[m + 1] += start[m]
+        let first = start[m * NOOKS]
+        let n = start[(m + 1) * NOOKS] - first
         if n == 0 { continue }
-        runs.push((m.to_u32(), start[m], n))
+        let nooks: [u16; 16] = [0; 16]
+        for k in 0..NOOKS { nooks[k] = (start[m * NOOKS + k + 1] - start[m * NOOKS + k]).to_u16() }
+        runs.push(Run { model: m.to_u32(), first, many: n, nooks })
     }
     let sorted = Vec.filled<f32>(v.len(), 0.0)
     for i in 0..many {
-        let m = model_of(v[i * 4 + 3]).to_u64()
-        let k = start[m].to_u64()
-        start[m] += 1
+        let b = bin(id, v, i)
+        let k = start[b].to_u64()
+        start[b] += 1
         for j in 0u64..4 { sorted[k * 4 + j] = v[i * 4 + j] }
     }
-    Bed { chunk: id, wood: move v, sorted: move sorted, distant: distant.to_u32(), runs: move runs, high }
+    Bed { chunk: id, wood: move v, sorted: move sorted, distant, runs: move runs, high, low, tall, over }
 }
 
 /// Hands the trees of a chunk to the card, and notes whose pictures are still missing.
@@ -366,6 +395,9 @@ priv fn Flora.lay(mut f: Flora, b: Bed) needs { millionfold.gl.G } {
     f.distant[id] = b.distant
     f.all[id] = many.to_u32()
     f.high[id] = b.high
+    f.low[id] = b.low
+    f.tall[id] = b.tall
+    f.over[id] = b.over
     let total = many * 2
     if total > f.cap[id] || total * 3 < f.cap[id] {
         f.pool.release(f.at[id], f.cap[id])
@@ -373,10 +405,10 @@ priv fn Flora.lay(mut f: Flora, b: Bed) needs { millionfold.gl.G } {
         f.at[id] = if total == 0 { 0 } else { f.pool.claim(f.cap[id]) }
     }
     for r in b.runs {
-        let s = sitter(r.0.to_u64())
+        let s = sitter(r.model.to_u64())
         if !f.sat[s] {
             f.sat[s] = true
-            f.sitters.push(r.0)
+            f.sitters.push(r.model)
         }
     }
     f.pool.write(f.at[id], b.wood)
@@ -463,9 +495,25 @@ pub fn levels(d: f32, deep: f32, reach: [f32; 2] = [NEAR, MIDDLE]) -> (u64, u64)
     (if d < reach[0] * wide { 0 } else if d < reach[1] * wide { 1 } else { 2 }, if deep > reach[1] { 2 } else if deep > reach[0] { 1 } else { 0 })
 }
 
+/// The levels that the trees in each square of a chunk need, from the first to the last; 9 to 0, which is none, for squares outside the picture.
+/// `low`, `high`, `tall` and `over` are those of `Flora`.
+priv fn needs(l: millionfold.render.Look, id: u64, low: f32, high: f32, tall: f32, over: f32, stretch: f32, reach: [f32; 2] = [NEAR, MIDDLE]) -> [(u64, u64); 16] {
+    let need: [(u64, u64); 16] = [(9, 0); 16]
+    for k in 0..NOOKS {
+        // The reverse of `render.nook`. What stands beyond the chunk's edge counts among the squares along it.
+        let (i, j) = ((k & 1) + (k >> 1 & 2), (k >> 1 & 1) + (k >> 2 & 2))
+        let (x, z) = ((id % ACROSS * SIDE).to_f32() + i.to_f32() * NOOK, (id / ACROSS * SIDE).to_f32() + j.to_f32() * NOOK)
+        let lo: [f32; 3] = [x - if i == 0 { over } else { 0.0 }, low, z - if j == 0 { over } else { 0.0 }]
+        let hi: [f32; 3] = [x + NOOK + if i == 3 { over } else { 0.0 }, high, z + NOOK + if j == 3 { over } else { 0.0 }]
+        need[k] = if l.at(lo, hi, tall + 0.1) is .Some(t) { levels(t.0 * stretch, t.1 * stretch, reach) } else { (9, 0) }
+    }
+    need
+}
+
 /// Orders for the trees of visible chunks: chunk and distance, which was multiplied by `stretch`. Chunks that lie
-/// across a change of level bring all the levels they need, and the programs pick by the distance of each tree.
-pub fn Flora.plan(mut f: Flora, visible: Vec<(u32, f32)>, coarse: f32, stretch: f32, mut orders: Vec<u32>) {
+/// across a change of level bring all the levels they need, each for those of its squares that need it, and the programs pick
+/// by the distance of each tree.
+pub fn Flora.plan(mut f: Flora, visible: Vec<(u32, f32)>, coarse: f32, stretch: f32, look: Option<millionfold.render.Look>, mut orders: Vec<u32>) {
     f.trees = 0
     f.triangles = 0
     f.pictures.clear()
@@ -475,13 +523,28 @@ pub fn Flora.plan(mut f: Flora, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
         if many == 0 { continue }
         let d = v.1 * coarse
         let (nearest, farthest) = levels(d, d + millionfold.render.DEEP * stretch * coarse, f.reach)
+        let need = if nearest < 2 && look is .Some(l) { needs(l, id, f.low[id], f.high[id], f.tall[id], f.over[id], stretch * coarse, f.reach) } else { [(nearest, farthest); 16] }
         for level in nearest..std.num.min(farthest + 1, 2) {
             for r in f.runs[id] {
-                let m = r.0.to_u64() * 2 + level
-                millionfold.render.order(mut orders, f.count[m].to_u64(), r.2.to_u64(), f.first[m].to_u64(), f.at[id] + many + r.1.to_u64())
-                f.triangles += r.2.to_u64() * f.count[m].to_u64() / 3
+                let m = r.model.to_u64() * 2 + level
+                // Squares one after the other are one order.
+                let from = f.at[id] + many + r.first.to_u64()
+                let some: u64 = 0
+                for k in 0..NOOKS + 1 {
+                    let here: u64 = if k < NOOKS { r.nooks[k].to_u64() } else { 0 }
+                    if k < NOOKS && (here == 0 || need[k].0 <= level && level <= need[k].1) {
+                        some += here
+                        continue
+                    }
+                    if some > 0 {
+                        millionfold.render.order(mut orders, f.count[m].to_u64(), some, f.first[m].to_u64(), from)
+                        f.triangles += some * f.count[m].to_u64() / 3
+                        f.trees += some
+                    }
+                    from += some + here
+                    some = 0
+                }
             }
-            f.trees += many
         }
         let far = f.distant[id].to_u64()
         if farthest < 2 || far == 0 { continue }
