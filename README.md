@@ -76,7 +76,7 @@ screen takes you there.</sub>
 ## A million, measured
 
 A scripted player took an empty map to a million residents with the city's own money. Measured on 2 January 2027 with the
-state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080, while some thirty other programs kept both busy:
+state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080, on a busy computer:
 
 | | The grown city, 1.0 million | A generated city, 3.3 million |
 |---|---|---|

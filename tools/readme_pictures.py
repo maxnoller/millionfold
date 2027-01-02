@@ -17,7 +17,7 @@ FOLDER = "docs/pictures"
 VIEWS = """
 evening   velmouth over 530 590 26 turn=40 tilt=11 hour=18.8 season=0.5 cloud=0.45
 market    velmouth eye 473.5 595 2.4 turn=80 tilt=-4 fov=50 hour=10.5 season=0.45 cloud=0.35
-street    velmouth eye 610.4 560.62 1.7 turn=86 tilt=-1 fov=55 hour=14.5 season=0.5 cloud=0.35
+street    velmouth eye 610.24 560.62 1.9 turn=86 tilt=0 fov=55 hour=14.5 season=0.5 cloud=0.35
 bay       velmouth over 520 600 60 turn=10 tilt=14 hour=17.5 season=0.5 cloud=0.55
 harbour   velmouth over 592 724 9 turn=300 tilt=12 hour=17.5 season=0.5 cloud=0.4
 farmland  velmouth over 460 280 16 turn=170 tilt=14 hour=17 season=0.6 cloud=0.55
