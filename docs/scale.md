@@ -48,7 +48,8 @@ Nothing was lost in either. A generated million went the same way on 1, 4 and 12
 million looks slower than on 30 December (0.56 s), but only the load differs: in turns with 0.3.0, two rounds of 3 days at a load of 23 to 26, 0.3.0
 took 1.03 and 1.19 s and this version 0.96 and 1.20 s.
 **Not as it was:** from 60,000 people on, a loaded city and the one that lived on agree in all digests, but no longer in every byte of their
-files (`stress keep 60000 2`). Until the cause is known, the sentence on equal bytes below holds for December only.
+files (`stress keep 60000 2`). The cause is found: the traffic lights that the city puts up by itself were not saved (#322 repairs it). Until
+`stress keep` has run again at a million with that repair, the sentence on equal bytes below holds for December only.
 
 ## Saving and loading
 `stress keep`: saves to a file on the disk, loads it, and lets both cities live on side by side. They agreed after every one of the 25 phases
