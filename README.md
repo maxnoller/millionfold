@@ -15,7 +15,7 @@
 
 </div>
 
-![Towers of many shapes beside a wide river in the evening sun](docs/pictures/evening.jpg)
+![Towers by the water in the evening sun, a beach and trees below them](docs/pictures/evening.jpg)
 
 Millionfold is an original city-builder. You draw the streets, and people move in: each resident has a home, a job or a
 school, a purse, a family and a way to work, and every car you see is going somewhere. The whole game, simulation,
@@ -27,34 +27,36 @@ It is playable and still in development.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/pictures/velmouth-market.jpg" alt="Striped market stalls on a cobbled square, with people walking between them"><br><sub>Market day in the old centre</sub></td>
-<td width="50%"><img src="docs/pictures/velmouth-shopping-street.jpg" alt="Cars queue at a crossing, people wait at a bus stop"><br><sub>Rush hour: cars queue, turn, give way and park</sub></td>
+<td width="50%"><img src="docs/pictures/market.jpg" alt="Striped stalls with fruit on a cobbled square, with people buying"><br><sub>Market day in the old centre</sub></td>
+<td width="50%"><img src="docs/pictures/street.jpg" alt="People walk past shops, trees stand between the pavement and the road"><br><sub>Everybody on the street is on the way to somewhere</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/velmouth-riverside.jpg" alt="An avenue along the river towards tall houses at sunset"><br><sub>Along the river at sunset</sub></td>
-<td><img src="docs/pictures/downtown.jpg" alt="Towers of many shapes along avenues with trees"><br><sub>Every building is made by rules, not taken from a library</sub></td>
+<td><img src="docs/pictures/bay.jpg" alt="A river bay with a bridge on cables, an old town on one side and towers on the other"><br><sub>Velmouth, the city to visit, with its river and its bay</sub></td>
+<td><img src="docs/pictures/farmland.jpg" alt="Fields, farms and a river with a sailing boat, the towers of the city far behind"><br><sub>Farms around the city grow what its works and shops need</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/velmouth-snow.jpg" alt="The market square and the town hall under snow"><br><sub>Four seasons, with weather that people and heating feel</sub></td>
-<td><img src="docs/pictures/velmouth-towers-at-dusk.jpg" alt="Shop fronts and street lamps along an avenue at dusk"><br><sub>Lamps, shop fronts and headlights at dusk</sub></td>
+<td><img src="docs/pictures/harbour.jpg" alt="Cranes lift containers on a quay, a ship lies beyond"><br><sub>Freight comes by lorry, rail, ship and plane</sub></td>
+<td><img src="docs/pictures/museum.jpg" alt="A museum with columns and a glass roof on its square"><br><sub>Every building is made by rules, in four styles</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/garden-suburb.jpg" alt="Rings of small houses among autumn woods around a monument"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
-<td><img src="docs/pictures/velmouth-garden-suburb.jpg" alt="Houses with gardens and fences along a bending street"><br><sub>A garden suburb from near</sub></td>
+<td><img src="docs/pictures/snow.jpg" alt="Houses, pines and a bending road under snow"><br><sub>Winter: snow on roofs, trees and roads, and higher use of power</sub></td>
+<td><img src="docs/pictures/night.jpg" alt="Lit windows and street lamps around a crossing with trees"><br><sub>Lamps, windows and headlights after dark</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/velmouth-harbour.jpg" alt="A container ship at the quay under blue cranes, mirrored in the water"><br><sub>Freight comes by lorry, rail and ship</sub></td>
-<td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night over the big city</sub></td>
+<td><img src="docs/pictures/million.jpg" alt="Towers and streets up to the horizon"><br><sub>A city of a million, made by a generator</sub></td>
+<td><img src="docs/pictures/bend.jpg" alt="A street is being drawn in a bend between fields, with its length and price"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines drawn on the town, with their riders"><br><sub>Draw lines stop by stop, and see who rides</sub></td>
-<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>Twenty-seven maps show what helps and what hurts</sub></td>
+<td><img src="docs/pictures/resident.jpg" alt="A sheet about one resident: mood, health, home, work and the way there"><br><sub>Follow anyone, and see what makes up their mood</sub></td>
+<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>28 maps show what helps and what hurts</sub></td>
 </tr>
 </table>
 
-<sub>All pictures come straight from the game. Most show Velmouth, a city of 200,000 on a river bay that a script built with a
-player's own orders: "Visit a city" on the start screen takes you there. The big city by the river was laid out by a generator, and
-the town with the interface was played by a script.</sub>
+![The same crossing at four hours of a day, and in spring, summer, autumn and winter](docs/pictures/hours-and-seasons.jpg)
+
+<sub>All pictures come straight from the game at its level "Best", made smaller and not retouched. All but the million show
+Velmouth, a city of some PEOPLE people on a river bay that a script built with a player's own orders: "Visit a city" on the start
+screen takes you there.</sub>
 
 ## What you can do
 
