@@ -19,7 +19,7 @@ from pathlib import Path
 from threading import Event
 from typing import NamedTuple
 
-from budget import LIMITS, MARGIN, Held, Reading, asks, read, take
+from budget import LIMITS, MARGIN, Held, Reading, asks, behind, read, take
 
 HERE = Path(__file__).resolve().parent
 
@@ -154,10 +154,11 @@ def main():
                         standing = Event()
                         asked.append(waiting.submit(measured, standing, *start))
                         standing.wait(60)  # they stand in line in this order
-                        if together:
-                            asked.pop().result()
                     if together:
                         held.may_go()
+                    for one in asked:
+                        if one.done():
+                            one.result()  # what has failed ends the rest as well
                 for one in asked:
                     one.result()
             except SystemExit as why:
@@ -166,6 +167,7 @@ def main():
             finally:
                 held.may_go(0)
         tables()
+        behind(dict(zip(names, programs)))
         if disturbed:
             print(f"{len(disturbed)} starts were disturbed each time by something else on the card, so their times may be too long.\n")
         if a.out:
