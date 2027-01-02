@@ -1,2 +1,2 @@
-- **Strips of bare grass beside corner houses are gone**: the corner is paved up to the house, and along the street shrubs grow in
-  a bed behind a kerb.
+- **Corner houses stand beside paving or planting**: bare strips of grass next to them are paved at the corner, and along
+  the street shrubs grow there.
