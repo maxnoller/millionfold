@@ -48,7 +48,7 @@ It is playable and still in development.
 </tr>
 <tr>
 <td><img src="docs/pictures/resident.jpg" alt="A sheet about one resident: mood, health, home, work and the way there"><br><sub>Follow anyone, and see what makes up their mood</sub></td>
-<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>28 maps show what helps and what hurts</sub></td>
+<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>29 maps show what helps and what hurts</sub></td>
 </tr>
 </table>
 
@@ -68,7 +68,7 @@ screen takes you there.</sub>
   airports. Speed limits by road and by district.
 - **Services with limits.** Beds, school places, care for the very old, hearses, ploughs, cables and pipes: what is short has a queue.
 - **People with lives.** Follow anyone through the day, read their story, and see what lifts or spoils their mood.
-- **Somebody to ask.** The advisor names what the city lacks, how much of it and where, and 28 maps show the rest.
+- **Somebody to ask.** The advisor names what the city lacks, how much of it and where, and 29 maps show the rest.
 - **Land to shape.** Six kinds of land 16 km across, rivers that flow and flood, forests that grow, and a map editor.
 - **Districts with wishes, policies, scenarios**, disasters as often as you choose, a photo studio, camera flights and time-lapses.
 - **Mods** with buildings, rules, land and Lua scripts. English and German. A full set of adjustable keys.
@@ -108,7 +108,7 @@ build/millionfold
 ```
 
 - `blood check` and `blood test --release` must pass. `tools/shard.py 1 8` runs an eighth of the tests, of which there are
-  about 1,950. CI runs them all, and starts the packed game on machines without a screen.
+  about 2,000. CI runs them all, and starts the packed game on machines without a screen.
 - [docs/features.md](docs/features.md) names every ability, the tests that prove it, and the gaps that are left.
 - [AGENTS.md](AGENTS.md) has the rules for working on the code. Most of the game was written by AI agents that follow them.
 
