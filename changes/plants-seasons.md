@@ -1,2 +1,2 @@
 - Repaired: cherry trees stood in blossom all year. Now they bloom in spring, as other fruit trees do, and turn red in autumn.
-- Repaired: in winter hedges around houses kept the bright green of summer. They are duller now and hold some snow.
+- Repaired: in winter hedges kept the bright green of summer, and beds and bushes in gardens were drawn as a pattern of dots. They are duller now and hold some snow.
