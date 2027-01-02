@@ -34,5 +34,8 @@ are darker. Grain, holes and the tone of each slab are as they were.
 | `boards` | [Planks023A](https://ambientcg.com/a/Planks023A) | 1.7 × 1.7 m (estimated) | 1.7 mm |
 | `tiles` | [RoofingTiles014A](https://ambientcg.com/a/RoofingTiles014A) | 2.9 × 2.9 m, laid as 3.5 × 3.5 m | 3.4 mm |
 | `slate` | [RoofingTiles003](https://ambientcg.com/a/RoofingTiles003) | 3.0 × 3.0 m (estimated) | 2.9 mm |
+| `grass` | [Grass004](https://ambientcg.com/a/Grass004) | 1.4 × 1.4 m | 1.4 mm |
+| `earth` | [Ground048](https://ambientcg.com/a/Ground048) | 1.4 × 1.4 m | 1.4 mm |
+| `sand` | [Ground054](https://ambientcg.com/a/Ground054) | 3.5 × 3.5 m | 3.4 mm |
 
 Before a scan goes in, somebody looks at it at full size: no brands, no readable text, no shadows of a sun in the colour.
