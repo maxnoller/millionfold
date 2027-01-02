@@ -1,2 +1,0 @@
-- **A calmer start**: the start screen and the menu lead with your cities, and everything else stands below them in plain words.
-- **Messages wait their turn**: while a window is open, they pass above it one by one instead of covering its tabs.

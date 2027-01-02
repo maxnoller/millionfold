@@ -1,2 +1,0 @@
-- **Advice on land** tells larger towns of the grid, which lays the streets of a whole quarter with three clicks
-- **Advice on a missing street** hands over a single straight one, whatever was drawn last. After a grid nothing was laid

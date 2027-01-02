@@ -1,1 +1,0 @@
-- **Roads from far away** and their markings no longer sparkle when one looks at them and moves

@@ -1,1 +1,0 @@
-- **Found a city at one look**: a plain list of lands, the map beside its number, no switch cut off with large letters.

@@ -1,1 +1,0 @@
-- **Smooth flights**: people and vehicles come into sight and go out of it bit by bit, also while the camera flies fast.

@@ -1,1 +1,0 @@
-- **Street lamps shine from far away**: at night a distant town is a field of small, steady lights.

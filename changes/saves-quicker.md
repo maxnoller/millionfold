@@ -1,1 +1,0 @@
-- **Saving and loading** take less time: up to a quarter less for a save, about a tenth less for loading

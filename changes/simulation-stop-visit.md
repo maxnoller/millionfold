@@ -1,1 +1,0 @@
-- **Stop the visit** works to the last moment: it is no longer passed over when the city is finished just then

@@ -1,1 +1,0 @@
-- **Undo and new houses**: a plot or road that comes back no longer touches a house built elsewhere since.

@@ -1,1 +1,0 @@
-- **No more dark strips beside motorways and ramps** that are seen from some way off.

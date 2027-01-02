@@ -1,1 +1,0 @@
-- **Building or tearing down a park** no longer holds up the picture for a tenth of a second in a city of a million

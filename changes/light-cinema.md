@@ -1,1 +1,0 @@
-- **Cinema**, a fifth picture quality for photographs and films: everything at its finest, even where it no longer runs smoothly

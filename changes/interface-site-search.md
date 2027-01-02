@@ -1,1 +1,0 @@
-- **Large buildings in a full city**: the picture no longer stutters while the game looks for a better place for one.

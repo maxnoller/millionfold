@@ -1,1 +1,0 @@
-- **Quicker first start**: the graphics card's driver makes the noise of the clouds in about a quarter of the time

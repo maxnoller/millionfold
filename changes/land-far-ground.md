@@ -1,1 +1,0 @@
-- **Large cities run faster**: ground that lies far away is drawn in a simpler way that looks the same.

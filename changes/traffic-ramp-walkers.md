@@ -1,1 +1,0 @@
-- **Motorway ramps** have no people walking along them any more

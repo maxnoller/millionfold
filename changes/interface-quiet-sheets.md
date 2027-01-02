@@ -1,2 +1,0 @@
-- **Sheets say what is wrong**: power, water and road appear only when missing, and "Running" is not said any more.
-- **Hotels have names**: one that grew in a street of shops is called after its place, and its sheet shows the guests.

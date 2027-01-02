@@ -1,1 +1,0 @@
-- **Motorway ramps** have shoulders, solid lines at both edges and crash barriers, and the same dark surface as the motorway
