@@ -1,2 +1,2 @@
-- **Gravel**: flat roofs, yards of works, painted ground, paths and squares of gravel show crushed
-  stone near by, and decorated areas of soil and sand their grain
+- **Gravel, sand and earth**: flat roofs, yards, heaps, paths and painted ground near by show crushed
+  stone and grain instead of soft clouds
