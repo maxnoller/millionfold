@@ -86,26 +86,38 @@ Until #141 the fourth view was `avenue`. Since then houses stand at the edge of 
 shop; `pavement` looks along the same street from its pavement, six metres beside it. #141 made `pavement` 0.4 ms dearer at Best
 (12.26 to 12.64 ms): the price of shop fronts that stand where they belong, up to 4 m nearer. `quarter` became 0.1 ms cheaper.
 
-On 1 January 2027, 0.3.0 against `main` with #72 (3b93ec1), one round, load 20 to 24:
+On 2 January 2027 `main` at #380 (674bfe65), two rounds, load 18 to 21, beside 0.3.0 (the faster of two rounds) and `main` with #72 (3b93ec1,
+1 January, one round):
 
-| View | Level | Limit | 0.3.0 | `main` | Over by | Near meshes, 0.3.0 | Near meshes, `main` |
+| View | Level | Limit | 0.3.0 | 1 January | 2 January | Over by | Dearest passes on 2 January |
 |---|---|---|---|---|---|---|---|
-| million | Best | 16 | 12.57 | 21.36 | **5.4** | 5.50 | 12.66 |
-| million | High | 11 | 9.11 | 15.98 | **5.0** | 3.47 | 8.73 |
-| million | Middle | 7 | 6.03 | 10.82 | **3.8** | 1.60 | 4.61 |
-| night | Best | 16 | 12.35 | 17.72 | **1.7** | 4.50 | 8.68 |
-| night | High | 11 | 9.90 | 14.94 | **3.9** | 3.53 | 6.95 |
-| night | Middle | 7 | 7.18 | 11.30 | **4.3** | 2.45 | 5.52 |
-| towers | Best | 16 | 10.90 | 15.15 | – | 4.71 | 7.91 |
-| towers | High | 11 | 8.57 | 12.89 | **1.9** | 3.85 | 7.15 |
-| towers | Middle | 7 | 6.12 | 9.91 | **2.9** | 2.69 | 5.43 |
-| avenue | Best | 16 | 7.10 | 12.48 | – | 2.95 | 6.61 |
-| avenue | High | 11 | 6.31 | 10.79 | – | 2.79 | 6.16 |
-| avenue | Middle | 7 | 5.57 | 9.28 | **2.3** | 2.63 | 5.54 |
+| million | Best | 16 | 12.50 | 21.36 | 14.60 14.60 | – | near meshes 6.74, plants 2.31, land 1.59, shadows 0.87 |
+| million | High | 11 | 9.05 | 15.98 | 10.57 10.55 | – | near meshes 4.46, plants 1.66, land 1.22, far meshes and moving things 0.80 |
+| million | Middle | 7 | 6.00 | 10.82 | 6.90 6.89 | – (1 % left) | near meshes 2.13, plants 1.03, land 1.00, far meshes and moving things 0.92 |
+| night | Best | 16 | 12.49 | 17.72 | 16.70 16.74 | **0.7** | near meshes 5.96, plants 3.59, shadows 2.98, land 2.13 |
+| night | High | 11 | 9.96 | 14.94 | 11.31 11.31 | **0.3** | near meshes 3.85, plants 2.04, shadows 1.70, land 1.67 |
+| night | Middle | 7 | 7.44 | 11.30 | 8.24 | **1.2** | near meshes 2.62, plants 1.53, land 1.31, shadows 0.86 |
+| towers | Best | 16 | 11.50 | 15.15 | 16.31 16.40 | **0.4** | near meshes 4.83, shadows 4.80, plants 2.24, land 1.45 |
+| towers | High | 11 | 8.51 | 12.89 | 11.20 11.18 | **0.2** | near meshes 3.58, shadows 2.49, far meshes and moving things 1.30, land 1.10 |
+| towers | Middle | 7 | 6.31 | 9.91 | 8.21 | **1.2** | near meshes 2.40, shadows 1.50, far meshes and moving things 1.30, land 0.89 |
+| pavement | Best | 16 | 6.92 |  | 14.63 14.88 | – | near meshes 5.57, shadows 4.62, plants 2.60, far meshes and moving things 0.91 |
+| pavement | High | 11 | 5.73 |  | 12.14 12.09 | **1.1** | near meshes 4.22, shadows 4.09, plants 2.08, far meshes and moving things 0.87 |
+| pavement | Middle | 7 | 5.04 |  | 10.38 | **3.4** | shadows 3.94, near meshes 3.10, plants 1.88, far meshes and moving things 0.85 |
+| million | High, all points | | | | 12.36 12.36 | | near meshes 5.25, plants 1.89, land 1.66, far meshes and moving things 0.90 |
 
-Nearly all of the rise is the shading of houses and streets near by. Soft shade in corners, smoothing, glow and tone add 1.1 to
-1.4 ms at every level, which is little at Best and much at Middle. The goals until 0.4.0: near meshes of `million` 7.0, 4.5 and
-2.0 ms; shade, smoothing, glow and tone together 0.8 ms at High and 0.4 at Middle.
+**Under their limits:** `million` at every level, at Middle with 1 % to spare instead of 3, and `pavement` at Best. **Over:** the other eight lines,
+`night` and `towers` by 0.2 to 1.2 ms and `pavement` at Middle by far the most. What weighs there, by pass:
+
+- **Shadows of the sun** take 3.9 to 4.6 ms of `pavement` and hardly fall from Best to Middle; in `million` they take 0.3 to 0.9. No other
+  pass has so much to give: at Middle they are more than all that `pavement` is over its limit. In `towers` they take 1.5 to 4.8 ms.
+- **Near meshes**, houses and streets near by, are the dearest pass nearly everywhere, and 2.1 to 3.1 ms at Middle.
+- **Far from their goals, but small:** near light, smoothing, glow and tone together take 1.3 to 1.4 ms at High and 1.1 to 1.2 at Middle, in every view.
+- **Of no weight:** air, clouds, water, sky, smoke and names together take at most 0.7 ms.
+
+0.3.0 had `pavement` at 5.0 to 6.9 ms, about what `avenue` took there (5.57 to 7.10), so the change of the view in #141 is not what made this line dear.
+Merged since and not in the table: #363 (trees far away cost half as much) says it takes 0.6 to 1.2 ms off the plants of `million`.
+
+High and Middle draw fewer points than all since #268. That alone is 1.8 ms of `million` at High, as the last line shows.
 
 ## What flickers, and whose it is
 
