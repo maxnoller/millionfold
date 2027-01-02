@@ -125,6 +125,46 @@ pub struct Lamp {
     head: f32 = 0.0
 }
 
+/// What the next plan is seen with: the sides of the picture as planes that look inwards, and the eye.
+@derive(Copy)
+pub struct Look { planes: [[f32; 4]; 5], eye: [f32; 3] }
+
+/// How far the nearest and the farthest point of a box are from the eye, or nothing if it lies outside the picture with `wide`
+/// tiles around it.
+pub fn Look.at(l: Look, lo: [f32; 3], hi: [f32; 3], wide: f32) -> Option<(f32, f32)> {
+    if !shows(l.planes, [lo[0] - wide, lo[1] - wide, lo[2] - wide], [hi[0] + wide, hi[1] + wide, hi[2] + wide]) { return .None }
+    let near: f32 = 0.0
+    let far: f32 = 0.0
+    for i in 0u64..3 {
+        let (a, b) = (l.eye[i] - lo[i], hi[i] - l.eye[i])
+        let out = std.f32.max(std.f32.max(- a, - b), 0.0)
+        let across = std.f32.max(a, b)
+        near += out * out
+        far += across * across
+    }
+    .Some((std.f32.sqrt(near), std.f32.sqrt(far)))
+}
+
+/// Neighbours among the copies of one model in a chunk: the box of their origins, the largest scale, and how many they are.
+/// A chunk is 256 metres wide and brings all levels of detail where it lies across a change; each clump brings only its own.
+@derive(Copy)
+struct Clump { lo: [f32; 3], hi: [f32; 3], scale: f32, many: u32 }
+
+/// Copies nearer together than so many tiles may be one clump, up to so many of them.
+const CLUMP: f32 = 2.0
+const CROWD: u32 = 32
+
+/// The number of the square of a chunk that a place lies in, so that neighbours mostly have neighbouring numbers. What stands
+/// beyond the chunk's edge belongs to the squares along it.
+pub fn nook(chunk: u64, x: f32, z: f32, side: f32) -> u64 {
+    let last = SIDE.to_f32() - 0.01
+    let i = (std.f32.clamp(x - (chunk % ACROSS * SIDE).to_f32(), 0.0, last) / side).to_u64()
+    let j = (std.f32.clamp(z - (chunk / ACROSS * SIDE).to_f32(), 0.0, last) / side).to_u64()
+    let out: u64 = 0
+    for k in 0u64..4 { out = out | (i >> k & 1) << (k * 2) | (j >> k & 1) << (k * 2 + 1) }
+    out
+}
+
 /// A level of detail in the library: which vertices, and up to what distance.
 @derive(Copy)
 struct Level {
@@ -150,6 +190,8 @@ struct Layer {
     /// Pieces of each chunk, sorted by model, and the runs of equal models: model, first, how many, and whether all of them are houses.
     stands: Vec<Span>
     runs: Vec<Vec<(u32, u32, u32, bool)>>
+    /// Their clumps, one run after the other.
+    clumps: Vec<Vec<Clump>> = []
     /// The coarsest levels of all pieces of a chunk as one list of corners, and the distance from which on it serves.
     baked: Vec<Span> = [], beyond: Vec<f32> = []
     /// In each such list the floors of all lots come first, then all main volumes, then what is smaller: where the first two end.
@@ -185,6 +227,10 @@ pub struct Stock {
     walls: Vec<Vec<(f32, f32)>> = []
     /// Where the next plan is seen from: x, z and 1, or for shadows the direction of the light and 0. All 0 keeps every wall.
     from: [f32; 3] = [0.0; 3]
+    /// The sides of the next picture and its eye, if clumps are to be told apart.
+    look: Option<Look> = .None
+    /// Of the clumps of one run, how near and how far they are.
+    spans: Vec<(f32, f32)> = []
     /// The next plan for shadows does without the walls of low houses, because what they add to the shadow of the roof is too narrow.
     brief: bool = false
     /// Models whose coarsest level may still change.
@@ -237,11 +283,15 @@ priv fn lay(mut v: Vec<f32>, p: Piece) {
 /// Reserves a layer whose chunk meshes come in as many levels as `far` has distances (in tiles, rising).
 pub fn Stock.layer(mut s: Stock, far: Vec<f32>, casts: bool) -> u64 {
     let runs: Vec<Vec<(u32, u32, u32, bool)>> = []
-    for i in 0..CHUNKS { runs.push([]) }
+    let clumps: Vec<Vec<Clump>> = []
+    for i in 0..CHUNKS {
+        runs.push([])
+        clumps.push([])
+    }
     s.layers.push(Layer {
         far: far.clone(), casts
         meshes: Vec.filled<Span>(CHUNKS * far.len(), Span {}), stands: Vec.filled<Span>(CHUNKS, Span {})
-        runs: move runs, baked: Vec.filled<Span>(CHUNKS, Span {}), ends: Vec.filled<(u32, u32)>(CHUNKS, (0, 0)), sides: Vec.filled<(u32, [Side; 16])>(CHUNKS, (0, [Side {}; 16])), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
+        runs: move runs, clumps: move clumps, baked: Vec.filled<Span>(CHUNKS, Span {}), ends: Vec.filled<(u32, u32)>(CHUNKS, (0, 0)), sides: Vec.filled<(u32, [Side; 16])>(CHUNKS, (0, [Side {}; 16])), beyond: Vec.filled<f32>(CHUNKS, 0.0), lamps: Vec.filled<Span>(CHUNKS, Span {}), lit: Vec.filled<u64>(CHUNKS, 0)
     })
     s.layers.len() - 1
 }
@@ -336,29 +386,53 @@ pub fn Stock.share(mut s: Stock, model: u32, level: u64, count: u64) {
     s.models[model][level] = Level { at: s.models[model][level - 1].at, count, far: s.models[model][level].far }
 }
 
-/// Replaces the library copies standing in a chunk.
-pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) needs { millionfold.gl.G } {
-    let sorted = pieces.clone()
-    sorted.sort_by { (a: Piece, b: Piece) -> Ordering => a.model.cmp(b.model) }
-    let old = s.layers[layer].stands[chunk]
-    if sorted.len() != old.count {
-        s.pieces.release(old.at, old.count)
-        old = if sorted.len() == 0 { Span {} } else { Span { at: s.pieces.claim(sorted.len()), count: sorted.len() } }
-        s.layers[layer].stands[chunk] = old
-    }
-    let data: Vec<f32> = []
+/// Copies sorted by model and then so that neighbours follow each other, their runs, and the clumps of these. The first has number
+/// `first` on the card.
+fn clumped(chunk: u64, pieces: Vec<Piece>, first: u64) -> (Vec<Piece>, Vec<(u32, u32, u32, bool)>, Vec<Clump>) {
+    let keys: Vec<u64> = [pieces[i].model.to_u64() << 40 | nook(chunk, pieces[i].x, pieces[i].z, CLUMP) << 32 | i for i in 0..pieces.len()]
+    std.slice.sort_u64(mut keys)
+    let sorted: Vec<Piece> = [pieces[k & 4294967295] for k in keys]
     let runs: Vec<(u32, u32, u32, bool)> = []
+    let clumps: Vec<Clump> = []
     for k in 0..sorted.len() {
         let p = sorted[k]
-        lay(mut data, p)
-        s.low[chunk] = std.f32.min(s.low[chunk], p.y - 0.5)
-        s.high[chunk] = std.f32.max(s.high[chunk], p.y + s.tops[p.model] * p.sy)
-        if k == 0 || sorted[k - 1].model != p.model { runs.push((p.model, (old.at + k).to_u32(), 1, p.home())) } else {
+        if k == 0 || sorted[k - 1].model != p.model { runs.push((p.model, (first + k).to_u32(), 1, p.home())) } else {
             let last = runs.len() - 1
             runs[last].2 += 1
             runs[last].3 = runs[last].3 && p.home()
         }
+        let scale = std.f32.max(p.sx, std.f32.max(p.sy, p.sz))
+        if k == 0 || keys[k] >> 32 != keys[k - 1] >> 32 || clumps[clumps.len() - 1].many >= CROWD {
+            clumps.push(Clump { lo: [p.x, p.y, p.z], hi: [p.x, p.y, p.z], scale, many: 1 })
+            continue
+        }
+        let last = clumps.len() - 1
+        let c = clumps[last]
+        clumps[last] = Clump {
+            lo: [std.f32.min(c.lo[0], p.x), std.f32.min(c.lo[1], p.y), std.f32.min(c.lo[2], p.z)]
+            hi: [std.f32.max(c.hi[0], p.x), std.f32.max(c.hi[1], p.y), std.f32.max(c.hi[2], p.z)]
+            scale: std.f32.max(c.scale, scale), many: c.many + 1
+        }
     }
+    (move sorted, move runs, move clumps)
+}
+
+/// Replaces the library copies standing in a chunk.
+pub fn Stock.stand(mut s: Stock, layer: u64, chunk: u64, pieces: Vec<Piece>) needs { millionfold.gl.G } {
+    let old = s.layers[layer].stands[chunk]
+    if pieces.len() != old.count {
+        s.pieces.release(old.at, old.count)
+        old = if pieces.len() == 0 { Span {} } else { Span { at: s.pieces.claim(pieces.len()), count: pieces.len() } }
+        s.layers[layer].stands[chunk] = old
+    }
+    let (sorted, runs, clumps) = clumped(chunk, pieces, old.at)
+    let data: Vec<f32> = []
+    for p in sorted {
+        lay(mut data, p)
+        s.low[chunk] = std.f32.min(s.low[chunk], p.y - 0.5)
+        s.high[chunk] = std.f32.max(s.high[chunk], p.y + s.tops[p.model] * p.sy)
+    }
+    s.layers[layer].clumps[chunk] = move clumps
     s.pieces.write(old.at, data)
     // The same models in the same places need no new list.
     let same = s.layers[layer].runs[chunk] == runs
@@ -551,6 +625,8 @@ pub const SPECK: f32 = 450.0
 
 /// Levels of detail melt into each other over this share of the distance at which they change.
 pub const MELT: f32 = 0.12
+/// Further away than anything shows.
+const GONE: f32 = 1000000000.0
 /// How much farther than its nearest point a chunk's farthest may be, in tiles, if nothing reaches out of it.
 pub const DEEP: f32 = 36.0
 /// What lies in `DEEP` already of the way that things reach past a chunk's sides.
@@ -637,7 +713,20 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
                 }
                 continue
             }
+            let next: u64 = 0
             for r in l.runs[id] {
+                if s.look is .Some(look) {
+                    let first = next
+                    let left = r.2
+                    while left > 0 {
+                        left -= l.clumps[id][next].many
+                        next += 1
+                    }
+                    if split(models[r.0], d, deep) {
+                        s.apart(look, l.clumps[id].view_of()[first..next], models[r.0], r, coarse * stretch, casting, mut orders)
+                        continue
+                    }
+                }
                 near = 0.0
                 for q in models[r.0] {
                     if q.count == 0 || d >= q.far * (1.0 + MELT) { continue }
@@ -651,6 +740,46 @@ pub fn Stock.plan(mut s: Stock, visible: Vec<(u32, f32)>, coarse: f32, stretch: 
     s.layers = move layers
     s.models = move models
     if casting { std.mem.swap(mut s.melting, mut s.fading) }
+}
+
+/// Whether copies from `d` to `deep` away need more than one level of detail, so that it pays to tell them apart.
+fn split(levels: Vec<Level>, d: f32, deep: f32) -> bool {
+    for q in levels { if q.count > 0 && d < q.far * (1.0 + MELT) { return deep > q.far } }
+    false
+}
+
+/// Orders the copies of one run clump by clump, those side by side with the same level at once.
+priv fn Stock.apart(mut s: Stock, look: Look, clumps: [Clump], levels: Vec<Level>, r: (u32, u32, u32, bool), stretch: f32, casting: bool, mut orders: Vec<u32>) {
+    let wide = s.reach[r.0] + 0.1
+    s.spans.clear()
+    for c in clumps { s.spans.push(if look.at(c.lo, c.hi, wide * c.scale) is .Some(t) { (t.0 * stretch, t.1 * stretch) } else { (GONE, GONE) }) }
+    let before: f32 = 0.0
+    for q in levels {
+        if q.count == 0 { continue }
+        let at = r.1.to_u64()
+        // What waits to be ordered: from where, how many, where its level begins, how near, how far, and which program it goes to.
+        let (from, many, near, d, deep, way): (u64, u64, f32, f32, f32, u32) = (at, 0, 0.0, 0.0, 0.0, 0)
+        for i in 0..clumps.len() {
+            let t = s.spans[i]
+            let here = if t.0 < before * (1.0 + MELT) { before } else { 0.0 }
+            if t.0 < q.far * (1.0 + MELT) && (here == 0.0 || t.1 > here) {
+                let to: u32 = if t.0 < here * (1.0 + MELT) || t.1 > q.far { 2 } else if t.0 >= s.full { 1 } else { 0 }
+                if many > 0 && (way != to || near != here || from + many != at) {
+                    s.give(near, q.far, d, deep, false, r.3 && !casting, q.count, many, q.at, from, mut orders)
+                    many = 0
+                }
+                if many == 0 { from = at }
+                many += clumps[i].many.to_u64()
+                near = here
+                d = t.0
+                deep = t.1
+                way = to
+            }
+            at += clumps[i].many.to_u64()
+        }
+        if many > 0 { s.give(near, q.far, d, deep, false, r.3 && !casting, q.count, many, q.at, from, mut orders) }
+        before = q.far
+    }
 }
 
 /// Orders a part of a chunk's list.
