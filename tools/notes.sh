@@ -56,7 +56,7 @@ text=$(section "${number%%-*}")
 [ -n "$text" ] || { echo "CHANGELOG.md says nothing about $number" >&2; exit 1; }
 name=millionfold-$tag-linux-x86_64.tar.gz
 cat <<N
-![Towers beside a wide river in the evening sun](https://raw.githubusercontent.com/maxnoller/millionfold/$tag/docs/pictures/evening.jpg)
+![Towers by the water in the evening sun](https://raw.githubusercontent.com/maxnoller/millionfold/$tag/docs/pictures/evening.jpg)
 $text
 
 ## Start it
