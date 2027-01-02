@@ -420,11 +420,13 @@ both started with the same number. Rented machines cannot show a few percent: th
 | long ones beside bicycles, forks, out of roundabouts (#142) | 1 to 24 | 3, in 1 meeting | 0 | 0 | 821 s |
 | lorries out of a bend, short pieces of a ring, where bicycles wait (#170) | 1 to 24 | 0 | 0 | 0 | 834 s |
 | the same with the lights of #175, as it came to `main` | 1 to 24 | 2, in 1 meeting | 0 | 0 | 885 s |
-| **bicycles wait clear of lorries that cut a corner out of a roundabout (#238)** | 1 to 24 | **0** | 0 | 0 | 885 s |
+| bicycles wait clear of lorries that cut a corner out of a roundabout (#238) | 1 to 24 | 0 | 0 | 0 | 885 s |
+| junctions that pass more, as first tried (never on `main`) | 1 to 12 | 157 | 0 | 0 | 798 s |
+| **junctions that pass more, see below** | 1 to 24 | **0** | 0 | 0 | 821 s |
 
-**No overlap in twenty-four cities**, 24,130 to 37,589 vehicles. This is no promise for every city: any change of the rules gives every city another course, and
-three versions on the way to this one were clean in 23 of 24, each with another seed. So these seeds run again after each change of how vehicles drive, on the
-state that goes to `main`.
+**No overlap in twenty-four cities**, 24,130 to 34,149 vehicles. In these 1,000 seconds 446,349 vehicles arrive, and 406,398 before the junctions passed more.
+This is no promise for every city: any change of the rules gives every city another course, and three versions on the way to #238 were clean in 23 of 24, each
+with another seed. So these seeds run again after each change of how vehicles drive, on the state that goes to `main`.
 **Not reached yet:** some vehicles stand for more than ten minutes. Two touches outside of these cities are known and
 not repaired: a lorry and a bicycle on hairpins shorter than 10 m, and a fire engine beside an ambulance that changes lanes (dead ends of an avenue, `turnings` in
 `streetlife_rescue_tests` with seed 100, 1 of 60 runs). These cities have nobody who is called out.
@@ -458,6 +460,29 @@ seed each, `jams 6000 CITY.city X Z RULE SHARE`:
 
 With all the cars, other rules at the 84 junctions of the million city where everybody stops do not help: 509 stand over a minute with lights, 514 where side
 roads give way, 617 with roundabouts. Nor do lights where a fast road is crossed (750), with a green of its own for every arm even less (1,254).
+
+## What junctions pass
+`blood run --release millionfold.streetlife.flows.main -- [RULE [ROAD ROAD [FLOW [WALK]]]] [why]` builds one junction whose roads are free beyond it, sends as many
+vehicles as one likes and counts for an hour who gets through; `why` also tells what the first of each queue waits for. Vehicles an hour for each lane, in
+hours of street time (seconds in which the vehicles move), ten people on each pavement, 2 January:
+
+| Crossing | Come on each lane | Lights before | Lights now | Stop for all before | Stop now | Give way before | Give way now |
+|---|---|---|---|---|---|---|---|
+| two streets | 300 | 150, 186 | 262, 258 | 153, 150 | 237, 239 | 189, 108 | 263, 236 |
+| two streets | 900 | 117, 99 | 361, 350 | 102, 87 | 291, 285 | 141, 102 | 439, 187 |
+| avenue and street | 300 | 137, 198 | 258, 266 | 119, 96 | 205, 214 | 200, 87 | 262, 175 |
+| avenue and street | 900 | 138, 96 | 312, 351 | 126, 87 | 225, 256 | 122, 63 | 361, 196 |
+| two avenues | 300 | 194, 158 | 253, 246 | 117, 120 | 196, 178 | 182, 117 | 253, 156 |
+| two avenues | 900 | 138, 116 | 318, 306 | 111, 105 | 187, 211 | 104, 69 | 304, 176 |
+
+Two numbers are the first road and the second; where one gives way, it is the second. Before: ten minutes, now: an hour. With 3,600 coming on each lane no fewer
+pass than with 900, and none of the vehicles touch. At lights this size a lane has green for 24 s of 56, and without anybody on foot it passes 380 on streets and
+330 to 340 on avenues, with 28 % turning each way: so people take less than a tenth of it now. Longer greens (10 to 24 s more) and quicker bends brought nothing,
+and a place to wait inside the junction would lie only 3 m past the line on a street. People set off together in the first six seconds of a light and cross a
+street after 24 s on average, at most after 56; over two avenues after 31 to 44, where it was up to 75.
+**What did not work:** to follow somebody through the junction who goes into the same lane, for both ways run side by side long before they meet; and to
+count on a car to leave a bend as fast as it came. Both together gave 10 vehicles an hour more, and overlaps in each of twelve seeds of `trials crowd`.
+**Not reached yet:** roundabouts pass 60 to 190 whatever comes, and some lock up for good: 8 of 30 runs before, 3 of 30 now.
 
 ## Random orders for hours
 `millionfold.roam.main` plays without a picture: a player who gives random orders at the fastest speed (roads, interchanges, tearing down, zones, lines and
