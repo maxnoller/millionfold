@@ -53,16 +53,13 @@ prog('land_bare',full('',0,sh('LAND_V')),full('#define BARE\n',1,COV+const('grou
 prog('land_far',full('',0,sh('LAND_V')),full(F,1,COV+const('ground_draw','PAINTED')+const('country','FIELDS')+sh('LAND_F')))
 prog('water',full('',0,const('waves','CORNERS')),full('',1,const('waves','SURFACE')+const('waves','FRAGMENT')))
 prog('solid',full('',0,sh('SOLID_V')),full('',1,sh('SOLID_F')))
-prog('mesh',full('',0,st),full('',1,houses))
-prog('mesh_melt',full(M,0,st),full(M,1,houses))
+prog('mesh',full(M,0,st),full(M,1,houses))
 P='#define PLAIN\n'
 prog('live',full('#define LIVE\n',0,st),full('#define LIVE\n',1,sh('LIVE_F')))
 prog('live_cast',full('#define LIVE\n#define CAST\n',0,st),full('',0,sh('DEPTH_F')))
 prog('mesh_plain',full(P,0,st),full(P,1,houses))
 H='#define HOUSE\n'; own=tables+const('arch_glsl','OWN')
-for n,d in ('house',H),('house_plain',H+P),('house_away',H+P+'#define AWAY\n'):
-    prog(n,full(d,0,own+st),full(d,1,houses))
-    if n!='house_plain': prog(n+'_melt',full(d+M,0,own+st),full(d+M,1,houses))
+for n,d in ('house',H+M),('house_plain',H+P),('house_away',H+P+'#define AWAY\n'+M): prog(n,full(d,0,own+st),full(d,1,houses))
 prog('mesh_far',full(F,0,st),full(F,1,houses))
 FL=lambda *n:''.join(const('flora_glsl',k) for k in n); T=M+'#define THIN 260.0\n#define PICTURES 22\n#define VIEWS 99\n'; K='#define CAST\n'
 prog('trees',full(T,0,FL('TREE','NEAR_V')),full(T,1,FL('YEAR','GREEN','NEAR_F')))
