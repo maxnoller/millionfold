@@ -33,17 +33,13 @@ and that line has to fall as well. Best draws all of them.
 
 Goals for single passes of `million`, in ms. A limit, or a goal, counts as reached when the time is 3 % under it in every round:
 
-| Pass | Level | Goal | 2 January 2027 | What we expect |
+| Pass | Level | Goal | 0.4.0 | What we expect |
 |---|---|---|---|---|
-| near meshes | Best | 7.0 | 6.74 | reached |
-| the same | High | 4.5 | 4.46 | reached but for the margin; stays the goal |
-| the same | Middle | 2.0 | 2.13 | open, and within reach |
-| land | Middle | 1.1 | 1.00 | reached |
-| far meshes and moving things | Middle | 1.0 | 0.92 | reached |
-| near light, smoothing, glow and tone together | High | 0.8 | 1.40 | 1.3 at best: what was tried to make them cheaper saved less than 0.1, or flickered |
-| the same four | Middle | 0.4 | 1.16 | 1.1 at best, for the same reason; the time has to come from elsewhere |
-
-Shadows have no goal yet, and need one: at eye level (`pavement`) they take 3.9 ms at Middle, more than half of the whole limit.
+| near meshes | Best, High, Middle | 7.0, 4.5, 2.0 | 5.93, 3.77, 1.89 | reached |
+| land | Middle | 1.1 | 0.86 | reached |
+| far meshes and moving things | Middle | 1.0 | 0.91 | reached |
+| near light, smoothing, glow and tone together | High | 0.8 | 1.41 | 1.3 at best: what was tried to make them cheaper saved less than 0.1, or flickered |
+| the same four | Middle | 0.4 | 1.17 | 1.1 at best, for the same reason; the time has to come from elsewhere |
 
 Best is split up like this: shadows 2.5 ms, opaque surfaces 5.5, occlusion and indirect light 2, reflections 1, sky, clouds and air 1.5,
 water and glass 1, smoothing and finishing 1.3, interface 0.3; the rest is reserve. On the card together at most 3.5 GB: surfaces 700 MB,
