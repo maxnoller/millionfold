@@ -1,17 +1,17 @@
 # The tests: what they cost, and how to write quick ones
 
-More than 1,800 tests run for every change that can reach them. What they cost is paid by everybody who waits for a place on GitHub, where
+More than 2,000 tests run for every change that can reach them. What they cost is paid by everybody who waits for a place on GitHub, where
 twenty machines serve all pull requests.
 
 ## Where the time goes on GitHub
-Measured on 1 January 2027, in seconds on one machine with four cores:
+Measured on 1 January 2027, the tests on 2 January, in seconds on one machine with four cores:
 
 | | |
 |---|---|
 | getting a machine ready | 15 to 30 |
 | types and lint of the whole game | 25 to 30 |
 | compiling the game for a program of tests, however few are in it | 45 to 65 |
-| running all tests once they are compiled | 215 to 310 |
+| running all tests once they are compiled | about 175 |
 | building and packing the game on the older system | 80 to 140 |
 
 - **Blood puts at most 512 tests into one program** and compiles the whole game again for the next 512. So the number of tests counts, and
