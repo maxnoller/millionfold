@@ -37,6 +37,20 @@ Nothing was lost in any of them. The whole year takes 1.8 s at a million and 6.8
 adds up to the unit and follows on the one before. The tests in `stress_year_tests` live through five towns for 200 days each, three of them
 while somebody builds, tears down and changes taxes.
 
+**On 2 January 2027**, 9db75bc, with the share of the processors that `tools/bench.sh` gives and a load of 30 to 32 from other work:
+
+| City | People | A day, fastest / usual | Memory at start / end / most | File | Saving, fastest / usual | Loading, fastest / usual |
+|---|---|---|---|---|---|---|
+| grown anew by the scripted player, valley, seed 7, a million on day 423 | 1,001,761 to 1,016,936 in 12 days | 199 / 218 ms | 334 / 342 / 392 MB | 23 MB | 0.59 / 0.61 s | 0.69 / 0.73 s |
+| generated | 3,296,389 to 3,442,542 in 5 days | 1,148 / 1,320 ms | 490 / 630 / 630 MB | 52 MB | 1.45 / 1.67 s | 1.66 / 1.67 s |
+
+Nothing was lost in either. A generated million went the same way on 1, 4 and 12 threads (`stress same`, 2 days, 51 digests). A day at three
+million looks slower than on 30 December (0.56 s), but only the load differs: in turns with 0.3.0, two rounds of 3 days at a load of 23 to 26, 0.3.0
+took 1.03 and 1.19 s and this version 0.96 and 1.20 s.
+**Not as it was:** from 60,000 people on, a loaded city and the one that lived on agree in all digests, but no longer in every byte of their
+files (`stress keep 60000 2`). The cause is found: the traffic lights that the city puts up by itself were not saved (#322 repairs it). Until
+`stress keep` has run again at a million with that repair, the sentence on equal bytes below holds for December only.
+
 ## Saving and loading
 `stress keep`: saves to a file on the disk, loads it, and lets both cities live on side by side. They agreed after every one of the 25 phases
 of a day, and at the end in every byte that would be saved.
@@ -136,6 +150,9 @@ frame, also those in which other programs held the processor. Work of the proces
 | generated 1M, middle view, now | high | 10.4 to 10.5 ms | 22.2 to 23.1 ms | 45.0 ms | 212 of 2,125 (10 %) | | 14 to 25 |
 | generated 3M, middle view, morning | high | 12.1 to 13.0 ms | 28.0 to 32.1 ms | 45.9 ms | 408 of 1,920 (21 %) | | 14 to 25 |
 | generated 3M, middle view, now | high | 12.2 to 13.3 ms | 28.3 to 32.5 ms | 143.2 ms | 451 of 1,805 (25 %) | | 14 to 25 |
+| *2 January, 9db75bc, one flight of 20 s each, while the desktop used up to a third of the card:* | | | | | | | |
+| grown, 1.0 million, middle view | high | 7.6 ms | 15.3 ms | 33.1 ms | 5 of 1,147 (0.4 %) | | 30 |
+| generated, 3.3 million, middle view | high | 11.8 ms | 35.0 ms | 79.8 ms | 198 of 815 (24 %) | | 30 |
 
 On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
 0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
