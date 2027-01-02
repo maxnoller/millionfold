@@ -1,0 +1,1 @@
+- Repaired: the game no longer ends when many roads are bulldozed in the middle of a day.
