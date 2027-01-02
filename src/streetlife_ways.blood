@@ -233,7 +233,8 @@ pub struct Node {
     turns: u32
     end: u32
     /// `clear[table + i * n + j]`: how far along turn `j` a rear must be before turn `i` is free, quarter metres.
-    /// `broad` says the same for when either of the two is a wide vehicle.
+    /// `broad` says the same for when either of the two is a wide vehicle, and `meet` how far along turn `i` the front of a
+    /// car may get before it can touch another on turn `j` at all.
     table: u32
     /// Lanes that leave: `exits[exit..exit_end]`.
     exit: u32
@@ -304,7 +305,15 @@ pub struct Foot {
 }
 
 @derive(Copy)
-pub struct Zebra { node: u32, foot: u32, group: u8, seconds: f32 }
+pub struct Zebra {
+    node: u32
+    foot: u32
+    group: u8
+    seconds: f32
+    /// The part of it, in metres along the footway, where vehicles leave the junction.
+    from: f32 = 0.0
+    till: f32 = 0.0
+}
 
 /// Where a lane or a pavement crosses a railway: nobody waits between `from`, the line before the barrier, and `till`.
 @derive(Copy)
@@ -329,6 +338,7 @@ pub struct Ways {
     exits: Vec<u32>
     clear: Vec<u8>
     broad: Vec<u8>
+    meet: Vec<u8>
     dirs: Vec<Dir>
     ways: Vec<Way>
     feet: Vec<Foot>
@@ -356,7 +366,7 @@ pub struct Ways {
 
 pub fn Ways.empty() -> Ways {
     Ways {
-        pts: [], lanes: [], nodes: [], exits: [], clear: [], broad: [], dirs: [], ways: [], feet: [], zebras: [], bays: []
+        pts: [], lanes: [], nodes: [], exits: [], clear: [], broad: [], meet: [], dirs: [], ways: [], feet: [], zebras: [], bays: []
         bay_of: [0], segments: [], local: [], corners: [], after: [], before: []
         centre: millionfold.roads.Point { x: 0.0, z: 0.0 }, radius: 0.0, rev: 0
     }
@@ -370,6 +380,7 @@ pub fn Ways.memory(w: Ways) -> Ways {
     m.nodes = w.nodes.clone()
     m.clear = w.clear.clone()
     m.broad = w.broad.clone()
+    m.meet = w.meet.clone()
     m
 }
 
@@ -979,6 +990,7 @@ struct Part {
     exits: Vec<u32>
     clear: Vec<u8>
     broad: Vec<u8>
+    meet: Vec<u8>
     feet: Vec<Foot>
     zebras: Vec<Zebra>
 }
@@ -1200,38 +1212,98 @@ priv fn bends(pts: [Place], l: Lane) -> bool {
     a.x * b.x + a.z * b.z < 0.985
 }
 
-/// The points of a turn, apart by axis so that many can be compared at once, and the box around them.
-struct Trace { x: Vec<f32>, z: Vec<f32>, box: [f32; 4] }
+/// The points of a turn, apart by axis so that many can be compared at once, the box around them, and one around each `SHORT_RUN` pieces.
+struct Trace { x: Vec<f32>, z: Vec<f32>, box: [f32; 4], runs: Vec<[f32; 4]> }
+
+const SHORT_RUN: u64 = 8
+const NO_BOX: [f32; 4] = [1.0e9, 1.0e9, -1.0e9, -1.0e9]
+
+priv fn around(b: [f32; 4], x: f32, z: f32) -> [f32; 4] { [std.f32.min(b[0], x), std.f32.min(b[1], z), std.f32.max(b[2], x), std.f32.max(b[3], z)] }
 
 priv fn trace(pts: [Place], l: Lane) -> Trace {
-    let t = Trace { x: Vec.with_capacity<f32>(l.count.to_u64()), z: Vec.with_capacity<f32>(l.count.to_u64()), box: [1.0e9, 1.0e9, -1.0e9, -1.0e9] }
+    let t = Trace { x: Vec.with_capacity<f32>(l.count.to_u64()), z: Vec.with_capacity<f32>(l.count.to_u64()), box: NO_BOX, runs: [] }
     for p in pts[l.at.to_u64()..(l.at + l.count).to_u64()] {
         t.x.push(p.x)
         t.z.push(p.z)
-        t.box = [std.f32.min(t.box[0], p.x), std.f32.min(t.box[1], p.z), std.f32.max(t.box[2], p.x), std.f32.max(t.box[3], p.z)]
+        t.box = around(t.box, p.x, p.z)
+    }
+    let from: u64 = 0
+    while from + 1 < t.x.len() {
+        let b = NO_BOX
+        for i in from..std.num.min(from + SHORT_RUN + 1, t.x.len()) { b = around(b, t.x[i], t.z[i]) }
+        t.runs.push(b)
+        from += SHORT_RUN
     }
     t
 }
 
 /// The least squared distance from a point to a way.
 priv fn gap2(a: Trace, x: f32, z: f32) -> f32 {
-    let best: f32 = 1.0e9
-    for i in 0..a.x.len() - 1 {
-        let ex = a.x[i + 1] - a.x[i]
-        let ez = a.z[i + 1] - a.z[i]
-        let t = std.f32.clamp(((x - a.x[i]) * ex + (z - a.z[i]) * ez) / std.f32.max(ex * ex + ez * ez, 0.0001), 0.0, 1.0)
-        let dx = a.x[i] + ex * t - x
-        let dz = a.z[i] + ez * t - z
-        best = std.f32.min(best, dx * dx + dz * dz)
+    // First the run whose box is nearest: then most others are farther away than what it gives.
+    let (first, least): (u64, f32) = (0, 1.0e9)
+    for r in 0..a.runs.len() {
+        let d = boxed2(a.runs[r], x, z)
+        if d < least { least = d; first = r }
     }
+    let best = run2(a, first, x, z)
+    for r in 0..a.runs.len() { if r != first && boxed2(a.runs[r], x, z) < best { best = std.f32.min(best, run2(a, r, x, z)) } }
     best
 }
 
+priv fn run2(a: Trace, r: u64, x: f32, z: f32) -> f32 {
+    let best: f32 = 1.0e9
+    for i in r * SHORT_RUN..std.num.min((r + 1) * SHORT_RUN, a.x.len() - 1) { best = std.f32.min(best, piece2(a, i, x, z)) }
+    best
+}
+
+/// The squared distance from a point to the box around a way, which is never more than that to the way.
+@inline
+priv fn boxed2(b: [f32; 4], x: f32, z: f32) -> f32 {
+    let dx = std.f32.max(std.f32.max(b[0] - x, x - b[2]), 0.0)
+    let dz = std.f32.max(std.f32.max(b[1] - z, z - b[3]), 0.0)
+    dx * dx + dz * dz
+}
+
+/// The squared distance from a point to piece `i` of a way.
+@inline
+priv fn piece2(a: Trace, i: u64, x: f32, z: f32) -> f32 {
+    let ex = a.x[i + 1] - a.x[i]
+    let ez = a.z[i + 1] - a.z[i]
+    let t = std.f32.clamp(((x - a.x[i]) * ex + (z - a.z[i]) * ez) / std.f32.max(ex * ex + ez * ez, 0.0001), 0.0, 1.0)
+    let dx = a.x[i] + ex * t - x
+    let dz = a.z[i] + ez * t - z
+    dx * dx + dz * dz
+}
+
+/// The piece of a way that lies nearest to a point.
+priv fn nearest(a: Trace, x: f32, z: f32) -> u64 {
+    let (best, at): (f32, u64) = (1.0e9, 0)
+    for i in 0..a.x.len() - 1 {
+        let d = piece2(a, i, x, z)
+        if d < best { best = d; at = i }
+    }
+    at
+}
+
+/// Whether piece `i` of one way runs against piece `k` of the other, but for ten degrees.
+priv fn passing(a: Trace, i: u64, b: Trace, k: u64) -> bool {
+    let j = std.num.min(k, b.x.len() - 2)
+    let (ax, az) = (a.x[i + 1] - a.x[i], a.z[i + 1] - a.z[i])
+    let (bx, bz) = (b.x[j + 1] - b.x[j], b.z[j + 1] - b.z[j])
+    ax * bx + az * bz < -0.985 * std.f32.hypot(ax, az) * std.f32.hypot(bx, bz)
+}
+
+/// How many points, `step` metres apart, can be left out after one whose squared distance is `near`: they cannot be closer than `goal`.
+@inline
+priv fn past(near: f32, goal: f32, step: f32) -> u64 { (std.f32.max(std.f32.sqrt(near) - goal, 0.0) / (step * 1.02)).to_u64() }
+
 /// Where along `b` a rear has to be before nothing on `b` touches the way `a`, or zero if they never touch:
-/// for cars, and for wide vehicles, whose corners swing out by `more`.
-priv fn overlap(a: Trace, b: Trace, len: f32, reach: f32, more: f32) -> (f32, f32) {
+/// for cars, and for wide vehicles, whose corners swing out by `more`. Cars who pass each other in opposite directions
+/// touch as little as on a straight road, `beside` apart: who turns right does not wait for those who come towards them.
+/// The last number is how far the front of a car on `b` may get before it can touch one on `a`.
+priv fn overlap(a: Trace, b: Trace, len: f32, reach: f32, more: f32, beside: f32) -> (f32, f32, f32) {
     let far = reach + more
-    if a.box[0] > b.box[2] + far || b.box[0] > a.box[2] + far || a.box[1] > b.box[3] + far || b.box[1] > a.box[3] + far { return (0.0, 0.0) }
+    if a.box[0] > b.box[2] + far || b.box[0] > a.box[2] + far || a.box[1] > b.box[3] + far || b.box[1] > a.box[3] + far { return (0.0, 0.0, len) }
     let last: f32 = -1.0
     let wide: f32 = -1.0
     let step = len / (b.x.len() - 1).to_f32()
@@ -1240,22 +1312,41 @@ priv fn overlap(a: Trace, b: Trace, len: f32, reach: f32, more: f32) -> (f32, f3
         k -= 1
         let x = b.x[k]
         let z = b.z[k]
-        if x < a.box[0] - far || x > a.box[2] + far || z < a.box[1] - far || z > a.box[3] + far { continue }
+        let out = boxed2(a.box, x, z)
+        if out >= far * far {
+            k -= std.num.min(k, past(out, far, step))
+            continue
+        }
         let near = gap2(a, x, z)
         if near < far * far && wide < 0.0 { wide = k.to_f32() * step }
-        if near < reach * reach {
+        if near < reach * reach && (near < beside * beside || !passing(a, nearest(a, x, z), b, k)) {
             last = k.to_f32() * step
             break
+        }
+        k -= std.num.min(k, past(near, if wide < 0.0 { far } else { reach }, step))
+    }
+    let first = len
+    if last >= 0.0 {
+        let i: u64 = 0
+        while i <= k {
+            // The nose of a car reaches no farther to the side than the car is wide, however it is turned.
+            let near = boxed2(a.box, b.x[i], b.z[i])
+            if near < beside * beside { near = gap2(a, b.x[i], b.z[i]) }
+            if near < beside * beside {
+                first = std.f32.max((i.to_f32() - 0.5) * step - 0.8, 0.0)
+                break
+            }
+            i += 1 + past(near, beside, step)
         }
     }
     (
         if last < 0.0 { 0.0 } else { std.f32.min(last + step * 0.5 + 0.8, len) },
-        if wide < 0.0 { 0.0 } else { std.f32.min(wide + step * 0.5 + 0.8, len) }
+        if wide < 0.0 { 0.0 } else { std.f32.min(wide + step * 0.5 + 0.8, len) }, first
     )
 }
 
 priv fn build(r: millionfold.roads.Roads, g: Site, old: Ways, known: Vec<u32>, from: u64, to: u64) -> Part {
-    let out = Part { pts: [], lanes: [], nodes: [], exits: [], clear: [], broad: [], feet: [], zebras: [] }
+    let out = Part { pts: [], lanes: [], nodes: [], exits: [], clear: [], broad: [], meet: [], feet: [], zebras: [] }
     for di in from..to {
         let d = g.drafts[di]
         let seat = g.seats[di]
@@ -1426,7 +1517,10 @@ priv fn build(r: millionfold.roads.Roads, g: Site, old: Ways, known: Vec<u32>, f
                 let t = old.nodes[before].table.to_u64()
                 for v in old.clear.view_of()[t..t + n * n] { out.clear.push(v) }
                 for v in old.broad.view_of()[t..t + n * n] { out.broad.push(v) }
+                for v in old.meet.view_of()[t..t + n * n] { out.meet.push(v) }
             } else {
+                let met = out.meet.len()
+                for _ in 0..n * n { out.meet.push(0) }
                 let traces = [trace(out.pts, out.lanes[turns + x]) for x in 0..n]
                 let bent = [bends(out.pts, out.lanes[turns + x]) for x in 0..n]
                 for x in 0..n {
@@ -1442,8 +1536,9 @@ priv fn build(r: millionfold.roads.Roads, g: Site, old: Ways, known: Vec<u32>, f
                         let curved = a.turn != .Ahead || b.turn != .Ahead || bent[x] || bent[y]
                         // Bicycles ride 1.3 m or a little more from the middle of the cars beside them.
                         let reach: f32 = if a.sort == .Bike && b.sort == .Bike { 0.9 } else if light { if curved { 1.9 } else { 1.2 } } else if curved { 3.1 } else { 2.5 }
-                        let (c, e) = overlap(traces[x], traces[y], b.len, reach, if curved { 0.6 } else { 0.2 })
+                        let (c, e, at) = overlap(traces[x], traces[y], b.len, reach, if curved { 0.6 } else { 0.2 }, if light { reach } else { 2.5 })
                         if light && c > 0.0 { c = std.f32.min(c + 1.5, b.len) }
+                        out.meet[met + y * n + x] = std.f32.min(std.f32.floor(at * 4.0), 255.0).to_u8()
                         out.clear.push(std.f32.min(std.f32.ceil(c * 4.0), 255.0).to_u8())
                         out.broad.push(std.f32.min(std.f32.ceil(std.f32.max(c, e) * 4.0), 255.0).to_u8())
                     }
@@ -1486,6 +1581,7 @@ priv fn build(r: millionfold.roads.Roads, g: Site, old: Ways, known: Vec<u32>, f
             out.zebras.push(Zebra {
                 node: seat.node + (if d.ring > 0.0 { k.to_u32() } else { 0 }), foot: seat.foot + 0, group: l.group
                 seconds: len / 1.25
+                from: l.across.l.path() + l.across.middle + l.across.med / 2.0 - 0.5, till: l.across.l.path() + l.across.r.kerb + 0.3
             })
             out.feet.push(Foot {
                 at, count, len, per: (count - 1).to_f32() / len, sort: .Crossing, a: e * 2, b: e * 2 + 1
@@ -1687,6 +1783,7 @@ pub fn Ways.build(r: millionfold.roads.Roads, a: Atlas, centre: millionfold.road
         w.exits.append_copy(p.exits)
         w.clear.append_copy(p.clear)
         w.broad.append_copy(p.broad)
+        w.meet.append_copy(p.meet)
         w.pts.append_copy(p.pts)
     }
     if r.keeps_left() {
@@ -1908,20 +2005,23 @@ pub fn Ways.course(w: Ways, lane: u32, s: f32) -> millionfold.roads.Point {
 @derive(Copy, Eq, Show)
 pub enum Light { Red, Amber, Green }
 
+/// Seconds from the end of one green to the beginning of the next: three of amber, then every way is red.
+pub const BETWEEN: f32 = 4.0
+
 /// The phase a node's signals are in: (group, seconds into it, seconds of green it has).
 pub fn Node.phase(n: Node, time: f64) -> (u8, f32, f32) {
     let cycle: f32 = 0.0
-    for g in 0..n.groups.to_u64() { cycle += n.greens[g] + 5.0 }
+    for g in 0..n.groups.to_u64() { cycle += n.greens[g] + BETWEEN }
     let whole = std.f64.floor((time + n.shift.to_f64()) / cycle.to_f64())
     let t = (time + n.shift.to_f64() - whole * cycle.to_f64()).to_f32()
     for g in 0..n.groups.to_u64() {
-        if t < n.greens[g] + 5.0 { return (g.to_u8(), t, n.greens[g]) }
-        t -= n.greens[g] + 5.0
+        if t < n.greens[g] + BETWEEN { return (g.to_u8(), t, n.greens[g]) }
+        t -= n.greens[g] + BETWEEN
     }
     (0, 0.0, n.greens[0])
 }
 
-/// Three seconds of amber and two when every way is red follow each green.
+/// Three seconds of amber follow each green, and then every way is red, see `BETWEEN`.
 pub fn Node.light(n: Node, group: u8, time: f64) -> Light {
     if n.rule != .Signals { return .Green }
     let (g, t, green) = n.phase(time)
