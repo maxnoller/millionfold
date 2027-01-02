@@ -319,6 +319,11 @@ frame how long its thread ran, waited for a processor, or slept. Two of the seed
 one frame in a hundred: layout and cuttings 10.2 and 8.5 ms before, 4.9 and 6.6 ms now; the longest piece of a road mesh 8.4 and 11.4 ms before, 2.5 and 4.2 ms now.
 The land under a wide ramp takes up to eight frames to follow instead of one.
 
+**Sleep and work** (2 January 2027). On the computer the agents share, most frames over 50 ms in new flights are sleep: the main thread waits until memory that was
+put out, or a piece of the program file, is back from the disk. Waits of 10 to 66 ms for the helper threads of street life belong there, too. The same work without a
+picture on a quiet machine of GitHub with 4 processors, 30 days at 60 frames a second, twice with 4, 3 and 2 threads: street life never slept longer than 1.0 ms. With
+eight other programs on the 4 processors it slept 6 ms at most, and waited up to 18 ms for a processor. So this is left as it is.
+
 **News of houses far away** (1 January 2027). A chunk is drawn anew when a house in it rises, falls, fills, empties or shows its age, in the quiet time of a frame (`CALM`, 0.4 ms). The
 city of a million that `views` and `pace` use is young: it stands for 400 days and still rises. Left to itself for 330 more days on a rented machine:
 
