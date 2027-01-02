@@ -4,7 +4,7 @@ Whatever stands on the screen tells the player a state, a place or the next step
 
 1. **Filled means one thing**: this is chosen, or this is what the window is for. At most one filled button for the latter.
 2. **A page is an underlined word** (`App.pages`, `App.tabs`), **an action a framed button** (`Ui.button`), **one of a list a plain
-   row** (`App.choice`), **yes or no a switch** (`Ui.toggle`).
+   row** (`App.list_row`), **yes or no a switch** (`Ui.toggle`).
 3. **Brick and ochre only where something is wrong** or soon will be. Normal income, costs, work and gauges are in ink and teal.
 4. **Say what is missing, not what is always there**: no "Running", no tick for power.
 5. **A reason is said once**, where it holds: for a whole page at its head, for one row in that row. It says what to do about it.
