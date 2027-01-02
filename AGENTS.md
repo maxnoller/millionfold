@@ -15,6 +15,7 @@ In `tools/`; each explains itself in its first lines. They set the paths, wait f
 | `tools/check.sh` | types, lint and the tests of what you changed; `tools/check.sh land save` only those tests |
 | `tools/turn.sh blood build millionfold.main -o build/millionfold --release` | builds the game when it is your turn |
 | `tools/shots.py now.jpg build/millionfold ui-shot @ 1280 720 found,road` | pictures on one sheet; two programs `before,after` side by side |
+| `tools/turn.sh blood build millionfold.panel_shots.main -o build/panels --release` | then `build/panels DIR/ 1280 720 en 100 start budget`: windows and panels alone as PNG, in seconds, without the graphics card and its queue |
 | `tools/pictures.sh NAME before.jpg after.jpg` | puts pictures online for a pull request |
 | `tools/card.sh measure COMMAND` | alone on the graphics card, for the times of frames; `tools/card.sh queue` shows who has it, who waits, for about how long, and in its last line how many runs of each workspace wait. In each line the agents take turns, so many runs at once bring nobody forward. `tools/card.sh drop TEXT` ends your waiting runs of a state that no longer matters. A program built with `tools/turn.sh` says by itself if its branch has gone on since (`BEHIND` in the queue). `URGENT=1` is for a run of the large town (`million`) that an open pull request or an order of the lead waits for. `… measure build/millionfold views DIR VIEW...` overtakes all scripts, for it needs the card two seconds for each view. Never write a loop around it. In every checkout the `card.sh` of `origin/main` runs, unless the branch changes it |
 | `tools/ab.py VIEW[,VIEW...] OLD NEW...` | compares programs by the time of their frames, in turns, and prints the table; never write a script for it |
@@ -66,8 +67,10 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
   `flock /tmp/millionfold-render.lock env -u DISPLAY LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program … --window`.
 - Temporary files go in a `mktemp -d -p /var/tmp` directory (`/tmp` is memory) and are deleted afterwards. Sources stay in one checkout:
   the compiler starts from nothing in each new folder and with each new `--db`, which takes a minute and up to 1 GB.
-- Rented machines: 60 starts an hour and 200 a day for all of us, so `tools/cloud.sh` shares them (`tools/cloud.sh pool`). Never start
-  one in another way, change the account or switch on paid starts. They have no graphics card, and their times say nothing.
+- Rented machines (`tools/cloud.sh`): **none until 26 January 2027, unless the lead says otherwise.** The hours that the plan includes are used
+  up, and every further one would cost the owner money, so the script refuses (exit code 75). Run it here or on GitHub. Otherwise there are
+  60 starts an hour and 200 a day for all of us (`tools/cloud.sh pool` shows what is left): send there what takes long, not every small build.
+  Never start one in another way, change the account or switch on paid starts. They have no graphics card, and their times say nothing.
 - One worktree per agent; own your files, touch others' files with a few lines at most, and report each such edit.
 
 ## Pull requests
@@ -107,7 +110,13 @@ is green. Nobody pushes to `main`.
 For the lead alone: `tools/pulls.py` (what is open, what collides, and merging), tags, and
 `tools/prune.sh` when the disk is full (`blood cache prune` beside a running build breaks it).
 
-Before every release, in this order:
-1. `tools/medals.sh` (two minutes on rented machines): can gold in the scenarios still be won, and is it still not free? The economy
-   moves these days, and gold lies right at the quickest games. Its first lines say what is right; the days stand in `Scenario.rules`.
-2. `tools/notes.sh join 0.4.0`, then the tag.
+### Releases
+- **When:** a new version every one or two days while as much comes in as now, otherwise when players would notice something. It does
+  not wait for unfinished work: what is not ready goes into the next one.
+- **What it waits for**, and nothing else: everybody's saved towns open; no crash and no loss of a town is known; the last complete run on
+  `main` is green; the long runs are clean; the medals can still be won and are not free; pictures and README are right.
+- `tools/release.sh check 0.4.0` says in seconds which of these hold and what is missing. It starts nothing: `tools/release.sh start soak`
+  and `start medals` do, an hour or two before.
+- `tools/release.sh prepare 0.4.0` makes the branch: notes joined by area, the numbers of the README, the town for `assets/old_saves`, with
+  `PICTURES=1` the pictures. A person then shortens the notes by hand and looks at the pictures. The lead reads, merges and tags.
+- The economy moves these days, and gold lies right at the quickest games: if the medals are wrong, the days stand in `Scenario.rules`.
