@@ -43,9 +43,9 @@ Each sheet has before on the left and after on the right: above the whole pictur
 
 - **The same twice**: people, vehicles, clouds and rain stand in the same places in every run, in whatever order the views are taken.
   Only birds and a few other small things far away differ, at most one point in a thousand. A larger difference comes from the program.
-- **The same town**: Velmouth is `velmouth-2` since 2 January 2027 (#310: another till, other people, newer ramps). A program from before
-  shows `velmouth-1` and still finds it in its store. Compare two programs with the same one, both from before or both from after:
-  `tools/ab.py` refuses others, and measurements from before have to be taken anew on both sides once your branch has #310.
+- **The same town**: Velmouth is `velmouth-3` since 2 January 2027 (other people, newer ramps, lines in colour). A program from before
+  shows `velmouth-1` or `velmouth-2` and still finds it in its store. Compare two programs with the same one, both from before or both from after:
+  `tools/ab.py` refuses others, and measurements from before have to be taken anew on both sides once your branch has the new one.
 - **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
   and hardly touch the middle one.
 - **Memory** is what the driver counts for this program alone. Called without `tools/card.sh` it is what was free before the game
