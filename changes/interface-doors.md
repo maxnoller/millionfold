@@ -1,0 +1,2 @@
+- **The figures at the top are doors**: a click on the mood says what makes it, one on the demand why people come.
+- **The message about honours leads to them**, and the new ones are marked there.
