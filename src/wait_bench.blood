@@ -1,0 +1,153 @@
+/// Plays a saved city at top speed as `pace` does, with random orders and the days behind the frames, but without a picture. It tells
+/// of each part of a frame how long its own thread ran, how long it waited for a processor and how long it slept, which here can only
+/// be for its helpers: the work of the threads that `std.tasks` shares out.
+///     blood build --release millionfold.wait_bench.main -o PROGRAM; PROGRAM FILE [SECONDS] [SEED] [still]
+/// FILE may be a number of people, for a city made on the spot. With `still` no day passes beside the frames.
+namespace millionfold.wait_bench
+
+const PARTS: [str; 4] = ["step", "order", "street life", "send off and welcome"]
+
+/// What a part did in one frame, in nanoseconds.
+@derive(Copy)
+struct Lap { whole: u64, ran: u64, queued: u64, part: u64, frame: u64, day: bool }
+
+fn Lap.slept(l: Lap) -> u64 { l.whole - std.num.min(l.ran + l.queued, l.whole) }
+
+priv fn ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}" }
+
+priv fn number(text: str, other: u64) -> u64 { (try std.num.parse_u64(text)).ok() ?? other }
+
+/// The stopwatch of a frame.
+struct Watch { laps: Vec<Lap> = [], at: u64 = 0, clocks: [u64; 2] = [0, 0], frame: u64 = 0, day: bool = false }
+
+fn Watch.begin(mut w: Watch) needs { std.sys.Fs } {
+    let c = millionfold.app.clocks()
+    w.clocks = [c.0, c.1]
+    w.at = std.perf.now_ns()
+}
+
+fn Watch.lap(mut w: Watch, part: u64) needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    let c = millionfold.app.clocks()
+    w.laps.push(Lap { whole: now - w.at, ran: c.0 - w.clocks[0], queued: c.1 - w.clocks[1], part, frame: w.frame, day: w.day })
+    w.clocks = [c.0, c.1]
+    w.at = std.perf.now_ns()
+}
+
+struct Play { a: millionfold.app.App, whim: millionfold.app.Whim, town: millionfold.streetlife.town.Town, street: millionfold.streetlife.Street
+    rescue: millionfold.streetlife.rescue.Rescue = millionfold.streetlife.rescue.Rescue {}, post: millionfold.surveyor.Post = millionfold.surveyor.Post {}
+    owed: f32 = 0.0, next: u64 = 0, watch: Watch = Watch {}
+}
+
+priv fn Play.frame(mut p: Play) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let begun = std.perf.now_ns()
+    let k = p.watch.frame.to_f32()
+    let mid = millionfold.world.middle()
+    p.a.aim.dist = 60.0 + 45.0 * std.f32.sin(k * 0.011)
+    p.a.aim.x = mid + 110.0 * std.f32.sin(k * 0.004)
+    p.a.aim.z = mid + 110.0 * std.f32.cos(k * 0.003)
+    let wish: Option<millionfold.app.Command> = .None
+    if begun >= p.next {
+        p.whim.frames += 20
+        wish = .Some(p.whim.think(p.a))
+        p.next = begun + 1_000_000_000
+    }
+    p.watch.begin()
+    let none: Vec<millionfold.gl.Input> = []
+    p.a.step(mut none, 1.0 / 60.0, 1600, 900)
+    p.watch.lap(0)
+    if move wish is .Some(x) {
+        let _ = p.a.order(x)
+        p.watch.lap(1)
+    }
+    let at = millionfold.roads.Point { x: p.a.camera.x, z: p.a.camera.z }
+    if p.a.camera.dist <= 110.0 { let _ = millionfold.streetlife.town.go_on(mut p.town, mut p.street, mut p.rescue, mut p.post, mut p.owed, p.a.city, at, p.a.hour, p.a.pace(1.0 / 60.0)) }
+    p.watch.lap(2)
+    p.watch.frame += 1
+    let spent = std.perf.now_ns() - begun
+    if spent < 16_666_667 { std.sys.Clock.sleep(std.time.nanos(16_666_667 - spent)) }
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let still = args.contains("still")
+        let a = millionfold.app.App.new(millionfold.glyphs.Font.even(), 7)
+        let people = number(args.get(0) ?? "", 0)
+        let c = if people > 0 { millionfold.lively.build(7, people) catch { _ => { std.sys.Stdio.eprintln("no such city"); return 1 } } }
+            else {
+                let (known, _) = millionfold.save.load(args.get(0) ?? "") catch { _ => { std.sys.Stdio.eprintln("no such city"); return 1 } }
+                known
+            }
+        a.city = move c
+        a.city.w.unlimited = true
+        if a.city.w.water.len() == 0 { a.city.w.water = millionfold.terraform.settle(a.city.w.height) }
+        a.city.w.estate.clear()
+        a.settle_in()
+        a.spare = [millionfold.app.picture(mut a.city)]
+        a.settings.halts = 0
+        a.settings.autosave = 0
+        a.begun = true
+        a.modal = .None
+        a.speed = if still { 0 } else { 3 }
+        let street = millionfold.streetlife.Street.new(7, millionfold.streetlife.Limits {})
+        let p = Play { a: move a, whim: millionfold.app.Whim.new(number(args.get(2) ?? "", 31)), town: millionfold.streetlife.town.Town.new(), street: move street }
+        let streets = millionfold.surveyor.Surveyor.open()
+        for _ in 0u64..90 {
+            p.frame()
+            streets.trade(mut p.post)
+        }
+        p.watch.laps.clear()
+        let first = p.a.city.w.day
+        let days: Vec<u64> = []
+        let until = std.perf.now_ns() + number(args.get(1) ?? "", 30) * 1_000_000_000
+        while std.perf.now_ns() < until {
+            p.frame()
+            streets.trade(mut p.post)
+            p.watch.begin()
+            if p.a.next_errand() is .Some(e) {
+                p.watch.lap(3)
+                p.watch.day = true
+                let gone = std.perf.now_ns()
+                let real = std.sync.Mutex.new(move e)
+                let again = true
+                while again {
+                    scope {
+                        let work = fork { real.with { mut e => e.run() } }
+                        while !work.is_finished() {
+                            p.frame()
+                            streets.trade(mut p.post)
+                        }
+                        std.tasks.Task.join_ok(move work)
+                    }
+                    again = real.with { mut e => p.a.hand_over(mut e) }
+                }
+                days.push(std.perf.now_ns() - gone)
+                p.watch.day = false
+                p.watch.begin()
+                p.a.welcome(std.sync.Mutex.into_inner(move real))
+                p.watch.lap(3)
+            }
+        }
+        let _ = millionfold.surveyor.Surveyor.close(move streets)
+        days.sort_u64()
+        std.sys.Stdio.eprintln("${p.watch.frame} frames, ${p.a.city.w.day - first} days, one takes ${if days.len() > 0 { ms(days[days.len() / 2]) } else { "0" }} ms, ${std.tasks.Tasks.width()} threads; ms of each part, half of them / one in a hundred / the longest")
+        for day in [false, true] {
+            for k in 0u64..PARTS.len {
+                let mine: Vec<Lap> = [l for l in p.watch.laps if l.part == k && l.day == day]
+                if mine.len() == 0 { continue }
+                let n = mine.len()
+                let line: str = "${PARTS[k]}${if day { ", a day beside it" } else { ", alone" }}: $n times"
+                let sets: [(str, Vec<u64>); 4] = [("whole", [l.whole for l in mine]), ("ran", [l.ran for l in mine]), ("queued", [l.queued for l in mine]), ("slept", [l.slept() for l in mine])]
+                for s in mut sets {
+                    s.1.sort_u64()
+                    line.push("; ${s.0} ${ms(s.1[n / 2])} / ${ms(s.1[(n - 1) * 99 / 100])} / ${ms(s.1[n - 1])}")
+                }
+                let over: u64 = 0
+                for l in mine { if l.slept() > 10_000_000 { over += 1 } }
+                std.sys.Stdio.eprintln("$line; slept over 10 ms: $over")
+            }
+        }
+        0
+    }
+}
