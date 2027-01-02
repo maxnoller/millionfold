@@ -31,6 +31,16 @@ rest, and the player can choose another share (`Settings.sharp`). That was a ste
 shares stay where they are, `million` at High is also measured with all points ([the last line](views.md#the-time-a-frame-may-take)),
 and that line has to fall as well. Best draws all of them.
 
+Goals for single passes of `million`, in ms. A limit, or a goal, counts as reached when the time is 3 % under it in every round:
+
+| Pass | Level | Goal | 0.4.0 | What we expect |
+|---|---|---|---|---|
+| near meshes | Best, High, Middle | 7.0, 4.5, 2.0 | 5.93, 3.77, 1.89 | reached |
+| land | Middle | 1.1 | 0.86 | reached |
+| far meshes and moving things | Middle | 1.0 | 0.91 | reached |
+| near light, smoothing, glow and tone together | High | 0.8 | 1.41 | 1.3 at best: what was tried to make them cheaper saved less than 0.1, or flickered |
+| the same four | Middle | 0.4 | 1.17 | 1.1 at best, for the same reason; the time has to come from elsewhere |
+
 Best is split up like this: shadows 2.5 ms, opaque surfaces 5.5, occlusion and indirect light 2, reflections 1, sky, clouds and air 1.5,
 water and glass 1, smoothing and finishing 1.3, interface 0.3; the rest is reserve. On the card together at most 3.5 GB: surfaces 700 MB,
 meshes 1 GB, shadows 300 MB, pictures of the frame 500 MB. A start takes at most two seconds longer than in 0.3.0, once the prepared

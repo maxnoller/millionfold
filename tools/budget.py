@@ -5,6 +5,7 @@ Takes million, night, towers and pavement (or the views named) at Best, High and
 table for docs/views.md. Exit code 1: a line of AFTER is not 3 % under its limit in every round, or a measurement was disturbed each time. Both programs must know `millionfold views`; what each pass takes is told
 by those from January 2027 on. A last line, which has no limit, is `million` at High with all points of the picture drawn in each frame
 (AFTER alone, `--sharp 100`): High and Middle draw fewer, and the passes themselves shall go on getting cheaper. URGENT=1 lets `million` go before others at the card.
+`-` as BEFORE measures AFTER alone. KEEP=DIR keeps all that was measured.
 Without a card, or beside another program on it, the figures say nothing.
 """
 import os
@@ -154,15 +155,15 @@ def row(view, level, before, after):
     worst = max(r.ms for r in after)
     fits = worst <= limit * (1 - MARGIN)
     answer = "yes" if fits else f"**no, +{worst - limit:.1f}**" if worst > limit else "**no margin**"
-    cells = [view, level.capitalize(), f"{limit:.0f}", " ".join(f"{r.ms:.2f}" for r in before), " ".join(f"{r.ms:.2f}" for r in after),
+    cells = [view, level.capitalize(), f"{limit:.0f}", " ".join(f"{r.ms:.2f}" for r in before) or "–", " ".join(f"{r.ms:.2f}" for r in after),
              answer, ", ".join(f"{name} {t:.2f}" for name, t in dear) or "–"]
     return "| " + " | ".join(cells) + " |", fits
 
 
 def main(args):
-    if len(args) < 2 or args[0].startswith("-"):
+    if len(args) < 2 or args[0].startswith("-") and args[0] != "-":
         sys.exit(__doc__)
-    programs = {"before": str(Path(args[0]).resolve()), "after": str(Path(args[1]).resolve())}
+    programs = {which: str(Path(p).resolve()) for which, p in zip(("before", "after"), args) if p != "-"}
     os.chdir(Path(__file__).resolve().parent.parent)
     views = args[2:] or VIEWS
     rounds = int(os.environ.get("PAIRS", "2"))
@@ -174,6 +175,8 @@ def main(args):
     pairs = [(r, town, level) for r in range(rounds) for town in towns for level in LIMITS]
     beside = all(asks(p) for p in programs.values())
     with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(64) as line:
+        work = os.environ.get("KEEP") or work
+
         def one(pair, which, **how):
             r, town, level = pair
             return take(programs[which], Path(work, str(r), which, level, town[0]), level, town, **how)
@@ -220,8 +223,8 @@ def main(args):
         for v in views:
             first = next(t[0] for t in towns if v in t)
             for level in LIMITS:
-                got = [[g for r in range(rounds) if (g := found(Path(work, str(r), w, level, first), v))] for w in programs]
-                line, fits = row(v, level, *got) if all(got) else (f"| {v} | {level.capitalize()} | {LIMITS[level]:.0f} | | | **not measured** | |", False)
+                got = [[g for r in range(rounds) if (g := found(Path(work, str(r), w, level, first), v))] if w in programs else [] for w in ("before", "after")]
+                line, fits = row(v, level, *got) if all(got[-len(programs):]) else (f"| {v} | {level.capitalize()} | {LIMITS[level]:.0f} | | | **not measured** | |", False)
                 good = good and fits
                 print(line)
         if whole := [g for out in full if (g := found(out, "million"))]:
