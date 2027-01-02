@@ -15,7 +15,7 @@
 
 </div>
 
-![Towers of many shapes beside a wide river in the evening sun](docs/pictures/evening.jpg)
+![Towers by the water in the evening sun, a beach and trees below them](docs/pictures/evening.jpg)
 
 Millionfold is an original city-builder. You draw the streets, and people move in: each resident has a home, a job or a
 school, a purse, a family and a way to work, and every car you see is going somewhere. The whole game, simulation,
@@ -27,62 +27,65 @@ It is playable and still in development.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/pictures/velmouth-market.jpg" alt="Striped market stalls on a cobbled square, with people walking between them"><br><sub>Market day in the old centre</sub></td>
-<td width="50%"><img src="docs/pictures/velmouth-shopping-street.jpg" alt="Cars queue at a crossing, people wait at a bus stop"><br><sub>Rush hour: cars queue, turn, give way and park</sub></td>
+<td width="50%"><img src="docs/pictures/market.jpg" alt="Striped stalls with fruit on a cobbled square, with people buying"><br><sub>Market day in the old centre</sub></td>
+<td width="50%"><img src="docs/pictures/street.jpg" alt="People walk past shops, trees stand between the pavement and the road"><br><sub>As many walk and drive here as the trips of the residents ask for</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/velmouth-riverside.jpg" alt="An avenue along the river towards tall houses at sunset"><br><sub>Along the river at sunset</sub></td>
-<td><img src="docs/pictures/downtown.jpg" alt="Towers of many shapes along avenues with trees"><br><sub>Every building is made by rules, not taken from a library</sub></td>
+<td><img src="docs/pictures/bay.jpg" alt="A river bay with a bridge on cables, an old town on one side and towers on the other"><br><sub>Velmouth, the city to visit, with its river and its bay</sub></td>
+<td><img src="docs/pictures/farmland.jpg" alt="Fields, farms and a river with a sailing boat, the towers of the city far behind"><br><sub>Farms around the city grow what its works and shops need</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/velmouth-snow.jpg" alt="The market square and the town hall under snow"><br><sub>Four seasons, with weather that people and heating feel</sub></td>
-<td><img src="docs/pictures/velmouth-towers-at-dusk.jpg" alt="Shop fronts and street lamps along an avenue at dusk"><br><sub>Lamps, shop fronts and headlights at dusk</sub></td>
+<td><img src="docs/pictures/harbour.jpg" alt="Cranes lift containers on a quay, a ship lies beyond"><br><sub>Freight comes by lorry, rail, ship and plane</sub></td>
+<td><img src="docs/pictures/museum.jpg" alt="A museum with columns and a glass roof on its square"><br><sub>Every building is made by rules, in four styles</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/garden-suburb.jpg" alt="Rings of small houses among autumn woods around a monument"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
-<td><img src="docs/pictures/velmouth-garden-suburb.jpg" alt="Houses with gardens and fences along a bending street"><br><sub>A garden suburb from near</sub></td>
+<td><img src="docs/pictures/snow.jpg" alt="Houses, pines and a road under snow, the towers far behind"><br><sub>Winter: snow on roofs, trees and roads, and higher use of power</sub></td>
+<td><img src="docs/pictures/night.jpg" alt="Lit windows and street lamps around a crossing with trees"><br><sub>Lamps, windows and headlights after dark</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/velmouth-harbour.jpg" alt="A container ship at the quay under blue cranes, mirrored in the water"><br><sub>Freight comes by lorry, rail and ship</sub></td>
-<td><img src="docs/pictures/night.jpg" alt="Thousands of lit windows between a dark river and lamplit streets"><br><sub>Night over the big city</sub></td>
+<td><img src="docs/pictures/million.jpg" alt="Towers and streets up to the horizon"><br><sub>A city of a million, made by a generator</sub></td>
+<td><img src="docs/pictures/bend.jpg" alt="A street is being drawn in a bend between fields, with its length and price"><br><sub>Streets bend as you draw them, and lots follow</sub></td>
 </tr>
 <tr>
-<td><img src="docs/pictures/transit-lines.jpg" alt="Three bus lines drawn on the town, with their riders"><br><sub>Draw lines stop by stop, and see who rides</sub></td>
-<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>Twenty-seven maps show what helps and what hurts</sub></td>
+<td><img src="docs/pictures/resident.jpg" alt="A sheet about one resident: mood, health, home, work and the way there"><br><sub>Follow anyone, and see what makes up their mood</sub></td>
+<td><img src="docs/pictures/land-value.jpg" alt="The city coloured by the value of its land"><br><sub>The map of land value, and what it is under the pointer</sub></td>
 </tr>
 </table>
 
-<sub>All pictures come straight from the game. Most show Velmouth, a city of 200,000 on a river bay that a script built with a
-player's own orders: "Visit a city" on the start screen takes you there. The big city by the river was laid out by a generator, and
-the town with the interface was played by a script.</sub>
+![The same crossing at four hours of a day, and in spring, summer, autumn and winter](docs/pictures/hours-and-seasons.jpg)
+
+<sub>All pictures come straight from the game at its level "Best", made smaller and not retouched. All but the million show
+Velmouth, a city of more than 170,000 people on a river bay that a script built with a player's own orders: "Visit a city" on the start
+screen takes you there.</sub>
 
 ## What you can do
 
 - **Roads as you like them.** Bends, arcs, grids at any angle, bridges, tunnels, roundabouts and interchanges, on lots that
-  follow the street. Bend and move them later, and keep right or left.
+  follow the street. Bend and move them later. Traffic keeps right or left.
 - **An economy that adds up.** Goods travel from field and mine through works to the shops. The budget books every coin and
   says why it changed.
 - **A city that moves.** Buses, trams, metro, trains and ferries, lorries, taxis, bicycles, harbours and
   airports. Speed limits by road and by district.
-- **Services with limits.** Beds, school places, hearses, ploughs, cables and pipes, each with its own vehicles and queues.
+- **Services with limits.** Beds, school places, care for the very old, hearses, ploughs, cables and pipes: what is short has a queue.
 - **People with lives.** Follow anyone through the day, read their story, and see what lifts or spoils their mood.
+- **Somebody to ask.** The advisor names what the city lacks, how much of it and where. Twenty-nine maps show the rest.
 - **Land to shape.** Six kinds of land 16 km across, rivers that flow and flood, forests that grow, and a map editor.
-- **Districts, policies, scenarios**, disasters if you want them, a photo studio, camera flights and time-lapses.
+- **Districts with wishes, policies, scenarios**, disasters as often as you choose, a photo studio, camera flights and time-lapses.
 - **Mods** with buildings, rules, land and Lua scripts. English and German. A full set of adjustable keys.
 
 ## A million, measured
 
-A scripted player took an empty map to a million residents with the city's own money. On a six-core Ryzen 5 2600X with a
-GTX 1080, at 1600 × 900 and high quality:
+A scripted player took an empty map to a million residents with the city's own money. Measured on 2 January 2027 with the
+state of 9db75bc, on a six-core Ryzen 5 2600X with a GTX 1080, on a busy computer:
 
-| | A grown city of 1.0 million | A generated city of 3.0 million |
+| | The grown city, 1.0 million | A generated city, 3.3 million |
 |---|---|---|
-| A day in the city, usual | 0.25 s | 1.7 s |
-| Memory of the simulation, at most | 371 MB | 647 MB |
-| A picture, usual | 4 to 6 ms | about 14 ms |
-| Size of a saved city | 18 MB | 50 MB |
+| A day in the city, usual | 0.22 s | 1.3 s |
+| Memory of the simulation, at most | 392 MB | 630 MB |
+| Saving, and size of the file | 0.6 s, 23 MB | 1.7 s, 52 MB |
+| A picture at 1600 × 900, level "Rich", usual | 8 ms | 12 ms |
 
-Over a year every resident, every coin and every piece of goods was counted, and none was lost. The same start gives the
+In these days every resident, every coin and every piece of goods was counted, and none was lost. The same start gives the
 same city on 1, 4 or 12 threads. Single pictures still take much longer than the usual ones; [scale.md](docs/scale.md) has
 all figures, the bad ones too.
 
@@ -105,7 +108,7 @@ build/millionfold
 ```
 
 - `blood check` and `blood test --release` must pass. `tools/shard.py 1 8` runs an eighth of the tests, of which there are
-  more than 1,800. CI runs them all, and starts the packed game on a machine without a screen.
+  more than 2,000. CI runs them all, and starts the packed game on machines without a screen.
 - [docs/features.md](docs/features.md) names every ability, the tests that prove it, and the gaps that are left.
 - [AGENTS.md](AGENTS.md) has the rules for working on the code. Most of the game was written by AI agents that follow them.
 

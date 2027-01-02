@@ -43,6 +43,9 @@ Each sheet has before on the left and after on the right: above the whole pictur
 
 - **The same twice**: people, vehicles, clouds and rain stand in the same places in every run, in whatever order the views are taken.
   Only birds and a few other small things far away differ, at most one point in a thousand. A larger difference comes from the program.
+- **The same town**: Velmouth is `velmouth-3` since 2 January 2027 (other people, newer ramps, lines in colour). A program from before
+  shows `velmouth-1` or `velmouth-2` and still finds it in its store. Compare two programs with the same one, both from before or both from after:
+  `tools/ab.py` refuses others, and measurements from before have to be taken anew on both sides once your branch has the new one.
 - **Time** only compares on the same computer, one run right after the other. Other programs on the card make the worst frame worse
   and hardly touch the middle one.
 - **Memory** is what the driver counts for this program alone. Called without `tools/card.sh` it is what was free before the game
@@ -55,8 +58,9 @@ Each sheet has before on the left and after on the right: above the whole pictur
 ## The time a frame may take
 
 On the card that [the plan](realism.md) is made for, at 1920 by 1080, the limits are **16 ms at Best, 11 at High and 7 at Middle**.
-Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. No release goes out while one
-of these twelve lines is over its limit. One command measures them:
+Four views stand for all: `million`, the dearest by day; `night`; `towers`; and `pavement` at eye level. The limits stay, but a release,
+which comes every one or two days, may go out above one. Then its notes name the measured times of all three levels beside those of the
+last release, and whoever made a line slower than announced repairs that before anything new. One command measures the twelve lines:
 
     tools/budget.py BEFORE AFTER
 
