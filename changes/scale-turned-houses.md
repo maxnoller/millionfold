@@ -1,0 +1,1 @@
+- Repaired: from afar a wall no longer goes missing when a house gives way to one of the same design that faces another way.
