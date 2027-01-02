@@ -47,9 +47,8 @@ while somebody builds, tears down and changes taxes.
 Nothing was lost in either. A generated million went the same way on 1, 4 and 12 threads (`stress same`, 2 days, 51 digests). A day at three
 million looks slower than on 30 December (0.56 s), but only the load differs: in turns with 0.3.0, two rounds of 3 days at a load of 23 to 26, 0.3.0
 took 1.03 and 1.19 s and this version 0.96 and 1.20 s.
-**Not as it was:** from 60,000 people on, a loaded city and the one that lived on agree in all digests, but no longer in every byte of their
-files (`stress keep 60000 2`). The cause is found: the traffic lights that the city puts up by itself were not saved (#322 repairs it). Until
-`stress keep` has run again at a million with that repair, the sentence on equal bytes below holds for December only.
+**Saved and loaded again**, a city stays the same in every byte (`stress keep`, 2 days each, with the traffic lights saved since #322): 67,231 and 249,710 people
+at 48268b6e, 1,092,786 and 3,119,135 at ec80b3d6. In between, from 60,000 people on, the lights that the city puts up by itself were lost in the file.
 
 ## Saving and loading
 `stress keep`: saves to a file on the disk, loads it, and lets both cities live on side by side. They agreed after every one of the 25 phases
@@ -192,7 +191,14 @@ Translating has two halves. One after the other, the programs that `tools/shader
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
 the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Another process can, if it is the only one
 and has ended before the game draws for the first time: the driver reads its store once, and of two processes that fill it at the same time it reads only one. So a
-helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). On a crowded computer (load 23, others drew on the card) the page alone took 23.9 s. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile.
+On 2 January 2027 (98be5e07, all 12 processors busy, load 20 to 28) nine first starts showed a saved city of a million after 20.6 to 23.2 s, of which the page took 15.2 to 18.3 s.
+
+While the helper works, the game must give the card nothing. Building the scene beside it, without making a single program, was tried: the driver then looks into its store too
+early and makes everything a second time (first picture after 37 to 40 s, `main` in turns 21 to 23 s). Which call does it is not known. Working out only what needs no card beside
+the page (houses, tables of the sky, farmland, grain) is safe, but saved 0.3 s of 21, less than two starts differ by, so it was left out.
+
+Making the code of the card is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
 
 | Program | Instructions | Both halves, alone | Code of the card |
 |---|---|---|---|
