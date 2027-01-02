@@ -182,7 +182,9 @@ prepare)
     trap undo EXIT
     trap 'exit 130' INT TERM HUP
     tools/turn.sh blood build millionfold.oldtown.main -o "$work/oldtown" --release
-    "$work/oldtown" "$work" "old$n" 2>&1 | tee "$work/said"
+    # It ends with 1 if the game refused one of its orders, and then the town is not what it should be.
+    "$work/oldtown" "$work" "old$n" > "$work/said" 2>&1 || { cat "$work/said" >&2; exit 1; }
+    cat "$work/said"
     python3 tools/release_town.py "old$n" "$number" "$commit" "$work/said"
     cp "$work/old$n.city" assets/old_saves/
     echo "-- notes and README"
