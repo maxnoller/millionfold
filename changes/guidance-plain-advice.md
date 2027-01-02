@@ -1,0 +1,2 @@
+- **The advisor** names first what the city can build today, says more in fewer words, and has its buttons in one row
+- **A loss that passes by itself** is no advice any more while the money lasts for more than twenty years
