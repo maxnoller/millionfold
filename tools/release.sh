@@ -4,12 +4,13 @@
 #   tools/release.sh start soak|medals     starts what takes minutes: the long runs on GitHub (all, or those whose name fits a third
 #                                          word), or the medals of the scenarios on rented machines, whose table stays for `check`
 #   tools/release.sh prepare 0.4.0         makes the branch release/0.4.0 from origin/main: the notes joined, the numbers of the
-#                                          README, the town for assets/old_saves, and the pictures if PICTURES=1 (they need the card)
+#                                          README, the town for assets/old_saves, and the pictures if PICTURES=1 (they need the card).
+#                                          NOTES=FILE takes a finished text for the notes, see tools/notes.sh
 # `check` says "ok", "NO" (the release waits for it), "prepare" (that command does it) or "look" (only a person can tell), and ends
 # with 1 if there is a NO. FRESH=24 is how many hours older than main a long run may be.
 set -eu
 cd "$(dirname "$0")/.."
-usage() { sed -n 2,9p "$0"; exit 2; }
+usage() { sed -n 2,11p "$0"; exit 2; }
 verb=${1:-}
 fresh=${FRESH:-24}
 main=${MAIN:-origin/main} # another one only to try this script
@@ -80,7 +81,7 @@ towns() {
     row=$(grep -F "release \`$last\`" $readme || true)
     if [ -n "$row" ]; then ok "$(ls assets/old_saves/*.city | wc -l) towns of older versions open: the tests of all of them belong to the complete run"
     else no "no town of $last in assets/old_saves"; fi
-    row=$(grep -F "release \`v$number\`" $readme || true)
+    row=$(grep -F "release \`v$number\`" $readme | tail -1 || true)
     if [ -z "$row" ]; then todo "the town that $number leaves in assets/old_saves"; return; fi
     commit=$(echo "$row" | cut -d'|' -f3 | tr -d ' ')
     moved=$(git rev-list --count "$commit..$main" -- src/save.blood)
@@ -167,12 +168,13 @@ start)
 prepare)
     version "${2:-}"
     [ -z "$(git status --porcelain)" ] || { echo "this checkout has changes of its own" >&2; exit 2; }
+    work=$(mktemp -d -p /var/tmp release.XXXX)
+    trap 'rm -rf "$work"' EXIT
+    [ -z "${NOTES:-}" ] || cp "$NOTES" "$work/notes"
     from=$(git branch --show-current)
     from=${from:-$(git rev-parse HEAD)}
     git switch -q --no-track -c "release/$number" "$main"
     commit=$(git rev-parse --short=7 HEAD)
-    echo "-- the town that $number leaves"
-    work=$(mktemp -d -p /var/tmp release.XXXX)
     n=$(($(ls assets/old_saves/old*.city | sed 's/.*old\([0-9]*\)\.city/\1/' | sort -n | tail -1) + 1))
     # What ends half way leaves nothing behind.
     undo() {
@@ -181,15 +183,16 @@ prepare)
     }
     trap undo EXIT
     trap 'exit 130' INT TERM HUP
+    # First what fails in a second.
+    tools/notes.sh join "$number" ${NOTES:+"$work/notes"}
+    python3 tools/readme_numbers.py --write
+    echo "-- the town that $number leaves"
     tools/turn.sh blood build millionfold.oldtown.main -o "$work/oldtown" --release
     # It ends with 1 if the game refused one of its orders, and then the town is not what it should be.
     "$work/oldtown" "$work" "old$n" > "$work/said" 2>&1 || { cat "$work/said" >&2; exit 1; }
     cat "$work/said"
     python3 tools/release_town.py "old$n" "$number" "$commit" "$work/said"
     cp "$work/old$n.city" assets/old_saves/
-    echo "-- notes and README"
-    tools/notes.sh join "$number"
-    python3 tools/readme_numbers.py --write
     if [ -n "${PICTURES:-}" ]; then
         echo "-- pictures"
         tools/turn.sh blood build millionfold.main -o "$work/millionfold" --release
@@ -200,8 +203,8 @@ prepare)
     from=""
     cat <<N
 release/$number is ready here. What is left:
-  1. CHANGELOG.md: shorten the section $number by hand to what a player wants to know; the largest areas stand first
-  2. tools/release.sh check $number, and tools/check.sh old_saves for the new town
+  1. CHANGELOG.md: read the section $number, and shorten it by hand to what a player wants to know
+  2. tools/release.sh check $number, and tools/check.sh old_saves save_fields for the new town
   3. git push -u origin HEAD, the pull request, and after its merge the tag v$number on that commit
 N
     ;;

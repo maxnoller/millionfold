@@ -14,6 +14,7 @@ lets them live on.
 | `old6.city` | 083db04 | release `v0.1.0` | 6,036 | 2,389,929 | 194 |
 | `old7.city` | 3958c53 | release `v0.2.0`, with speed limits | 6,201 | 2,400,586 | 169 |
 | `old8.city` | b076921 | release `v0.3.0`, traffic on the left | 6,207 | 2,418,493 | 163 |
+| `old9.city` | b076921 | release `v0.3.0` with a bit of everything | 6,922 | 27,036,008 | 189 |
 
 It is the same town in the first five: a plain with a river, 592 tiles of road, homes, shops and industry, a gas plant, a pump, a
 school, a clinic, a fire house and a park, after 30 days. In all but the first, the park and a rule belong to the mod `towers`,
@@ -23,6 +24,12 @@ From the first release on, `src/oldtown.blood` builds the town by the orders a p
 edge, bent roads, a district with two rules, a bus line, a loan, and a rule and a building of the mods that come with the game,
 after 40 days.
 
-Every release gets such a town, written by the program of the release, with a row here and in the test: `tools/release.sh prepare` does
-it. By hand: `blood build millionfold.oldtown.main -o oldtown --release && ./oldtown FOLDER oldN`. If a release brings something new that is
+`old9` was written by the program of 0.3.0 as well, but by a later `src/oldtown.blood`, which builds a bit of everything that is saved:
+railways for people and goods, ships, ferries and planes with their vehicles, a tram, a metro, a bridge, pipes, a contract, students,
+patients, a town just hit by a storm, decoration and life stories. `src/save_fields_tests.blood` leaves out of it what each version did not write.
+
+Every release gets such a town, written by the program of the release. `tools/release.sh prepare` writes it, with a row here and in
+`src/old_saves_tests.blood`, and enters it in `src/save_fields_tests.blood`: among the versions, and as the town with everything in place of the
+one before, for only then are the new fields tested with something in them. By hand:
+`blood build millionfold.oldtown.main -o oldtown --release && ./oldtown FOLDER oldN`. If a release brings something new that is
 saved, let `oldtown` build it, too. When the format of saves changes between two releases, add one as well.

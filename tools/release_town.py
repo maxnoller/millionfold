@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Enters the town that a release leaves in assets/old_saves/README.md and src/old_saves_tests.blood; tools/release.sh calls it.
+"""Enters the town that a release leaves in assets/old_saves/README.md, src/old_saves_tests.blood and src/save_fields_tests.blood;
+tools/release.sh calls it.
 
 usage: tools/release_town.py old9 0.4.0 COMMIT FILE     FILE holds what src/oldtown.blood said when it wrote the town
 """
@@ -28,6 +29,22 @@ def main(town: str, number: str, commit: str, said: str):
                f'        Old {{ file: "{town}", people: {people}, money: {money:_}, buildings: {houses}, road: {road}, day: {day}, '
                'lacks: ["quiet_streets", "tidewater", "town_steward"], left: true, knows: true, '
                f'moves: {float(moves[1]):.1f} }}')
+    everything(town)
+
+
+def everything(town: str):
+    """The test of all fields takes this version as one more, and this town as the one with something in every table."""
+    path = Path("src/save_fields_tests.blood")
+    text = path.read_text()
+    versions = re.search(r"VERSIONS: \[str; (\d+)\] = \[(.*?)\]", text)
+    full = re.search(r'fn full_town\(\).*?assets/old_saves/(old\d+)\.city', text, re.S)
+    if not versions or not full:
+        sys.exit(f"{path} has no VERSIONS or no full_town() any more: change tools/release_town.py with it")
+    before = full[1]
+    text = text.replace(versions[0], f'VERSIONS: [str; {int(versions[1]) + 1}] = [{versions[2]}, "{town}"]')
+    text = text.replace(f"assets/old_saves/{before}.city", f"assets/old_saves/{town}.city")
+    text = text.replace(f'"{before} does not open', f'"{town} does not open').replace(f"`{before}` is a town", f"`{town}` is a town")
+    path.write_text(text)
 
 
 if __name__ == "__main__":
