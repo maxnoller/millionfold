@@ -152,10 +152,12 @@ fn Sea.blocks(s: Sea, i: u64, k: u64, inbound: bool, ahead: f32, other: (million
 }
 
 /// Tiles a ship under way may sail because of all others, and the one that keeps it from sailing farther.
-fn Sea.way_ahead(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> (f32, u32) {
+fn Sea.way_ahead(
+    s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)], mut paths: Vec<Vec<Hull>>
+) -> (f32, u32) {
     let (gap, who) = s.gap_ahead(i, inbound, poses)
     let best = (gap - 13.0, who)
-    for other in [s.till_join(i, inbound, poses), s.till_crossing(i, inbound, poses)] { if other.0 < best.0 { best = other } }
+    for other in [s.till_join(i, inbound, poses), s.till_crossing(i, inbound, poses, mut paths)] { if other.0 < best.0 { best = other } }
     best
 }
 
@@ -163,7 +165,7 @@ fn Sea.way_ahead(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point
 const PATIENCE: f64 = 8.0
 
 /// Where ships wait for one another in a circle, one of them goes first, past the very one that is in its way.
-fn Sea.untangle(mut s: Sea, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) {
+fn Sea.untangle(mut s: Sea, poses: [(millionfold.roads.Point, millionfold.roads.Point)], mut paths: Vec<Vec<Hull>>) {
     let n = s.ships.len()
     let by = Vec.filled<u32>(n, NONE)
     let stand: u64 = 0
@@ -172,7 +174,7 @@ fn Sea.untangle(mut s: Sea, poses: [(millionfold.roads.Point, millionfold.roads.
         let sails = s.ships[i].alive && (s.ships[i].state == .Inbound || s.ships[i].state == .Outbound)
         if past != 0 && (!sails || !s.ships[past - 1].alive || s.ships[past - 1].state == .Away || poses[i].0.gap(poses[past - 1].0) > 24.0) { s.ships[i].past = 0 }
         if !sails || s.ships[i].speed > 0.01 { continue }
-        let (room, who) = s.way_ahead(i, s.ships[i].state == .Inbound, poses)
+        let (room, who) = s.way_ahead(i, s.ships[i].state == .Inbound, poses, mut paths)
         let basin = s.harbours[s.routes[s.ships[i].route].harbour].basin
         by[i] = if room < 0.5 { who } else if s.ships[i].state == .Inbound && basin != 0 && basin != i.to_u32() + 1 { basin - 1 } else { NONE }
         if by[i] != NONE { stand += 1 }
@@ -224,7 +226,7 @@ fn Sea.till_join(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point
 
 /// A ship as it lies in the water: its middle, its bow, and half of its length and width with a little water around it.
 @derive(Copy)
-priv struct Hull { at: millionfold.roads.Point, bow: millionfold.roads.Point, long: f32, wide: f32 }
+struct Hull { at: millionfold.roads.Point, bow: millionfold.roads.Point, long: f32, wide: f32 }
 
 priv fn afloat(pose: (millionfold.roads.Point, millionfold.roads.Point), freight: bool) -> Hull {
     Hull { at: pose.0, bow: pose.1, long: figures(freight).1 / 2.0 + 0.3, wide: if freight { 1.05 } else { 0.6 } }
@@ -250,15 +252,30 @@ const LOOKOUT: u64 = 36
 /// Tiles it takes to get across another course, and the speed at which a ship that stands still gets there on average.
 const ACROSS: f32 = 24.0
 const SETTING_OFF: f32 = 0.35
+/// Tiles between two places at which the way ahead of a ship is known, and how many there are: what a ferry can get to
+/// while a freighter sets off and crosses its course.
+const STEP: f32 = 2.5
+const STEPS: u64 = 56
+
+/// Where the hull of a ship under way will be. It is worked out once in a tick, when somebody asks first.
+priv fn Sea.foresee(s: Sea, k: u64, mut paths: Vec<Vec<Hull>>) {
+    if paths[k].len() > 0 { return }
+    let o = s.ships[k]
+    let r = s.routes[o.route]
+    paths[k] = [afloat(r.course(o.state == .Inbound, o.along + e.to_f32() * STEP), r.freight) for e in 0..STEPS]
+}
 
 /// Tiles a ship may sail before it crosses the course of one from another lane, where the two come close to each other. Ferries
 /// give way to freighters, and of two alike the later one gives way: it waits off the other's course until that is past. The
 /// other one stops only for a ship that already lies before its bow.
-fn Sea.till_crossing(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)]) -> (f32, u32) {
+fn Sea.till_crossing(
+    s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.Point, millionfold.roads.Point)], mut paths: Vec<Vec<Hull>>
+) -> (f32, u32) {
     let me = s.ships[i]
     let r = s.routes[me.route]
     let (room, who) = (1.0e9f32, NONE)
     let wary = r.is_wary(inbound, me.along)
+    let ahead = (LOOKOUT.to_f32() / STEP).to_u64()
     for k in 0..s.ships.len() {
         let o = s.ships[k]
         if k == i || !o.alive || o.route == me.route || o.state == .Away || o.state == .Berthed || me.past == k.to_u32() + 1 { continue }
@@ -269,29 +286,34 @@ fn Sea.till_crossing(s: Sea, i: u64, inbound: bool, poses: [(millionfold.roads.P
         // Those on the same course keep their distance by `gap_ahead`.
         if o.state == me.state && poses[i].1.x * poses[k].1.x + poses[i].1.z * poses[k].1.z >= 0.5 { continue }
         let q = s.routes[o.route]
-        let yields = if r.freight != q.freight { !r.freight } else { i > k }
-        if yields && sails {
+        s.foresee(i, mut paths)
+        if sails && (if r.freight != q.freight { !r.freight } else { i > k }) {
+            s.foresee(k, mut paths)
             let (top, _) = figures(q.freight)
             let pace = (if o.speed > 0.05 { top } else { 0.0 }) / std.f32.max(me.speed, SETTING_OFF)
-            for d in 0..LOOKOUT / 2 {
-                let on = d.to_f32() * 2.0
+            for d in 0..ahead {
+                let on = d.to_f32() * STEP
                 if on > room { break }
-                let mine = afloat(r.course(inbound, me.along + on), r.freight)
-                let met = false
-                for e in 0..(pace * (on + ACROSS) / 3.0).to_u64() + 1 {
-                    if mine.meets(afloat(q.course(o.state == .Inbound, o.along + e.to_f32() * 3.0), q.freight)) { met = true; break }
+                let most = std.num.min((pace * (on + ACROSS) / STEP).to_u64() + 1, STEPS)
+                let (e, met) = (0u64, false)
+                while e < most && !met {
+                    // Nothing nearer than that can touch.
+                    let apart = paths[i][d].at.gap(paths[k][e].at) - paths[i][d].long - paths[k][e].long - 1.0
+                    if apart > STEP { e += (apart / STEP).to_u64(); continue }
+                    met = paths[i][d].meets(paths[k][e])
+                    e += 1
                 }
                 if !met { continue }
                 // Whoever is in the way already had better go on.
-                if d > 0 && on - 2.0 < room { room = on - 2.0; who = k.to_u32() }
+                if d > 0 && on - STEP < room { room = on - STEP; who = k.to_u32() }
                 break
             }
         } else {
             let other = afloat(poses[k], q.freight)
-            for d in 1..LOOKOUT / 3 {
-                let on = d.to_f32() * 2.0
+            for d in 1..ahead * 2 / 3 {
+                let on = d.to_f32() * STEP
                 if on > room { break }
-                if afloat(r.course(inbound, me.along + on), r.freight).meets(other) { room = on - 2.0; who = k.to_u32(); break }
+                if paths[i][d].meets(other) { room = on - STEP; who = k.to_u32(); break }
             }
         }
     }
