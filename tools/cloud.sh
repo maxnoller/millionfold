@@ -8,14 +8,22 @@
 #        tools/cloud.sh build ENTRY PROGRAM        builds the committed state there and brings the program here, in about a minute
 #        tools/cloud.sh base                       makes the machine image for this version of Blood, if there is none.
 #                                                  Every other command does that too, and whoever comes meanwhile waits
-#        tools/cloud.sh pool | tidy                shows the machines, or gives back those that nobody has used for twenty minutes
+#        tools/cloud.sh pool | tidy                shows the machines and what is left of the plan, or gives back those machines that
+#                                                  nobody has used for twenty minutes
 # Sends the committed state of this checkout, nothing else; only this address may connect to the machines. They have no
 # graphics card, and share their processors: pictures and timings stay here.
 # Only 60 machines may start in an hour and 200 in a day, so all checkouts share them: a free one is taken over with an
 # empty work folder, a new one starts when none is free. Twenty minutes without work, or three hours, end a machine.
 # A machine is free when nothing of a run works on it any more, and the machine itself is asked. Ctrl-C and the end of a
 # command end its programs there. Only those of `run` go on when the command here is killed or the connection is gone.
-cd "$(dirname "$0")/.." || exit 1
+# In every checkout the cloud.sh of origin/main runs, as last fetched, unless the branch changes it: what it may cost is the same for all.
+cd "${CLOUD_ROOT:-$(dirname "$0")/..}" || exit 1
+if [ -z "${CLOUD_ROOT:-}" ] && newest=$(git rev-parse -q --verify origin/main:tools/cloud.sh 2> /dev/null) &&
+  [ "$newest" != "$(git hash-object tools/cloud.sh)" ] && git diff --quiet "$(git merge-base HEAD origin/main)" -- tools/cloud.sh 2> /dev/null; then
+  to=${POOL:-/tmp/millionfold-pool}.$newest
+  [ -s "$to" ] || { git show "$newest" > "$to.$$" && mv "$to.$$" "$to"; }
+  CLOUD_ROOT=$PWD exec sh "$to" "$@"
+fi
 boat=${BOAT:-$HOME/.ascii/bin/boat}
 export BOAT_NO_UPDATE=1
 version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
@@ -103,9 +111,32 @@ image() {
   )
 }
 
+# What is left of the plan: counted hours, starts of this day, and when the next start is free. A large machine counts two hours each hour.
+plan() {
+  "$boat" limits > "$out/limits" 2>&1
+  python3 -c '
+import datetime, json, sys
+d = json.load(open(sys.argv[1]))
+end = datetime.datetime.fromisoformat(d["planIncluded"]["periodEnd"].replace("Z", "+00:00")).astimezone()
+when = (d.get("startWindowFull") or {}).get("freesAt")
+when = datetime.datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone().strftime("%d.%m.,%H:%M") if when else "-"
+print(int(d["planIncluded"]["vmHoursRemaining"]), d["starts"]["day"]["remaining"], end.strftime("%d.%m."), when)' "$out/limits" 2> /dev/null
+}
+# Beyond the included hours each one costs the owner money. So no machine is taken then, unless the owner has agreed to pay: the lead
+# notes that in this file, and nobody else does.
+pays="$pool/owner-pays"
+included() {
+  left=$(plan) || { echo "the plan of the rented machines cannot be read, so none is taken: $(head -c 300 "$out/limits")" >&2; exit 75; }
+  # shellcheck disable=SC2086 # its four words
+  set -- $left
+  [ "$1" -gt 0 ] || [ -e "$pays" ] || {
+    echo "NO RENTED MACHINES: the included hours are used up until $3, and more would cost the owner money. Run it here or on GitHub." >&2; exit 75; }
+}
+
 # Takes free machines until there are `$1` of them, and starts the missing ones. Paid extra starts stay off, so with the
 # hour used up it goes on once it has `$2`, or else waits for whatever becomes free first.
 acquire() {
+  included
   image || exit 1
   tries=0 taken=""
   while :; do
@@ -145,7 +176,15 @@ acquire() {
     done
     [ "$(echo $mine | wc -w)" -ge "$2" ] && return
     tries=$((tries + 1))
-    [ $tries = 13 ] && echo "no machine is free, and the starts of this hour are used up: waiting for up to half an hour"
+    if [ $tries = 1 ]; then
+      left=$(plan)
+      # shellcheck disable=SC2086
+      set -- "$1" "$2" $left
+      alive=$(find "$pool" -mindepth 2 -maxdepth 2 -name born | wc -l)
+      # With no start left and no machine to wait for, half an hour changes nothing.
+      if [ "${4:-1}" = 0 ] && [ "$alive" = 0 ]; then echo "NO RENTED MACHINES: all starts of this day are used, the next is free at $6. Run it here or on GitHub." >&2; exit 75; fi
+      echo "no machine is free, and no start ($alive machines at work, the next start: ${6:-unknown}): waiting for up to half an hour" >&2
+    fi
     [ $tries -gt 180 ] && { cat "$out/new"; exit 1; }
     sleep 10
   done
@@ -209,6 +248,9 @@ for l in open(sys.argv[1], errors="replace"):
 case "$1" in
 base) image && echo "the image $base is there" ;;
 pool)
+  # shellcheck disable=SC2046 # its four words
+  set -- $(plan)
+  echo "left: ${1:-?} counted hours until ${3:-?} (a large machine counts two each hour)$([ ! -e "$pays" ] || echo ", and the owner pays for more"), ${2:-?} starts today, the next one: ${4:-?}"
   for d in "$pool"/*/; do
     [ -f "$d/born" ] || continue
     id=$(basename "$d")
@@ -259,7 +301,7 @@ test)
   exit $bad
   ;;
 build)
-  [ $# = 3 ] || { sed -n 2,11p "$0"; exit 2; }
+  [ $# = 3 ] || { sed -n 2,12p "$0"; exit 2; }
   pack
   acquire 1 1
   id=$(echo $mine)
@@ -289,7 +331,7 @@ run | join)
   keep=yes parts=""
   if [ "$1" = run ]; then
     shift
-    [ $# -gt 0 ] || { sed -n 2,11p "$0"; exit 2; }
+    [ $# -gt 0 ] || { sed -n 2,12p "$0"; exit 2; }
     pack
     acquire $# $#
     k=0
@@ -336,5 +378,5 @@ run | join)
   echo "logs in $out"
   exit $bad
   ;;
-*) sed -n 2,11p "$0"; exit 2 ;;
+*) sed -n 2,12p "$0"; exit 2 ;;
 esac
