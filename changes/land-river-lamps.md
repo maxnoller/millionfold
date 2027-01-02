@@ -1,1 +1,1 @@
-- **River at night**: the lamps of a town shine on the water without dark stripes, and their light ends softly.
+- Repaired: at night the lamps of a town lay on a river with dark stripes and a black block between them.
