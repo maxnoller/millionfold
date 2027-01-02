@@ -3,7 +3,8 @@
 A mod is a folder in `mods/` with a `mod.toml` in it. It can add or change service buildings, looks for grown
 buildings, policies, maps, scenarios and balance values, and it can bring scripts. Everything is text: models are lists
 of simple solids, so no other program is needed. `mods/tidewater`, `mods/quiet_streets` and `mods/town_steward` are
-complete examples.
+complete examples. They come with the game and are off until the player switches them on, as is everything in the game's own
+`mods/`. What lies in the player's own folder, which the window "Mods" names, is on from the start.
 
 ```sh
 millionfold check-mods mods                      # every mistake, with file and line
