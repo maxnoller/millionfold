@@ -125,16 +125,14 @@ if [ "$kind" = queue ]; then
     read -r what since rest < "$f" || continue
     if [ "$what" = waits ]; then
       rest="$rest $(old "${f##*/}" "$rest")"
-      # They wait for others, see `loads` below.
-      [[ "$(readlink "/proc/${f##*/}/fd/7")" != *.line ]] || rest=${rest/ready before/ready before (older card.sh)}
       echo "${f##*/}" >&9
     fi
     echo "$what $since $rest"
   done 9> "$g.who/.$$" | sort -s -k1,1 -k2,2n | awk -v now="$(date +%s)" -v turns="$g.turns" '
-    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before \(/ ? "ready" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
-    function more(l, at) { return l == "ready" || l == "loads" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
+    function line(text) { return text ~ /^[a-z]+, urgent/ ? "urgent" : text ~ /^[a-z]+, ready before/ ? "loads" : text ~ /^picture/ ? "picture" : "measure" }
+    function more(l, at) { return l == "loads" ? at * took[l] : (l == "picture" ? int((at + 2) / 3) : l == "urgent" ? int((at + share - 1) / share) : at) * round }
     BEGIN {
-      took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["ready"] = 400; took["loads"] = 40
+      took["urgent"] = 60; took["measure"] = 90; took["picture"] = 40; took["loads"] = 40
       while ((getline row < turns) > 0) { split(row, t, " "); sum[t[1]] += t[2]; n[t[1]]++ }
       for (l in n) if (n[l] >= 5) took[l] = sum[l] / n[l]
       # So many urgent runs share a turn.
@@ -143,7 +141,7 @@ if [ "$kind" = queue ]; then
     { what[NR] = $1; age[NR] = now - $2; sub(/^[^ ]+ [^ ]+ /, ""); text[NR] = $0; of[NR] = line($0)
       if (what[NR] == "waits") place[NR] = ++many[of[NR]] }
     END {
-      for (l in many) round += l == "ready" || l == "loads" ? 20 : took[l]
+      for (l in many) round += l == "loads" ? 20 : took[l]
       for (i = 1; i <= NR; i++) if (what[i] != "waits") printf "%-7s %4d s               %s\n", what[i], age[i], text[i]
       split("urgent loads ready picture measure", order, " ")
       for (k = 1; k <= 5; k++) for (i = 1; i <= NR; i++) if (what[i] == "waits" && of[i] == order[k])
@@ -156,7 +154,7 @@ if [ "$kind" = queue ]; then
         print all " wait, by workspace: " text }'
   rm -f "$g.who/.$$"
   if ! flock -n "$g.lock" true && ! grep -qs '^has' "$g".who/*; then
-    echo "has            somebody with flock or an older card.sh. Who has opened the lock, and the age of each program, waiting included:"
+    echo "has            somebody with flock. Who has opened the lock, and the age of each program, waiting included:"
     # shellcheck disable=SC2046 # one word for each process
     ps -o etimes=,args= -p $(fuser "$g.lock" 2> /dev/null | xargs | tr ' ' ,) | cut -c1-150
   fi
@@ -242,9 +240,9 @@ note waits
 
 # The locks: `lock` is the card itself, and the kernel serves those who wait for it in the order they came. One of each line stands
 # there at a time, so the lines take turns: one from `urgent` and whoever holds `next`. Both give the card on at once if somebody is ready
-# (`first`, see `line` below), and nobody of them is ended for it. For `next`
+# (`first`, see `loads` below), and nobody of them is ended for it. For `next`
 # one from `long`, a measurement, takes turns with the pictures, which hold it together. They share the card too and could slip in
-# again and again, so they let those who hold `front` go first, for ten seconds at most. `gate` is the line of an older card.sh.
+# again and again, so they let those who hold `front` go first, for ten seconds at most.
 share=-x; [ "$kind" = measure ] || share=-s
 take_card() { # waits beside `flock`, so that a signal is heard at once
   exec 5> "$g.front"
@@ -362,30 +360,23 @@ start=$SECONDS
 ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; }
 
 if [ "$asks" ]; then
-  # One loads its town at a time, and holds `line` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
+  # One loads its town at a time, and holds `loads` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
   # two have a town on the card at most. A program takes about 2.4 of the card's eight gigabytes with its town, with `million` up to 4.2,
   # and beside it there has to be room for the desktop and for one of the others. Whoever loads as the second looks for its room
   # only when the one who has the card has taken his.
-  # `line` is that of older scripts, before #223 until they end, and hours long. So the newer ones have `loads`. An older one with its town on
-  # the card counts as one of the two: who loads takes `line` as well, so that none of them begins meanwhile, or is beside one
-  # and waits until nobody else is ready.
-  older=""
-  second() { ! flock -n "$g.ready" true || { [ "$older" ] && ! flock -n "$g.line" true; }; }
+  second() { ! flock -n "$g.ready" true; }
   if [ -z "$again" ]; then
     # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
-    if [ "${CARD_LINE:-}" != held ]; then
+    if [ "${CARD_LINE:-}" = held ]; then
+      # One after the other as well. Who stands behind them in `held` has his turn when all of them have loaded.
+      exec 7> "$g.held"
+      flock 7 6>&-
+    else
       exec 9> "$(of loads)" 7> "$g.loads"
       flock 9 6>&-
       flock 7 6>&-
       exec 9>&-
     fi
-    exec 4> "$g.line"
-    until flock -n 4; do
-      older=yes
-      ! flock -n "$g.ready" true || break
-      sleep 0.3 6>&-
-      older=""
-    done
   fi
   start=$SECONDS
   for _ in $(seq 600); do
@@ -412,7 +403,7 @@ if [ "$asks" ]; then
   fi
   weigh() { [ -z "$scope" ] || systemctl --user set-property --runtime "$scope" CPUWeight="$1" 2> /dev/null; }
   # `timeout` makes a group of processes and ends all of it. An hour is for the case that this script is killed by force.
-  timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 7>&- 8>&- 9>&- <&0 &
+  timeout -k 5 3600 "${group[@]}" "$@" 6>&- 7>&- 8>&- 9>&- <&0 &
   run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
   trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
@@ -436,7 +427,7 @@ if [ "$asks" ]; then
             exec 9> "$g.ready"
             flock 9 6>&- & lock=$!
             wait $lock
-            exec 7>&- 4>&-
+            exec 7>&-
           fi
           exec 3> "$g.first"
           flock 3 6>&- & lock=$!
@@ -456,7 +447,7 @@ if [ "$asks" ]; then
     fi
     # It gives the card back after each view. Only if somebody is next, whose turn takes a minute or more, does it go on
     # with the next view for half a minute: then it needs fewer turns, and others get ready sooner.
-    if [ "$keeps" ] && [ $state = builds ] && { [ $((SECONDS - since)) -ge 30 ] || { flock -n "$g.gate" true && flock -n "$g.next" true; }; }; then
+    if [ "$keeps" ] && [ $state = builds ] && { [ $((SECONDS - since)) -ge 30 ] || flock -n "$g.next" true; }; then
       exec 8>&-
       keeps=""
       weigh 100

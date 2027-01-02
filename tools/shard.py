@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Shares the tests among several machines.
 usage: tools/shard.py plan [BASE]              what CI has to run, as lines for its output: parts, for example [1,2], and files
-       tools/shard.py build [BASE]             whether the game is to be built, packed and started. Needs no compiler
+       tools/shard.py build [BASE]             whether the game is to be built, packed and started, and whether on a second
+                                               system too. Needs no compiler
        tools/shard.py PART PARTS [FILE...]     runs one part of these test files, or of all
        tools/shard.py times [RUN]              writes tools/test-times.txt anew, from the last complete run on main or from this one
 With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
@@ -20,6 +21,9 @@ APART = r"(.*\.md|docs/pictures/.*|LICENSE.*|\.gitignore|\.github/(?!workflows/c
 # The packing has no tests but the build itself, and the game does not hold the tests.
 NO_TEST = re.compile(rf"{APART}|tools/(package|smoke)\.sh")
 NO_BUILD = re.compile(rf"{APART}|tools/shard\.py|src/\w+_tests\.blood")
+# What decides whether the packed game starts on another system: the packing, the package with its libraries and the version of Blood,
+# CI itself, and the sources that call the system (see `calls_system`). Everything else starts there as it does here.
+STARTS = re.compile(r"tools/(package|smoke)\.sh|package\.(blood|lock)|\.github/(workflows/ci\.yml|actions/.*)")
 
 # Blood puts at most so many tests into one program, and compiles the whole game for each of these programs. In seconds on a machine
 # of GitHub: that, and how many of the seconds in tools/test-times.txt pass in one, for it runs several tests at a time.
@@ -109,6 +113,11 @@ def changed(base):
     return [line.split("\t") for line in out("git", "diff", "--name-status", "--no-renames", base, "HEAD").splitlines()]
 
 
+def calls_system(state, path):
+    """Whether this source binds functions of the system: the window, OpenGL, sound, gamepads. Of one that is gone nobody can say."""
+    return path.startswith("src/") and path.endswith(".blood") and (state == "D" or "extern service" in Path(path).read_text(encoding="utf-8"))
+
+
 def long_ones():
     """The tests that may take longer, by name."""
     return [line.split("  # ")[0].strip() for line in LONG.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
@@ -154,8 +163,10 @@ def main():
         return times(sys.argv[2] if len(sys.argv) > 2 else None)
     if sys.argv[1:2] == ["build"]:
         # A text that is gone may be missing in the package.
-        build = len(sys.argv) < 3 or any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changed(sys.argv[2]))
-        print(f"build={str(build).lower()}")
+        everything, changes = len(sys.argv) < 3, changed(sys.argv[2]) if len(sys.argv) > 2 else []
+        build = everything or any(state == "D" or not NO_BUILD.fullmatch(path) for state, path in changes)
+        elsewhere = everything or build and any(STARTS.fullmatch(path) or calls_system(state, path) for state, path in changes)
+        print(f"build={str(build).lower()}", f"elsewhere={str(elsewhere).lower()}", sep="\n")
         return 0
     if len(sys.argv) < 2 or sys.argv[1] != "plan" and len(sys.argv) < 3:
         sys.exit(__doc__)
