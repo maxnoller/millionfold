@@ -67,8 +67,10 @@ Ask the compiler before you read a file: it answers in seconds, and a whole file
   `flock /tmp/millionfold-render.lock env -u DISPLAY LP_NUM_THREADS=3 xvfb-run -a -s "-screen 0 1280x720x24" ./program … --window`.
 - Temporary files go in a `mktemp -d -p /var/tmp` directory (`/tmp` is memory) and are deleted afterwards. Sources stay in one checkout:
   the compiler starts from nothing in each new folder and with each new `--db`, which takes a minute and up to 1 GB.
-- Rented machines: 60 starts an hour and 200 a day for all of us, so `tools/cloud.sh` shares them (`tools/cloud.sh pool`). Never start
-  one in another way, change the account or switch on paid starts. They have no graphics card, and their times say nothing.
+- Rented machines (`tools/cloud.sh`): **none until 26 January 2027, unless the lead says otherwise.** The hours that the plan includes are used
+  up, and every further one would cost the owner money, so the script refuses (exit code 75). Run it here or on GitHub. Otherwise there are
+  60 starts an hour and 200 a day for all of us (`tools/cloud.sh pool` shows what is left): send there what takes long, not every small build.
+  Never start one in another way, change the account or switch on paid starts. They have no graphics card, and their times say nothing.
 - One worktree per agent; own your files, touch others' files with a few lines at most, and report each such edit.
 
 ## Pull requests
