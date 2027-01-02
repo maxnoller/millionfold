@@ -8,7 +8,7 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 ## Taking them
 
-    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--sharp 70..100] [--pictures] [--film] [--window]
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--sharp 70..100] [--split] [--pictures] [--film] [--window]
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
@@ -16,7 +16,9 @@ restless. Another column tells what each pass of the frame took on the card, in 
 streets in full detail), plants, near light and so on. The last three are the mean of all frames, and the frames a quarter and three
 quarters of the way from the quickest to the slowest. `DIR/VIEW-frames.txt` has a line for each of the 63 frames in their order, with its
 microseconds and those of its passes: some work is not done in every frame, so there can be two kinds of frames, and the middle one
-jumps when the number of each changes a little. The towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
+jumps when the number of each changes a little. With `--split` the column names, in place of `shadows`, those of each kind of thing:
+`shadows of plants`, `of buildings`, `of roads`, `of things put up` (decoration), `of what moves` and so on, all shadow pictures together. That
+takes some more orders, so compare only runs with it with each other. The towns are grown once, and kept in `~/.cache/millionfold/views`; `views --grow [VIEW...]` does
 only that, without a window. With `--pictures` nothing is measured, so that it can run while others use the card. The pictures are what the player sees, without names and panels: no photo mode, no filter.
 
 Two programs side by side, for a pull request:
