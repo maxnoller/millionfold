@@ -19,7 +19,7 @@ You can skip the guide at any time. The **Handbook** in the menu explains every 
 
 ## A city to look at
 
-**Visit a city** on the start screen shows what a grown town can look like: Velmouth, on a river bay, with some 155,000 people,
+**Visit a city** on the start screen shows what a grown town can look like: Velmouth, on a river bay, with some 170,000 people,
 an old centre, a harbour, a business quarter and garden suburbs. The first visit builds it, which takes ten seconds to half a
 minute; later visits load it. A flight then takes you to nine places. End it whenever you like: the city waits, and from then on it is yours to
 change. Saving asks for a name, so the next visit finds Velmouth as it was.
