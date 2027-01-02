@@ -28,7 +28,7 @@ local function build(what, why)
     if id then
         memory.built = memory.built + 1
         memory.spent = memory.spent + price
-        city.say(why .. " That was " .. price .. ".")
+        city.say(why .. " That was €" .. price .. ".")
     end
 end
 
