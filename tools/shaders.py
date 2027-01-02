@@ -64,7 +64,7 @@ prog('mesh_far',full(F,0,st),full(F,1,houses))
 FL=lambda *n:''.join(const('flora_glsl',k) for k in n); T=M+'#define THIN 260.0\n#define PICTURES 22\n#define VIEWS 99\n'; K='#define CAST\n'
 prog('trees',full(T,0,FL('TREE','NEAR_V')),full(T,1,FL('YEAR','GREEN','NEAR_F')))
 prog('trees_cast',full(T+K,0,FL('TREE','NEAR_V')),full(T+K,0,FL('YEAR','NEAR_CAST_F')))
-prog('tree_pictures',full(T,0,FL('TREE','FAR_V')),full(T,1,FL('YEAR','GREEN','FAR_F')))
+prog('tree_pictures',full(T,0,'#define LENDS\n'+const('sky','READ')+sh('LIGHT')+FL('YEAR','GREEN','TREE','FAR_V')),full(T+'#define LENT\n',1,FL('YEAR','GREEN','FAR_F')))
 prog('tree_pictures_cast',full(T+K,0,FL('TREE','FAR_V')),full(T+K,0,FL('YEAR','FAR_CAST_F')))
 prog('tree_portrait',FL('TAKE_V'),FL('TAKE_F')); prog('tree_copy',FL('COPY_V'),FL('COPY_F')); prog('leaf_sheet',const('leafsheet','LEAF_V'),const('leafsheet','LEAF_F'))
 prog('smoke',full('',0,sh('SMOKE_V')),full('',1,sh('SMOKE_F')))
