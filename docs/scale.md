@@ -47,9 +47,8 @@ while somebody builds, tears down and changes taxes.
 Nothing was lost in either. A generated million went the same way on 1, 4 and 12 threads (`stress same`, 2 days, 51 digests). A day at three
 million looks slower than on 30 December (0.56 s), but only the load differs: in turns with 0.3.0, two rounds of 3 days at a load of 23 to 26, 0.3.0
 took 1.03 and 1.19 s and this version 0.96 and 1.20 s.
-**Not as it was:** from 60,000 people on, a loaded city and the one that lived on agree in all digests, but no longer in every byte of their
-files (`stress keep 60000 2`). The cause is found: the traffic lights that the city puts up by itself were not saved (#322 repairs it). Until
-`stress keep` has run again at a million with that repair, the sentence on equal bytes below holds for December only.
+**Saved and loaded again**, a city stays the same in every byte (`stress keep`, 2 days each, with the traffic lights saved since #322): 67,231 and 249,710 people
+at 48268b6e, 1,092,786 and 3,119,135 at ec80b3d6. In between, from 60,000 people on, the lights that the city puts up by itself were lost in the file.
 
 ## Saving and loading
 `stress keep`: saves to a file on the disk, loads it, and lets both cities live on side by side. They agreed after every one of the 25 phases
@@ -154,6 +153,26 @@ frame, also those in which other programs held the processor. Work of the proces
 | grown, 1.0 million, middle view | high | 7.6 ms | 15.3 ms | 33.1 ms | 5 of 1,147 (0.4 %) | | 30 |
 | generated, 3.3 million, middle view | high | 11.8 ms | 35.0 ms | 79.8 ms | 198 of 815 (24 %) | | 30 |
 
+**1 January, `main` and 0.3.0 in turn** (2 January, for 0.4.0). The generated city (1.2 million people), `pace 1 20 1600 900 from=FILE --hidden`, quality High, the order
+A B C C B A, load 21 to 30, others used at most 2 % of the card. First and second flight; means over all frames:
+
+| | 1 January (6d47be47) | main (734c9bd9) | 0.3.0, as published |
+|---|---|---|---|
+| median | 11.0, 10.4 ms | 10.7, 10.2 ms | 16.0, 14.8 ms |
+| over 16.7 ms | 14, 16 % | 20, 18 % | 44, 31 % |
+| one frame in a hundred | 24.3, 31.0 ms | 26.5, 26.1 ms | 29.8, 28.4 ms |
+| longest | 33, 123 ms | 31, 180 ms | 41, 40 ms |
+| simulation, mean | 1.1, 1.2 ms | 1.4, 1.2 ms | 2.2, 1.8 ms |
+| street life, mean | 3.4, 3.6 ms | 3.3, 3.2 ms | 3.1, 3.1 ms |
+| news of the city, mean | 3.3, 2.9 ms | 3.3, 3.6 ms | 7.9, 7.3 ms |
+| all drawing with that news, mean | 7.3, 7.5 ms | 7.6, 7.6 ms | 10.6, 10.1 ms |
+| the card, median | 6.7, 6.5 ms | 4.7, 5.1 ms | 5.0, 4.7 ms |
+
+The 123 ms were sleep in the card's driver. The 180 ms were one page of memory that had been put out and came back from the disk, in a step that cannot open files; that is the crowded
+computer. **P1 is met in the grown city and not in the generated one:** it allows 5 % of the frames over 16.7 ms and none over 33 ms. In the grown city, flown twice the same day with a
+program between the two (main at efa09fc3 with #342 and an early #359), 0.7 and 0.9 % took longer, the longest 32 ms. The share from 1 January in the table above, 8 to 10 %, was measured
+at another hour; flown beside today's main the program of that day has 14 to 16 %. Compare only what flew in turn.
+
 On a quiet machine a city of a million now keeps 60 frames a second, and no frame took longer than 29 ms. That was measured before 0.3.0 was merged; with
 0.3.0 there are only measurements on a crowded machine so far, where single frames wait for a processor (the 100 ms were in the threads that move cars and
 people). At three million one frame in eight is still too long; before, on a machine as quiet, it was 557 of 950 (59 %), with a median of 17.6 ms.
@@ -192,7 +211,14 @@ Translating has two halves. One after the other, the programs that `tools/shader
 Understanding the text can be done side by side if the game asks for it (`gl.side_by_side`). Making the code of the card cannot: the driver makes it for one program at a time, whatever
 the number of threads or contexts, and a program that was saved with `glGetProgramBinary` does not contain it. Another process can, if it is the only one
 and has ended before the game draws for the first time: the driver reads its store once, and of two processes that fill it at the same time it reads only one. So a
-helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile. With it the first start to the picture of a saved city of a million took 16.5 s, 13.2 s of them for the page; without it 15.7 s (one run each, 7 to 8 of 12 processors busy). On a crowded computer (load 23, others drew on the card) the page alone took 23.9 s. This half is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
+helper (`millionfold prepare`, `src/prepare.blood`) fills the store before the title, and the processor paints the page meanwhile.
+On 2 January 2027 (98be5e07, all 12 processors busy, load 20 to 28) nine first starts showed a saved city of a million after 20.6 to 23.2 s, of which the page took 15.2 to 18.3 s.
+
+While the helper works, the game must give the card nothing. Building the scene beside it, without making a single program, was tried: the driver then looks into its store too
+early and makes everything a second time (first picture after 37 to 40 s, `main` in turns 21 to 23 s). Which call does it is not known. Working out only what needs no card beside
+the page (houses, tables of the sky, farmland, grain) is safe, but saved 0.3 s of 21, less than two starts differ by, so it was left out.
+
+Making the code of the card is most of the 7 to 8 s that a first start spends on programs, and only smaller shaders shorten it. At that load, 1,000 instructions cost about 0.2 s in each program that contains them:
 
 | Program | Instructions | Both halves, alone | Code of the card |
 |---|---|---|---|
