@@ -1,0 +1,118 @@
+/// Whether a field that is new in the saves may be missing, as it is in every file written before it.
+///
+/// Nobody has to name a new field here. Each file in `assets/old_saves` shows which fields its version wrote, for a field stands there even when
+/// its table is empty. `old9` is a town with a bit of everything, so a new field of a railway line or a contract meets rows to be missing from.
+namespace millionfold.save
+
+/// The first file of each form a city had since its roads are curved. What all of them have is never missing.
+priv const VERSIONS: [str; 5] = ["old5", "old6", "old7", "old8", "old9"]
+
+/// The sections of a file, unpacked.
+priv fn unpacked(data: [u8]) -> Vec<(str, Vec<u8>)> fails { Trouble } {
+    let (_, at) = open_header(data)?
+    let r = std.bytes.Reader.new(data[at..(data.len() - 8)])
+    let nothing = std.compress.zstd.compress(Vec.filled<u8>(BLOCK, 0))
+    let out: Vec<(str, Vec<u8>)> = []
+    while r.remaining() > 0 {
+        let name = std.text.from_utf8_lossy(r.take(4) ?? data[0..0])
+        let whole: Vec<u8> = []
+        for k in 0..(r.u32_le() ?? 0) {
+            let size = (r.u32_le() ?? 0).to_u64()
+            let part = r.take((r.u32_le() ?? 0).to_u64()) ?? data[0..0]
+            if size == BLOCK && nothing == part { whole.resize_u8(whole.len() + size, 0) } else { whole.push_bytes(std.compress.zstd.decompress(part, size) ?? []) }
+        }
+        out.push((name, move whole))
+    }
+    out
+}
+
+/// What a version wrote: the numbers of the fields in each section.
+struct Version { file: str, sections: Vec<(str, Vec<u16>)> }
+
+priv fn version(file: str) -> Version needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let v = Version { file: file.clone(), sections: [] }
+    for q in move unpacked(std.sys.Fs.read("assets/old_saves/$file.city")?)? {
+        let (name, raw) = move q
+        let p = Pipe.reader(move raw)
+        v.sections.push((name, [f.id for f in p.index]))
+    }
+    v
+}
+
+/// The fields of a section, or nothing if the version did not know it.
+priv fn Version.fields(v: Version, section: str) -> Option<Vec<u16>> {
+    for q in v.sections { if q.0 == section { return .Some(q.1.clone()) } }
+    .None
+}
+
+/// A section with only the fields in `known`, as a version that knew no others wrote it.
+priv fn only(raw: Vec<u8>, known: Vec<u16>) -> Vec<u8> {
+    let p = Pipe.reader(raw.clone())
+    let out: Vec<u8> = []
+    for q in p.index { if known.contains(q.id) { out.push_bytes(raw.view_of()[(q.from - SLOT_HEAD)..(q.from + q.count * q.width.to_u64())]) } }
+    out
+}
+
+/// A town with a bit of everything as today's program writes it, after a day on which today's rules have left their traces.
+priv fn full_town() -> Vec<(str, Vec<u8>)> needs { std.tasks.Tasks, std.sys.Fs, std.r#test.Asserts } fails { Trouble, std.sys.IoError } {
+    let data = std.sys.Fs.read("assets/old_saves/old9.city")?
+    let opened = try decode(data)
+    if opened is .Err(e) { std.r#test.fail_msg("old9 does not open: ${e.text()} ($e)") }
+    let (c, s) = opened?
+    c.pass_day()
+    let r = c.province
+    assert r.rail.lines.len() >= 2 && r.sea.routes.len() >= 2 && r.air.routes.len() >= 2 && r.deals.len() > 0
+    assert r.rail.trains.len() > 0 && r.sea.ships.len() > 0 && r.air.planes.len() > 0 && c.travel.plan.lines.len() >= 3
+    written(mut c, mut s)
+}
+
+test "a town with everything opens without what a version before did not write, and lives on" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let raw = full_town()?
+        for file in VERSIONS {
+            let v = version(file)?
+            let c = unread(false)
+            let s = Session {}
+            let names: Vec<str> = []
+            for q in raw {
+                let .Some(known) = v.fields(q.0) else { continue }
+                let p = Pipe.reader(only(q.1, known))
+                section(mut p, q.0, mut c, mut s)
+                if p.wrong is .Some(what) { std.r#test.fail_msg("$file did not write something in ${q.0} without which a city counts as damaged: $what") }
+                names.push(q.0.clone())
+            }
+            complete(mut c, mut s, names)?
+            if millionfold.stress.broken(c) is .Some(why) { std.r#test.fail_msg("opened as from $file: $why") }
+            c.pass_day()
+            if millionfold.stress.broken(c) is .Some(why) { std.r#test.fail_msg("a day after it was opened as from $file: $why") }
+        }
+    }
+}
+
+test "every field that some version did not write may be missing alone" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let versions = [version(file)? for file in VERSIONS]
+        let c = unread(false)
+        let s = Session {}
+        let tried: u64 = 0
+        let wrong: Vec<str> = []
+        for q in full_town()? {
+            let whole = Pipe.reader(q.1.clone())
+            let ids: Vec<u16> = [f.id for f in whole.index]
+            section(mut whole, q.0, mut c, mut s)
+            for id in ids {
+                // The names of a column and the parts of a list have a number of their own, and come and go with it.
+                if id >= 1000 && ids.contains(id - 1000) { continue }
+                if versions.all({ v => match v.fields(q.0) { .Some(known) => known.contains(id), .None => true } }) { continue }
+                let p = Pipe.reader(q.1.clone())
+                p.index.retain { f => f.id != id && f.id != id + 1000 }
+                section(mut p, q.0, mut c, mut s)
+                tried += 1
+                if p.wrong is .Some(what) { wrong.push("${q.0} without field $id: $what") }
+            }
+        }
+        std.sys.Stdio.eprintln("$tried fields left out")
+        if wrong.len() > 0 { std.r#test.fail_msg("older cities would count as damaged: ${std.text.join(wrong, "; ")}") }
+        assert tried > 100
+    }
+}
