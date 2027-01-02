@@ -1,0 +1,1 @@
+- **River at night**: the lamps of a town shine on the water without dark stripes, and their light ends softly.
