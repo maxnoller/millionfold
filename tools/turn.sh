@@ -42,7 +42,19 @@ while :; do
         exec 7>&-
         waited=$(($(date +%s) - came))
         [ $waited -lt 3 ] || echo "waited $waited s for the turn" >&2
-        exec nice -n "$kind" "$@"
+        out=""
+        [ "$1 $2" != "blood build" ] || out=$(printf '%s\n' "$@" | awk 'next_one { print; exit } $0 == "-o" { next_one = 1 } sub(/^-o=/, "") { print; exit }')
+        [ -n "$out" ] || exec nice -n "$kind" "$@"
+        # Which sources the program is made of, for tools/built.sh.
+        state=$("$(dirname "$0")/built.sh" state)
+        nice -n "$kind" "$@" &
+        run=$!
+        trap 'kill $run 2> /dev/null' TERM INT HUP
+        wait $run
+        code=$?
+        while kill -0 $run 2> /dev/null; do wait $run; code=$?; done
+        [ $code != 0 ] || "$(dirname "$0")/built.sh" note "$out" "$state" 2> /dev/null
+        exit $code
       fi
       flock -u 9
       break

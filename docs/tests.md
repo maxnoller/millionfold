@@ -21,6 +21,17 @@ Measured on 1 January 2027, in seconds on one machine with four cores:
 - Without `--release` compiling is twice as quick, but half of the tests then take 960 s instead of 109. `BLOOD_THREADS` makes no
   difference, and with two `BLOOD_JOBS` instead of four everything takes a quarter longer.
 
+## What a pull request leaves out
+`tools/shard.py` decides it from the files that changed, and "CI passed" takes a job that is missing only if the plan left it out.
+
+- **Tests** that the change cannot reach.
+- **Building, packing and starting the game** when only tests, texts or tools for people changed.
+- **Starting it on a newer system** too, unless the change touches what that depends on: the packing, `package.blood`, CI, or a source that
+  calls the system (`extern service`: window and OpenGL, sound, gamepads).
+
+The complete run on `main`, about once an hour while something is merged, and every tag leave out nothing. When it is red, its summary lists
+what was merged since the last green one, and `tools/pulls.py` says so above its list.
+
 ## Keeping the compiler's work between runs does not pay
 Tried on 1 January 2027 with Blood 0.0.28, so that nobody has to try it again:
 
@@ -37,8 +48,9 @@ spends on them, but that is 5 % of the tests on one thread and 2 s of 60 with fo
 What would help is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
 
 ## No test takes longer than 5 s
-Alone on one thread of a machine of GitHub, and these differ by half: aim at 3 s at most. Whoever takes more than 8 s beside the others is run once more alone by `tools/shard.py`, and only
-that time counts, so a busy machine makes no test fail. The few that may take longer stand in `tools/long-tests.txt`, each with its reason.
+Alone on one thread of a machine of GitHub. These differ by half, so aim at 3 s at most. `tools/shard.py` looks at the files with tests that a
+pull request changes itself: whoever takes more than 8 s there beside the others is run once more alone, and only that time counts. So neither
+a busy machine nor the test of somebody else stops a change. The few that may take longer stand in `tools/long-tests.txt`, each with its reason.
 A long run that looks for the unexpected belongs into `soak.yml`, with a short test here that finds the same mistakes.
 
 ## Writing a quick test
