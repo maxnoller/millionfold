@@ -4,6 +4,7 @@
 #                                                 OLD: at least thirty merges went into main since that program was built;
 #                                                 BEHIND: its own branch has gone on since, by so many commits (tools/built.sh)
 #        tools/card.sh drop TEXT                  ends the runs of this checkout that still wait and have TEXT in their line
+#   REPLACE=NAME  takes the place of the run that this checkout started with that name before, if it still waits; that one ends with 76
 #   picture   up to three side by side, while 3 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
 #             processors as well (tools/bench.sh), so it needs no other lock
@@ -218,7 +219,7 @@ fi
 case "$kind" in
 picture) limit=${LIMIT:-300} most=600 ;;
 measure) limit=${LIMIT:-180} most=300 ;;
-*) sed -n 2,24p "$0"; exit 2 ;;
+*) sed -n 2,25p "$0"; exit 2 ;;
 esac
 shift
 [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le $most ] || { echo "card.sh: LIMIT is 1 to $most seconds" >&2; exit 2; }
@@ -253,6 +254,12 @@ newest_state() {
   echo "card.sh: NOT THE NEWEST, this program is $commit of $branch, which has $since more of its own commits that change the game" >&2
 }
 newest_state
+# Somebody who asked with the same name has newer work, see tools/replace.sh.
+gone() { echo "card.sh: REPLACED by a newer run with REPLACE=$REPLACE, nothing was measured" >&2; exit 76; }
+if [ -n "${REPLACE:-}" ]; then
+  trap gone USR1
+  [ "$place" ] || "$(dirname "$0")/replace.sh" $$ 6>&- || exit 2
+fi
 # tools/budget.py starts the next run as soon as it sees this, so nothing that takes time may stand between it and the line.
 note waits
 
@@ -461,7 +468,9 @@ if [ "$asks" ]; then
   timeout -k 5 3600 "${group[@]}" "$@" 4>&- 6>&- 7>&- 8>&- 9>&- <&0 &
   run=$! lock=""
   # shellcheck disable=SC2086 # nothing, when nobody waits
-  trap 'kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; exit 143' TERM INT HUP
+  stop() { kill $run $lock ${watcher:-} ${meter:-} 2> /dev/null; rm -f "$g.who/.$$" "$g.who/.$$.others"; wait $run 2> /dev/null; }
+  trap 'stop; exit 143' TERM INT HUP
+  [ -z "${REPLACE:-}" ] || trap 'stop; gone' USR1
   [ "$kind" != measure ] || watch_room
   n=1 m=1 state=builds keeps="" since=0 ready=$SECONDS code=0 looked=$SECONDS
   while kill -0 "$run" 2> /dev/null; do
