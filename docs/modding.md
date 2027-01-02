@@ -40,7 +40,7 @@ the full name. The game's own buildings have no prefix: `wind_farm`, `gas_plant`
 `clinic`, `hospital`, `fire_house`, `police`, `school`, `college`, `university`, `park`, `plaza`, `landfill`, `recycler`,
 `cemetery`, `crematorium`, `bus_depot`, `metro_stop`, `town_hall`, `museum`, `arena`, `hotel`, `post_office`, `phone_mast`,
 `shelter`, `reactor`, `battery`, `oil_plant`, `wood_plant`, `refuse_plant`, `river_dam`, `heat_well`, `sea_wind`, `outfall`,
-`road_yard`, `winter_yard`, `tow_post`, `car_park`, `garage`, `deep_garage`, `welfare_office`, `night_shelter`.
+`road_yard`, `winter_yard`, `tow_post`, `car_park`, `garage`, `deep_garage`, `welfare_office`, `night_shelter`, `care_house`.
 
 ## Adding and changing
 
@@ -88,6 +88,9 @@ let walls begin a metre or two below it.
 | `glow` | 0 to 1, light at night. `glass` shines only where people are still up, `lamp` always |
 | `sides` | Corners of a cylinder or dome, 3 to 48 |
 | `top` | Width of a cylinder's top as a share of its foot; 0 makes a cone |
+| `axis`, `axle` | An axle along `x`, `y` or `z` through this point; without `axle` through the middle of the part |
+| `around` | Copies in a ring around the axle, 1 to 60 in all: `around = 8` makes the paddles of a mill wheel from one |
+| `turns` | How often the part turns around its axle in a minute, up to 40; clockwise seen from the east (`x`), from above (`y`) or from the south (`z`), and the other way below 0. Parts with the same axle and `turns` are one wheel, and a building has 8 at most. It stands still without power, in a fire and as a ruin. At least one part must not turn |
 | `count`, `step` | Copies along x, y and z, and the distance between them: `count = [4, 2, 1]`, `step = [2.8, 1.8, 0]` |
 
 A model may have 200 parts and 20,000 triangles, and must stay on its plot and below 400 m. From 14,000 triangles on,
