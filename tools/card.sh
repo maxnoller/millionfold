@@ -76,6 +76,8 @@ if [ ! "${CARD_SCRIPT:-}" -ef "$0" ]; then
   says "$(git hash-object "$0" 2> /dev/null | cut -c1-8), own: $why"
 fi
 unset CARD_SCRIPT
+# The owner's next game is built while nobody waits for it. Not for a trial.
+case "$kind${CARD:-}" in picture | measure) "$(dirname "$0")/play.sh" keep-ready > /dev/null 2>&1 ;; esac
 [ $# -ge 2 ] || [ "$kind" = queue ] || [ "$kind" = hold ] || kind=help
 # The checkout in which somebody stands, or the folder if it is none.
 checkout() { git -C "$1" rev-parse --show-toplevel 2> /dev/null || echo "$1"; }
