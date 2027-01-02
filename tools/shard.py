@@ -37,6 +37,10 @@ PATIENCE = 240
 LIMIT, ASKED, LONG = 5, 8, Path("tools/long-tests.txt")
 
 
+# Each copy of a city is more than 75 megabytes of fresh pages. Large pages, and freed memory that is kept for the next copy, save a sixth
+# of all tests, but only together (docs/tests.md). The tests run as well without it.
+MEMORY = "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=1073741824:glibc.malloc.trim_threshold=4294967296:glibc.malloc.top_pad=67108864"
+
 # A line of the compiler's list of the slowest tests.
 SLOW = r"^\s*(\d+) ms\s+(.*?)\s*$"
 
@@ -49,7 +53,7 @@ def blood(*options):
     """The answer of the compiler, once more if its cold store could not be read. A test that has run is never repeated."""
     for _ in range(4):
         with tempfile.TemporaryFile("w+") as log:
-            code = subprocess.run(["blood", "test", *options], stdout=log, stderr=subprocess.STDOUT).returncode
+            code = subprocess.run(["blood", "test", *options], stdout=log, stderr=subprocess.STDOUT, env={"GLIBC_TUNABLES": MEMORY} | os.environ).returncode
             log.seek(0)
             text = log.read()
         if code == 0 or "compiler store could not be read" not in text or re.search(r"executed=[1-9]", text):
