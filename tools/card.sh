@@ -206,7 +206,7 @@ if [ "$kind" = hold ]; then
   flock 6
   trap 'rm -f "$g.who/$$"' EXIT
   echo "waits $(date +%s) measure, ready before, in ${PWD##*/}: a comparison" > "$g.who/$$"
-  exec 9> "$(of loads)" 7> "$g.loads"
+  exec 9> "$(of calm)" 7> "$g.calm"
   flock 9 6>&-
   flock 7 6>&-
   exec 9>&-
@@ -376,11 +376,16 @@ start=$SECONDS
 ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; newest_state; }
 
 if [ "$asks" ]; then
-  # One loads its town at a time, and holds `loading` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
+  # One loads its town at a time, and holds `loads` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that
   # two have a town on the card at most. A program takes about 1.5 of the card's eight gigabytes with its town, with `million` up to 2.5,
   # and beside it there has to be room for the desktop and for one of the others. Whoever loads as the second looks for its room
   # only when the one who has the card has taken his.
   second() { ! flock -n "$g.ready" true; }
+  old_hold() {
+    local f
+    for f in $(grep -ls '^holds' "$g".who/[0-9]*); do [[ "$(readlink "/proc/${f##*/}/fd/7")" != *.loads ]] || return 0; done
+    return 1
+  }
   if [ -z "$again" ]; then
     # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
     if [ "${CARD_LINE:-}" = held ]; then
@@ -389,15 +394,17 @@ if [ "$asks" ]; then
       flock 7 6>&-
     else
       # Who is urgent has a line of his own for that.
-      theirs=loads; [ -z "${URGENT:-}" ] || theirs=hurry
+      theirs=calm; [ -z "${URGENT:-}" ] || theirs=hurry
       exec 9> "$(of $theirs)" 7> "$g.$theirs"
       flock 9 6>&-
       flock 7 6>&-
       exec 9>&-
     fi
-    # The first of each line stands here, so the lines take turns.
-    exec 4> "$g.loading"
-    flock 4 6>&-
+    # The first of each line stands here, so the lines take turns. A `hold` from before January 2 has `loads` itself, for its own runs.
+    if [ "${CARD_LINE:-}" != held ] || ! old_hold; then
+      exec 4> "$g.loads"
+      flock 4 6>&-
+    fi
   fi
   start=$SECONDS
   for _ in $(seq 600); do
