@@ -1,0 +1,1 @@
+- Repaired: the window of mods keeps its tabs in place and shows whole descriptions, and sums in messages of mods have their commas.
