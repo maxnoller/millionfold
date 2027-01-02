@@ -22,6 +22,7 @@ LIMITS = {"best": 16.0, "high": 11.0, "middle": 7.0}
 MARGIN = 0.03  # a line fits when it is so much under its limit, not just at it
 VIEWS = ["million", "night", "towers", "pavement"]
 NAMED = 4  # so many passes, the dearest first
+GATE = os.environ.get("CARD", "/tmp/millionfold-gpu")  # where the locks of card.sh are
 FULL = 75  # from card.sh: the card's memory was nearly full, the times do not count
 
 
@@ -43,8 +44,9 @@ class Taken(NamedTuple):
 
 
 class Held:
-    """The line of those that get ready beside others, kept for a comparison, so that its programs come one right after the other. Others get
-    their turn when two minutes are over, at the next moment in which that separates nothing."""
+    """The line of those that get ready beside others, kept for a comparison, so that its programs come one right after the other: the
+    next one loads while the one before waits for the card. Others get their turn when two minutes are over, at the next moment in which
+    that separates nothing."""
     run, since = None, 0.0
 
     def keep(self):
@@ -55,6 +57,9 @@ class Held:
             self.since = time.monotonic()
 
     def may_go(self, after=120.0):
+        """Waits until all programs that stand in this line have loaded, for then the next ones may."""
+        if self.run:
+            subprocess.run(["flock", GATE + ".held", "true"], check=True)
         if self.run and time.monotonic() - self.since >= after:
             self.run.stdin.close()
             self.run.wait()
@@ -66,10 +71,30 @@ def asks(program):
     return b"CARD_TURN_VIEWS" in Path(program).read_bytes()
 
 
+def other_towns(programs, towns):
+    """Of these towns, those of which the programs, by name and path, do not all show the same state; each with the state in every program."""
+    found = {}
+    for town in sorted(set(towns)):
+        states = {n: b" ".join(sorted(set(re.findall(rb"\b%s-\d+\b" % town.encode(), Path(p).read_bytes())))).decode() for n, p in programs.items()}
+        # A program from before the towns had numbers says nothing.
+        if len({s for s in states.values() if s}) > 1:
+            found[town] = ", ".join(f"{n} {s or '?'}" for n, s in states.items())
+    return found
+
+
+def behind(programs):
+    """Says of which of these, by name and path, the branch has gone on since, for a pull request is judged by its newest state."""
+    told = subprocess.run(["tools/built.sh", *programs.values()], capture_output=True, text=True, check=False).stdout
+    for line in told.splitlines():
+        since, commit, branch, path = line.split(" ", 3)
+        for name in (n for n, p in programs.items() if p == path):
+            print(f"{name} is not the newest: {commit} of {branch}, which has {since} more of its own commits that change the game.\n")
+
+
 def start(*command, env):
     """Starts card.sh, and waits until it stands in line: whoever starts two at once, or after a short while, does not know which is first."""
     run = subprocess.Popen(["tools/card.sh", *command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-    note = Path(os.environ.get("CARD", "/tmp/millionfold-gpu") + f".who/{run.pid}")
+    note = Path(GATE + f".who/{run.pid}")
     while run.poll() is None and not (note.exists() and note.stat().st_size):
         time.sleep(0.02)
     time.sleep(0.1)  # from the note to the lock
@@ -142,25 +167,29 @@ def main(args):
             r, town, level = pair
             return take(programs[which], Path(work, str(r), which, level, town[0]), level, town, **how)
 
+        def stand(pair, **how):
+            """Both programs stand in line, in this order."""
+            asked = []
+            for which in programs:
+                standing = Event()
+                asked.append(line.submit(one, pair, which, standing=standing, **how))
+                standing.wait(60)
+            return asked
+
         def in_one_line(those):
-            held, taken = Held(), []
+            held, asked = Held(), []
             try:
                 for pair in those:
                     held.keep()
-                    taken += [one(pair, which, held=True) for which in programs]
+                    asked += stand(pair, held=True)
                     held.may_go()
             finally:
                 held.may_go(0)
-            return taken
+            return [a.result() for a in asked]
 
         # Who is urgent, or has the card from its start to its end, has other lines: all stand there at once, in this order.
         alone = [p for p in pairs if not beside or ("URGENT" in os.environ and p[1] == ["million"])]
-        asked = []
-        for pair in alone:
-            for which in programs:
-                standing = Event()
-                asked.append(line.submit(one, pair, which, standing=standing))
-                standing.wait(60)
+        asked = [a for pair in alone for a in stand(pair)]
         rest = line.submit(in_one_line, [p for p in pairs if p not in alone])
         taken = [a.result() for a in asked] + rest.result()
         loads, bad = [t.load for t in taken], sum(t.disturbed for t in taken)
@@ -178,6 +207,9 @@ def main(args):
                 good = good and fits
                 print(line)
         print(f"\nLoad {min(loads):.0f} to {max(loads):.0f}, {rounds} rounds." + (f" {bad} of {len(taken)} measurements were disturbed each time, so their times may be too long." if bad else ""))
+        for states in other_towns(programs, ["velmouth", "million"]).values():
+            print(f"The two show different towns ({states}): each says whether it keeps the limits, and their difference says nothing.")
+        behind(programs)
     return 0 if good else 1
 
 

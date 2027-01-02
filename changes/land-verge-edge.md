@@ -1,0 +1,1 @@
+- **Edges of verges**: grass leans over the paving, here more and there less, and earth lies in the joint.
