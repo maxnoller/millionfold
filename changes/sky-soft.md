@@ -1,2 +1,2 @@
-- **Light from every direction**: walls towards the evening sky are redder than those that turn away, and brushed metal,
-  paint and wet stone show a blurred sky
+- **Light from every direction**: at sunset the shaded walls that face the red sky are warm, and those that turn away
+  stay blue
