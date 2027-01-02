@@ -3,7 +3,8 @@
 A mod is a folder in `mods/` with a `mod.toml` in it. It can add or change service buildings, looks for grown
 buildings, policies, maps, scenarios and balance values, and it can bring scripts. Everything is text: models are lists
 of simple solids, so no other program is needed. `mods/tidewater`, `mods/quiet_streets` and `mods/town_steward` are
-complete examples.
+complete examples. They come with the game and are off until the player switches them on, as is everything in the game's own
+`mods/`. What lies in the player's own folder, which the window "Mods" names, is on from the start.
 
 ```sh
 millionfold check-mods mods                      # every mistake, with file and line
@@ -107,6 +108,10 @@ While it is being built, the building in `like` shows as a shell.
 `industry` and `offices`; `size`, 1 to 3 tiles; `levels = [1, 3]`, the building levels it suits; `weight`, its chance against the game's own look,
 which counts as 1; and `[[style.part]]`. Houses that stand already take the look as well, and lose it when the mod is switched off.
 Beside a bend, where lots are narrower, the model is made smaller to fit.
+
+A house for `homes_low` gets a lawn, a fence or hedge, a path to its front, bushes, and a drive where there is room, as its neighbours have: the
+front is at south (z), and the drive at the side with more room. For that the house has to leave 1.3 m free all round, and no part flatter than
+0.5 m may cover more than two fifths of the lot: a mod that lays its own ground has its own garden. `garden = "none"` leaves it out, too.
 
 ### Policies: `[[policy]]`
 

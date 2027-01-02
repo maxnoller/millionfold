@@ -1,0 +1,2 @@
+- Large cities run faster: at High a picture of a city of a million takes a seventh less time.
+- The first start after an update is some seconds shorter.
