@@ -84,4 +84,10 @@ A long run that looks for the unexpected belongs into `soak.yml`, with a short t
   the rule itself (`src/siren_rules_tests.blood`, a tenth of a second each).
 
 ## What no test finds yet
-- Sirens: whoever sets off does not see the rear of one, and cars turn towards one that is on their side of the road.
+These faults were planted on purpose and stay unnoticed. All of them only look or sound a little different, and what would find them costs more
+than it is worth: nobody loses a town, money, people or time.
+- Where a bicycle waits at a corner while cars turn: 10 to 25 cm nearer to them, at most 3 m or a fifth of a short lane before the line, or
+  clear only of its front wheel or of the last of several turns. That lorries do not touch it is tested.
+- The banks of what has fallen dry keep the height that the water had beside them.
+- In the music the bass and the reed begin at once instead of swelling within a tenth of a second. That they do not break off is tested.
+- The volume and the sounds of a place change within a hundredth of a second instead of gently.
