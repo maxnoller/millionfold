@@ -28,6 +28,8 @@ after 40 days.
 railways for people and goods, ships, ferries and planes with their vehicles, a tram, a metro, a bridge, pipes, a contract, students,
 patients, a town just hit by a storm, decoration and life stories. `src/save_fields_tests.blood` leaves out of it what each version did not write.
 
-Every release gets such a town, written in the state of its tag, with a row here and in the test:
+Every release gets such a town, written by the program of the release. `tools/release.sh prepare` writes it, with a row here and in
+`src/old_saves_tests.blood`, and enters it in `src/save_fields_tests.blood`: among the versions, and as the town with everything in place of the
+one before, for only then are the new fields tested with something in them. By hand:
 `blood build millionfold.oldtown.main -o oldtown --release && ./oldtown FOLDER oldN`. If a release brings something new that is
 saved, let `oldtown` build it, too. When the format of saves changes between two releases, add one as well.
