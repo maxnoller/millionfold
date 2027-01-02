@@ -51,6 +51,12 @@ What would help is in Blood itself: larger programs of tests, or a split that st
 Alone on one thread of a machine of GitHub. These differ by half, so aim at 3 s at most. `tools/shard.py` looks at the files with tests that a
 pull request changes itself: whoever takes more than 8 s there beside the others is run once more alone, and only that time counts. So neither
 a busy machine nor the test of somebody else stops a change. The few that may take longer stand in `tools/long-tests.txt`, each with its reason.
+
+**What your tests cost.** Every pull request that changes files with tests says at its checks, and in `tools/pulls.py NUMBER`, for example
+"these tests: 12.4 s, on main 7.1 s". Both are the seconds of every test in those files beside the others, and the time on `main`, from
+`tools/test-times.txt`, is set right for the speed of the machine. It stops nobody. But new tests have taken back in one day four fifths of
+what the quicker ones had saved, so look at it: can the new case be one more question to a town that a test there has grown already?
+
 A long run that looks for the unexpected belongs into `soak.yml`, with a short test here that finds the same mistakes.
 
 ## Writing a quick test
