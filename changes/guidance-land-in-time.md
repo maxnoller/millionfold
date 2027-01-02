@@ -1,1 +1,0 @@
-- **Land for more homes**: the advisor of a town of 20,000 and more says that it runs out before every home is taken
