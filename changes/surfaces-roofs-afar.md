@@ -1,0 +1,1 @@
+- **Large towns run a little faster**: roofs in the distance no longer work out tiles that nobody can see.
