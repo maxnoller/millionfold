@@ -268,11 +268,29 @@ pub struct Gate {
     left: f32 = 0.0
     rest: f32 = 0.0
     asked: f32 = 0.0
+    /// People are on the half where vehicles leave the junction, or come to it. `off` is set when nobody else may follow them, and tells in
+    /// how many seconds the last one is off that half.
+    busy: bool = false
+    off: Option<f32> = .None
 }
 
 /// Vehicles come into being here: at the rim, or from plots and bays along the way.
 @derive(Copy)
-pub struct Source { dir: u32, rate: f32, due: f32, rim: bool, trip: u32 = NONE, leg: u32 = 0 }
+pub struct Source {
+    dir: u32
+    rate: f32
+    due: f32
+    rim: bool
+    trip: u32 = NONE
+    leg: u32 = 0
+    /// Who found no room keeps the place: till they are in, only others of their sort are tried. A bicycle always fits, and if each
+    /// try could be one, nothing else would come along a full street. `passed` counts those of the other sort that were not let in.
+    held: Option<millionfold.streetlife.ways.Sort> = .None
+    passed: u32 = 0
+}
+
+/// After so many of the other sort there is nobody left of theirs.
+const NOBODY_LEFT: u32 = 200
 
 pub struct Fleet {
     /// Nanoseconds of the last step that only one thread could work on, near enough.
@@ -335,7 +353,7 @@ priv fn dice(a: u32, b: u32) -> f32 {
 /// A turn that somebody may be on or about to enter, and where their rear is along it. `soon` says in how many seconds
 /// they get there.
 @derive(Copy)
-struct Holder { slot: u32, rear: f32, to: u32, len: f32, size: f32, car: u32, v: f32 = 0.0, soon: f32 = 0.0 }
+struct Holder { slot: u32, rear: f32, to: u32, len: f32, size: f32, car: u32, v: f32 = 0.0, soon: f32 = 0.0, slows: bool = false }
 
 /// Everyone who holds a pass at a node or has not quite left it.
 priv fn holders(f: Fleet, w: millionfold.streetlife.ways.Ways, n: millionfold.streetlife.ways.Node, mut out: Vec<Holder>) {
@@ -343,7 +361,7 @@ priv fn holders(f: Fleet, w: millionfold.streetlife.ways.Ways, n: millionfold.st
     // On the turns.
     for k in f.first[n.turns]..f.first[n.end] {
         let c = f.cars[k]
-        out.push(Holder { slot: c.lane - n.turns, rear: c.s - c.len, to: w.lanes[c.lane].to, len: c.len, size: c.len, car: c.id, v: c.v })
+        out.push(Holder { slot: c.lane - n.turns, rear: c.s - c.len, to: w.lanes[c.lane].to, len: c.len, size: c.len, car: c.id, v: c.v, slows: c.a < -0.5 })
     }
     // About to enter.
     for l in n.lanes..n.turns {
@@ -352,7 +370,7 @@ priv fn holders(f: Fleet, w: millionfold.streetlife.ways.Ways, n: millionfold.st
             k -= 1
             let c = f.cars[k]
             if !c.pass || c.next == NONE { break }
-            out.push(Holder { slot: c.next - n.turns, rear: c.s - w.lanes[l].len - c.len, to: w.lanes[c.next].to, len: c.len, size: c.len, car: c.id, v: c.v, soon: (w.lanes[l].len - c.s) / std.f32.max(c.v, 1.0) })
+            out.push(Holder { slot: c.next - n.turns, rear: c.s - w.lanes[l].len - c.len, to: w.lanes[c.next].to, len: c.len, size: c.len, car: c.id, v: c.v, slows: c.a < -0.5, soon: (w.lanes[l].len - c.s) / std.f32.max(c.v, 1.0) })
         }
     }
     // Rear still inside.
@@ -362,7 +380,7 @@ priv fn holders(f: Fleet, w: millionfold.streetlife.ways.Ways, n: millionfold.st
             let c = f.cars[k]
             if c.s >= c.len { break }
             if c.trail >= n.turns && c.trail < n.end {
-                out.push(Holder { slot: c.trail - n.turns, rear: w.lanes[c.trail].len + c.s - c.len, to: NONE, len: 0.0, size: c.len, car: c.id, v: c.v })
+                out.push(Holder { slot: c.trail - n.turns, rear: w.lanes[c.trail].len + c.s - c.len, to: NONE, len: 0.0, size: c.len, car: c.id, v: c.v, slows: c.a < -0.5 })
             }
         }
     }
@@ -378,18 +396,32 @@ priv fn crossed(w: millionfold.streetlife.ways.Ways, n: millionfold.streetlife.w
     false
 }
 
+/// Seconds until the last of those on a crossing is off the half where vehicles leave, see `Crowd.late`, with half a second to spare.
+priv fn off_in(late: u32, most: f32) -> f32 {
+    if late == 0 { return 0.0 }
+    let k: u32 = 31
+    while late >> k == 0 { k -= 1 }
+    if k == 31 { most } else { (k + 1).to_f32() * 0.5 + 0.5 }
+}
+
 /// Opens and closes a crossing for people.
-priv fn tend(f: Fleet, w: millionfold.streetlife.ways.Ways, z: u32, asking: u32, on: u32, mut held: Vec<Holder>, dt: f32) -> Gate {
+priv fn tend(f: Fleet, w: millionfold.streetlife.ways.Ways, z: u32, asking: u32, on: u32, late: u32, mut held: Vec<Holder>, dt: f32) -> Gate {
     let g = f.gates[z]
     let x = w.zebras[z]
     let n = w.nodes[x.node]
     g.left = std.f32.max(g.left - dt, 0.0)
     g.rest = std.f32.max(g.rest - dt, 0.0)
     g.asked = if asking > 0 { g.asked + dt } else { 0.0 }
+    g.busy = late != 0
+    g.off = .None
     if n.rule == .Signals {
         let (phase, t, green) = n.phase(f.time)
-        let may = phase != x.group && t < std.f32.max(green - x.seconds - 5.0, 3.0) && (asking == 0 || !overdue(f, w, n, z, 60.0))
+        // Everybody who waits sets off together when the light changes, and then the crossing belongs to those who turn.
+        // They may begin while the last ones still drive off, before anybody new has green.
+        let soon = t > green + 2.0
+        let may = if soon { (phase + 1) % n.groups != x.group } else { phase != x.group && t < std.f32.min(HEAD_START, std.f32.max(green - x.seconds - 5.0, 3.0)) }
         g.hold = may && asking > 0 || on > 0
+        if !(may && asking > 0) && !g.open { g.off = .Some(off_in(late, x.seconds)) }
         g.open = false
         if may && asking > 0 {
             holders(f, w, n, mut held)
@@ -442,6 +474,9 @@ priv fn overdue(f: Fleet, w: millionfold.streetlife.ways.Ways, n: millionfold.st
 @derive(Copy)
 struct Asker { lane: u32, car: u32, turn: u32, rank: f32, len: f32 }
 
+/// So many seconds after the light has changed people may still set off over a crossing.
+const HEAD_START: f32 = 6.0
+
 /// Why somebody at a junction goes or has to wait: people crossing, no room beyond, a full ring, others in
 /// the way, or someone in the way who comes first.
 @derive(Copy, Eq, Show)
@@ -458,18 +493,55 @@ const LONG_WAIT: f32 = 90.0
 /// Seconds for a way of `d` metres for somebody who drives at `v` and speeds up.
 priv fn over_in(d: f32, v: f32) -> f32 { (std.f32.sqrt(v * v + 4.0 * std.f32.max(d, 0.0)) - v) / 2.0 }
 
+/// How much of lane `l`, `len` metres long, is free for one more, once all who drive there have closed up behind the first who stands.
+priv fn place_behind(f: Fleet, l: u32, len: f32) -> f32 {
+    let taken: f32 = 0.0
+    for k in f.first[l]..f.first[l.to_u64() + 1] {
+        let o = f.cars[k]
+        if o.v < ROLLING || o.mode != .Drive { return o.s - o.len - taken }
+        taken += o.len + 2.4
+    }
+    len - taken
+}
+
+/// At lights that change those who stand this close to the line set off together. Not sirens: one that stands behind somebody at the
+/// line would have the turn and could not use it, and nobody else would get it.
+const TOGETHER: f32 = 14.0
+
+/// Whoever is called out comes before every patience, which grows without end.
+const CALLED: f32 = 1000.0
+
+/// Whoever stands for so many seconds at lights has missed a whole green.
+const MISSED: f32 = 60.0
+
+/// After so many seconds at the line who turns left is let through.
+const PRESSED: f32 = 3.0
+
+/// Slower than this somebody counts as standing in a queue.
+const ROLLING: f32 = 2.5
+
+/// How far along a turn one may drive while people are on the crossing at its end.
+priv fn before_people(t: millionfold.streetlife.ways.Lane) -> f32 { t.len - millionfold.streetlife.ways.ZEBRA - 0.8 }
+
 priv fn may_go(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, a: Asker, held: [Holder]) -> Verdict {
     let n = w.nodes[id]
     let t = w.lanes[a.turn]
     let slot = a.turn - n.turns
     let size = n.end - n.turns
-    if t.sort != .Siren { for z in t.zebra { if z != NONE && f.gates[z].hold { return .People } } }
+    if t.sort != .Siren {
+        for z in t.zebra {
+            if z == NONE || !f.gates[z].hold { continue }
+            // Whoever only gets to the crossing when the last one is off their half of it sets off before that.
+            if z != t.zebra[0] && f.gates[z].off is .Some(s) && over_in(w.lanes[a.lane].len - f.cars[a.car].s + before_people(t), f.cars[a.car].v) > s { continue }
+            return .People
+        }
+    }
     // Room for the whole vehicle past the junction.
     let to = w.lanes[t.to]
     if to.dir == NONE && w.lanes[a.lane].dir != NONE && !ring_free(f, w, id, t.to) { return .Ring }
     let from = f.first[t.to]
     let busy = from < f.first[t.to.to_u64() + 1]
-    let room = if busy { f.cars[from].s - f.cars[from].len } else { to.len }
+    let room = if busy { place_behind(f, t.to, to.len) } else { to.len }
     let bound = false
     for h in held {
         if h.to == t.to && h.slot < size {
@@ -579,7 +651,14 @@ priv fn may_go(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, a: Asker,
         if t.turn == .Back && w.lanes[n.turns + h.slot].turn == .Back && (a.len > LONG || h.size > LONG || t.sort == .Siren || w.lanes[n.turns + h.slot].sort == .Siren) { return .Traffic }
         if h.slot == slot || w.lanes[n.turns + h.slot].from == t.from { continue }
         let c = if a.len > LONG || h.size > LONG { w.broad[row + h.slot] } else { w.clear[row + h.slot] }
-        if c != 0 && h.rear < c.to_f32() * 0.25 && (h.v < 4.0 || (c.to_f32() * 0.25 - h.rear) / h.v > there) { return .Traffic }
+        if c == 0 || h.rear >= c.to_f32() * 0.25 { continue }
+        if n.merge { if h.v >= 4.0 && (c.to_f32() * 0.25 - h.rear) / h.v <= there { continue } }
+        else if a.len <= LONG && h.size <= LONG && h.v >= ROLLING && !h.slows && (c.to_f32() * 0.25 - h.rear) / (std.f32.min(h.v, w.lanes[n.turns + h.slot].speed) * 0.8) + 0.4 < over_in(w.lanes[a.lane].len - me.s + w.meet[row + h.slot].to_f32() * 0.25, me.v) {
+            // They are gone by the time one gets there.
+            let z = w.lanes[n.turns + h.slot].zebra[1]
+            if z == NONE || !f.gates[z].busy { continue }
+        }
+        return .Traffic
     }
     .Go
 }
@@ -594,11 +673,23 @@ pub fn why(f: Fleet, w: millionfold.streetlife.ways.Ways, k: u64) -> Verdict {
     may_go(f, w, id, Asker { lane: c.lane, car: k.to_u32(), turn: c.next, rank: 0.0, len: c.len }, held)
 }
 
+/// The turn of whoever keeps vehicle `k` waiting for other traffic, or `NONE`.
+pub fn blocker(f: Fleet, w: millionfold.streetlife.ways.Ways, k: u64) -> u32 {
+    let c = f.cars[k]
+    if c.next == NONE { return NONE }
+    let id = w.lanes[c.lane].node
+    let held: Vec<Holder> = []
+    holders(f, w, w.nodes[id], mut held)
+    for h in held { if may_go(f, w, id, Asker { lane: c.lane, car: k.to_u32(), turn: c.next, rank: 0.0, len: c.len }, [h]) == .Traffic { return w.nodes[id].turns + h.slot } }
+    NONE
+}
+
 /// Hands out passes at one node: at most one per lane and step, the most urgent first.
 priv fn decide(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, mut held: Vec<Holder>, mut ask: Vec<Asker>, mut out: [u32], base: u64) {
     let n = w.nodes[id]
     if n.rule == .Edge || n.rule == .Open || f.first[n.lanes] == f.first[n.turns] { return }
     ask.clear()
+    let comes = if f.sirens > 0 { arrives(f, w, n) } else { NONE }
     for l in n.lanes..n.turns {
         let k = f.first[l.to_u64() + 1]
         let from = f.first[l]
@@ -613,23 +704,28 @@ priv fn decide(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, mut held:
         // It would stand nose to nose with the other one, and in everybody's way.
         if siren && f.sirens > 1 && opposite(f, w, t.to) != NONE { continue }
         let first_class = t.rank >= 5
-        let far = if n.rule == .AllStop && !siren { 1.6 } else if first_class { c.v * c.v / 3.6 + c.v * 1.3 + 5.0 } else if n.merge { c.v * c.v / 3.6 + c.v * 0.6 + 14.0 } else { std.f32.max(c.v * c.v / 4.0 + 1.0, if t.turn == .Back { 5.6 } else { 4.0 }) }
+        let far = if n.rule == .AllStop && !siren { 1.6 } else if first_class { std.f32.max(c.v * c.v / 3.6 + c.v * 1.3 + 5.0, if n.rule == .Signals && !siren { TOGETHER } else { 0.0 }) } else if n.merge { c.v * c.v / 3.6 + c.v * 0.6 + 14.0 } else { std.f32.max(c.v * c.v / 4.0 + 1.0, if t.turn == .Back { 5.6 } else { 4.0 }) }
         if d > far { continue }
         if n.rule == .AllStop && !siren && c.wait <= 0.0 && c.v > 0.4 { continue }
         // Among the others, too, those who are called out go first, and at red lights.
         let urgent = siren || f.calls > 0 && called(f, c)
+        if comes != NONE && !urgent && w.lanes[l].dir != comes { continue }
         // Whoever has waited long for a gap uses the amber, when nobody new comes towards them.
         if !urgent && n.rule == .Signals {
             let (group, at, green) = n.phase(f.time)
-            if group != t.group || at > green + 1.6 || at >= green && c.wait < 20.0 { continue }
+            if group != t.group || at > green + 1.6 || at >= green && c.wait < (if t.turn == .Left { PRESSED } else { 20.0 }) { continue }
         }
         // Patience turns into urgency, so that side roads are not starved.
         // At signals nearly everyone has waited for a phase, so it takes more than that.
         let rank = t.rank.to_f32() + if c.wait > (if n.rule == .Signals { 42.0 } else { 18.0 }) { 12.0 + c.wait * 0.2 } else if n.rule == .AllStop { c.wait * 0.1 } else { c.wait * 0.002 }
-        // Whoever is first in line to turn left goes at once when the light changes, or the lane would stay shut.
-        if n.rule == .Signals && t.turn == .Left && t.sort == .Car && d < 1.6 && c.wait > 15.0 && n.phase(f.time).1 < 3.0 { rank += 4.5 }
+        if n.rule == .Signals {
+            // Whoever wants to turn left and keeps others waiting behind them gets the next gap before those who come towards them,
+            // or their lane would stay shut for the whole green. Whoever has missed a whole green comes before them.
+            if t.turn == .Left && t.sort == .Car && d < 9.0 { rank += 4.5 }
+            if c.wait > MISSED { rank += 10.0 }
+        }
         // Before anybody else, however long they have waited.
-        if urgent { rank += if siren { 20.0 } else { 24.0 } } else if f.calls > 0 && pushed(f, l, k - 1) { rank += 16.0 }
+        if urgent { rank += CALLED + (if siren { 20.0 } else { 24.0 }) } else if f.calls > 0 && pushed(f, l, k - 1) { rank += 16.0 }
         ask.push(Asker { lane: l, car: k - 1, turn: c.next, rank, len: c.len })
     }
     if ask.len() == 0 { return }
@@ -651,12 +747,30 @@ priv fn decide(f: Fleet, w: millionfold.streetlife.ways.Ways, id: u32, mut held:
                 if b.len < 0.0 && b.lane != a.lane && w.clear[row + (b.turn - n.turns)] != 0 { v = .Behind }
             }
         }
-        if v == .Traffic || v == .Behind { ask[round].len = -1.0 }
+        // So does, already while people cross, whoever has missed a green: a lorry only sets off behind the last of them, and those
+        // who set off before that would always be in its way.
+        if v == .Traffic || v == .Behind || v == .People && n.rule == .Signals && f.cars[a.car].wait > MISSED { ask[round].len = -1.0 }
         if v != .Go { continue }
         let i = a.lane.to_u64()
         if i >= base && i < base + out.len() { out[i - base] = a.car }
         held.push(Holder { slot: a.turn - n.turns, rear: -1000.0, to: w.lanes[a.turn].to, len: a.len, size: a.len, car: a.car })
     }
+}
+
+/// Nobody from another road sets off while a siren is so many seconds before the line.
+const ARRIVES: f32 = 10.0
+
+/// The road on which a siren is about to reach junction `n`, or `NONE`. One that is stuck does not count: whoever drives off may free it.
+priv fn arrives(f: Fleet, w: millionfold.streetlife.ways.Ways, n: millionfold.streetlife.ways.Node) -> u32 {
+    for l in n.lanes..n.turns {
+        let x = w.lanes[l]
+        if x.sort != .Siren || x.dir == NONE { continue }
+        let k = f.first[l.to_u64() + 1]
+        if k == f.first[l] { continue }
+        let c = f.cars[k - 1]
+        if c.mode == .Drive && c.goal < 0.0 && c.next != NONE && c.wait < STUCK && x.len - c.s < c.v * ARRIVES + 6.0 { return x.dir }
+    }
+    NONE
 }
 
 /// Whether one that is called out waits close behind vehicle `k`, which is the first at the end of lane `l`.
@@ -1060,7 +1174,12 @@ priv fn drive(f: Fleet, w: millionfold.streetlife.ways.Ways, i: u64, dt: f32) ->
     // Ways that fork on a long ramp part so slowly that whoever turns off is in the way for longer than one looks past the end,
     // also if somebody else drives ahead on the own way.
     if l.from != NONE { beside_me(f, w, c.lane, c.s, 0.0, c.v, b.pull, still, mut p) }
+    if l.from != NONE && l.sort != .Siren && l.zebra[1] != NONE && f.gates[l.zebra[1]].busy && c.s < before_people(l) + 0.4 {
+        // Somebody takes longer than they thought.
+        halt(mut p, c.v, std.f32.max(before_people(l) - c.s, 0.0))
+    }
     if d < look { scan(f, w, c, l, d, look, led, b.pull, still, mut p) }
+    if f.sirens > 1 && l.sort == .Siren && l.dir != NONE && !c.pass && c.s < l.len - MEET_BEFORE + 1.0 && comes_out(f, w, c.lane, c) { halt(mut p, c.v, std.f32.max(l.len - MEET_BEFORE - c.s, 0.0)) }
     if f.rails.len() > 0 { mind_rails(f, w, c, c.lane, - c.s, if led { .Some(f.cars[i + 1]) } else { .None }, c.pass, look, mut p) }
 
     // Neighbours who are only half in or out of this lane.
@@ -1674,6 +1793,32 @@ priv fn beside_me(f: Fleet, w: millionfold.streetlife.ways.Ways, lane: u32, s: f
     }
 }
 
+/// So far before the line a siren stops for another that comes out of the junction towards it: there one can still move over.
+const MEET_BEFORE: f32 = 30.0
+
+/// Whether siren `c` on lane `l` has to leave the junction at its end to another that comes towards it: to one that is in there, or may
+/// enter it, and comes out on the lane beside this one, or to one that is at its own line over there already. Both at their lines
+/// would stand nose to nose, and nobody could get past.
+priv fn comes_out(f: Fleet, w: millionfold.streetlife.ways.Ways, l: u32, c: Car) -> bool {
+    let lane = w.lanes[l]
+    let o = facing(w, lane.dir)
+    if o == NONE || lane.node == NONE { return false }
+    let n = w.nodes[lane.node]
+    for k in n.turns..n.end {
+        let t = w.lanes[k]
+        if t.to != o || t.sort != .Siren { continue }
+        if f.first[k] < f.first[k.to_u64() + 1] { return true }
+        let last = f.first[t.from.to_u64() + 1]
+        if last > f.first[t.from] && f.cars[last - 1].pass && f.cars[last - 1].next == k { return true }
+    }
+    if c.next == NONE { return false }
+    let id = opposite(f, w, w.lanes[c.next].to)
+    if id == NONE { return false }
+    let far = facing(w, w.lanes[w.lanes[c.next].to].dir)
+    let x = f.cars[f.first[far.to_u64() + 1] - 1]
+    w.lanes[far].len - x.s < MEET_BEFORE - 1.0 || c.id > id
+}
+
 /// The siren lane of the opposite direction, or `NONE`.
 priv fn facing(w: millionfold.streetlife.ways.Ways, dir: u32) -> u32 {
     let o = w.dirs[dir ^ 1]
@@ -1978,7 +2123,7 @@ pub const ASIDE: f32 = 0.14
 const CUTS: f32 = 0.3
 
 /// How far a siren that hardly moves goes to its own side for a wide one coming the other way that cannot move over,
-/// because of parked cars or of those in the lane beside it. Zero if nobody does, or while there is somebody on that side.
+/// because of parked cars or of those in the lane beside it. Zero if nobody does, or if those on its own side leave no room.
 priv fn pinched(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millionfold.streetlife.ways.Lane) -> f32 {
     let back = w.dirs[l.dir ^ 1]
     if c.v > 1.5 && c.side <= 0.05 || back.cars == 0 || back.split || w.dirs[l.dir].cars == 0 { return 0.0 }
@@ -1994,11 +2139,17 @@ priv fn pinched(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: millio
         need = std.f32.max(need, room_for_siren(w, o, x.body) - SQUEEZE - aside(x))
     }
     if need <= 0.02 { return 0.0 }
+    // As far as those on that side leave room: if it did not move at all for them, it would stand nose to nose with the other for good.
     let mine = w.dirs[l.dir].lane
     let scale = w.lanes[mine].len / l.len
-    let j = seek(f, mine, (c.s - c.len - 1.0) * scale)
-    if j < f.first[mine.to_u64() + 1] && f.cars[j].s - f.cars[j].len < (c.s + 2.0) * scale { return if c.side > 0.05 { c.side } else { 0.0 } }
-    std.f32.min(need + 0.05, 0.9)
+    let most: f32 = 0.9
+    // Whoever stands behind its rear is not beside it.
+    for j in seek(f, mine, (c.s - c.len - 0.2) * scale)..f.first[mine.to_u64() + 1] {
+        let x = f.cars[j]
+        if x.s - x.len >= (c.s + 2.0) * scale { break }
+        most = std.f32.min(most, aside(x) - room_for_siren(w, w.lanes[mine], x.body) + SQUEEZE)
+    }
+    std.f32.max(std.f32.min(need + 0.05, most), if c.side > 0.05 { c.side } else { 0.0 })
 }
 
 /// Whether somebody is about to come out of the junction at the end of direction `dir` onto lane `to`.
@@ -2077,9 +2228,11 @@ priv fn meet_siren(f: Fleet, w: millionfold.streetlife.ways.Ways, c: Car, l: mil
     for k in f.first[l.siren]..f.first[l.siren.to_u64() + 1] {
         let x = f.cars[k]
         let gap = x.s - x.len - c.s
-        if x.side > 0.1 && gap > -1.0 && gap < look { follow(mut p, c.v, pull, std.f32.max(gap, 0.1), x.v, 1.2) }
+        // One that is only just moving over from this lane is beside it by its `slide`.
+        let over = aside(x)
+        if over > 0.1 && gap > -1.0 && gap < look { follow(mut p, c.v, pull, std.f32.max(gap, 0.1), x.v, 1.2) }
         // Not past one that is slower, if parked cars leave too little room.
-        if x.v < c.v && gap > 0.0 && gap < look && (c.side + c.slide - x.side) * l.shy < room { follow(mut p, c.v, pull, gap, x.v, 1.2) }
+        if x.v < c.v && gap > 0.0 && gap < look && (c.side + c.slide - over) * l.shy < room { follow(mut p, c.v, pull, gap, x.v, 1.2) }
         // Lets one in that is stuck.
         if x.wait > STUCK && x.mode == .Drive && x.goal < 0.0 && gap > 1.6 && gap < look && c.wait < 25.0 && c.lane == w.dirs[l.dir].lane {
             let kind = Pedal { acc: p.acc, room: p.room }
@@ -2305,7 +2458,7 @@ priv fn fit(mut v: Vec<Car>, n: u64) {
 }
 
 /// One step of up to a tenth of a second. `asking` and `on` count the people at and on each crossing.
-pub fn Fleet.step(mut f: Fleet, w: millionfold.streetlife.ways.Ways, asking: [std.sync.Atomic<u32>], on: [std.sync.Atomic<u32>], dt: f32) needs { std.tasks.Tasks } {
+pub fn Fleet.step(mut f: Fleet, w: millionfold.streetlife.ways.Ways, asking: [std.sync.Atomic<u32>], on: [std.sync.Atomic<u32>], late: [std.sync.Atomic<u32>], dt: f32) needs { std.tasks.Tasks } {
     f.time += dt.to_f64()
     f.turn += 1
     let gates = std.mem.take(mut f.gates)
@@ -2318,7 +2471,7 @@ pub fn Fleet.step(mut f: Fleet, w: millionfold.streetlife.ways.Ways, asking: [st
             let ask = asking[z].load(.Relaxed)
             let there = on[z].load(.Relaxed)
             if ask == 0 && there == 0 && !out[k].open && !out[k].hold && out[k].rest <= 0.0 { continue }
-            out[k] = tend(f, w, z.to_u32(), ask, there, mut held, dt)
+            out[k] = tend(f, w, z.to_u32(), ask, there, late[z].load(.Relaxed), mut held, dt)
         }
     }
     f.gates = move gates
@@ -2547,10 +2700,18 @@ pub fn Fleet.spawn(mut f: Fleet, w: millionfold.streetlife.ways.Ways, dt: f32, t
         if x.due >= 1.0 {
             f.serial += 1
             let seed = millionfold.world.mix(f.serial.wrapping_mul(747796405) ^ f.seed)
-            if f.enter(w, x, seed, mut fresh) { x.due -= 1.0 } else { x.due = std.f32.min(x.due, 1.5) }
+            let tried: Option<millionfold.streetlife.ways.Sort> = .None
+            if f.enter(w, x, seed, mut fresh, mut tried) {
+                x.due -= 1.0
+                x.held = .None
+                x.passed = 0
+            } else {
+                x.due = std.f32.min(x.due, 1.5)
+                if x.held == .None { x.held = tried } else if x.held != tried { x.passed += 1 }
+                if x.passed > NOBODY_LEFT { x.held = .None; x.passed = 0 }
+            }
         }
-        f.sources[k].due = x.due
-        f.sources[k].rim = x.rim
+        f.sources[k] = x
     }
     // A call is answered once.
     while f.sources.len() > 0 && f.sources[f.sources.len() - 1].rate == 0.0 && f.sources[f.sources.len() - 1].due < 1.0 {
@@ -2569,7 +2730,7 @@ pub fn Fleet.spawn(mut f: Fleet, w: millionfold.streetlife.ways.Ways, dt: f32, t
 const PATIENCE: f32 = 7.0
 
 /// Makes one vehicle at a source, if there is room for it.
-priv fn Fleet.enter(mut f: Fleet, w: millionfold.streetlife.ways.Ways, from: Source, roll: u32, mut fresh: Vec<Car>) -> bool {
+priv fn Fleet.enter(mut f: Fleet, w: millionfold.streetlife.ways.Ways, from: Source, roll: u32, mut fresh: Vec<Car>, mut tried: Option<millionfold.streetlife.ways.Sort>) -> bool {
     let x = from
     let seed = roll
     let d = w.dirs[x.dir]
@@ -2594,6 +2755,8 @@ priv fn Fleet.enter(mut f: Fleet, w: millionfold.streetlife.ways.Ways, from: Sou
         } else if d.bike && seed >> 9 & 15 == 0 { body = .Bicycle }
     }
     if body == .Bicycle && !d.bike { body = .Hatch }
+    tried = .Some(sort_of(body))
+    if x.held != .None && x.held != tried { return false }
     // Out of a yard they need a road long enough to swing onto.
     let helps = trip != NONE && f.book.trips[trip].helps()
     if helps && !x.rim && w.lanes[d.lane].len < 44.0 { x.rim = true }

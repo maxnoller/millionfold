@@ -29,7 +29,7 @@ take() { # take WHICH SOURCE VIEW...
     [ $# -gt 0 ] || set -- $(sed -n 's/^\([a-z][a-z-]*\) .*/\1/p' assets/views.txt)
     if [ -z "$asks" ]; then for view; do one "$view"; done; return; fi
     # One start for each town: after another town a few small things are different.
-    large=$(awk '$2 == "million" {printf " %s ", $1}' assets/views.txt) small=""
+    large=$(awk '$2 ~ /^millions?$/ {printf " %s ", $1}' assets/views.txt) small=""
     for view; do case "$large" in *" $view "*) one "$view" ;; *) small="$small $view" ;; esac; done
     # shellcheck disable=SC2086
     [ -z "$small" ] || one $small
