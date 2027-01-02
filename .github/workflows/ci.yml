@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  # A draft costs nothing: the checks start when it is marked as ready.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Of several merges in a row only the last one counts. Tags and the full runs of hourly.yml are never stopped: called from
+  # there, `github.workflow` is the name of the caller.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+jobs:
+  # Types and lint come first, so that a mistake which the compiler sees costs few machines. Then it finds out which tests are to be
+  # run, and runs them itself when one machine is enough: a second one would have to begin by reading the whole game again.
+  check:
+    name: Types, lint and tests
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      parts: ${{ steps.plan.outputs.parts }}
+      files: ${{ steps.plan.outputs.files }}
+      own: ${{ steps.plan.outputs.own }}
+      tested: ${{ steps.tests.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - uses: ./.github/actions/blood
+      - run: blood check
+      - name: blood lint
+        run: |
+          # Errors and warnings stop a change, advice is for the reader. The rules whose warnings are mostly wrong here
+          # are switched off in blood-lint.json.
+          if ! blood lint > lint.txt 2>&1; then grep -v ': advice lint' lint.txt || true; exit 1; fi
+          # One piece of advice stops it too: a new field that the tests of saved games do not name may be missing in them.
+          if grep ': advice lint\[omitted_default_field\]' lint.txt; then exit 1; fi
+          tail -n 1 lint.txt
+      - name: The feature list and the notes for players are in order
+        run: |
+          python3 tools/features.py
+          tools/notes.sh next
+      - name: Nothing private
+        run: tools/private.sh
+      - name: shellcheck
+        run: shellcheck --severity=warning tools/*.sh
+      # A pull request runs the tests that its changes can reach. What is merged only has its types checked here, for
+      # hourly.yml runs all tests on the newest state. A tag and a start by hand run everything.
+      - name: The tests to run
+        id: plan
+        env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+          MERGED: ${{ github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          if [ "$MERGED" = true ]; then printf 'parts=[]\nfiles=\nown=\n' > plan.txt; else tools/shard.py plan ${SINCE:+"$SINCE"} > plan.txt; fi
+          tee -a "$GITHUB_OUTPUT" < plan.txt
+      - name: Tests
+        id: tests
+        if: steps.plan.outputs.parts == '[1]'
+        env:
+          BLOOD_JOBS: 4
+          FILES: ${{ steps.plan.outputs.files }}
+          OWN: ${{ steps.plan.outputs.own }}
+        run: |
+          # shellcheck disable=SC2086 # one word for each file
+          tools/shard.py 1 1 $FILES
+
+  # Only what is too much for one machine.
+  test:
+    name: Tests ${{ matrix.part }}
+    needs: check
+    if: needs.check.outputs.parts != '[]' && needs.check.outputs.parts != '[1]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.check.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/blood
+      - env:
+          BLOOD_JOBS: 4
+          FILES: ${{ needs.check.outputs.files }}
+          OWN: ${{ needs.check.outputs.own }}
+        run: |
+          # shellcheck disable=SC2086 # one word for each file
+          tools/shard.py ${{ matrix.part }} ${{ strategy.job-total }} $FILES
+
+  # Beside the tests and not after them. What is merged is built by hourly.yml.
+  build:
+    name: Build and start
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      build: ${{ steps.look.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - name: Does the packed game change
+        id: look
+        env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: |
+          tools/shard.py build ${SINCE:+"$SINCE"} > build.txt
+          tee -a "$GITHUB_OUTPUT" < build.txt
+      - uses: ./.github/actions/blood
+        if: steps.look.outputs.build == 'true'
+      - run: tools/package.sh "${GITHUB_SHA::8}"
+        if: steps.look.outputs.build == 'true'
+      - if: steps.look.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: millionfold-linux-x86_64
+          path: dist/*.tar.gz*
+          compression-level: 0
+          retention-days: 14
+      - name: The packed game starts and draws
+        if: steps.look.outputs.build == 'true'
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends xvfb libgl1-mesa-dri libegl-mesa0 python3-pil >/dev/null
+          tools/smoke.sh dist/*.tar.gz
+
+  elsewhere:
+    name: Start on a newer system
+    needs: build
+    if: needs.build.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: millionfold-linux-x86_64, path: dist }
+      - run: |
+          sudo apt-get install -y -qq --no-install-recommends xvfb libgl1-mesa-dri libegl-mesa0 libegl1 libgl1 libx11-6 libasound2t64 python3-pil >/dev/null
+          (cd dist && sha256sum -c ./*.sha256)
+          tools/smoke.sh dist/*.tar.gz town
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: pictures, path: pictures/, retention-days: 14 }
+
+  # One name for branch rules, whatever the jobs above are called. It must run even after a run was stopped, for GitHub takes
+  # a required check that was left out as passed. Only on main nobody waits for it, and it would hold up the next push.
+  passed:
+    name: CI passed
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: [check, test, build, elsewhere]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # A job may only be left out if the plan says that there is nothing to do.
+      - env:
+          CHECK: ${{ needs.check.result }}
+          TEST: ${{ needs.test.result }} ${{ needs.check.outputs.tested }} ${{ needs.check.outputs.parts }}
+          BUILD: ${{ needs.build.result }} ${{ needs.build.outputs.build }}
+          ELSEWHERE: ${{ needs.elsewhere.result }} ${{ needs.build.outputs.build }}
+        run: |
+          echo "check: $CHECK, tests: $TEST, build: $BUILD, elsewhere: $ELSEWHERE"
+          [ "$CHECK" = success ]
+          case "$TEST" in 'success skipped [1,'* | 'skipped success [1]' | 'skipped skipped []') ;; *) exit 1 ;; esac
+          case "$BUILD" in 'success true' | 'success false') ;; *) exit 1 ;; esac
+          case "$ELSEWHERE" in 'success true' | 'skipped false') ;; *) exit 1 ;; esac
