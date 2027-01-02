@@ -1,7 +1,8 @@
 #!/bin/bash
 # usage: tools/card.sh picture|measure COMMAND…   Runs a program on the graphics card when it is its turn, in the order of asking.
 #        tools/card.sh queue                      who has the card and since when, who waits in which line, and for how long about;
-#                                                 OLD: at least thirty merges went into main since that program was built
+#                                                 OLD: at least thirty merges went into main since that program was built;
+#                                                 BEHIND: its own branch has gone on since, by so many commits (tools/built.sh)
 #        tools/card.sh drop TEXT                  ends the runs of this checkout that still wait and have TEXT in their line
 #   picture   up to three side by side, while 3 GB of the card's memory are free, five minutes at most (LIMIT=600 for ten)
 #   measure   alone on the card, for everything whose time counts, three minutes at most (LIMIT=300 for five). It gets most of the
@@ -109,13 +110,20 @@ if [ "$kind" = queue ]; then
   # How many merges went into main since the program in a line was built, if they are at least thirty, about an hour of a busy day. With
   # five nearly every line would say so, for that many come while it waits. A script is no program.
   merged=$(git log --first-parent --since="3 days ago" --format=%ct origin/main 2> /dev/null)
-  old() { # PID TEXT
-    local program=${2#*: } merges
+  program_of() { # PID TEXT
+    local program=${2#*: }
     program=${program%% *}
-    case "$program" in /*) ;; *) program=$(readlink "/proc/$1/cwd")/$program ;; esac
+    case "$program" in /*) echo "$program" ;; *) echo "$(readlink "/proc/$1/cwd")/$program" ;; esac
+  }
+  # All at once, for most programs wait several times.
+  behind=$(for f in "$g".who/[0-9]*; do read -r _ _ rest 2> /dev/null < "$f" && program_of "${f##*/}" "$rest"; done | sort -u | xargs -r -d '\n' "$(dirname "$0")/built.sh" 2> /dev/null)
+  old() { # PID TEXT
+    local program merges
+    program=$(program_of "$1" "$2")
     [ -f "$program" ] && [ "$(head -c 4 "$program" | tr -d '\0')" = $'\x7fELF' ] || return 0
     merges=$(awk -v built="$(stat -c %Y "$program")" '$1 > built { n++ } END { print n + 0 }' <<< "$merged")
-    [ "$merges" -lt 30 ] || echo "OLD($merges)"
+    [ "$merges" -lt 30 ] || echo -n "OLD($merges) "
+    [ -z "$behind" ] || awk -v p="$program" '{ n = $1; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "") } $0 == p { print "BEHIND(" n ")" }' <<< "$behind"
   }
   # Everybody has a file with what they do and since when, and a lock on it for as long as they live. How long a turn took stands in
   # `turns`, so the time until somebody's own is the turns of all lines that are not empty, as often as others are before it in its own.
@@ -237,6 +245,14 @@ line=$kind; [ -z "${URGENT:-}" ] || line=urgent; [ -z "$asks" ] || line=loads
 doing="$kind${URGENT:+, urgent,}${asks:+, ready before,} in ${PWD##*/}: $(printf '%s ' "$@" | tr '\n' ' ' | cut -c1-120)"
 note() { echo "$1 $(date +%s) $doing" > "$g.who/$$"; }
 note waits
+# Said when it asks, for who waits for an hour may rather end it, and again with the times.
+program=$(command -v "$1")
+newest_state() {
+  local since commit branch
+  read -r since commit branch _ < <("$(dirname "$0")/built.sh" "$program" 2> /dev/null) || return 0
+  echo "card.sh: NOT THE NEWEST, this program is $commit of $branch, which has $since more of its own commits that change the game" >&2
+}
+newest_state
 
 # The locks: `lock` is the card itself, and the kernel serves those who wait for it in the order they came. One of each line stands
 # there at a time, so the lines take turns: one from `urgent` and whoever holds `next`. Both give the card on at once if somebody is ready
@@ -357,7 +373,7 @@ once_more() {
 room() { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2> /dev/null | head -n 1; } # megabytes
 
 start=$SECONDS
-ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; }
+ended() { echo "$line $((SECONDS - start))" >> "$g.turns"; newest_state; }
 
 if [ "$asks" ]; then
   # One loads its town at a time, and holds `loads` for that. Then it holds `ready` until it ends, and the next one loads meanwhile, so that

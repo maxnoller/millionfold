@@ -20,6 +20,18 @@ const ROOM: u64 = 1_500_000
 @derive(Copy)
 pub struct Guest { model: u32 = 4294967295, height: f32 = 0.0, size: u64 = 1 }
 
+/// What turns on a guest: its own model, seen along its axle, which goes through `x`, `y`, `z` in tiles from the middle of the plot.
+@derive(Copy)
+pub struct Turn {
+    /// The model of the building it belongs to.
+    of: u32
+    model: u32
+    x: f32, y: f32, z: f32
+    axis: millionfold.mods.shape.Axis
+    /// Radians a second, clockwise for who looks at it.
+    speed: f32
+}
+
 pub struct Guests {
     /// `Catalog.looks` of the catalog these are from, 0 without models.
     key: u64 = 0
@@ -30,6 +42,8 @@ pub struct Guests {
     styles: Vec<millionfold.mods.data.Style> = []
     /// In the order of `styles`.
     looks: Vec<Guest> = []
+    /// Every wheel of all of them.
+    turning: Vec<Turn> = []
     /// Models of an earlier catalog that may still stand on the map.
     gone: Vec<u32> = []
 }
@@ -42,8 +56,11 @@ priv fn middle(p: millionfold.mods.shape.Part) -> f32 {
 
 /// Square metres of one copy that can be seen.
 priv fn surface(p: millionfold.mods.shape.Part) -> f32 { 2.0 * p.size.y * (p.size.x + p.size.z) + p.size.x * p.size.z }
-priv fn copies(p: millionfold.mods.shape.Part) -> f32 { (p.count[0] * p.count[1] * p.count[2]).to_f32() }
-priv fn top(p: millionfold.mods.shape.Part) -> f32 { p.at.y + p.size.y + std.f32.max(p.step.y, 0.0) * (p.count[1] - 1).to_f32() }
+priv fn copies(p: millionfold.mods.shape.Part) -> f32 { (p.count[0] * p.count[1] * p.count[2] * p.around).to_f32() }
+priv fn top(p: millionfold.mods.shape.Part) -> f32 {
+    if p.around > 1 && p.axis != .Y { return p.axle.y + p.reach() }
+    p.at.y + p.size.y + std.f32.max(p.step.y, 0.0) * (p.count[1] - 1).to_f32()
+}
 
 /// The whole model. What is finer than a pixel further away comes last, unless it shines or is much of what one sees.
 priv fn close_by(parts: [millionfold.mods.shape.Part]) -> millionfold.mesh.Mesh {
@@ -132,7 +149,21 @@ pub fn levels(parts: [millionfold.mods.shape.Part], size: u64) -> Vec<millionfol
 }
 
 /// A model before it is in the stock. `heavy` ones have no room for a close-up on the card.
-pub struct Made { levels: Vec<millionfold.mesh.Mesh>, height: f32, size: u64, heavy: bool }
+pub struct Made { levels: Vec<millionfold.mesh.Mesh>, height: f32, size: u64, heavy: bool, wheels: Vec<Spun> = [] }
+
+/// A wheel before it is in the stock: its levels lie around the origin. `turn` has no model yet.
+pub struct Spun { levels: Vec<millionfold.mesh.Mesh>, turn: Turn, heavy: bool }
+
+priv fn spun(w: millionfold.mods.shape.Wheel, size: u64) -> Spun {
+    let t = millionfold.mods.shape.TILE
+    let l = levels(w.parts, size)
+    // From afar as in the middle distance: it is small, and a box that turns would look odd.
+    let (near, far) = (w.centred(l[0].clone()), w.centred(l[1].clone()))
+    Spun {
+        levels: [move near, far.clone(), move far], heavy: false
+        turn: Turn { of: NONE, model: NONE, x: w.axle.x / t, y: w.axle.y / t, z: w.axle.z / t, axis: w.axis, speed: w.turns * std.f32.TAU / 60.0 }
+    }
+}
 
 /// The models of a catalog: one for each building, without levels if it has no parts, and then one for each look.
 pub fn models(cat: millionfold.mods.data.Catalog) -> Vec<Made> {
@@ -144,36 +175,53 @@ pub fn models(cat: millionfold.mods.data.Catalog) -> Vec<Made> {
         let parts = if own { cat.buildings[k].parts.clone() } else { cat.styles[k - cat.buildings.len()].parts.clone() }
         let m = Made { levels: [], height: 0.0, size, heavy: false }
         if parts.len() > 0 {
-            m.levels = levels(parts, size)
+            m.levels = levels(millionfold.mods.shape.still(parts), size)
             let n = m.levels[0].vertices()
             for i in 0..n { m.height = std.f32.max(m.height, m.levels[0].data[i * millionfold.mesh.FLOATS + 1]) }
             m.heavy = n > room
             if !m.heavy { room -= n }
+            for w in millionfold.mods.shape.wheels(parts) {
+                let s = spun(w, size)
+                let n = s.levels[0].vertices()
+                s.heavy = n > room
+                if !s.heavy { room -= n }
+                m.wheels.push(move s)
+            }
         }
         out.push(move m)
     }
     out
 }
 
+/// Puts the levels of a model in the stock.
+priv fn store(mut stock: millionfold.render.Stock, levels: Vec<millionfold.mesh.Mesh>, heavy: bool) -> u32 needs { millionfold.gl.G } {
+    let near = if heavy { millionfold.mesh.Mesh.new() } else { levels[0].clone() }
+    let model = stock.model([(near.clone(), WHOLLY), (millionfold.mesh.Mesh.new(), CLOSE), (levels[1].clone(), MIDDLE), (levels[2].clone(), 100_000.0)])
+    stock.share(model, 1, near.bulk)
+    model
+}
+
 /// Takes in the models of a catalog. Answers whether anything is new, so that all buildings must be looked at again.
 pub fn Guests.follow(mut g: Guests, mut stock: millionfold.render.Stock, cat: millionfold.mods.data.Catalog) -> bool needs { millionfold.gl.G } {
     if g.key == cat.looks { return false }
     let list: Vec<Guest> = []
+    let turning: Vec<Turn> = []
     for m in models(cat) {
         let guest = Guest { height: m.height, size: m.size }
         if m.levels.len() > 0 {
-            let near = if m.heavy { millionfold.mesh.Mesh.new() } else { m.levels[0].clone() }
-            guest.model = stock.model([(near.clone(), WHOLLY), (millionfold.mesh.Mesh.new(), CLOSE), (m.levels[1].clone(), MIDDLE), (m.levels[2].clone(), 100_000.0)])
-            stock.share(guest.model, 1, near.bulk)
+            guest.model = store(mut stock, m.levels, m.heavy)
+            for w in m.wheels { turning.push(Turn { of: guest.model, model: store(mut stock, w.levels, w.heavy), ..w.turn }) }
         }
         list.push(guest)
     }
-    g.seat(cat, list)
+    g.seat(cat, list, turning)
     true
 }
 
 /// Remembers which model is whose; `list` is in the order of `models`.
-pub fn Guests.seat(mut g: Guests, cat: millionfold.mods.data.Catalog, list: [Guest]) {
+pub fn Guests.seat(mut g: Guests, cat: millionfold.mods.data.Catalog, list: [Guest], turning: [Turn] = []) {
+    for t in g.turning { g.gone.push(t.model) }
+    g.turning = [t for t in turning]
     for d in g.designs { if d.model != NONE { g.gone.push(d.model) } }
     for d in g.looks { if d.model != NONE { g.gone.push(d.model) } }
     g.key = cat.looks
@@ -219,6 +267,26 @@ pub fn Guest.piece(g: Guest, p: millionfold.render.Piece, at: millionfold.roadci
     let k = g.fit(at)
     millionfold.render.Piece { model: g.model, sx: k, sy: k, sz: k, look: 0.0, pitch: 0.0, ..p }
 }
+
+/// The wheels of the guest that stands as `p`. They turn only if `on`.
+pub fn Guests.wheels(g: Guests, guest: Guest, p: millionfold.render.Piece, on: bool) -> Vec<millionfold.render.Piece> {
+    let out: Vec<millionfold.render.Piece> = []
+    let (s, c) = std.f32.sin_cos(p.turn)
+    for t in g.turning {
+        if t.of != guest.model { continue }
+        // Its model lies as one sees it along the axle, and is set up again here.
+        let turn = if t.axis == .X { p.turn + std.f32.PI / 2.0 } else { p.turn }
+        let pitch: f32 = if t.axis == .Y { std.f32.PI / 2.0 } else { 0.0 }
+        out.push(millionfold.render.Piece {
+            model: t.model, x: p.x + (c * t.x + s * t.z) * p.sx, y: p.y + t.y * p.sy, z: p.z + (c * t.z - s * t.x) * p.sz, turn, pitch
+            sway: if on { TURNING - t.speed } else { 0.0 }, ..p
+        })
+    }
+    out
+}
+
+/// The sway of a wheel that turns is this less its speed; `shaders.MESH_V` reads it.
+pub const TURNING: f32 = -25.0
 
 /// How much larger a model stands than it was made, on ground of this size: one for a lot beside a bend has to fit in.
 pub fn Guest.fit(g: Guest, at: millionfold.roadcity.Stance) -> f32 {

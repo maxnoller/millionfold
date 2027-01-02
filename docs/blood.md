@@ -59,4 +59,6 @@ compiled with the version in `package.blood`, except where it says "noted". Foun
 - One test: `tools/check.sh -k "part of its title" land`. A small release test takes 3 to 6 s once the folder has been built.
 - The first check in a new folder takes over a minute, later ones a few seconds. Stay in one folder. A store named with `--db` belongs
   to one folder.
+- After a change in one function a check takes 3 to 16 s and a release build 8 to 41 s, from nothing 131 s (January 2027, beside the
+  others). No file is worth splitting for that: what the first one costs is what it uses, and then each takes a few seconds.
 - `--list` cannot be combined with `--release`.
