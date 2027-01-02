@@ -100,7 +100,11 @@ faults() {
 medals() {
     commit=$(sed -n 1p "$kept" 2> /dev/null || true)
     if [ -z "$commit" ] || ! known "$commit" || ! new_enough "$commit"; then
-        no "medals: no table of the last $fresh hours${commit:+, the last is of $(short "$commit")} (tools/release.sh start medals, two minutes)"
+        no "medals: no table of the last $fresh hours${commit:+, the last is of $(short "$commit")} (tools/release.sh start medals, five minutes)"
+        return
+    fi
+    if ! git diff --quiet "$commit" "$main" -- src/scenario.blood; then
+        no "medals: the scenarios have changed since the table of $(short "$commit") (tools/release.sh start medals, five minutes)"
         return
     fi
     # Gold has to be won by some games of a scenario, and by less than half of the plain ones ("hands 1").
