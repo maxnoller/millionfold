@@ -1,0 +1,1 @@
+- Homes of one quarter have much in common: brick gables and plaster here, timber and flat roofs there, and quarters where all of it mixes.
