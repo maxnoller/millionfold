@@ -3,6 +3,7 @@
 # marks of an unsolved conflict in any file, for every push and every pull request goes through here.
 #   private.sh            looks through the committed state (CI does this)
 #   private.sh COMMITS    looks through commits, for example origin/main..HEAD: contents, messages and authors
+#   private.sh text       looks through what comes in, for example a command that GitHub will show to everybody
 #   private.sh install    checks every push from this clone from now on, and refuses pushes to main
 set -eu
 mail='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[a-z]{2,}'
@@ -45,6 +46,9 @@ push) # git gives "LOCAL_REF LOCAL REMOTE_REF REMOTE" for each branch
         marks "$new"
         commits "$new" --not --remotes=origin
     done ;;
+text)
+    grep -aE "$bad" | grep -avE "$fine" > "$out/text" || true
+    report "this" "$out/text" ;;
 '')
     # shellcheck disable=SC2086
     git grep -InE "$bad" HEAD -- . $others | grep -vE "$fine" > "$out/tree" || true
