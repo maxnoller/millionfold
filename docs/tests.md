@@ -30,6 +30,10 @@ Tried on 1 January 2027 with Blood 0.0.28, so that nobody has to try it again:
 - **The store also holds the results of tests.** Whoever shares it must set `BLOOD_NO_VERDICT_CACHE=1`, or a test may count as passed that
   never ran.
 
+## Nor does another setting of the memory
+Each copy of a city is more than 75 megabytes of fresh pages. Larger pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) halve what the system
+spends on them, but that is 5 % of the tests on one thread and 2 s of 60 with four jobs. Keeping freed memory brings nothing.
+
 What would help is in Blood itself: larger programs of tests, or a split that stays the same where nothing has changed.
 
 ## No test takes longer than 5 s
@@ -38,7 +42,8 @@ that time counts, so a busy machine makes no test fail. The few that may take lo
 A long run that looks for the unexpected belongs into `soak.yml`, with a short test here that finds the same mistakes.
 
 ## Writing a quick test
-- A day of a small town takes 8 ms, an empty city 55 ms, a window with the whole interface 100 ms. Hundreds of days are seconds.
+- On one thread of a machine of GitHub a day of a small town takes 4 ms, or 10 with the whole interface, an empty city 23, a window 31, a
+  `clone()` of a city 31, and all cars and people 2 to 4 s. Hundreds of days are seconds.
 - Grow a town once and give each case a `clone()`. Look at one long run with several assertions instead of living it again in another test.
 - Compare maps by a number, not by a text: `millionfold.tileprint.print`. Load and save without packing: `Loader`, `written` and `apart` in
   `src/save_twins_tests.blood`. Listen to one recording several times: `millionfold.sound_bench.levels`.
