@@ -1,0 +1,1 @@
+- **Room to build in a small window**: the drawer folds while you build and opens again under the pointer.
