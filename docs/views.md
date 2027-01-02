@@ -86,7 +86,7 @@ Until #141 the fourth view was `avenue`. Since then houses stand at the edge of 
 shop; `pavement` looks along the same street from its pavement, six metres beside it. #141 made `pavement` 0.4 ms dearer at Best
 (12.26 to 12.64 ms): the price of shop fronts that stand where they belong, up to 4 m nearer. `quarter` became 0.1 ms cheaper.
 
-On 2 January 2027 `main` at #380 (674bfe65), two rounds, load 18 to 21, beside 0.3.0 (the faster of two rounds) and `main` with #72 (3b93ec1,
+On 2 January 2027 `main` at #380 (674bfe65), two rounds, load about 20, beside 0.3.0 (the faster of two rounds) and `main` with #72 (3b93ec1,
 1 January, one round):
 
 | View | Level | Limit | 0.3.0 | 1 January | 2 January | Over by | Dearest passes on 2 January |
@@ -106,7 +106,8 @@ On 2 January 2027 `main` at #380 (674bfe65), two rounds, load 18 to 21, beside 0
 | million | High, all points | | | | 12.36 12.36 | | near meshes 5.25, plants 1.89, land 1.66, far meshes and moving things 0.90 |
 
 **Under their limits:** `million` at every level, at Middle with 1 % to spare instead of 3, and `pavement` at Best. **Over:** the other eight lines,
-`night` and `towers` by 0.2 to 1.2 ms and `pavement` at Middle by far the most. What weighs there, by pass:
+`night` and `towers` by 0.2 to 1.2 ms and `pavement` at Middle by far the most. `towers` at Best is the one line that got dearer since
+1 January (15.15 to 16.4). What weighs, by pass:
 
 - **Shadows of the sun** take 3.9 to 4.6 ms of `pavement` and hardly fall from Best to Middle; in `million` they take 0.3 to 0.9. No other
   pass has so much to give: at Middle they are more than all that `pavement` is over its limit. In `towers` they take 1.5 to 4.8 ms.
@@ -114,7 +115,7 @@ On 2 January 2027 `main` at #380 (674bfe65), two rounds, load 18 to 21, beside 0
 - **Far from their goals, but small:** near light, smoothing, glow and tone together take 1.3 to 1.4 ms at High and 1.1 to 1.2 at Middle, in every view.
 - **Of no weight:** air, clouds, water, sky, smoke and names together take at most 0.7 ms.
 
-0.3.0 had `pavement` at 5.0 to 6.9 ms, about what `avenue` took there (5.57 to 7.10), so the change of the view in #141 is not what made this line dear.
+0.3.0 had `pavement` at 5.0 to 6.9 ms, about what `avenue` took there (5.57 to 7.10), so the two views can stand for each other, and what made this line dear came later.
 Merged since and not in the table: #363 (trees far away cost half as much) says it takes 0.6 to 1.2 ms off the plants of `million`.
 
 High and Middle draw fewer points than all since #268. That alone is 1.8 ms of `million` at High, as the last line shows.
