@@ -6,7 +6,7 @@ usage: tools/shard.py plan [BASE]              what CI has to run, as lines for 
        tools/shard.py times [RUN]              writes tools/test-times.txt anew, from the last complete run on main or from this one
 With BASE, a commit, the plan holds the tests which the changes since then can reach, as the compiler sees it, and those that
 read the sources as text. Whatever else has changed (assets, mods, the package, CI itself) brings all tests, and so does no BASE;
-texts and the tools for people bring none.
+texts and the tools for people bring none. `own` in the plan are the files with tests that the changes touch themselves.
 The files are dealt out by the seconds in tools/test-times.txt and by how many tests they hold. Both decide how many machines there
 are and who runs what, never whether a test runs: each machine counts that all of its tests were run. When the tests have become much
 faster or slower, `times` brings new ones. What a machine spends its time on stands in docs/tests.md."""
@@ -28,7 +28,8 @@ PROGRAM, COMPILING, AT_ONCE = 512, 55, 3.3
 PATIENCE = 240
 # The limit for one test, in seconds alone on one thread. Beside others a test takes up to 2.3 times as long, so whoever takes more than
 # ASKED there is run again alone, and only that counts. The machines of GitHub differ by half, so 5 s on a slow one are 3.3 s on a fast
-# one: a test of 3 s never fails by chance. The exceptions stand in LONG with their reasons.
+# one: a test of 3 s never fails by chance. Only the files in $OWN are looked at, those that a pull request changes itself, or the test
+# of somebody else stops it on a slow machine. The exceptions stand in LONG with their reasons.
 LIMIT, ASKED, LONG = 5, 8, Path("tools/long-tests.txt")
 
 
@@ -165,12 +166,14 @@ def main():
         titles = {t for f in every for t in re.findall(r'^\s*test "(.*)" \{', Path(f).read_text(encoding="utf-8"), re.M)}
         if gone := [n for n in long_ones() if not any(n.endswith("." + t) for t in titles)]:
             sys.exit(f"{LONG} names tests that are gone: " + ", ".join(gone))
-        files = reached(changed(sys.argv[2]), every) if len(sys.argv) == 3 else every
+        changes = changed(sys.argv[2]) if len(sys.argv) == 3 else []
+        files = reached(changes, every) if len(sys.argv) == 3 else every
         work = sum(seconds.get(f, 1) for f in files), sum(tests[f] for f in files)
         parts = 0 if not files else 1 if duration(*work) <= PATIENCE else 2
         print(f"{work[1]} tests in {len(files)} files, {work[0]} s: {parts} machines", file=sys.stderr)
         print(f"parts={json.dumps(list(range(1, parts + 1)))}")
         print(f"files={' '.join(files) if len(files) < len(every) else ''}")
+        print(f"own={' '.join(path for _, path in changes if path in every)}")
         return 0
     part, parts, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:] or every
     mine = dealt(files, seconds, tests, parts)[part - 1]
@@ -196,7 +199,8 @@ def main():
         for f, ms in sorted(sums.items()):
             if f and ms >= 1500:
                 print(f"took {round(ms / 1000)} s {f}")
-        if slow := too_long(each):
+        own = os.environ.get("OWN", "").split()
+        if slow := too_long([(ms, name) for ms, name in each if paths.get(name) in own]):
             sys.exit(f"longer than {LIMIT} s alone on one thread (docs/tests.md says how to write a quick test, {LONG} holds the exceptions): " + ", ".join(slow))
     return code
 
