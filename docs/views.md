@@ -8,7 +8,7 @@ They are honest places, not handsome ones: what looks bad there looks bad in the
 
 ## Taking them
 
-    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--pictures] [--film] [--window]
+    millionfold views DIR [VIEW...] [--level low|middle|high|best|cinema] [--sharp 70..100] [--pictures] [--film] [--window]
 
 writes `DIR/VIEW.png` (1920 by 1080) and a line for each into `DIR/times.txt`: name, level, milliseconds on the card (the middle
 one of 63 frames, and the worst), thousands of triangles, megabytes of the card's memory, and with `--film` the points that are
@@ -29,8 +29,8 @@ Each program loads its town once, builds what a view shows while others draw, an
 three seconds for each view; while others wait it takes several views in a turn. That is how `tools/card.sh measure PROGRAM views DIR
 VIEW...` shares it, if no script of your own stands in between. A script around the program has the card from its start to its end, so name several
 views instead of writing a loop. Programs built before January 2027 cannot ask; they have the card for each view from loading to the
-end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75, and
-`tools/views.sh` measures once more by itself.
+end. If the card's memory was full meanwhile, the times do not count: `tools/card.sh measure` then ends with 75. `tools/views.sh`
+then measures once more, `tools/ab.py` and `tools/budget.py` up to five times; they keep what they have and name what they had to leave out.
 The last line of a measurement says how much of the card others used meanwhile, the desktop above all; `DIR/others.txt` keeps it.
 If that was a program of ours without a turn, the line names it and its folder: write to whoever works there.
 From 10 % on it is DISTURBED: 24 starts of `million` below that lay within 1.3 %, with the desktop at 26 and 42 % it took 5 and 16 %
@@ -54,7 +54,9 @@ Each sheet has before on the left and after on the right: above the whole pictur
 - **Restless points**: the camera turns by a tenth of a pixel in each of forty frames while the world stands still. A point can
   grow brighter or darker at most four times through that movement. Points that do it more often flicker or shimmer.
   `DIR/VIEW-unrest.png` shows them in red, and `times.txt` counts them for each field of `docs/realism.md`. "At rest" are points that change although nothing moves at all; there should be none.
-  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other.
+  `--film=keep` also leaves forty pictures of a walk through the living view, to be looked at one after the other, and twelve each of
+  a quick turn, of the first moments after a jump of the camera, of a street that goes on before a camera that stands, and of a map laid over it
+  and taken off again.
 
 ## The time a frame may take
 
@@ -67,6 +69,10 @@ last release, and whoever made a line slower than announced repairs that before 
 
 Every view is measured twice with each, and the exit code is 1 unless AFTER is 3 % under every limit in every round. The table names the dearest passes of
 each line. `tools/budget.py BEFORE AFTER million` measures one view, `PAIRS=1` once.
+
+Middle and High draw 0.8 and 0.85 of the points along each side in a frame, and smoothing over time gathers the rest from the frames before.
+The last line of the table is `million` at High with all of them (`--sharp 100`). It has no limit, but it shows whether the passes
+themselves get cheaper; whoever makes it dearer says why.
 
 While you work, compare two or more programs of your own, in the views that the change can touch:
 
