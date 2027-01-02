@@ -449,6 +449,7 @@ both started with the same number. Rented machines cannot show a few percent: th
 | bicycles wait clear of lorries that cut a corner out of a roundabout (#238) | 1 to 24 | 0 | 0 | 0 | 885 s |
 | junctions that pass more, as first tried (never on `main`) | 1 to 12 | 157 | 0 | 0 | 798 s |
 | **junctions that pass more, see below** | 1 to 24 | **0** | 0 | 0 | 821 s |
+| roundabouts that never lock up, see below | 1 to 24 | 0 | 0 | 0 | 979 s |
 
 **No overlap in twenty-four cities**, 24,130 to 34,149 vehicles. In these 1,000 seconds 446,349 vehicles arrive, and 406,398 before the junctions passed more.
 This is no promise for every city: any change of the rules gives every city another course, and three versions on the way to #238 were clean in 23 of 24, each
