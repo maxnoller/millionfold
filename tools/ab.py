@@ -154,10 +154,11 @@ def main():
                         standing = Event()
                         asked.append(waiting.submit(measured, standing, *start))
                         standing.wait(60)  # they stand in line in this order
-                        if together:
-                            asked.pop().result()
                     if together:
                         held.may_go()
+                    for one in asked:
+                        if one.done():
+                            one.result()  # what has failed ends the rest as well
                 for one in asked:
                     one.result()
             except SystemExit as why:
