@@ -1,1 +1,0 @@
-- The scenario "Inheritance" gives silver up to day 50 instead of 48
