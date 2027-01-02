@@ -87,7 +87,15 @@ priv const SEAT: u32 = 536870912
 priv struct Fresh { goal: u32, trip: Trip, ends: (u32, u32) }
 
 /// The trips of one block of residents, sorted by goal: those for rank `g` are `trips[first[g]..first[g + 1]]`.
-pub struct Chunk { first: Vec<u32>, trips: Vec<Trip>, ends: Vec<(u32, u32)>, made: [u64; 8], lost: [u64; 8] }
+pub struct Chunk {
+    first: Vec<u32>
+    trips: Vec<Trip>
+    ends: Vec<(u32, u32)>
+    made: [u64; 8]
+    lost: [u64; 8]
+    /// How many of them go to each event of the calendar.
+    came: Vec<u32> = []
+}
 
 /// A car park or garage. Those the city runs come from `City.bureau` each day; `used` is filled in here.
 @derive(Copy)
@@ -280,6 +288,11 @@ priv struct Job {
     /// Arenas, museums and landmarks, and how much they and those before them in the list draw together.
     sights: Vec<u32>
     pull: Vec<u32>
+    /// What the events of today draw, and by rank how many cars are expected there.
+    lures: millionfold.events.Lures = millionfold.events.Lures {}
+    awaited: Vec<f32> = []
+    /// The building that each event of the calendar is at, or `NONE` if nobody can get there.
+    shows: Vec<u32> = []
     works: Vec<u32>
     homes: Vec<u32>
     gates: Vec<u32>
@@ -994,6 +1007,7 @@ priv fn places(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Ta
         dues[g.rank] += g.spaces * c.travel.garages[g.garage].price.to_f32() * 60.0
         walks[g.rank] += g.spaces * g.walk / WALK * 200.0
     }
+    await_guests(mut c)
     let park: Vec<i32> = []
     let fees: Vec<i32> = []
     let fee = c.books.fee(millionfold.ledger.FEE_PARKING)
@@ -1007,16 +1021,17 @@ priv fn places(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Ta
         }
         let at = c.travel.ladder.rank[id]
         let all = std.f32.max(c.travel.job.spaces[at], 1.0)
-        let share = metered(c.travel.pressure[id]) * c.travel.job.kerb[at] / all
+        let busy = c.travel.pressure[id] + (if c.travel.job.awaited.len() > 0 { c.travel.job.awaited[at] / all } else { 0.0 })
+        let share = metered(busy) * c.travel.job.kerb[at] / all
         c.travel.job.meters.push(share)
         // The share of drivers who end up in a garage.
         let inside = if garaged[at] <= 0.0 { 0.0 } else {
-            let came = std.f32.max(c.travel.pressure[id] * all, 1.0)
+            let came = std.f32.max(busy * all, 1.0)
             std.f32.clamp(came - easy(c.travel.job.own[at]), 0.0, garaged[at]) / came / garaged[at]
         }
         // A meter is paid once for the way there and the way back.
         let meter = (fee * 30.0 * share).to_i32()
-        let (looking, price) = space(c, id.to_u64()) ?? (search_time(c.travel.pressure[id]) + (walks[at] * inside).to_i32(), (dues[at] * inside).to_i32())
+        let (looking, price) = space(c, id.to_u64()) ?? (search_time(busy) + (walks[at] * inside).to_i32(), (dues[at] * inside).to_i32())
         park.push(looking)
         fees.push(price + meter)
     }
@@ -1158,6 +1173,20 @@ priv const SQUARES: u64 = (millionfold.world.N + SQUARE - 1) / SQUARE
 /// So many places make a choice. Whoever finds fewer around them looks further.
 priv const ENOUGH: u32 = 4
 
+/// What the events of today draw, where they are, and how many cars their guests will bring: as large a share as of all trips yesterday.
+priv fn await_guests(mut c: millionfold.city.City) {
+    c.travel.job.lures = millionfold.events.lures(c)
+    if !c.travel.job.lures.any() { return }
+    let cars = c.travel.stats.modes[0].to_f32() / std.num.max(c.travel.stats.trips(), 1).to_f32()
+    c.travel.job.awaited = Vec.filled<f32>(c.travel.ladder.n, 0.0)
+    for k in 0..c.calendar.held.len() {
+        let spot = millionfold.events.spot(c, k) ?? NONE
+        let door = if spot == NONE { NONE } else { c.travel.job.doors[spot] }
+        c.travel.job.shows.push(if door == NONE { NONE } else { spot })
+        if door != NONE { c.travel.job.awaited[door] += c.calendar.held[k].guests.to_f32() * cars }
+    }
+}
+
 priv fn square_of(c: millionfold.city.City, rank: u32) -> (u64, u64) {
     let p = c.travel.ladder.node[rank]
     (std.num.min(c.travel.xs[p].to_u64() / 4 / SQUARE, SQUARES - 1), std.num.min(c.travel.ys[p].to_u64() / 4 / SQUARE, SQUARES - 1))
@@ -1287,6 +1316,8 @@ priv fn outings(c: millionfold.city.City, block: u64) -> Chunk {
     let made: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let lost: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let day = c.travel.job.day.to_u32().wrapping_mul(2654435761)
+    let lively = c.travel.job.lures.any()
+    let came = Vec.filled<u32>(c.travel.job.shows.len(), 0)
     for i in (block * BLOCK)..std.num.min((block + 1) * BLOCK, c.w.residents.len()) {
         let p = c.w.residents[i]
         // The ill stay in bed.
@@ -1311,8 +1342,12 @@ priv fn outings(c: millionfold.city.City, block: u64) -> Chunk {
         let luck = millionfold.world.mix(who ^ day)
         // One adult in four goes shopping on a given day, and one in eight goes out.
         let side = luck & 7
-        let why: Purpose = if side < 2 { .Shop } else if side == 2 { .Leisure } else { continue }
-        let open = if why == .Shop { c.travel.job.shops.len() } else if sees(c, luck) { 1 } else { c.travel.job.parks.len() }
+        let show: Option<u32> = if !lively || side > 3 { .None } else if side < 3 { c.travel.job.lures.instead(c.w.buildings[p.home - 1], side < 2, luck) }
+            else if c.travel.job.lures.fetches(luck) { c.travel.job.lures.one(luck) } else { .None }
+        let there = if show is .Some(k) { c.travel.job.shows[k] } else { NONE }
+        // A match or a festival also fetches some who would stay at home.
+        let why: Purpose = if side < 2 { .Shop } else if side == 2 || there != NONE { .Leisure } else { continue }
+        let open = if there != NONE { 1 } else if why == .Shop { c.travel.job.shops.len() } else if sees(c, luck) { 1 } else { c.travel.job.parks.len() }
         if open == 0 { continue }
         let k = why.index()
         made[k] += 1
@@ -1320,10 +1355,13 @@ priv fn outings(c: millionfold.city.City, block: u64) -> Chunk {
             lost[k] += 1
             continue
         }
-        let id = if why == .Shop { shop_for(c, p.home - 1, home, c.travel.job.shops, luck) } else { outing_for(c, home, luck) }
+        if there != NONE { if show is .Some(k) { came[k] += 1 } }
+        let id = if there != NONE { there } else if why == .Shop { shop_for(c, p.home - 1, home, c.travel.job.shops, luck) } else { outing_for(c, home, luck) }
         raw.push(Fresh { goal: c.travel.job.doors[id], trip: Trip { start: home, who: who | (k.to_u32() << 29) | (if millionfold.shifts.stays_late(luck, c.travel.job.late[id].1.to_u32()) { BY_NIGHT } else { 0 }) }, ends: (p.home - 1, id) })
     }
-    sort_trips(c.travel.goal_at, raw, made, lost)
+    let out = sort_trips(c.travel.goal_at, raw, made, lost)
+    out.came = move came
+    out
 }
 
 priv fn people(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Tasks } {
@@ -1343,6 +1381,11 @@ priv fn people(mut c: millionfold.city.City, deadline: u64) needs { std.tasks.Ta
     if c.travel.job.at >= blocks {
         c.travel.job.at = 0
         c.travel.job.stage = .Through
+        for k in 0..c.travel.job.shows.len() {
+            let sum: u32 = 0
+            for some in c.travel.job.chunks { sum += some.came[k] }
+            if c.calendar.held[k].day == c.w.day { c.calendar.held[k].came = sum }
+        }
     }
 }
 
@@ -2192,9 +2235,12 @@ priv fn settle_prices(mut c: millionfold.city.City) needs { std.tasks.Tasks } {
         let n = c.travel.job.parked[c.travel.goal_at[r]].to_f32()
         // Those who came by the prices of this morning pay by them.
         paid += n * c.travel.job.meters[r]
-        let p = (c.travel.pressure[id] + n / std.f32.max(c.travel.job.spaces[r], 4.0)) / 2.0
+        // The cars of an event are gone tomorrow, and nobody expects them then.
+        let guests = if c.travel.job.awaited.len() > 0 { std.f32.min(c.travel.job.awaited[r], n) } else { 0.0 }
+        let room = std.f32.max(c.travel.job.spaces[r], 4.0)
+        let p = (c.travel.pressure[id] + (n - guests) / room) / 2.0
         c.travel.pressure[id] = p
-        looking += p * n
+        looking += (p + guests / room) * n
         all += n
     }
     // The bureau finds every car a space, in the city's car parks too, and books what those take in.
