@@ -1,0 +1,1 @@
+- **A low sun**: the sky around it is golden and no longer one white patch, and the sun itself can be seen in it
