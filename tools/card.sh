@@ -373,7 +373,11 @@ if [ "$asks" ]; then
   second() { ! flock -n "$g.ready" true || { [ "$older" ] && ! flock -n "$g.line" true; }; }
   if [ -z "$again" ]; then
     # tools/budget.py has both from `hold`, so that the programs it compares come one right after the other.
-    if [ "${CARD_LINE:-}" != held ]; then
+    if [ "${CARD_LINE:-}" = held ]; then
+      # One after the other as well. Who stands behind them in `held` has his turn when all of them have loaded.
+      exec 7> "$g.held"
+      flock 7 6>&-
+    else
       exec 9> "$(of loads)" 7> "$g.loads"
       flock 9 6>&-
       flock 7 6>&-
